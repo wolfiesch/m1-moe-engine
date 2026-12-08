@@ -1,0 +1,7 @@
+# Model-derived bytes stay local: payload planes, goldens, tokenizer/config/reference copies.
+# Committed: per-slice index.json + receipt.json (digests, offsets, provenance) and common/MANIFEST.json.
+# Rebuild with: uv run --no-project --with numpy python phase2/slice_fixtures.py common && ... build --tokens 8 --max-experts 100
+*/payload.bin
+*.partial
+common/*
+!common/MANIFEST.json

@@ -1,0 +1,505 @@
+{
+  "format": "m1moe-fixture",
+  "version": 1,
+  "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+  "layer": 1,
+  "reference": "transformers 5.27.0 eager experts, SDPA, CPU FP32 decoded native weights; unforced top-8",
+  "alignment": 64,
+  "source_payload_sha256": "89d13deea37897f4f91ea0df0428a33859c525adcb2e80adf385f6e57ac2876d",
+  "metrics": {
+    "bf16_layer_output_max_abs": 0.035645246505737305,
+    "bf16_layer_output_relative_l2": 0.03081992268562317,
+    "exact_top8_sets": 5,
+    "tokens": 8,
+    "bf16_comparison": "Native quantization plus fp32 compute drift, not GPU implementation error"
+  },
+  "tensors": {
+    "attn.in": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        2048
+      ],
+      "offset": 0,
+      "bytes": 65536,
+      "sha256": "1037a9a35b6a4fb3c07f0db9c9b8108dea1bfb2fe1ace6e0e627e35221e4b8d3"
+    },
+    "attn.in_proj_a.in": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        2048
+      ],
+      "offset": 65536,
+      "bytes": 65536,
+      "sha256": "1037a9a35b6a4fb3c07f0db9c9b8108dea1bfb2fe1ace6e0e627e35221e4b8d3"
+    },
+    "attn.in_proj_a.out": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        32
+      ],
+      "offset": 131072,
+      "bytes": 1024,
+      "sha256": "8753c2b26f1233160c26be65d301ed7578dcc358f2b8acc43f360613d9b2ab72"
+    },
+    "attn.in_proj_b.in": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        2048
+      ],
+      "offset": 132096,
+      "bytes": 65536,
+      "sha256": "1037a9a35b6a4fb3c07f0db9c9b8108dea1bfb2fe1ace6e0e627e35221e4b8d3"
+    },
+    "attn.in_proj_b.out": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        32
+      ],
+      "offset": 197632,
+      "bytes": 1024,
+      "sha256": "8391a205c452b8b06ab6736a4569a3f4cd175080ed576c663972f65b470bfe5d"
+    },
+    "attn.in_proj_qkv.in": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        2048
+      ],
+      "offset": 198656,
+      "bytes": 65536,
+      "sha256": "1037a9a35b6a4fb3c07f0db9c9b8108dea1bfb2fe1ace6e0e627e35221e4b8d3"
+    },
+    "attn.in_proj_qkv.out": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        8192
+      ],
+      "offset": 264192,
+      "bytes": 262144,
+      "sha256": "be1546424dfb823ecd146108e63dfc741fc976fc8b1ff9b85d114a46e353aadb"
+    },
+    "attn.in_proj_z.in": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        2048
+      ],
+      "offset": 526336,
+      "bytes": 65536,
+      "sha256": "1037a9a35b6a4fb3c07f0db9c9b8108dea1bfb2fe1ace6e0e627e35221e4b8d3"
+    },
+    "attn.in_proj_z.out": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        4096
+      ],
+      "offset": 591872,
+      "bytes": 131072,
+      "sha256": "89cbcac2e32080808b021294ace8a623ff7036808eca1478ede2aab072726389"
+    },
+    "attn.norm.in": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        128
+      ],
+      "offset": 722944,
+      "bytes": 131072,
+      "sha256": "18de79e62d2b99210721150ed74749ef2967564c33ebc6b2579d631a5753f318"
+    },
+    "attn.norm.out": {
+      "dtype": "F32",
+      "shape": [
+        256,
+        128
+      ],
+      "offset": 854016,
+      "bytes": 131072,
+      "sha256": "04f68e51b44836ef5b5292be65933e386a40621cc6f4a9fc74a07ab0504c7514"
+    },
+    "attn.out": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        2048
+      ],
+      "offset": 985088,
+      "bytes": 65536,
+      "sha256": "ad5f02778c86c105b9a41f5c43092cf51f116fef684f1712669ea265161911c7"
+    },
+    "attn.out_proj.in": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        4096
+      ],
+      "offset": 1050624,
+      "bytes": 131072,
+      "sha256": "04f68e51b44836ef5b5292be65933e386a40621cc6f4a9fc74a07ab0504c7514"
+    },
+    "attn.out_proj.out": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        2048
+      ],
+      "offset": 1181696,
+      "bytes": 65536,
+      "sha256": "ad5f02778c86c105b9a41f5c43092cf51f116fef684f1712669ea265161911c7"
+    },
+    "hc.attn.in": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        8192
+      ],
+      "offset": 1247232,
+      "bytes": 262144,
+      "sha256": "e8e29f998f2c51ce01bc4fed5c6599eb6ea98ebc9e86695c78a24963ad1a0456"
+    },
+    "hc.attn.out.0": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        2048
+      ],
+      "offset": 1509376,
+      "bytes": 65536,
+      "sha256": "1037a9a35b6a4fb3c07f0db9c9b8108dea1bfb2fe1ace6e0e627e35221e4b8d3"
+    },
+    "hc.attn.out.1": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        8192
+      ],
+      "offset": 1574912,
+      "bytes": 262144,
+      "sha256": "e8e29f998f2c51ce01bc4fed5c6599eb6ea98ebc9e86695c78a24963ad1a0456"
+    },
+    "hc.attn.out.2": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        4
+      ],
+      "offset": 1837056,
+      "bytes": 128,
+      "sha256": "c7faff348280b3c285b1faa6197a4a784b17808c050ac1d9d926e3d21625e763"
+    },
+    "hc.mlp.in": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        8192
+      ],
+      "offset": 1837184,
+      "bytes": 262144,
+      "sha256": "5d7b9dcf24526eda63bb846f8f7c732c379b0bdaa845d7c9ab5642034f0d30b7"
+    },
+    "hc.mlp.out.0": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        2048
+      ],
+      "offset": 2099328,
+      "bytes": 65536,
+      "sha256": "d6d395db915e856ae9993ff539b8519c91bb3228a3f00c6fa0ad7233920ff503"
+    },
+    "hc.mlp.out.1": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        8192
+      ],
+      "offset": 2164864,
+      "bytes": 262144,
+      "sha256": "5d7b9dcf24526eda63bb846f8f7c732c379b0bdaa845d7c9ab5642034f0d30b7"
+    },
+    "hc.mlp.out.2": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        4
+      ],
+      "offset": 2427008,
+      "bytes": 128,
+      "sha256": "c82bedd60884753ba2e59b831d52f2c94ca45e668eefd3f7fa1ba9706b23bbf0"
+    },
+    "layer.in": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        8192
+      ],
+      "offset": 2427136,
+      "bytes": 262144,
+      "sha256": "44dc31c69fb3aa1817863951b7a1897db29f2fc598b8567b607fc55d23cdee90"
+    },
+    "layer.out": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        8192
+      ],
+      "offset": 2689280,
+      "bytes": 262144,
+      "sha256": "8b5d43826d97939b6dde8e5c46e435c305d8af02ce7e29c4e803e3241a4f4c7e"
+    },
+    "moe.in": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        2048
+      ],
+      "offset": 2951424,
+      "bytes": 65536,
+      "sha256": "d6d395db915e856ae9993ff539b8519c91bb3228a3f00c6fa0ad7233920ff503"
+    },
+    "moe.out": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        2048
+      ],
+      "offset": 3016960,
+      "bytes": 65536,
+      "sha256": "c7766b0255ab9138759558709498e2aff2e0e30677b947ce7c6bab5f0adda5bb"
+    },
+    "moe.routed.in": {
+      "dtype": "F32",
+      "shape": [
+        8,
+        2048
+      ],
+      "offset": 3082496,
+      "bytes": 65536,
+      "sha256": "d6d395db915e856ae9993ff539b8519c91bb3228a3f00c6fa0ad7233920ff503"
+    },
+    "moe.routed.out": {
+      "dtype": "F32",
+      "shape": [
+        8,
+        2048
+      ],
+      "offset": 3148032,
+      "bytes": 65536,
+      "sha256": "f2edbef11d37872711661869a6667f7ee7208281a87c23ef92ab71eb64ae33fe"
+    },
+    "moe.router.in": {
+      "dtype": "F32",
+      "shape": [
+        8,
+        2048
+      ],
+      "offset": 3213568,
+      "bytes": 65536,
+      "sha256": "d6d395db915e856ae9993ff539b8519c91bb3228a3f00c6fa0ad7233920ff503"
+    },
+    "moe.router.out.0": {
+      "dtype": "F32",
+      "shape": [
+        8,
+        256
+      ],
+      "offset": 3279104,
+      "bytes": 8192,
+      "sha256": "58be29a9e0931f2afeca34b149708b4ff9f240063bc2fdf526e8df18ea8d4957"
+    },
+    "moe.router.out.1": {
+      "dtype": "F32",
+      "shape": [
+        8,
+        8
+      ],
+      "offset": 3287296,
+      "bytes": 256,
+      "sha256": "c100545ca6aa25a243ed82eba2f1495e44f43bd8f018f8eb89a12e392c3298fd"
+    },
+    "moe.router.out.2": {
+      "dtype": "I64",
+      "shape": [
+        8,
+        8
+      ],
+      "offset": 3287552,
+      "bytes": 512,
+      "sha256": "9e0cdfa65781b634e1c6d4b58ed77cd0eddedb6851b0af0fd256737e237e4309"
+    },
+    "moe.shared.in": {
+      "dtype": "F32",
+      "shape": [
+        8,
+        2048
+      ],
+      "offset": 3288064,
+      "bytes": 65536,
+      "sha256": "d6d395db915e856ae9993ff539b8519c91bb3228a3f00c6fa0ad7233920ff503"
+    },
+    "moe.shared.out": {
+      "dtype": "F32",
+      "shape": [
+        8,
+        2048
+      ],
+      "offset": 3353600,
+      "bytes": 65536,
+      "sha256": "e49899c915c17a7a3a3c107c7d43b16ddbf3bb1b32a0ca0f636d6c4f36ec61b4"
+    },
+    "moe.shared_gate.in": {
+      "dtype": "F32",
+      "shape": [
+        8,
+        2048
+      ],
+      "offset": 3419136,
+      "bytes": 65536,
+      "sha256": "d6d395db915e856ae9993ff539b8519c91bb3228a3f00c6fa0ad7233920ff503"
+    },
+    "moe.shared_gate.out": {
+      "dtype": "F32",
+      "shape": [
+        8,
+        1
+      ],
+      "offset": 3484672,
+      "bytes": 32,
+      "sha256": "f83be711dc85f9d00d92247605b7fcaa99c51ae5058af99a44476f86a8d53ae8"
+    },
+    "ple.embedding.in": {
+      "dtype": "I64",
+      "shape": [
+        1,
+        8
+      ],
+      "offset": 3484736,
+      "bytes": 64,
+      "sha256": "a3731814ce3b398e25257b26b9f073ef65f056160dc92282c46836ad14ca2a1e"
+    },
+    "ple.embedding.out": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        2048
+      ],
+      "offset": 3484800,
+      "bytes": 65536,
+      "sha256": "3018c80ed78efc4ec7abd79ef6f64b6f34e6bd597f3ef7ae29bd6cdeffd012e3"
+    },
+    "ple.in": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        8192
+      ],
+      "offset": 3550336,
+      "bytes": 262144,
+      "sha256": "44dc31c69fb3aa1817863951b7a1897db29f2fc598b8567b607fc55d23cdee90"
+    },
+    "ple.out": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        8192
+      ],
+      "offset": 3812480,
+      "bytes": 262144,
+      "sha256": "a62fbd54969e08759898d2dd4fbca7155f388955052b9c743e87220009f6d887"
+    },
+    "ple.rows.in": {
+      "dtype": "I64",
+      "shape": [
+        1,
+        8,
+        16
+      ],
+      "offset": 4074624,
+      "bytes": 1024,
+      "sha256": "89d8b1093e6223f472edb754939c0e98f595b951fef91d722e1a6aafc8b69b40"
+    },
+    "ple.rows.out": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        16,
+        128
+      ],
+      "offset": 4075648,
+      "bytes": 65536,
+      "sha256": "3018c80ed78efc4ec7abd79ef6f64b6f34e6bd597f3ef7ae29bd6cdeffd012e3"
+    },
+    "rope.0": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        64
+      ],
+      "offset": 4141184,
+      "bytes": 2048,
+      "sha256": "01f8e183ce244cdbca2b5dd62f4499d3e1ec06ea25a2ca0f33b261b7541fe424"
+    },
+    "rope.1": {
+      "dtype": "F32",
+      "shape": [
+        1,
+        8,
+        64
+      ],
+      "offset": 4143232,
+      "bytes": 2048,
+      "sha256": "07399c57832ac5ad9fe10f564f96e53b657b789a1f38614596e93b1034c0b9b3"
+    },
+    "tokens": {
+      "dtype": "I64",
+      "shape": [
+        1,
+        8
+      ],
+      "offset": 4145280,
+      "bytes": 64,
+      "sha256": "a3731814ce3b398e25257b26b9f073ef65f056160dc92282c46836ad14ca2a1e"
+    }
+  },
+  "payload": {
+    "file": "payload.bin",
+    "bytes": 4145344,
+    "sha256": "fa942a7bec2e9a14b7208c6625c3aba2c66a27486017fbe3845c596a41c10e4c"
+  }
+}

@@ -1,0 +1,95 @@
+{
+ "format": "m1moe-fixture-common",
+ "version": 1,
+ "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+ "source": {
+  "repo": "Qwen/Qwen4-35B-A3B",
+  "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+  "transformers": "5.27.0",
+  "llama_cpp_commit": "aa16847d7c49c1094d076dc8e1cdd2413b485a98",
+  "packed_manifest_sha256": "36afc51eb18afdd57b96a5323cf33dc03e51a6fe72793c3ff66349f7a9b711c8",
+  "golden_manifest_sha256": "bebaf2e3a7bb7a000ec3a6957a964e1d66ee9229989aa2e487bbb7b8f7bbecbc",
+  "prompt_lock_sha256": "b5e3d644c4003b50d2fe2f871043fcfbc10476d76919f370e7ecff66e2d03418"
+ },
+ "note": "local only (git-ignored); config/tokenizer/reference copies pinned by sha256, no redistribution",
+ "remote": {
+  "host": "pc-worker",
+  "ssh_calls": 6,
+  "bytes_read": 29195386,
+  "stat_unchanged": true
+ },
+ "files": {
+  "LICENSE": {
+   "bytes": 11544,
+   "sha256": "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+  },
+  "config.json": {
+   "bytes": 3831,
+   "sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+  },
+  "generation_config.json": {
+   "bytes": 201,
+   "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+  },
+  "prompt_tokens.json": {
+   "bytes": 46164,
+   "sha256": "0e403794ccb70e3264df50a4df14792f1d82b38a9e7a23fefb73ea5b3930134c"
+  },
+  "prompts.json": {
+   "bytes": 102475,
+   "sha256": "f325294622f6142b5e4f56d00ef06828a26a4c88e790bd0e47f619735f2660a9"
+  },
+  "reference/configuration_qwen4_moe.py": {
+   "bytes": 16872,
+   "sha256": "5d714f2a1eed524da9b0d74daf425641733fb5028efb2868760b60660fd7334a"
+  },
+  "reference/line_map.json": {
+   "bytes": 1400,
+   "sha256": "d66e47b1b159201eaacc966b0a7493ea5d6ebcea3f349f111ab38cd785508238"
+  },
+  "reference/modeling_qwen4_moe.py": {
+   "bytes": 128141,
+   "sha256": "6e0bac4c340c90ece8ecfceb5e7ce461266c76c5ea762546377bbf83dee0d9ce"
+  },
+  "reference/modular_qwen4_moe.py": {
+   "bytes": 7821,
+   "sha256": "54fbb694745434bb0245852188d113eaf741ac17ee1e93593bdc911222e6c827"
+  },
+  "reference/qwen4exp.cpp": {
+   "bytes": 72674,
+   "sha256": "5a7b41cc694ac1f5af1798f91f363c53f60e5a2d68e00552b107f19257a4a2a9"
+  },
+  "tokenizer-compat/chat_template.jinja": {
+   "bytes": 11897,
+   "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+  },
+  "tokenizer-compat/merges.txt": {
+   "bytes": 3600846,
+   "sha256": "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd"
+  },
+  "tokenizer-compat/tokenizer.json": {
+   "bytes": 13305274,
+   "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+  },
+  "tokenizer-compat/tokenizer_config.json": {
+   "bytes": 8645,
+   "sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+  },
+  "tokenizer-compat/vocab.json": {
+   "bytes": 6970804,
+   "sha256": "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
+  },
+  "tokenizer/encoding_qwen4.py": {
+   "bytes": 32745,
+   "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7"
+  },
+  "tokenizer/tiktoken.model": {
+   "bytes": 4827458,
+   "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+  },
+  "tokenizer/tokenizer_config.json": {
+   "bytes": 7334,
+   "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+  }
+ }
+}
