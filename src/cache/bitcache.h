@@ -106,6 +106,10 @@ id<MTLBuffer> q4_bitcache_ready_buffer(q4_bitcache_command *command);
 int q4_bitcache_encode_wait(id<MTLCommandBuffer> cb, q4_bitcache_command *command);
 int q4_bitcache_submit(id<MTLCommandBuffer> cb, q4_bitcache_command *command,
                         id<MTLSharedEvent> __autoreleasing *retired);
+/* Optional completion runs after GPU retirement and pin cleanup. No callback
+ * on submit failure. The CPU handle is still owned by the caller. */
+int q4_bitcache_submit_notifying(id<MTLCommandBuffer> cb, q4_bitcache_command *command,
+                                 id<MTLSharedEvent> __autoreleasing *retired, void (^done)(void));
 #endif
 
 #ifdef __cplusplus

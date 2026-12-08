@@ -83,6 +83,25 @@ static int read_row(const packfmt_engram_view *v, q4_u8 *dst) {
     return PACKFMT_OK;
 }
 
+int engram_row_batch_layout(q4_u32 count, q4_u32 width, q4_u32 bits,
+                            q4_affine_view *affine, q4_tensor_view *raw) {
+    const size_t need = engram_row_batch_bytes(count,width,bits);
+    if (!need || !affine || !raw) return PACKFMT_INVALID;
+    const size_t q = (size_t)width*bits/8, q_total = q*count;
+    const size_t sb_total = (size_t)(width/Q4_GROUP_SIZE)*sizeof(q4_f16_bits)*count;
+    *affine = (q4_affine_view){0};
+    *raw = (q4_tensor_view){0};
+    if (bits != 16) {
+        *affine = (q4_affine_view){.rows=count, .cols=width, .bits=bits, .group=Q4_GROUP_SIZE,
+                                  .q={0,q_total}, .scale={q_total,sb_total},
+                                  .bias={q_total+sb_total,sb_total}};
+    } else {
+        *raw = (q4_tensor_view){.dtype=Q4_DTYPE_BF16, .rank=2, .shape={count,width},
+                               .strides={q,sizeof(q4_bf16_bits)}, .range={0,need}};
+    }
+    return PACKFMT_OK;
+}
+
 int engram_read_pack_rows(const packfmt *pack, q4_u32 layer, const int64_t *ids, q4_u32 count,
                           q4_u32 width, q4_u32 bits, void *dst, size_t bytes,
                           q4_affine_view *affine, q4_tensor_view *raw) {
@@ -109,15 +128,5 @@ int engram_read_pack_rows(const packfmt *pack, q4_u32 layer, const int64_t *ids,
             memcpy(base+q_total+sb_total+i*sb, record+(view.affine.bias.offset-view.row.offset), sb);
         }
     }
-    *affine = (q4_affine_view){0};
-    *raw = (q4_tensor_view){0};
-    if (packed) {
-        *affine = (q4_affine_view){.rows=count, .cols=width, .bits=bits, .group=Q4_GROUP_SIZE,
-                                  .q={0,q_total}, .scale={q_total,sb_total},
-                                  .bias={q_total+sb_total,sb_total}};
-    } else {
-        *raw = (q4_tensor_view){.dtype=Q4_DTYPE_BF16, .rank=2, .shape={count,width},
-                               .strides={q,sizeof(q4_bf16_bits)}, .range={0,need}};
-    }
-    return PACKFMT_OK;
+    return engram_row_batch_layout(count,width,bits,affine,raw);
 }

@@ -94,6 +94,8 @@ static NSData *read_int64(const packfmt *pack, const char *name, NSUInteger coun
 @package
     id<MTLBuffer> rows, indices;
     hc_weight_layout layout;
+    NSData *orderedIDs;
+    uint32_t unique;
     BOOL encoded;
 }
 @end
@@ -108,7 +110,7 @@ static NSData *read_int64(const packfmt *pack, const char *name, NSUInteger coun
     dispatch_group_t io;
     int ioStatus;
     uint32_t failedLayer;
-    BOOL ready, ingressEncoded;
+    BOOL ready, ingressEncoded, deferred, scheduled;
 }
 @end
 
@@ -175,7 +177,7 @@ static int compare_ids(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-static int prefetch(const packfmt *pack, id<MTLDevice> device, Q4EdgePLE *p, Q4EdgeTilePLE *dst,
+static int plan_rows(id<MTLDevice> device, Q4EdgePLE *p, Q4EdgeTilePLE *dst,
                     uint32_t tokens, const int64_t *ids, NSData *tail, const uint8_t *mask) {
     const uint32_t count = tokens*p->weights.heads;
     NSMutableData *requested = [NSMutableData dataWithLength:(NSUInteger)count*sizeof(int64_t)];
@@ -195,8 +197,18 @@ static int prefetch(const packfmt *pack, id<MTLDevice> device, Q4EdgePLE *p, Q4E
     if (!dst->indices || !dst->rows) return PACKFMT_NOMEM;
     rc = engram_sparse_indices(requested.bytes,count,ordered,unique,dst->indices.contents);
     if (rc) return rc;
-    return engram_read_pack_rows(pack,p->layer,ordered,unique,p->weights.row_width,p->rowBits,
-                                 dst->rows.contents,bytes,&dst->layout.affine,&dst->layout.raw);
+    dst->orderedIDs = sorted;
+    dst->unique = unique;
+    return engram_row_batch_layout(unique,p->weights.row_width,p->rowBits,&dst->layout.affine,&dst->layout.raw);
+}
+
+static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
+    q4_affine_view affine;
+    q4_tensor_view raw;
+    int rc = engram_read_pack_rows(pack,p->layer,dst->orderedIDs.bytes,dst->unique,
+                                   p->weights.row_width,p->rowBits,dst->rows.contents,dst->rows.length,&affine,&raw);
+    dst->orderedIDs = nil;
+    return rc;
 }
 
 @implementation Q4NativeEdges {
@@ -275,6 +287,11 @@ static int prefetch(const packfmt *pack, id<MTLDevice> device, Q4EdgePLE *p, Q4E
 
 - (Q4EdgeChunk *)beginChunkWithTokenIDs:(const uint32_t *)input count:(uint32_t)count
                              validMask:(const uint8_t *)mask error:(NSError **)error {
+    return [self beginChunkWithTokenIDs:input count:count validMask:mask deferredRows:NO error:error];
+}
+
+- (Q4EdgeChunk *)beginChunkWithTokenIDs:(const uint32_t *)input count:(uint32_t)count
+                             validMask:(const uint8_t *)mask deferredRows:(BOOL)deferred error:(NSError **)error {
     if (_active || !input || !count || count > UINT32_MAX/Q4_HC_STREAMS/_hiddenSize) {
         failure(error,PACKFMT_INVALID,@"Expected a nonempty tile with no other active sequence work"); return nil;
     }
@@ -284,6 +301,7 @@ static int prefetch(const packfmt *pack, id<MTLDevice> device, Q4EdgePLE *p, Q4E
     Q4EdgeChunk *chunk = [Q4EdgeChunk new];
     chunk->_tokenCount = count;
     chunk->ids = [_device newBufferWithBytes:input length:(NSUInteger)count*sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    chunk->deferred = deferred;
     if (mask && _ple.count) chunk->mask = [_device newBufferWithBytes:mask length:count options:MTLResourceStorageModeShared];
     if (!chunk->ids || (mask && _ple.count && !chunk->mask)) {
         failure(error,PACKFMT_NOMEM,@"Cannot stage tile tokens"); return nil;
@@ -300,17 +318,31 @@ static int prefetch(const packfmt *pack, id<MTLDevice> device, Q4EdgePLE *p, Q4E
         chunk->ple = slots;
         chunk->io = dispatch_group_create();
         NSData *tail = _tail;
+        void (^plan)(void) = ^{
+            const uint32_t *source = chunk->ids.contents;
+            NSMutableData *tokens = [NSMutableData dataWithLength:(NSUInteger)count*sizeof(int64_t)];
+            int64_t *signedIDs = tokens.mutableBytes;
+            for (uint32_t i = 0; i < count; ++i) signedIDs[i] = source[i];
+            for (NSNumber *layer in self->_ple) {
+                Q4EdgePLE *p = self->_ple[layer];
+                chunk->ioStatus = plan_rows(self->_device,p,chunk->ple[layer],count,signedIDs,tail,chunk->mask.contents);
+                if (chunk->ioStatus) { chunk->failedLayer = p->layer; break; }
+            }
+        };
+        if (deferred) {
+            plan();
+            if (chunk->ioStatus) {
+                failure(error,chunk->ioStatus,@"Cannot plan deferred Engram rows"); return nil;
+            }
+        }
         dispatch_group_async(chunk->io,_prefetchQueue,^{
             @autoreleasepool {
-                const uint32_t *source = chunk->ids.contents;
-                NSMutableData *tokens = [NSMutableData dataWithLength:(NSUInteger)count*sizeof(int64_t)];
-                int64_t *signedIDs = tokens.mutableBytes;
-                for (uint32_t i = 0; i < count; ++i) signedIDs[i] = source[i];
+                if (!deferred) plan();
                 for (NSNumber *layer in self->_ple) {
+                    if (chunk->ioStatus) break;
                     Q4EdgePLE *p = self->_ple[layer];
-                    chunk->ioStatus = prefetch(self->_pack,self->_device,p,chunk->ple[layer],count,signedIDs,
-                                               tail,chunk->mask.contents);
-                    if (chunk->ioStatus) { chunk->failedLayer = p->layer; break; }
+                    chunk->ioStatus = fill_rows(self->_pack,p,chunk->ple[layer]);
+                    if (chunk->ioStatus) chunk->failedLayer = p->layer;
                 }
             }
         });
@@ -353,6 +385,22 @@ static int prefetch(const packfmt *pack, id<MTLDevice> device, Q4EdgePLE *p, Q4E
     return YES;
 }
 
+- (BOOL)whenRowsReady:(Q4EdgeChunk *)chunk perform:(void (^)(NSError *))submit error:(NSError **)error {
+    if (!chunk || chunk != _active || !chunk->deferred || chunk->scheduled || !submit)
+        return failure(error,PACKFMT_INVALID,@"Expected an unscheduled deferred Engram chunk");
+    chunk->scheduled = YES;
+    void (^publish)(void) = ^{
+        NSError *rowError = nil;
+        if (chunk->ioStatus) failure(&rowError,chunk->ioStatus,
+            [NSString stringWithFormat:@"Engram prefetch failed for zero-based layer %u",chunk->failedLayer]);
+        chunk->ready = rowError == nil;
+        submit(rowError);
+    };
+    if (chunk->io) dispatch_group_notify(chunk->io,_prefetchQueue,publish);
+    else publish();
+    return YES;
+}
+
 - (NSUInteger)pleWorkspaceBytesForChunk:(Q4EdgeChunk *)chunk layer:(uint32_t)layer {
     Q4EdgePLE *p = _ple[@(layer)];
     return chunk && chunk == _active && p ? hc_ple_workspace_bytes((hc_tile){chunk.tokenCount,_hiddenSize,_rmsEpsilon},&p->weights) : 0;
@@ -360,8 +408,8 @@ static int prefetch(const packfmt *pack, id<MTLDevice> device, Q4EdgePLE *p, Q4E
 
 - (BOOL)encodePLE:(id<MTLComputeCommandEncoder>)enc chunk:(Q4EdgeChunk *)chunk layer:(uint32_t)layer
             hidden:(hc_slice)hidden output:(hc_slice)output workspace:(hc_slice)workspace error:(NSError **)error {
-    if (!enc || !chunk || chunk != _active || !chunk->ready)
-        return failure(error,PACKFMT_INVALID,@"Expected PLE rows joined before the layer loop");
+    if (!enc || !chunk || chunk != _active || !(chunk->deferred || chunk->ready))
+        return failure(error,PACKFMT_INVALID,@"Expected joined or deferred Engram rows");
     Q4EdgePLE *p = _ple[@(layer)];
     Q4EdgeTilePLE *d = chunk->ple[@(layer)];
     if (!p || !d || d->encoded) return failure(error,PACKFMT_INVALID,@"Not an unencoded PLE layer of this tile");

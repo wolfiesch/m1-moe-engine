@@ -1,0 +1,134 @@
+{
+  "schema": "m1moe-deferred-engram-witness-v1",
+  "scope": "Metal API validation enabled. Correctness and physical command-buffer cadence only; not a throughput, cold-SSD, or split-cache performance result.",
+  "device": "Apple M5 Pro",
+  "base_manifest_sha256": "90eb17ccd74d833228f350527b90a4c3c778488ced0953b415e367db5562f3af",
+  "prompt_file": "phase2/fixtures/common/prompt_tokens.json",
+  "prompt_key": "long_ledger",
+  "binary_sha256": "535fdd47b9eec6fcc982978013735bee906f0e5c74e329c47caa5cd7f560fa21",
+  "source_file_list_sha256": "2a6257c3f714f3f12fdcb67f283f52e00f3b8bbc607cf381d1eb4338a4fc5f85",
+  "cases": [
+    {
+      "raw": {
+        "path": "resident-b1.jsonl",
+        "sha256": "75b1e763e25a336b53166f2b5a9ce3116b2bd80df46c6ff60a07722ee9d5e78d"
+      },
+      "greedy": [
+        198
+      ],
+      "physical_tile_rows": {
+        "1": 1
+      },
+      "command_buffers": 1,
+      "gpu_completion_host_waits": 1,
+      "deferred_submits": 0,
+      "engram_mid_tile_join_ns": 1546792
+    },
+    {
+      "raw": {
+        "path": "resident-deferred-b1.jsonl",
+        "sha256": "508d56d666ad3d0e29a545b62745da450366936770f4a84fdc3c91f2ae99a31e"
+      },
+      "greedy": [
+        198
+      ],
+      "physical_tile_rows": {
+        "1": 1
+      },
+      "command_buffers": 1,
+      "gpu_completion_host_waits": 1,
+      "deferred_submits": 1,
+      "engram_mid_tile_join_ns": 0
+    },
+    {
+      "raw": {
+        "path": "resident-dense-deferred-b16-generic.jsonl",
+        "sha256": "2d080a5246cb6f7f01516f6cf8eca0a6d9b84ce3898f486d5ce8b4194316493b"
+      },
+      "greedy": [
+        3874
+      ],
+      "physical_tile_rows": {
+        "16": 1
+      },
+      "command_buffers": 1,
+      "gpu_completion_host_waits": 1,
+      "deferred_submits": 1,
+      "engram_mid_tile_join_ns": 0
+    },
+    {
+      "raw": {
+        "path": "resident-dense-deferred-b4-k3-target-verify.jsonl",
+        "sha256": "18820f6bfdc827c82f4878a931acf1ee0f70c749f16dc984551b5f36fa7f123d"
+      },
+      "greedy": [
+        198,
+        198,
+        198,
+        198
+      ],
+      "physical_tile_rows": {
+        "4": 1
+      },
+      "command_buffers": 1,
+      "gpu_completion_host_waits": 1,
+      "deferred_submits": 1,
+      "engram_mid_tile_join_ns": 0
+    },
+    {
+      "raw": {
+        "path": "resident-dense-deferred-b8-k7-target-verify.jsonl",
+        "sha256": "d4a0a23a6ad94cb2fa66156f39218e76b031fb1bf218210b7f5c7f545872d5d4"
+      },
+      "greedy": [
+        198,
+        198,
+        198,
+        198,
+        198,
+        198,
+        198,
+        248046
+      ],
+      "physical_tile_rows": {
+        "8": 1
+      },
+      "command_buffers": 1,
+      "gpu_completion_host_waits": 1,
+      "deferred_submits": 1,
+      "engram_mid_tile_join_ns": 0
+    },
+    {
+      "raw": {
+        "path": "resident-dense-deferred-s256.jsonl",
+        "sha256": "373d8bdcce4a2a78dfcebe91050c7fbbd48ecd103e83783d923cf04e3b371ba7"
+      },
+      "greedy": [
+        198
+      ],
+      "physical_tile_rows": {
+        "32": 8
+      },
+      "command_buffers": 8,
+      "gpu_completion_host_waits": 8,
+      "deferred_submits": 8,
+      "engram_mid_tile_join_ns": 0
+    },
+    {
+      "raw": {
+        "path": "resident-dense-deferred-s512.jsonl",
+        "sha256": "a53d4aabf1b4697363d6a9a943a9c5b479f91c807bb55cef29ef1e646da1b382"
+      },
+      "greedy": [
+        17
+      ],
+      "physical_tile_rows": {
+        "32": 16
+      },
+      "command_buffers": 16,
+      "gpu_completion_host_waits": 16,
+      "deferred_submits": 16,
+      "engram_mid_tile_join_ns": 0
+    }
+  ]
+}

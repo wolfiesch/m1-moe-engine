@@ -36,6 +36,7 @@ typedef struct {
     Q4DecoderExpertMode expertMode;
     BOOL batchedMoE;                 /* off by default; B1–3 still use control */
     BOOL batchedAffine;             /* independent dense candidate; B1–3 stay GEMV */
+    BOOL deferredEngram;            /* overlap row I/O with encoding; exact recovery stays synchronous */
     uint32_t tileLimit;              /* 0: resident/research 32, split exact 8 */
     uint64_t splitMemoryBudgetBytes; /* includes resident/high/low/cache metadata */
     uint64_t splitStateReserveBytes; /* explicit budget charge for runtime state/scratch */
@@ -44,6 +45,7 @@ typedef struct {
 typedef struct {
     uint64_t host_wall_ns, cpu_encode_ns, ple_join_ns, gpu_host_wait_ns, cache_join_ns, gpu_elapsed_ns;
     uint64_t command_buffers, gpu_host_waits, gpu_timestamped_buffers;
+    uint64_t deferred_buffers, deferred_submit_delay_ns; /* after encode until rows ready for submit */
     uint64_t tiles, tile_rows[Q4_DECODER_MAX_TILE+1], fast_split_tiles, split_replays, rollback_buffers;
     uint64_t exact_recovery_buffers, exact_pread_calls, exact_pread_bytes;
     uint64_t split_rank_routes[Q4_ROUTER_K], split_rank_misses[Q4_ROUTER_K], split_rank_midpoints[Q4_ROUTER_K];

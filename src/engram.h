@@ -37,6 +37,9 @@ int engram_sparse_indices(const int64_t *ids, size_t count, const int64_t *avail
  * Supply bytes using engram_row_batch_bytes; bytes==0 means invalid layout.
  * This calls the native pack row locator and reads only the selected rows. */
 size_t engram_row_batch_bytes(q4_u32 count, q4_u32 width, q4_u32 bits);
+/* Describe the destination before issuing any file reads. */
+int engram_row_batch_layout(q4_u32 count, q4_u32 width, q4_u32 bits,
+                            q4_affine_view *affine, q4_tensor_view *raw);
 int engram_read_pack_rows(const packfmt *pack, q4_u32 layer, const int64_t *ids, q4_u32 count,
                           q4_u32 width, q4_u32 bits, void *dst, size_t bytes,
                           q4_affine_view *affine, q4_tensor_view *raw);

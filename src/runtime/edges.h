@@ -31,6 +31,16 @@ NS_ASSUME_NONNULL_BEGIN
  * A masked token still embeds its own ID; only its PLE hash uses EOS. */
 - (nullable Q4EdgeChunk *)beginChunkWithTokenIDs:(const uint32_t *)ids count:(uint32_t)count
                                      validMask:(const uint8_t * _Nullable)mask error:(NSError **)error;
+/* Deferred mode binds immutable layouts/buffers up front. Encode before I/O
+ * completes; submit ONLY inside the successful whenRowsReady callback. */
+- (nullable Q4EdgeChunk *)beginChunkWithTokenIDs:(const uint32_t *)ids count:(uint32_t)count
+                                     validMask:(const uint8_t * _Nullable)mask
+                                  deferredRows:(BOOL)deferred error:(NSError **)error;
+/* Register once after encoding. On success the row buffers are CPU-published;
+ * on failure discard the unsubmitted command and abandon the chunk. The
+ * serial runner must keep the chunk active until this callback completes. */
+- (BOOL)whenRowsReady:(Q4EdgeChunk *)chunk perform:(void (^)(NSError * _Nullable rowError))submit
+                error:(NSError **)error;
 - (BOOL)encodeIngress:(id<MTLComputeCommandEncoder>)encoder chunk:(Q4EdgeChunk *)chunk
                 output:(hc_slice)output error:(NSError **)error;
 /* Stateless embedding-only path; tokenIDs contains count valid U32 vocabulary

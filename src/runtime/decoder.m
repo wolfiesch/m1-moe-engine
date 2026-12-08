@@ -307,15 +307,49 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     }
 }
 - (BOOL)finishCommand:(id<MTLCommandBuffer>)cb snapshot:(q4_bitcache_command *)snapshot
-               timing:(step_encode_timing)timing error:(NSError **)error {
+             deferred:(Q4EdgeChunk *)chunk timing:(step_encode_timing)timing error:(NSError **)error {
     if (!cb) return reject(error,@"Could not create decoder command buffer");
     if (timing.start) _profile.cpu_encode_ns += [self profileClock]-timing.start-(_profile.ple_join_ns-timing.prior_ple_ns);
-    if (snapshot) {
-        const int status = q4_bitcache_submit(cb,snapshot,NULL);
-        if (status) return cache_error(error,@"Submitting split snapshot",status);
-    } else [cb commit];
-    const uint64_t waiting = [self profileClock];
-    [cb waitUntilCompleted];
+    uint64_t waiting;
+    if (chunk) {
+        dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+        void (^signal)(void) = ^{ dispatch_semaphore_signal(finished); };
+        __block NSError *submissionError = nil;
+        __block uint64_t submitAt = 0;
+        waiting = [self profileClock];
+        if (![_edges whenRowsReady:chunk perform:^(NSError *rowError) {
+            submissionError = rowError;
+            if (!rowError) {
+                if (waiting) submitAt = [self profileClock];
+                if (snapshot) {
+                    const int status = q4_bitcache_submit_notifying(cb,snapshot,NULL,signal);
+                    if (!status) return;
+                    cache_error(&submissionError,@"Submitting deferred split snapshot",status);
+                } else {
+                    [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) { (void)completed; signal(); }];
+                    [cb commit];
+                    return;
+                }
+            }
+            signal();
+        } error:error]) return NO;
+        dispatch_semaphore_wait(finished,DISPATCH_TIME_FOREVER);
+        if (submissionError) {
+            if (error) *error = submissionError;
+            return NO;
+        }
+        if (waiting) {
+            ++_profile.deferred_buffers;
+            _profile.deferred_submit_delay_ns += submitAt-waiting;
+        }
+    } else {
+        if (snapshot) {
+            const int status = q4_bitcache_submit(cb,snapshot,NULL);
+            if (status) return cache_error(error,@"Submitting split snapshot",status);
+        } else [cb commit];
+        waiting = [self profileClock];
+        [cb waitUntilCompleted];
+    }
     if (_profileEnabled) {
         ++_profile.command_buffers;
         ++_profile.gpu_host_waits;
@@ -366,7 +400,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     return !status || cache_error(error,@"Low-plane worker failed",status);
 }
 - (BOOL)beginTile:(Q4EdgeChunk *)chunk command:(id<MTLCommandBuffer>)cb transaction:(BOOL)transaction
-       checkpoint:(BOOL)checkpoint timing:(step_encode_timing *)timing error:(NSError **)error {
+       checkpoint:(BOOL)checkpoint deferred:(BOOL)deferred timing:(step_encode_timing *)timing error:(NSError **)error {
     if (!cb) return reject(error,@"Could not create tile command buffer");
     if (transaction) {
         if (!_txn) _txn = [[Q4NativeTransaction alloc] initWithLayers:_layers device:_device];
@@ -390,7 +424,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     if (!enc) return reject(error,@"Could not begin ingress encoder");
     const BOOL ok = [_edges encodeIngress:enc chunk:chunk output:whole(_residual[0]) error:error];
     [enc endEncoding];
-    return ok && [self waitForPLE:chunk error:error];
+    return ok && (deferred || [self waitForPLE:chunk error:error]);
 }
 - (BOOL)prepareLayer:(unsigned)layer chunk:(Q4EdgeChunk *)chunk command:(id<MTLCommandBuffer>)cb
                model:(q4_layer_model *)bound frame:(q4_layer_frame *)frame residual:(unsigned *)cur
@@ -508,7 +542,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
 - (BOOL)finishRecoveryCommand:(id<MTLCommandBuffer>)cb snapshot:(q4_bitcache_command *)snapshot
                        timing:(step_encode_timing)timing error:(NSError **)error {
     const uint64_t before = _profile.command_buffers;
-    const BOOL ok = [self finishCommand:cb snapshot:snapshot timing:timing error:error];
+    const BOOL ok = [self finishCommand:cb snapshot:snapshot deferred:nil timing:timing error:error];
     _profile.exact_recovery_buffers += _profile.command_buffers-before;
     return ok;
 }
@@ -532,7 +566,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             if (status) return cache_error(error,@"Binding split readiness",status);
         }
         if (![self beginTile:chunk command:cb transaction:transaction checkpoint:verify && !recovery
-                      timing:&timing error:error]) return NO;
+                    deferred:_options.deferredEngram && !recovery timing:&timing error:error]) return NO;
         unsigned tapSlot = 0, cur = 0;
         for (unsigned layer=0; layer<_layerCount; ++layer) {
             q4_layer_model model;
@@ -576,7 +610,8 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         if (![self encodeHead:cb tokens:tile.tokens logits:logits greedy:greedy verify:verify
                        result:result timing:&timing error:error]) return NO;
         const BOOL ok = recovery ? [self finishRecoveryCommand:cb snapshot:snapshot timing:timing error:error] :
-                                     [self finishCommand:cb snapshot:snapshot timing:timing error:error];
+                                     [self finishCommand:cb snapshot:snapshot deferred:_options.deferredEngram ? chunk : nil
+                                                  timing:timing error:error];
         return ok && (!_cache || [self inspectSplit:recovery ? NULL : snapshot tokens:tile.tokens
                                            recovery:recovery guarded:guarded error:error]);
     } @finally {
@@ -604,7 +639,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
     if (![_txn rollback:cb error:error]) return NO;
     const uint64_t before = _profile.command_buffers;
-    const BOOL ok = [self finishCommand:cb snapshot:NULL timing:timing error:error];
+    const BOOL ok = [self finishCommand:cb snapshot:NULL deferred:nil timing:timing error:error];
     _profile.rollback_buffers += _profile.command_buffers-before;
     return ok;
 }
@@ -612,7 +647,8 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     verifying:(uint32_t *)targets error:(NSError **)error {
     _trace.verdicts = NULL; _trace.committed = NO;
     if (![self cacheHealthy:error]) return NO;
-    Q4EdgeChunk *chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL error:error];
+    Q4EdgeChunk *chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL
+                                           deferredRows:_options.deferredEngram error:error];
     if (!chunk) return NO; /* Engram I/O starts before any encoder. */
     const BOOL previousBatch = q4_affine_set_batch_enabled(_options.batchedAffine);
     @try {

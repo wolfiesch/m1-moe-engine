@@ -53,6 +53,7 @@ static NSDictionary *profile(const q4_decoder_profile *p) {
         @"physical_tile_histogram":hist, @"tiles":@(p->tiles), @"host_wall_ns":@(p->host_wall_ns),
         @"cpu_encode_ns":@(p->cpu_encode_ns), @"cpu_ple_join_ns":@(p->ple_join_ns),
         @"cpu_low_io_join_ns":@(p->cache_join_ns), @"gpu_done_host_wait_ns":@(p->gpu_host_wait_ns),
+        @"deferred_buffers":@(p->deferred_buffers), @"deferred_submit_delay_ns":@(p->deferred_submit_delay_ns),
         @"gpu_elapsed_ns":@(p->gpu_elapsed_ns), @"gpu_timestamped_buffers":@(p->gpu_timestamped_buffers),
         @"command_buffers":@(p->command_buffers), @"gpu_done_host_waits":@(p->gpu_host_waits),
         @"fast_split_tiles":@(p->fast_split_tiles), @"split_replays":@(p->split_replays),
@@ -112,9 +113,11 @@ static void check_cadence(const q4_decoder_profile *p, Q4DecoderExpertMode mode,
 int main(int argc, const char *argv[]) { @autoreleasepool {
     need(argc==10 || argc==13,@"usage: decode_step PACK MODE TILE SCENARIO PROMPTS_JSON KEY REPEATS WARMUPS RANGES [SPLIT BUDGET_MIB STATE_RESERVE_MIB]");
     NSString *mode = text(argv[2]), *scenario = text(argv[4]), *key = text(argv[6]);
-    const BOOL grouped = [mode hasSuffix:@"-grouped"];
-    const BOOL dense = [mode hasSuffix:@"-dense"];
-    NSString *backend = grouped || dense ? [mode substringToIndex:mode.length-(grouped ? 8 : 6)] : mode;
+    const BOOL deferred = [mode hasSuffix:@"-deferred"];
+    NSString *schedulingMode = deferred ? [mode substringToIndex:mode.length-9] : mode;
+    const BOOL grouped = [schedulingMode hasSuffix:@"-grouped"];
+    const BOOL dense = [schedulingMode hasSuffix:@"-dense"];
+    NSString *backend = grouped || dense ? [schedulingMode substringToIndex:schedulingMode.length-(grouped ? 8 : 6)] : schedulingMode;
     const BOOL research = [backend isEqualToString:@"split-research"], exact = [backend isEqualToString:@"split-exact"];
     need((research || exact || [backend isEqualToString:@"resident"]) && ((research || exact) == (argc==13)),@"Bad mode or split arguments");
     const uint32_t tile = (uint32_t)number(argv[3],Q4_DECODER_MAX_TILE);
@@ -133,7 +136,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     need(repeats>0,@"At least one observed sample is required");
     const q4_decoder_options options = {.expertMode=research ? Q4DecoderExpertSplitResearchMidpoint :
                                                    exact ? Q4DecoderExpertSplitExact : Q4DecoderExpertResident,
-        .batchedMoE=grouped, .batchedAffine=dense || grouped, .tileLimit=tile,
+        .batchedMoE=grouped, .batchedAffine=dense || grouped, .deferredEngram=deferred, .tileLimit=tile,
         .splitMemoryBudgetBytes=argc==13 ? number(argv[11],UINT64_MAX>>20)<<20 : 0,
         .splitStateReserveBytes=argc==13 ? number(argv[12],UINT64_MAX>>20)<<20 : 0};
     NSURL *dir = NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent;
@@ -163,6 +166,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             @"device":gpu.name, @"os":NSProcessInfo.processInfo.operatingSystemVersionString,
             @"mode":mode, @"scenario":scenario, @"prompt_key":key, @"prompt_ids_sha256_u32le":sha256(input),
             @"batched_affine":@(options.batchedAffine), @"batched_moe":@(options.batchedMoE),
+            @"deferred_engram":@(deferred),
             @"prefix_tokens":@(prefix), @"measured_tokens":@(n), @"requested_tile_limit":@(tile), @"gpu_ranges":@(ranges),
             @"warmups":@(warmups), @"repeats":@(repeats), @"load_ns_cold_process":@(loadNS), @"memory_after_load":memory(d),
             @"split_budget_bytes":@(options.splitMemoryBudgetBytes), @"split_state_reserve_bytes":@(options.splitStateReserveBytes),
@@ -202,6 +206,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         q4_decoder_profile p;
         need([d getStepProfile:&p],@"Missing target profile");
         check_cadence(&p,options.expertMode,n);
+        need(p.deferred_buffers==(deferred ? p.tiles : 0),@"Deferred Engram submit count differs from tile count");
+        if (deferred && !p.split_replays) need(!p.ple_join_ns,@"Unexpected mid-tile Engram join");
         NSMutableArray *greedy = [NSMutableArray arrayWithCapacity:verify ? n : 1];
         for (unsigned j=0; j<(verify ? n : 1); ++j) [greedy addObject:@(out[j])];
         emit(@{@"kind":@"sample", @"iteration":@(i), @"phase":i<warmups ? @"warmup" : @"sample",

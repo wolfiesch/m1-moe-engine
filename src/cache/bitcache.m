@@ -406,6 +406,11 @@ int q4_bitcache_encode_wait(id<MTLCommandBuffer> cb, q4_bitcache_command *cmd) {
 
 int q4_bitcache_submit(id<MTLCommandBuffer> cb, q4_bitcache_command *cmd,
                         id<MTLSharedEvent> __autoreleasing *retired) {
+    return q4_bitcache_submit_notifying(cb,cmd,retired,nil);
+}
+
+int q4_bitcache_submit_notifying(id<MTLCommandBuffer> cb, q4_bitcache_command *cmd,
+                                 id<MTLSharedEvent> __autoreleasing *retired, void (^done)(void)) {
     if (retired) *retired = nil;
     if (!valid_cb(cb, cmd) || cmd->prepared != (__bridge const void *)cb) return EINVAL;
     id<MTLSharedEvent> event = [cb.device newSharedEvent];
@@ -424,6 +429,7 @@ int q4_bitcache_submit(id<MTLCommandBuffer> cb, q4_bitcache_command *cmd,
         cmd->running = false;
         pthread_cond_broadcast(&s->changed);
         pthread_mutex_unlock(&s->lock);
+        if (done) done();
     }];
     [cb commit];
     if (retired) *retired = event;

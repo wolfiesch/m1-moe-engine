@@ -68,12 +68,38 @@ static id<MTLBuffer> shared(NSUInteger size) {
     return result;
 }
 
+/* Inject EOF into this test's own reader FD without modifying the pack. */
+static void fail_prefetch(Q4NativeEdges *edges, packfmt *pack, uint32_t token) {
+    packfmt_engram_view view;
+    REQUIRE(packfmt_engram_row(pack,1,0,&view)==PACKFMT_OK);
+    const int saved = dup(view.fd), empty = open("/dev/null",O_RDONLY);
+    REQUIRE(saved >= 0 && empty >= 0 && dup2(empty,view.fd)==view.fd);
+    close(empty);
+    NSError *why = nil;
+    Q4EdgeChunk *chunk = [edges beginChunkWithTokenIDs:&token count:1 validMask:NULL deferredRows:YES error:&why];
+    REQUIRE(chunk);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block NSError *failure = nil;
+    REQUIRE([edges whenRowsReady:chunk perform:^(NSError *e) {
+        failure = e;
+        if (!e) [cb commit];
+        dispatch_semaphore_signal(done);
+    } error:&why]);
+    REQUIRE(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC)));
+    REQUIRE(failure && cb.status == MTLCommandBufferStatusNotEnqueued);
+    REQUIRE(![edges whenRowsReady:chunk perform:^(NSError *e) { (void)e; abort(); } error:&why]);
+    REQUIRE([edges finishChunk:chunk success:NO error:NULL]);
+    REQUIRE(dup2(saved,view.fd)==view.fd);
+    close(saved);
+}
+
 static id<MTLBuffer> real_tile(Q4NativeEdges *edges, const uint32_t *ids, const uint8_t *mask, size_t count,
-                             const float *embedding, id<MTLBuffer> layerIn, NSUInteger start, BOOL keep) {
+                             const float *embedding, id<MTLBuffer> layerIn, NSUInteger start, BOOL keep, BOOL deferred) {
     NSError *error = nil;
     const size_t hidden = edges.hiddenSize, width = hidden*Q4_HC_STREAMS;
     const size_t bytes = count*width*sizeof(float);
-    Q4EdgeChunk *tile = [edges beginChunkWithTokenIDs:ids count:(uint32_t)count validMask:mask error:&error];
+    Q4EdgeChunk *tile = [edges beginChunkWithTokenIDs:ids count:(uint32_t)count validMask:mask deferredRows:deferred error:&error];
     if (!tile) NSLog(@"Tile: %@",error);
     REQUIRE(tile);
     REQUIRE(![edges resetSequence]);
@@ -81,23 +107,37 @@ static id<MTLBuffer> real_tile(Q4NativeEdges *edges, const uint32_t *ids, const 
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     REQUIRE([edges encodeIngress:enc chunk:tile output:(hc_slice){ingress,0} error:&error]);
-    [enc endEncoding]; [cb commit];
-    const BOOL prefetched = [edges waitForPLE:tile error:&error];
-    if (!prefetched) NSLog(@"Prefetch: %@",error);
-    REQUIRE(prefetched);
+    [enc endEncoding];
+    if (!deferred) {
+        [cb commit];
+        REQUIRE([edges waitForPLE:tile error:&error]);
+    }
     REQUIRE([edges pleWorkspaceBytesForChunk:tile layer:2] == 0);
     const NSUInteger bytesWork = [edges pleWorkspaceBytesForChunk:tile layer:1];
     REQUIRE(bytesWork);
     id<MTLBuffer> scratch = shared(bytesWork);
-    id<MTLCommandBuffer> pleCB = [queue commandBuffer];
+    id<MTLCommandBuffer> pleCB = deferred ? cb : [queue commandBuffer];
     id<MTLComputeCommandEncoder> pleEnc = [pleCB computeCommandEncoder];
     const BOOL encoded = [edges encodePLE:pleEnc chunk:tile layer:1
                                     hidden:(hc_slice){layerIn,start*width*sizeof(float)} output:(hc_slice){fused,0}
                                  workspace:(hc_slice){scratch,0} error:&error];
     if (!encoded) NSLog(@"PLE: %@",error);
     REQUIRE(encoded);
-    [pleEnc endEncoding]; [pleCB commit];
-    complete(cb); complete(pleCB);
+    [pleEnc endEncoding];
+    if (deferred) {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        REQUIRE([edges whenRowsReady:tile perform:^(NSError *rowError) {
+            REQUIRE(!rowError);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                REQUIRE(completed.status == MTLCommandBufferStatusCompleted);
+                dispatch_semaphore_signal(done);
+            }];
+            [cb commit];
+        } error:&error]);
+        REQUIRE(!dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC)));
+    } else {
+        [pleCB commit]; complete(cb); complete(pleCB);
+    }
     REQUIRE([edges finishChunk:tile success:keep error:&error]);
     const float *actual = ingress.contents;
     if (embedding) for (size_t i = 0; i < count; ++i) for (size_t c = 0; c < Q4_HC_STREAMS; ++c)
@@ -144,7 +184,7 @@ static void real_edges(const char *path) {
     REQUIRE(count == sizeof ids/sizeof ids[0]);
     for (size_t i = 0; i < count; ++i) ids[i] = (uint32_t)((const int64_t *)tok.data)[i];
     id<MTLBuffer> hidden = [device newBufferWithBytes:h.data length:h.tensor.range.bytes options:MTLResourceStorageModeShared];
-    id<MTLBuffer> full = real_tile(edges,ids,NULL,count,embed.data,hidden,0,YES);
+    id<MTLBuffer> full = real_tile(edges,ids,NULL,count,embed.data,hidden,0,YES,NO);
     const float *got = full.contents, *want = oracle.data;
     double max = 0;
     for (size_t i = 0; i < count*width; ++i) {
@@ -153,12 +193,13 @@ static void real_edges(const char *path) {
     }
     REQUIRE(max < 3e-5);
     REQUIRE([edges resetSequence]);
+    fail_prefetch(edges,pack,ids[0]);
     const size_t split = 3;
-    id<MTLBuffer> first = real_tile(edges,ids,NULL,split,embed.data,hidden,0,YES);
+    id<MTLBuffer> first = real_tile(edges,ids,NULL,split,embed.data,hidden,0,YES,YES);
     REQUIRE(!memcmp(first.contents,got,split*width*sizeof(float)));
     draft_embedding(edges,ids,embed.data);  // must leave the committed prefix unchanged
-    id<MTLBuffer> aborted = real_tile(edges,ids+split,NULL,count-split,embed.data,hidden,split,NO);
-    id<MTLBuffer> rest = real_tile(edges,ids+split,NULL,count-split,embed.data,hidden,split,YES);
+    id<MTLBuffer> aborted = real_tile(edges,ids+split,NULL,count-split,embed.data,hidden,split,NO,YES);
+    id<MTLBuffer> rest = real_tile(edges,ids+split,NULL,count-split,embed.data,hidden,split,YES,YES);
     REQUIRE(!memcmp(rest.contents,got+split*width,(count-split)*width*sizeof(float)));
     REQUIRE(!memcmp(aborted.contents,rest.contents,rest.length));
     /* Put EOS and padding at tile boundaries after full convolution history.
@@ -175,12 +216,12 @@ static void real_edges(const char *path) {
     memcpy(extended,ids,sizeof ids); memcpy(extended+9,ids,sizeof ids); memcpy(extended+18,ids,sizeof ids);
     extended[8] = [config[@"eos_token_id"] unsignedIntValue];
     REQUIRE([edges resetSequence]);
-    id<MTLBuffer> longFull = real_tile(edges,extended,mask,26,NULL,extendedHidden,0,YES);
+    id<MTLBuffer> longFull = real_tile(edges,extended,mask,26,NULL,extendedHidden,0,YES,NO);
     REQUIRE([edges resetSequence]);
     const size_t spans[] = {8,1,8,1,8};
     size_t start = 0;
     for (size_t i = 0; i < sizeof spans/sizeof spans[0]; ++i) {
-        id<MTLBuffer> piece = real_tile(edges,extended+start,mask+start,spans[i],NULL,extendedHidden,start,YES);
+        id<MTLBuffer> piece = real_tile(edges,extended+start,mask+start,spans[i],NULL,extendedHidden,start,YES,YES);
         REQUIRE(!memcmp(piece.contents,(const float *)longFull.contents+start*width,piece.length));
         start += spans[i];
     }
