@@ -1,0 +1,257 @@
+#import "dflash2_decode.h"
+#import "txn.h"
+#include "../draft/spec_loop.h"
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+_Static_assert(Q4_SPEC_MAX_BATCH == Q4_NATIVE_TRANSACTION_MAX, "speculation width must match the decoder transaction width");
+_Static_assert(Q4_SPEC_MAX_DRAFT == DFLASH2_PROPOSALS, "the drafter proposes anchor + 7 per block");
+
+static double now_s(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
+
+static BOOL fail(NSError **err, NSString *why) {
+    if (err) *err = [NSError errorWithDomain:@"m1moe.dflash2_decode" code:1 userInfo:@{NSLocalizedDescriptionKey:why}];
+    return NO;
+}
+
+/* Engine errors name only the failed primitive; the runner adds where in the round it happened. */
+static NSError *where(NSError *e, NSString *context) {
+    NSString *msg = e.localizedDescription ?: @"unknown error";
+    return [NSError errorWithDomain:e.domain ?: @"m1moe.dflash2_decode" code:e.code userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"%@: %@", context, msg]}];
+}
+
+@implementation Q4DFlash2Runner {
+    id<Q4DFlash2Target> _target;
+    id<Q4DFlash2Draft> _draft;
+    NSString *_targetIdentity, *_draftIdentity, *_draftName, *_sha;
+    NSMutableArray<NSDictionary *> *_trace;
+    BOOL _tracing;
+    /* state of one generation */
+    const int32_t *_prompt, *_emitted;
+    size_t _nPrompt, _nEmitted;
+    uint32_t _committed;   /* committed target positions as of the last resolve; sync only runs on rounds that draft */
+    BOOL _captureOn;       /* this run turned the target's tap capture on */
+    Q4DFlash2Stats *_stats;
+    NSError *_cbError;
+}
+
+- (instancetype)initWithTarget:(id<Q4DFlash2Target>)target draft:(id<Q4DFlash2Draft>)draft
+                targetIdentity:(NSString *)targetIdentity draftIdentity:(NSString *)draftIdentity
+                     draftName:(NSString *)draftName artifactSHA256:(NSString *)artifactSHA256 {
+    if (!(self = [super init])) return nil;
+    _target = target; _draft = draft;
+    _targetIdentity = [targetIdentity copy]; _draftIdentity = [draftIdentity copy];
+    _draftName = [draftName copy]; _sha = [artifactSHA256 copy];
+    _trace = [NSMutableArray array];
+    return self;
+}
+- (NSArray<NSDictionary *> *)roundTrace { return [_trace copy]; }
+
+#pragma mark - committed taps -> drafter context
+
+/* Hands the drafter the committed taps and checks they end exactly at `expected` committed positions (the position
+ * of the pending token / next prefill chunk). Tentative taps, a gap, a tile that stops short or a drafter that did
+ * not advance are errors: there is no recovery that would still be the trained condition. */
+- (BOOL)ingestCommittedTaps:(uint32_t)expected stage:(NSString *)stage error:(NSError **)error {
+    q4_dflash2_target_taps taps;
+    if (![_target getDFlash2TargetTaps:&taps]) return fail(error, [NSString stringWithFormat:@"%@: the target holds no DFlash2 taps (capture off or nothing appended)", stage]);
+    if (!taps.committed) return fail(error, [NSString stringWithFormat:@"%@: the target's newest taps are tentative", stage]);
+    if (taps.firstToken > expected || taps.tokenCount > expected - taps.firstToken || taps.firstToken + taps.tokenCount != expected)
+        return fail(error, [NSString stringWithFormat:@"%@: taps cover positions %u..%u but %u are committed", stage, taps.firstToken,
+                            taps.firstToken + taps.tokenCount, expected]);
+    uint32_t added = 0; NSError *err = nil; double t0 = now_s();
+    BOOL ok = [_draft appendContext:&taps appended:&added error:&err];
+    _stats->context_s += now_s() - t0;
+    if (!ok) { if (error) *error = where(err, [NSString stringWithFormat:@"%@: drafter context append of positions %u..%u", stage, taps.firstToken, expected]); return NO; }
+    if (added) { _stats->context_appends++; _stats->context_rows += added; }
+    if (_draft.contextLength != expected)
+        return fail(error, [NSString stringWithFormat:@"%@: drafter context ends at %u, expected %u", stage, _draft.contextLength, expected]);
+    return YES;
+}
+
+#pragma mark - sd_target / sd_draft callbacks
+
+- (int)verifyInputs:(const int32_t *)inputs count:(uint32_t)n argmax:(int32_t *)argmax consumed:(uint32_t *)consumed {
+    *consumed = 0;
+    uint32_t ids[Q4_SPEC_MAX_BATCH], rows[Q4_SPEC_MAX_BATCH];
+    if (!n || n > Q4_SPEC_MAX_BATCH) { _cbError = [NSError errorWithDomain:@"m1moe.dflash2_decode" code:2 userInfo:@{NSLocalizedDescriptionKey:@"verify batch outside 1...8"}]; return 1; }
+    for (uint32_t i = 0; i < n; ++i) ids[i] = (uint32_t)inputs[i];
+    NSError *err = nil; double t0 = now_s();
+    BOOL ok = [_target verifyInputs:ids count:n argmax:rows error:&err];
+    _stats->target_verify_s += now_s() - t0;
+    if (!ok) { _cbError = where(err, [NSString stringWithFormat:@"target verify of %u rows at committed %u", n, _committed]); return 1; }
+    _stats->target_decode_passes++;
+    for (uint32_t i = 0; i < n; ++i) argmax[i] = (int32_t)rows[i];
+    *consumed = n;
+    uint32_t matched = 0;
+    while (matched + 1 < n && inputs[matched + 1] == argmax[matched]) ++matched;
+    if (n > 1) _stats->matched_hist[matched]++; else _stats->no_draft_rounds++;
+    if (_tracing) {
+        NSMutableArray *drafts = [NSMutableArray array], *tgt = [NSMutableArray array];
+        for (uint32_t i = 1; i < n; ++i) [drafts addObject:@(inputs[i])];
+        for (uint32_t i = 0; i < n; ++i) [tgt addObject:@(argmax[i])];
+        [_trace addObject:@{@"committed": @(_committed), @"pending": @(inputs[0]),
+                            @"drafts": drafts, @"target": tgt, @"matched": @(matched)}];
+    }
+    return 0;
+}
+
+/* Before every drafting round: the committed sequence is prompt + emitted (the pending token excluded). The
+ * previous round's resolve left the committed taps of its kept rows on the target; hand them to the drafter. A
+ * drafter that already ends at the committed length (the first round, whose prefill chunks were ingested) is
+ * current. */
+- (int)syncPrompt:(const int32_t *)prompt count:(size_t)np emitted:(const int32_t *)emitted count:(size_t)ne {
+    _prompt = prompt; _nPrompt = np; _emitted = emitted; _nEmitted = ne;
+    const uint32_t c = (uint32_t)(np + ne);
+    if (_draft.contextLength == c) return 0;
+    if (_draft.contextLength > c) {
+        _cbError = [NSError errorWithDomain:@"m1moe.dflash2_decode" code:3 userInfo:@{NSLocalizedDescriptionKey:
+            [NSString stringWithFormat:@"drafter context (%u rows) is ahead of the committed sequence (%u)", _draft.contextLength, c]}];
+        return 1;
+    }
+    NSError *err = nil;
+    if (![self ingestCommittedTaps:c stage:@"round sync" error:&err]) { _cbError = err; return 1; }
+    return 0;
+}
+
+- (int)propose:(int32_t)pending maxK:(uint32_t)maxK out:(int32_t *)out count:(uint32_t *)count consumed:(uint32_t *)consumed {
+    *count = 0; *consumed = 0;
+    const uint32_t c = (uint32_t)(_nPrompt + _nEmitted);   /* committed target positions; the pending token sits at c */
+    if (_draft.contextLength != c || !maxK || maxK > Q4_SPEC_MAX_DRAFT) {
+        _cbError = [NSError errorWithDomain:@"m1moe.dflash2_decode" code:3 userInfo:@{NSLocalizedDescriptionKey:
+            [NSString stringWithFormat:@"drafter context ends at %u, propose needs the committed %u (k=%u)", _draft.contextLength, c, maxK]}];
+        return 1;
+    }
+    uint32_t tokens[Q4_SPEC_MAX_DRAFT]; NSError *err = nil; double t0 = now_s();
+    BOOL ok = [_draft proposeAnchor:(uint32_t)pending count:maxK tokens:tokens error:&err];
+    _stats->propose_s += now_s() - t0;
+    if (!ok) { _cbError = where(err, [NSString stringWithFormat:@"drafter propose of %u tokens at committed %u", maxK, c]); return 1; }
+    _stats->propose_calls++;
+    for (uint32_t i = 0; i < maxK; ++i) out[i] = (int32_t)tokens[i];
+    *count = maxK;
+    *consumed = 0;   /* propose leaves the drafter context untouched: nothing for the ledger to roll back */
+    return 0;
+}
+
+static int cb_verify(void *ctx, const int32_t *in, uint32_t n, int32_t *argmax, uint32_t *consumed) {
+    return [(__bridge Q4DFlash2Runner *)ctx verifyInputs:in count:n argmax:argmax consumed:consumed];
+}
+static int cb_sync(void *ctx, const int32_t *p, size_t np, const int32_t *e, size_t ne) {
+    return [(__bridge Q4DFlash2Runner *)ctx syncPrompt:p count:np emitted:e count:ne];
+}
+static int cb_propose(void *ctx, int32_t pending, uint32_t maxK, int32_t *out, uint32_t *n, uint32_t *consumed) {
+    return [(__bridge Q4DFlash2Runner *)ctx propose:pending maxK:maxK out:out count:n consumed:consumed];
+}
+
+#pragma mark - ledger component
+
+/* The target rolls back to the accepted prefix of the round's inputs; the decoder publishes the matching committed
+ * taps (keep-all: the verify tile; partial keep: the replayed rows). */
+- (int)resolveTarget:(uint32_t)consumed keep:(uint32_t)keep {
+    if (!consumed) return 0;
+    NSError *err = nil; double t0 = now_s();
+    BOOL ok = [_target resolveKeeping:MIN(keep, consumed) error:&err];
+    _stats->target_resolve_s += now_s() - t0;
+    if (!ok) { _cbError = where(err, [NSString stringWithFormat:@"target resolve keep %u of %u", keep, consumed]); return 1; }
+    if (keep < consumed) _stats->target_replay_rounds++;
+    _committed += MIN(keep, consumed);
+    return 0;
+}
+static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
+    return [(__bridge Q4DFlash2Runner *)ctx resolveTarget:consumed keep:keep];
+}
+
+#pragma mark - generation
+
+- (BOOL)checkRequest:(const uint32_t *)prompt count:(uint32_t)count options:(Q4SpecOptions)o
+              output:(uint32_t *)out stats:(Q4DFlash2Stats *)stats error:(NSError **)error {
+    if (!prompt || !count || !out || !stats || !o.max_new) return fail(error, @"Empty prompt, output or token budget");
+    if (o.n_eos && !o.eos) return fail(error, @"Stop-token count without a stop set");
+    if ((uint64_t)count + o.max_new > INT32_MAX) return fail(error, @"Sequence length outside int32");
+    for (uint32_t i = 0; i < count; ++i) if (prompt[i] > INT32_MAX) return fail(error, @"Token id outside int32");
+    for (uint32_t i = 0; i < o.n_eos; ++i) if (o.eos[i] < 0) return fail(error, @"Negative stop token");
+    if (o.k < 1 || o.k > Q4_SPEC_MAX_DRAFT) return fail(error, @"Draft length must be 1...7");
+    return YES;
+}
+
+- (BOOL)generate:(const uint32_t *)prompt count:(uint32_t)count options:(Q4SpecOptions)o
+          output:(uint32_t *)out stats:(Q4DFlash2Stats *)stats error:(NSError **)error {
+    if (![self checkRequest:prompt count:count options:o output:out stats:stats error:error]) return NO;
+    memset(stats, 0, sizeof *stats); [_trace removeAllObjects]; _tracing = o.trace;
+    _stats = stats; _cbError = nil; _nPrompt = _nEmitted = 0; _prompt = _emitted = NULL; _committed = count;
+    BOOL ok = [self runSpeculative:prompt count:count options:o output:out error:error];
+    /* The capture is a per-run cost on the decoder (the plain baseline must not pay it); a failed run has already
+     * reported its error, so a failing toggle there (pending verify) adds nothing. */
+    NSError *off = nil;
+    if (_captureOn && ![_target setDFlash2TapCaptureEnabled:NO error:&off] && ok) { if (error) *error = where(off, @"tap capture off"); ok = NO; }
+    _captureOn = NO;
+    _stats = NULL; _prompt = _emitted = NULL;
+    return ok;
+}
+
+- (BOOL)runSpeculative:(const uint32_t *)prompt count:(uint32_t)count options:(Q4SpecOptions)o
+                output:(uint32_t *)out error:(NSError **)error {
+    Q4DFlash2Stats *stats = _stats;
+    const uint32_t capacity = count + o.max_new;
+    sd_target target = {.identity = _targetIdentity.UTF8String, .max_batch = Q4_SPEC_MAX_BATCH, .verify = cb_verify, .ctx = (__bridge void *)self};
+    sd_draft draft = {.name = _draftName.UTF8String, .target_identity = _draftIdentity.UTF8String, .artifact_sha256 = _sha.UTF8String,
+                      .max_k = Q4_SPEC_MAX_DRAFT, .sync = cb_sync, .propose = cb_propose, .ctx = (__bridge void *)self};
+    int status = sd_draft_check(&target, &draft);   /* refuse a foreign or unidentified draft before any device work */
+    if (status != SD_OK) return fail(error, [NSString stringWithFormat:@"draft '%@' refused: %s", _draftName, sd_strerror(status)]);
+    NSError *err = nil;
+
+    double t0 = now_s();
+    /* Reset first: it clears a verification a failed earlier run left pending, which the capture toggle refuses. */
+    if (![_target resetWithCapacity:capacity error:&err]) { if (error) *error = where(err, @"target reset"); return NO; }
+    if (![_target setDFlash2TapCaptureEnabled:YES error:&err]) { if (error) *error = where(err, @"tap capture on"); return NO; }
+    _captureOn = YES;
+    if (![_draft resetWithError:&err]) { if (error) *error = where(err, @"drafter reset"); return NO; }
+    uint32_t first = 0;
+    for (uint32_t s = 0; s < count;) {
+        const uint32_t n = MIN((uint32_t)Q4_SPEC_PREFILL_TILE, count - s); const BOOL last = s + n == count;
+        if (![_target append:prompt + s count:n logits:NULL greedy:last ? &first : NULL error:&err]) { if (error) *error = where(err, [NSString stringWithFormat:@"target prefill chunk at %u", s]); return NO; }
+        stats->target_prefill_passes++;
+        /* An append exposes only its final internal tile and the next append replaces it: ingest every chunk. */
+        if (![self ingestCommittedTaps:s + n stage:[NSString stringWithFormat:@"prefill chunk at %u", s] error:&err]) { if (error) *error = err; return NO; }
+        s += n;
+    }
+    stats->context_start = _draft.contextStart;
+    stats->prefill_s = now_s() - t0;
+
+    int32_t *buf = malloc(((size_t)count + o.max_new) * 2 * sizeof *buf);
+    if (!buf) return fail(error, @"Out of memory");
+    int32_t *prompt32 = buf, *out32 = buf + count;
+    for (uint32_t i = 0; i < count; ++i) prompt32[i] = (int32_t)prompt[i];
+
+    static const sd_component_ops target_ops = {.begin = NULL, .resolve = ops_resolve_target};
+    sd_ledger *ledger = sd_ledger_create();
+    status = ledger ? sd_ledger_add(ledger, "target", SD_ROLE_TARGET, &target_ops, (__bridge void *)self) : SD_ERR_STATE;
+    sd_decode_result res = {0};
+    if (status == SD_OK) {
+        sd_decode_args args = {.target = &target, .draft = &draft, .ledger = ledger,
+            .limits = {.eos = o.eos, .n_eos = o.n_eos, .max_new = o.max_new, .max_positions = capacity},
+            .k = o.k, .prompt = prompt32, .n_prompt = count, .first_token = (int32_t)first, .committed = count,
+            .out = out32, .out_capacity = o.max_new};
+        t0 = now_s();
+        status = sd_decode(&args, &res);
+        stats->decode_s = now_s() - t0;
+    }
+    const char *failed = ledger ? sd_ledger_failed(ledger) : NULL;
+    NSString *failedName = failed ? [NSString stringWithUTF8String:failed] : nil;
+    if (ledger) sd_ledger_destroy(ledger);
+
+    stats->stop = res.stop; stats->n_tokens = res.n_tokens;
+    stats->rounds = res.stats.rounds; stats->drafted = res.stats.drafted; stats->matched = res.stats.matched;
+    stats->emitted = res.stats.emitted; stats->verified_inputs = res.stats.verified_inputs;
+    stats->context_length = _draft.contextLength;
+    for (uint64_t i = 0; i < res.n_tokens; ++i) out[i] = (uint32_t)out32[i];
+    free(buf);
+    if (status != SD_OK) {
+        if (_cbError) { if (error) *error = _cbError; return NO; }
+        return fail(error, [NSString stringWithFormat:@"speculative decode failed: %s%@", sd_strerror(status),
+                            failedName ? [NSString stringWithFormat:@" (component %@)", failedName] : @""]);
+    }
+    return YES;
+}
+@end

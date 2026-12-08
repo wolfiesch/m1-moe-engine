@@ -1,0 +1,87 @@
+#ifndef M1MOE_RUNTIME_DFLASH2_DECODE_H
+#define M1MOE_RUNTIME_DFLASH2_DECODE_H
+
+/* Greedy speculative decoding runner: the resident target (Q4Decoder) verifies, the DFlash2 block drafter proposes.
+ *
+ * The round protocol is the host driver of src/draft/spec_loop.c (sd_decode), the same one Q4SpecRunner uses for the
+ * bundled MTP head: plan, sync, begin, propose, one target pass over [pending, d_0 .. d_{k-1}], exact greedy verdict
+ * (sd_verify), resolve(keep), emit. Emitted tokens are always the target's own argmax; the draft decides only how many
+ * come out of a pass. There is no fallback path: a failed callback, tap/context mismatch or ledger error is returned
+ * and the decoder and drafter must be reset.
+ *
+ * DFlash2 state: the drafter attends to a K/V context built from the target's COMMITTED taps (HC mixed attention
+ * reads at layers 20/24/28/32/36), one row per committed position. This runner enables tap capture on the target,
+ * ingests the taps of every 32-token prefill chunk (so the drafter sees the whole prompt from position 0) and, before
+ * each round, the committed taps the previous round's resolve published (keep-all: the verify tile; partial keep:
+ * the replayed rows). Tentative taps never reach the drafter. The anchor is the pending token at position
+ * contextLength == committed positions; propose is stateless with respect to the drafter context, so a rejected
+ * proposal needs no draft rollback and the draft is not a ledger component (only the target is).
+ *
+ * Nothing in this file measures a model: speed and acceptance claims need real runs. */
+
+#import "mtp_decode.h"
+#import "../draft/dflash2.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+/* The part of Q4Decoder the runner uses for taps; tests supply a host model with the same contract. */
+@protocol Q4DFlash2Target <Q4SpecTarget>
+- (BOOL)setDFlash2TapCaptureEnabled:(BOOL)enabled error:(NSError **)error;
+- (BOOL)getDFlash2TargetTaps:(q4_dflash2_target_taps *)out;
+@end
+
+@interface Q4Decoder (Q4DFlash2Target) <Q4DFlash2Target>
+@end
+
+/* The part of Q4DFlash2 the runner uses. */
+@protocol Q4DFlash2Draft <NSObject>
+@property(nonatomic, readonly) uint32_t contextLength;
+@property(nonatomic, readonly) uint32_t contextStart;
+- (BOOL)resetWithError:(NSError *_Nullable *_Nullable)error;
+- (BOOL)appendContext:(const q4_dflash2_target_taps *)taps appended:(uint32_t *_Nullable)appended
+                error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)proposeAnchor:(uint32_t)anchor count:(uint32_t)count tokens:(uint32_t *)tokens
+                error:(NSError *_Nullable *_Nullable)error;
+@end
+
+@interface Q4DFlash2 (Q4DFlash2Draft) <Q4DFlash2Draft>
+@end
+
+typedef struct {
+    int stop;                        /* sd_stop_reason */
+    uint64_t n_tokens;               /* generated tokens, first included */
+    uint64_t rounds;                 /* verify passes (speculative decode) */
+    uint64_t drafted, matched, emitted, verified_inputs; /* sd_decode_stats */
+    uint64_t matched_hist[Q4_SPEC_MAX_DRAFT + 1];        /* draft-carrying rounds by number of matching drafts */
+    uint64_t no_draft_rounds;        /* verify passes with no draft (final-token tail): rounds == sum(matched_hist) + no_draft_rounds */
+    uint64_t target_prefill_passes;  /* decoder appends issued for the prompt (32-token tiles) */
+    uint64_t target_decode_passes;   /* verify passes */
+    uint64_t target_replay_rounds;   /* rounds whose resolve rolled the target back (partial keep) */
+    uint64_t context_appends;        /* appendContext calls that had rows to add */
+    uint64_t context_rows;           /* committed rows the drafter actually added (prefill + rounds) */
+    uint64_t propose_calls;
+    uint32_t context_start;          /* first position the drafter holds (0 = whole prompt) */
+    uint32_t context_length;         /* drafter context rows' end at the last committed position */
+    double prefill_s, decode_s;      /* wall clock of prompt prefill (target + context ingest) and of the generation loop */
+    double target_verify_s, target_resolve_s, context_s, propose_s; /* inside decode_s (context_s also covers prefill ingest) */
+} Q4DFlash2Stats;
+
+@interface Q4DFlash2Runner : NSObject
+- (instancetype)init NS_UNAVAILABLE;
+/* target/draft identities are compared byte for byte (sd_draft_check); sha256 is 64 lowercase hex digits of the
+ * draft artifact. */
+- (instancetype)initWithTarget:(id<Q4DFlash2Target>)target draft:(id<Q4DFlash2Draft>)draft
+                targetIdentity:(NSString *)targetIdentity draftIdentity:(NSString *)draftIdentity
+                     draftName:(NSString *)draftName artifactSHA256:(NSString *)artifactSHA256 NS_DESIGNATED_INITIALIZER;
+
+/* Speculative generation. out holds options.max_new tokens (n_tokens valid). Resets target and draft, turns tap
+ * capture on for the run and back off before returning. options.k = proposals per round, 1...7. */
+- (BOOL)generate:(const uint32_t *)prompt count:(uint32_t)count options:(Q4SpecOptions)options
+          output:(uint32_t *)out stats:(Q4DFlash2Stats *)stats error:(NSError *_Nullable *_Nullable)error;
+/* One dictionary per speculative round of the last -generate when options.trace was set:
+ * committed, pending, drafts[], target[], matched. */
+@property(nonatomic, readonly) NSArray<NSDictionary *> *roundTrace;
+@end
+
+NS_ASSUME_NONNULL_END
+#endif
