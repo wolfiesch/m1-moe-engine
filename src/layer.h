@@ -1,0 +1,40 @@
+#ifndef M1MOE_LAYER_H
+#define M1MOE_LAYER_H
+#import "kernels/deltanet.h"
+#import "kernels/hc_engram.h"
+#import "kernels/moe.h"
+#import "kernels/sparse_attn.h"
+
+/* Prepared immutable weights and pipelines. Exactly one attention variant is
+ * present. All resources are borrowed from the caller; none is retained here. */
+typedef struct {
+    __unsafe_unretained Q4HCMetal *hc;
+    __unsafe_unretained Q4DeltaNet *delta;
+    __unsafe_unretained Q4SparseAttention *sparse;
+    __unsafe_unretained M1MoE *moe;
+    hc_mix_weights attn_mix, mlp_mix;
+    const hc_ple_weights *ple; /* NULL outside the Engram layer */
+    const q4_deltanet_weights *delta_weights;
+    __unsafe_unretained id<MTLBuffer> moe_resident, expert_slab, expert_table;
+} q4_layer_model;
+
+/* Caller owns per-sequence state, scratch space, synchronization and command
+ * buffer submission. Tile inputs/outputs use FP32; no activation readbacks.
+ * mid/input/output are [T,HC,H], mixed/block [T,H], inject [T,HC]. Use
+ * separate buffers except where the underlying kernels explicitly permit aliasing.
+ * Reuse the allocated workspaces over ordered calls. For PLE, the caller
+ * provides rows addressed by actual token history and manages conv history. */
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> mid, mixed, block, inject, hc_work, moe_work;
+    __unsafe_unretained id<MTLBuffer> delta_state, delta_work, ple_work;
+    __unsafe_unretained Q4SparseAttentionCache *sparse_cache;
+    hc_ple_io ple_io;
+} q4_layer_frame;
+
+/* Encodes one contiguous tile after its predecessor, with natural K=8 routing.
+ * The table must refer to immutable resident experts throughout execution.
+ * Check moe_workspace.missing on completion for sparse resident tables.
+ * On failure discard the command buffer (never commit partial work). */
+BOOL q4_layer_encode(id<MTLCommandBuffer> command, const q4_layer_model *model, const q4_layer_frame *frame,
+                     hc_tile tile, q4_u32 first_token, hc_slice input, hc_slice output, NSError **error);
+#endif
