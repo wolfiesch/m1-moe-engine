@@ -35,13 +35,16 @@ static void create(NSData *data, NSString *path) {
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    require(argc == 7,@"usage: decode_step MODE PACK OUTPUT_DIRECTORY SPLIT_OR_DASH BUDGET_MIB STATE_RESERVE_MIB");
+    require(argc == 7 || (argc == 8 && !strcmp(argv[7],"--legacy-midpoint-gain")),
+            @"usage: decode_step MODE PACK OUTPUT_DIRECTORY SPLIT_OR_DASH BUDGET_MIB STATE_RESERVE_MIB [--legacy-midpoint-gain]");
     NSString *mode = text(argv[1]), *out = text(argv[3]);
     const BOOL exact = [mode isEqualToString:@"split-exact"], research = [mode isEqualToString:@"split-research"];
     const BOOL split = exact || research;
     require(split || [mode isEqualToString:@"resident"],@"unrecognized mode");
+    require(argc != 8 || research,@"--legacy-midpoint-gain requires split-research");
     q4_decoder_options options = {.expertMode = exact ? Q4DecoderExpertSplitExact : research ?
         Q4DecoderExpertSplitResearchMidpoint : Q4DecoderExpertResident, .tileLimit = Tokens, .deferredEngram = YES,
+        .legacyMidpointGain = argc == 8,
         .splitMemoryBudgetBytes = mib(argv[5]), .splitStateReserveBytes = mib(argv[6])};
     require(split ? strcmp(argv[4],"-") && options.splitMemoryBudgetBytes :
                     !strcmp(argv[4],"-") && !options.splitMemoryBudgetBytes && !options.splitStateReserveBytes,
@@ -126,6 +129,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     const NSDictionary *meta = @{
         @"mode":mode, @"input_ids":@[@(input[0]),@(input[1]),@(input[2]),@(input[3])], @"vocab":@(Vocab),
         @"deferred_engram":@(options.deferredEngram),
+        @"legacy_midpoint_gain":@(options.legacyMidpointGain),
         @"logit_position":@(Tokens-1), @"top1":@(top), @"device":device.name,
         @"cold_scope":@"fresh process and cache; one physical first tile; no claims about OS page cache",
         @"rank_scope":exact ? @"causally valid fast prefix only (first failed layer); separate committed exact route table" :

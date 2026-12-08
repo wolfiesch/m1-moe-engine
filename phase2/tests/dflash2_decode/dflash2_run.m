@@ -1,6 +1,7 @@
 /* Full-model witness: DFlash2 speculative versus plain greedy on one target with the same expert mode.
  *
  *   dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,NAME|all] [--prompt-file FILE.json] [--k 1,2,..7] [--max-new N] [--repeats R] [--eos config|ID,ID] [--trace]
+ * Research split uses the verified Qwen4 pack's per-layer midpoint gains by default; --target-legacy-midpoint-gain forces 1.0.
  *
  * One process holds exactly one trunk (Q4Decoder) and one DFlash2 drafter sharing its queue, embedding and lm_head.
  * For every prompt and repeat it runs plain greedy (single-token appends) and, for every k, the DFlash2 speculative
@@ -214,7 +215,7 @@ static NSDictionary *cold_turn(NSString *mode, NSString *name, NSArray *ids, Q4S
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--prefix-commit] [--profile-target] [--draft-batch-head] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-lo2-seed FILE] [--target-heavy-exact] [--cold-first-turn plain|spec]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--prefix-commit] [--profile-target] [--draft-batch-head] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--cold-first-turn plain|spec]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
@@ -248,6 +249,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                 return die(@"--cold-first-turn requires plain or spec");
             profileTarget = YES;
         }
+        else if (!strcmp(a, "--target-legacy-midpoint-gain")) targetOptions.legacyMidpointGain = YES;
         else if (!strcmp(a, "--target-deferred")) targetOptions.deferredEngram = YES;
         else if (!strcmp(a, "--prefix-commit")) targetOptions.prefixCommit = YES;
         else if (!strcmp(a, "--target-b1-affine")) targetOptions.b1Affine = YES;
@@ -268,6 +270,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--repeats") && more) repeats = strtol(argv[++i], NULL, 10);
         else return die([NSString stringWithFormat:@"unknown or incomplete argument %s", a]);
     }
+    if (targetOptions.legacyMidpointGain && targetOptions.expertMode != Q4DecoderExpertSplitResearchMidpoint)
+        return die(@"--target-legacy-midpoint-gain requires --target-split research");
     if ((draftPacked != nil) != (draftBits != 0) || (draftPacked && !draftPacked.length))
         return die(@"--draft-packed DIR and --draft-bits 4|8 must be supplied together");
     if (maxNew < 1 || maxNew > 4096 || repeats < 1 || repeats > 100) return die(@"--max-new must be 1...4096 and --repeats 1...100");
@@ -357,6 +361,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         @"options": @{@"prompts": names, @"prompt_file": promptFile ? [NSString stringWithFormat:@"%@ (sha256 %@)", promptFile, promptFileSha] : @"prompt_tokens.json next to the executable", @"k": ks, @"max_new": @(maxNew), @"repeats": @(repeats), @"eos": eosArg ?: @"none (fixed-count)", @"trace": @(trace)},
         @"target_options":@{@"batched_affine":@(targetOptions.batchedAffine), @"deferred_engram":@(targetOptions.deferredEngram),
                             @"prefix_commit":@(targetOptions.prefixCommit), @"b1_affine":@(targetOptions.b1Affine),
+                            @"legacy_midpoint_gain":@(targetOptions.legacyMidpointGain),
                             @"step_profile":@(profileTarget), @"expert_mode":expertMode,
                             @"budget_bytes":@(targetOptions.splitMemoryBudgetBytes), @"base_state_bytes":@(baseReserve),
                             @"state_plus_draft_payload_bytes":@(targetOptions.splitStateReserveBytes)},

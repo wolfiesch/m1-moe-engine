@@ -114,7 +114,9 @@ static void check_cadence(const q4_decoder_profile *p, Q4DecoderExpertMode mode,
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    need(argc==10 || argc==13,@"usage: decode_step PACK MODE TILE SCENARIO PROMPTS_JSON KEY REPEATS WARMUPS RANGES [SPLIT BUDGET_MIB STATE_RESERVE_MIB]");
+    const BOOL legacyMidpointGain = argc > 1 && !strcmp(argv[argc-1],"--legacy-midpoint-gain");
+    if (legacyMidpointGain) --argc;
+    need(argc==10 || argc==13,@"usage: decode_step PACK MODE TILE SCENARIO PROMPTS_JSON KEY REPEATS WARMUPS RANGES [SPLIT BUDGET_MIB STATE_RESERVE_MIB] [--legacy-midpoint-gain]");
     NSString *mode = text(argv[2]), *scenario = text(argv[4]), *key = text(argv[6]);
     const BOOL deferred = [mode hasSuffix:@"-deferred"];
     NSString *schedulingMode = deferred ? [mode substringToIndex:mode.length-9] : mode;
@@ -125,6 +127,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     NSString *backend = grouped || dense ? [schedulingMode substringToIndex:schedulingMode.length-(grouped ? 8 : 6)] : schedulingMode;
     const BOOL research = [backend isEqualToString:@"split-research"], exact = [backend isEqualToString:@"split-exact"];
     need((research || exact || [backend isEqualToString:@"resident"]) && ((research || exact) == (argc==13)),@"Bad mode or split arguments");
+    need(!legacyMidpointGain || research,@"--legacy-midpoint-gain requires split-research");
     const uint32_t tile = (uint32_t)number(argv[3],Q4_DECODER_MAX_TILE);
     const BOOL verify4 = [scenario isEqualToString:@"b4-k3-target-verify"];
     const BOOL verify8 = [scenario isEqualToString:@"b8-k7-target-verify"];
@@ -143,6 +146,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     const q4_decoder_options options = {.expertMode=research ? Q4DecoderExpertSplitResearchMidpoint :
                                                    exact ? Q4DecoderExpertSplitExact : Q4DecoderExpertResident,
         .batchedMoE=grouped, .batchedAffine=dense || grouped, .deferredEngram=deferred, .b1Affine=b1Affine, .tileLimit=tile,
+        .legacyMidpointGain=legacyMidpointGain,
         .splitMemoryBudgetBytes=argc==13 ? number(argv[11],UINT64_MAX>>20)<<20 : 0,
         .splitStateReserveBytes=argc==13 ? number(argv[12],UINT64_MAX>>20)<<20 : 0};
     NSURL *dir = NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent;
@@ -173,6 +177,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             @"mode":mode, @"scenario":scenario, @"prompt_key":key, @"prompt_ids_sha256_u32le":sha256(input),
             @"batched_affine":@(options.batchedAffine), @"batched_moe":@(options.batchedMoE),
             @"b1_affine":@(options.b1Affine),
+            @"legacy_midpoint_gain":@(options.legacyMidpointGain),
             @"deferred_engram":@(deferred),
             @"prefix_tokens":@(prefix), @"measured_tokens":@(n), @"requested_tile_limit":@(tile), @"gpu_ranges":@(ranges),
             @"warmups":@(warmups), @"repeats":@(repeats), @"load_ns_cold_process":@(loadNS), @"memory_after_load":memory(d),

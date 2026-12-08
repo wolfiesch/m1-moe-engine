@@ -71,6 +71,9 @@ typedef struct {
     moe_split_policy policy;
     __unsafe_unretained id<MTLBuffer> high_present;
     NSUInteger high_present_offset;
+    /* Multiplies the routing weight of admitted midpoint ranks only.
+     * Zero selects 1 (legacy midpoint); negative or nonfinite rejects the encode. */
+    float midpoint_gain;
 } moe_split_buffers;
 
 #ifdef __cplusplus

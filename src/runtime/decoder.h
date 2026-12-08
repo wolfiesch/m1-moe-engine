@@ -38,6 +38,9 @@ typedef struct {
     BOOL batchedAffine;             /* independent multi-row candidate, applies at B>=4 */
     BOOL deferredEngram;            /* overlap row I/O with encoding; exact recovery stays synchronous */
     BOOL b1Affine;                  /* independent, default off; one-row native FP32 affine only */
+    /* Research split only: force 1.0 for A/B. Otherwise use per-layer gains
+     * for the calibrated Qwen4 pack and 1.0 for other packs. */
+    BOOL legacyMidpointGain;
     BOOL prefixCommit;              /* keep verified Delta/PLE prefix state instead of running the prefix again */
     BOOL heavyExact;                /* research only: replay a tile if any token-layer misses >=3/8 */
     const char *lo2SeedFile;          /* split only: ranked JSON file, borrowed during initialization */

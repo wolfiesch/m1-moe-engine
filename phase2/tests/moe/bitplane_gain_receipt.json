@@ -1,0 +1,195 @@
+{
+  "schema": "hi2-metal-gain-proof-v1",
+  "base_commit": "7bff765719f375af5e6f2913a2e0879a7c34def2",
+  "environment": {
+    "device": "Apple M5 Pro",
+    "os": "26.5.1",
+    "architecture": "arm64",
+    "xcode": "26.6 (17F113)",
+    "metal": "32023.883",
+    "kernel_build": "fresh; -O3 -std=metal3.0 -fno-fast-math -Wall -Wextra -Werror; host -Wall -Wextra -Werror",
+    "MTL_DEBUG_LAYER": 1,
+    "gpu_isolation": "ps aux preflight before each GPU invocation; no timing runs"
+  },
+  "table": {
+    "source_commit": "3ab43f1e96cca5a6c8089befaab17c06695a0ed1",
+    "source_path": "phase2/results/hi2-wsp/training/gain_only.json",
+    "source_json_sha256": "4737e7f06735740c411203b6e5f4cca1bbf19b507a28629b052f38c53ef16deb",
+    "compiled_f32le_sha256": "5df548b4fc8329991767fd6c1a16774948ff962a1868763ee228317dcc2948c7",
+    "bytes": 160,
+    "out_of_range_checked": [
+      40,
+      4294967295
+    ],
+    "out_of_range_value": 1
+  },
+  "fixtures": {
+    "scalar": "real L00 weights, B1 and B2; applied the L00 and L36 gain values to that same fixture",
+    "grouped": "seeded B9, real grouped plan, independent masks 0x80 / 0x21 / 0x04",
+    "base_pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+    "sidecar_id": "adf4ca714a807030a6c23840baa7c4fe"
+  },
+  "kernel_checks": {
+    "runners": [
+      "phase2/tests/moe/bitplane_run.sh test",
+      "phase2/tests/moe/batched_run.sh split-test"
+    ],
+    "all_hit_max_ulp_vs_native": 0,
+    "gains_checked": [
+      0,
+      1,
+      0.9930479526519775,
+      0.7425538301467896
+    ],
+    "zero_vs_one_midpoint_ulp": 0,
+    "zero_and_one_vs_legacy_cpu_fma_ulp": 0,
+    "cpu_reference": "Recombine unweighted real GPU projections with independently expected per-token masks, scaling only the admitted routing weights. Check routed and shared-inclusive output.",
+    "max_routed_or_output_relative_l2": {
+      "scalar": {
+        "L00": 0.0,
+        "L36": 0.0
+      },
+      "grouped": {
+        "L00": 0.0,
+        "L36": 0.0
+      }
+    },
+    "invalid_before_first_encoder_message": {
+      "values": [
+        "-0.1f",
+        "NAN",
+        "INFINITY"
+      ],
+      "entry_points": [
+        "moe_encode_split",
+        "moe_encode_split_experts",
+        "moe_encode_batched_split (B1)",
+        "moe_encode_batched_split (B9)"
+      ]
+    }
+  },
+  "compiler": {
+    "kernel": "moe_split_combine",
+    "standalone_metallib_sha256": "750c23a6b3a6b0b570d7f2b9ea6f75e1ffd3d16147a8c160e2d5812829310da6",
+    "method": "M5 Pro PSO reflection, option 1<<18, performanceStatistics; diagnostic only",
+    "statistics": {
+      "Spilled bytes": 0,
+      "Thread invariant spilled bytes": 0,
+      "Temporary register count": 32,
+      "Uniform register count": 24
+    }
+  },
+  "runtime": {
+    "build": {
+      "source_sha256": "20509d80cf78dcccb1c5dffe84930a1ac89199fc38b6ad37e164dc80d32662a7",
+      "binary_sha256": "b116d049d49c0b55f7ddc822cb9f4bd8f28aae1c74bdb58fb06253632b2323d3",
+      "metallib_sha256": "b86c0ae78e32765f2d0db00bbb68081c78a262e9c947c25126bd8ecef9251fdd",
+      "build_utc": "2026-12-08T12:20:43Z",
+      "clang": "21.0.0",
+      "metal": "32023.883",
+      "reuse": "fresh isolated source copy",
+      "host_flags": "O2 ARC std=c11",
+      "metal_flags": "O3 no-fast-math metal3.0"
+    },
+    "capture_runner": "phase2/tests/split_target/run.py",
+    "input_ids": [
+      248045,
+      8678,
+      198,
+      24342
+    ],
+    "logit_position": 3,
+    "vocab": 248320,
+    "split_budget_mib": 12288,
+    "state_mib": 512,
+    "research_ab_midpoints_each": 1280,
+    "research_ab": {
+      "candidate_top1": 23,
+      "kl_reference_to_candidate": 0.1532950189176978,
+      "max_abs": 2.369126796722412,
+      "reference_top1": 23
+    },
+    "resident_vs_split_exact": {
+      "byte_identical": true,
+      "logits_f32le_sha256": "538a06cd1213f50565ed55704db4d71ad911216511f79810412e5b02ade61da1",
+      "candidate_top1": 3296,
+      "kl_reference_to_candidate": 0.0,
+      "max_abs": 0.0,
+      "reference_top1": 3296
+    },
+    "decode_step_grouped_requested": [
+      {
+        "scenario": "b1-first-token",
+        "gain": "default",
+        "midpoint_slots": 320,
+        "greedy_ids": [
+          25
+        ],
+        "raw_sha256": "89d533062d522836059322ff4fc12f7a9a913818affc3810842431e9f4519eb9"
+      },
+      {
+        "scenario": "b1-first-token",
+        "gain": "legacy",
+        "midpoint_slots": 320,
+        "greedy_ids": [
+          25
+        ],
+        "raw_sha256": "3452e480970d973275678d5161214cc61f21fe6e3e9ce953c0c20cd7e5078757"
+      },
+      {
+        "scenario": "b4-k3-target-verify",
+        "gain": "default",
+        "midpoint_slots": 1280,
+        "greedy_ids": [
+          198,
+          25,
+          198,
+          4125
+        ],
+        "raw_sha256": "39e2f4a41050ba2534c92b37f9552912f858f197b991f295656d11cd67dacdbf"
+      },
+      {
+        "scenario": "b4-k3-target-verify",
+        "gain": "legacy",
+        "midpoint_slots": 1280,
+        "greedy_ids": [
+          198,
+          198,
+          25,
+          41960
+        ],
+        "raw_sha256": "f636730c1d1edf7b4d82e5b362aadc41d0389449abf2b87e844d49974ce0077a"
+      }
+    ],
+    "reject_nonresearch_flag": [
+      "split_target (resident)",
+      "decode_step (resident)",
+      "dflash2_run (split-exact)"
+    ]
+  },
+  "source_sha256": {
+    "include/q4_bitplanes.h": "37c4e49ef49e35bd1c360b3b8c6e452b23e5972ae153c4e3390355aa2fe0c174",
+    "src/kernels/moe.h": "82296ede8b2ac0148f2216427be4dc24fe06f1d3baebada3bc0881f1e2146781",
+    "src/kernels/moe.m": "eb7854379e8b7c3e55c4a20b64cfbfb51e1b0516d3b1724f7b64b1e774e7b7a7",
+    "src/kernels/moe.metal": "89bdd47784e2e9ca60854343f114d5a43086323a663344906872ea1618390b76",
+    "src/runtime/decoder.h": "2c7ff4fbada21db1b5aa1b0d906da835ae4c94a9bef17f4c4178d199c8d4c3b0",
+    "src/runtime/decoder.m": "3dad2cab7d1eb045043a7af3d2cb71c3fc3a2a476dd50db9775b8dc2fe1f6489",
+    "phase2/tests/moe/bitplane_test.m": "f6a87569c17dde2e6cbe56bcf08d839b8300eefff7ae835a68fd98a146a6e16e",
+    "phase2/tests/moe/batched_split.h": "feec912a9ca4cbb0cdc6bd14fa51b8d690d1523f9aab676a62694acffc3bad90",
+    "phase2/tests/moe/split_checks.h": "d1c76b5f63b357ac9166265864f74869b4d0ee606dfce11a53ed9d3703a2aad6"
+  },
+  "local_raw_directory": "results/raw/hi2-gain-metal/final",
+  "local_raw_sha256": {
+    "scalar.log": "49d8ab55414416cdc218e88e6f2cceb3eef34adffcb090647d584c9381809ef2",
+    "grouped.log": "b36c66e8c77da40449afe4b2d0191ebef1fb9581592261e7aa51f7c53db12e37",
+    "spills.log": "ab19a995137063fc26de566d1b3f54b557e8c0190c2d46b89b0f4e413843ec0a",
+    "cli-negative.log": "7ef257042aba46d03f0e76c2dafba817160dfba7fcdc2252799b93cef39ee39f",
+    "ab.json": "95e930de65246852f4ccecb9782f83a1666af707da394709c08f1a888c7fa5c6",
+    "exact-comparison.json": "057e0fe0515af16f49f1a39fabb504e4449c75b97736ec8867e738263d3a5474",
+    "resident/receipt.json": "7ee98411a195d76e33dc008172c05cb2c36ae77014d96bffe678fba0fadf780f",
+    "exact/receipt.json": "7c4e7a40100095c18b93103e7b442a315d552b35814843fd4aeed7bf6e460040",
+    "default/receipt.json": "e1c96c3e2e3b0e3bf3a91d72e520347106e27638d1d13e33803dd57f694a6fd0",
+    "legacy/receipt.json": "0e0a92758d481eea447f5e697d58fe1f6bcc5ffea93cf5d66826229f12429836"
+  },
+  "scope": "Kernel correctness and runtime flag wiring. One four-token end-to-end logits row; no quality or throughput claim."
+}

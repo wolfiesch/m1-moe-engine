@@ -1,6 +1,8 @@
 #ifndef M1MOE_TEST_BATCHED_SPLIT_H
 #define M1MOE_TEST_BATCHED_SPLIT_H
 
+#include "split_checks.h"
+
 static q4bp_matrix make_planes(q4_affine_view m, NSUInteger *hi, NSUInteger *lo) {
     q4_range h = reserve(hi, m.q.bytes/2, 256), s = reserve(hi, m.scale.bytes, 256);
     q4_range b = reserve(hi, m.bias.bytes, 256), l = reserve(lo, m.q.bytes/2, 256);
@@ -36,12 +38,14 @@ static float cpu_split_dot(const uint8_t *base, q4_affine_view m, unsigned row, 
     return (float)y;
 }
 
-static void cpu_split_row(BatchCase *c, const moe_workspace *w, const uint8_t *workspace, const float *out,
-                           const q4_router_topk *top, unsigned token, unsigned mask) {
+static void cpu_split_row(BatchCase *c, const moe_buffers *b, const moe_workspace *w,
+                          const uint8_t *workspace, const float *out, const q4_router_topk *top,
+                          unsigned token, unsigned mask) {
+    top += token;
     const moe_shape s = c->shape;
     const uint8_t *base = c->slab.contents;
     const moe_expert_view *table = c->table.contents;
-    const float *x = (const float *)c->input.contents + token*s.hidden;
+    const float *x = (const float *)contents_at(b->input, b->input_offset) + token*s.hidden;
     const float *yd = (const float *)(workspace+w->down) + token*Q4_ROUTER_K*s.hidden;
     const float *shared = (const float *)(workspace+w->shared) + token*s.hidden;
     const float *gates = (const void *)(workspace+w->shared_gate);
@@ -71,24 +75,39 @@ static void cpu_split_row(BatchCase *c, const moe_workspace *w, const uint8_t *w
         err += d*d; norm += (double)y*y;
     }
     double out_rel = sqrt(err/norm);
-    require(expert_rel < 4e-5 && out_rel < 4e-5, "mixed-rank midpoint differs from CPU: %.8g/%.8g", expert_rel, out_rel);
-    printf("mixed_rank_cpu mask=0x%x down_rel_l2=%.8g output_rel_l2=%.8g\n", mask, expert_rel, out_rel);
+    require(expert_rel < 4e-5 && out_rel < 4e-5,
+            "token %u mixed-rank midpoint differs from CPU: %.8g/%.8g", token, expert_rel, out_rel);
+    printf("mixed_rank_cpu token=%u mask=0x%x down_rel_l2=%.8g output_rel_l2=%.8g\n", token, mask, expert_rel, out_rel);
 }
 
 static void check_batched_split(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
     const moe_shape s = {128, 64, 64, 16};
-    enum { ROWS = 9, MULTI = (1u << 0) | (1u << 5), BOTTOM = 1u << (Q4_ROUTER_K-1) };
+    enum { ROWS = 9, MULTI = (1u << 0) | (1u << 5), OTHER_GROUP = 1u << 2, BOTTOM = 1u << (Q4_ROUTER_K - 1) };
     BatchCase *c = make_case(device, s, NULL, NULL, ROWS, false, "split-seeded-two-expert-groups");
     NSError *error = nil;
     M1MoE *m = moe_create_batched(device, lib, &c->views, s.intermediate, YES, &error);
     require(m != nil, "split/grouped pipeline: %s", error.localizedDescription.UTF8String ?: "unknown error");
     moe_workspace w = layout(m, ROWS), grouped;
-    require(moe_batched_workspace_layout(m, ROWS, &grouped), "split grouped layout failed");
+    require(moe_batched_workspace_layout(m, ROWS, &grouped) && grouped.bytes > w.bytes,
+            "split grouped layout failed");
     size_t out_bytes = ROWS*s.hidden*sizeof(float), masks_bytes = ROWS*sizeof(q4_u32);
-    __attribute__((objc_precise_lifetime)) id<MTLBuffer> ws_a = buffer(device, w.bytes), ws_b = buffer(device, grouped.bytes),
-        out_a = buffer(device, out_bytes), out_b = buffer(device, out_bytes),
-        verdict_a = buffer(device, ROWS*sizeof(moe_split_verdict)), verdict_b = buffer(device, ROWS*sizeof(moe_split_verdict));
-    moe_buffers a = {c->input, ws_a, out_a, 0, 0, 0}, b = {c->input, ws_b, out_b, 0, 0, 0};
+    enum { INPUT_OFF = 16, WS_A_OFF = 256, WS_B_OFF = 512, OUT_A_OFF = 4, OUT_B_OFF = 12,
+           READY_OFF = 16, ELIG_OFF = 20, PRESENT_OFF = 24, VERDICT_OFF = 32 };
+    size_t verdict_bytes = ROWS * sizeof(moe_split_verdict);
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> input = buffer(device, INPUT_OFF + out_bytes),
+        ws_a = buffer(device, WS_A_OFF + w.bytes), ws_b = buffer(device, WS_B_OFF + grouped.bytes),
+        out_a = buffer(device, OUT_A_OFF + out_bytes), out_b = buffer(device, OUT_B_OFF + out_bytes),
+        verdict_a = buffer(device, VERDICT_OFF + verdict_bytes), verdict_b = buffer(device, VERDICT_OFF + verdict_bytes);
+    moe_buffers a = {input, ws_a, out_a, INPUT_OFF, WS_A_OFF, OUT_A_OFF},
+                b = {input, ws_b, out_b, INPUT_OFF, WS_B_OFF, OUT_B_OFF};
+    memset(input.contents, 0xff, INPUT_OFF);
+    memcpy(contents_at(input, INPUT_OFF), c->input.contents, out_bytes);
+    uint8_t *work = contents_at(ws_b, WS_B_OFF);
+    const float *out = contents_at(out_b, OUT_B_OFF);
+    const float *routed = (const void *)(work + w.routed);
+    const q4_u32 *replay = (const void *)(work + w.missing);
+    const q4_router_topk *routes = (const void *)(work + w.topk);
+    const moe_split_verdict *v = contents_at(verdict_b, VERDICT_OFF);
     const moe_expert_view *table = c->table.contents;
     NSUInteger hi = 0, lo = 0;
     q4bp_geometry g = {.hidden=s.hidden, .inter=s.intermediate, .experts=s.experts,
@@ -100,32 +119,51 @@ static void check_batched_split(id<MTLDevice> device, id<MTLCommandQueue> queue,
     reserve(&hi, 0, Q4BP_PAGE_BYTES); reserve(&lo, 0, Q4BP_PAGE_BYTES);
     g.hi_stride = hi; g.lo_stride = lo;
     __attribute__((objc_precise_lifetime)) id<MTLBuffer>
-        high = buffer(device, hi*s.experts), low = buffer(device, lo*s.experts),
-        ready = buffer(device, s.experts*sizeof(q4_u32)), presence = buffer(device, s.experts*sizeof(q4_u32)),
-        eligibility = buffer(device, masks_bytes);
-    q4_u32 *r = ready.contents, *h = presence.contents, *elig = eligibility.contents;
+        high = buffer(device, Q4BP_PAGE_BYTES + hi*s.experts), low = buffer(device, lo*s.experts),
+        ready = buffer(device, READY_OFF + s.experts*sizeof(q4_u32)),
+        presence = buffer(device, PRESENT_OFF + s.experts*sizeof(q4_u32)),
+        eligibility = buffer(device, ELIG_OFF + masks_bytes);
+    q4_u32 *r = contents_at(ready, READY_OFF), *h = contents_at(presence, PRESENT_OFF),
+           *elig = contents_at(eligibility, ELIG_OFF);
+    memset(eligibility.contents, 0xff, ELIG_OFF);
     memset(elig, 0, masks_bytes); elig[0] = 1;
     for (unsigned id = 0; id < s.experts; ++id) {
         unsigned slot = s.experts-1-id;
-        pack_planes(c->slab.contents, table[id].gate_up, contents_at(high, id*hi), contents_at(low, slot*lo), g.gate_up);
-        pack_planes(c->slab.contents, table[id].down, contents_at(high, id*hi), contents_at(low, slot*lo), g.down);
+        uint8_t *high_record = contents_at(high, Q4BP_PAGE_BYTES + id*hi), *low_record = contents_at(low, slot*lo);
+        pack_planes(c->slab.contents, table[id].gate_up, high_record, low_record, g.gate_up);
+        pack_planes(c->slab.contents, table[id].down, high_record, low_record, g.down);
     }
     moe_split_buffers split = {.high=high, .low=low, .ready=ready, .eligible=eligibility,
-        .verdicts=verdict_a, .layer=61, .low_slots=s.experts, .geometry=&g, .high_present=presence};
-    enum { HIT, BOUNDED, RESEARCH, NO_HIGH, BAD_LOW, POLICY_COUNT };
+        .high_offset=Q4BP_PAGE_BYTES, .ready_offset=READY_OFF, .eligible_offset=ELIG_OFF, .verdicts_offset=VERDICT_OFF,
+        .low_slots=s.experts, .geometry=&g, .high_present=presence, .high_present_offset=PRESENT_OFF};
+    enum { HIT, BOUNDED, RESEARCH, NO_HIGH, BAD_LOW };
     const char *names[] = {"all-hit", "bounded-bottom", "research-mixed", "missing-high", "malformed-low"};
-    for (unsigned mode = 0; mode < POLICY_COUNT; ++mode) {
+    const float gain_l00 = checked_split_gain(0), gain_l36 = checked_split_gain(36);
+    const struct { unsigned kind; q4_u32 layer; float gain; } scenarios[] = {
+        {HIT, 0, 0.0f}, {HIT, 0, 1.0f}, {HIT, 0, gain_l00}, {HIT, 36, gain_l36},
+        {BOUNDED, 36, gain_l36},
+        {RESEARCH, 0, 0.0f}, {RESEARCH, 0, 1.0f}, {RESEARCH, 0, gain_l00}, {RESEARCH, 36, gain_l36},
+        {NO_HIGH, 36, gain_l36}, {BAD_LOW, 36, gain_l36},
+    };
+    float legacy_output[ROWS * s.hidden];
+    uint8_t *legacy_projections = malloc(w.routed);
+    require(legacy_projections != NULL, "grouped legacy workspace snapshot allocation failed");
+    for (size_t i = 0; i < sizeof scenarios / sizeof scenarios[0]; ++i) {
+        unsigned mode = scenarios[i].kind;
+        split.layer = scenarios[i].layer;
+        split.midpoint_gain = scenarios[i].gain;
         split.policy = mode >= RESEARCH ? MOE_SPLIT_RESEARCH_ACTUAL_MISSES : MOE_SPLIT_BOUNDED_BOTTOM;
         for (unsigned id = 0; id < s.experts; ++id) { r[id] = s.experts-1-id; h[id] = 1; }
         if (mode == BOUNDED) r[0] = UINT32_MAX; // first expert group's natural rank K-1
         if (mode >= RESEARCH) { r[7] = UINT32_MAX; r[2] = UINT32_MAX; }
+        if (mode == RESEARCH) r[13] = UINT32_MAX; // second expert group's rank 2, unlike the first group
         if (mode == NO_HIGH) h[6] = 0; // a missing high record even though low is ready
         if (mode == BAD_LOW) r[6] = s.experts;
         memset(ws_a.contents, 0xff, ws_a.length); memset(ws_b.contents, 0xff, ws_b.length);
         memset(out_a.contents, 0xff, out_a.length); memset(out_b.contents, 0xff, out_b.length);
+        memset(verdict_a.contents, 0xff, verdict_a.length); memset(verdict_b.contents, 0xff, verdict_b.length);
         if (mode == HIT) {
-            // Native Q4 control has no verdict buffer; the grouped split run below proves both.
-            run_native(queue, c, m, &a, ROWS, false, now_ns()+5*(uint64_t)NSEC_PER_SEC);
+            run_native(queue, c, m, &a, ROWS, SCALAR, now_ns()+5*(uint64_t)NSEC_PER_SEC);
         } else {
             id<MTLCommandBuffer> cmd = [queue commandBuffer];
             id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
@@ -138,25 +176,49 @@ static void check_batched_split(id<MTLDevice> device, id<MTLCommandQueue> queue,
         split.verdicts = verdict_b;
         require(moe_encode_batched_split(m, e, c->resident, &split, &b, ROWS), "grouped split scenario failed");
         finish(cmd, e);
-        require(!memcmp(out_a.contents, out_b.contents, out_bytes), "grouped split vs exact/scalar split output drift: %s", names[mode]);
+        require(!memcmp(contents_at(out_a, OUT_A_OFF), out, out_bytes),
+                "grouped split vs exact/scalar output drift: %s", names[mode]);
         if (mode != HIT)
-            require(!memcmp(verdict_a.contents, verdict_b.contents, verdict_b.length), "split verdict drift: %s", names[mode]);
-        const moe_split_verdict *v = verdict_b.contents;
-        const q4_router_topk *routes = contents_at(ws_b, w.topk);
-        const float *out = out_b.contents;
+            require(!memcmp(contents_at(verdict_a, VERDICT_OFF), v, verdict_bytes), "split verdict drift: %s", names[mode]);
+        // The grouped plan writes its appended scratch; scalar fallback leaves the poison intact.
+        require(memchr(work + w.bytes, 0, grouped.bytes - w.bytes) != NULL, "grouped split did not run a batch plan");
+        if (mode == RESEARCH && split.midpoint_gain != 0.0f)
+            require(!memcmp(legacy_projections, work, w.routed), "midpoint gain changed grouped projections");
         for (unsigned t = 0; t < ROWS; ++t) {
-            unsigned miss = t%2 || mode == HIT ? 0 : mode == BOUNDED ? BOTTOM : MULTI;
+            unsigned miss = 0;
+            if (mode != HIT && !(t % 2)) miss = mode == BOUNDED ? BOTTOM : MULTI;
+            if (mode == RESEARCH && t % 2) miss = OTHER_GROUP;
             if (miss && mode >= NO_HIGH) miss |= 1u<<1;
             unsigned mid = (mode == RESEARCH || (mode == BOUNDED && t == 0)) ? miss : 0;
-            require(v[t].layer == 61 && v[t].token == t && v[t].missing_mask == miss &&
-                    v[t].midpoint_mask == mid && v[t].replay_mask == (miss & ~mid) &&
+            require(v[t].layer == split.layer && v[t].token == t && v[t].missing_mask == miss &&
+                    v[t].midpoint_mask == mid && v[t].replay_mask == (miss & ~mid) && replay[t] == (miss & ~mid) &&
                     !memcmp(v[t].ids, routes[t].ids, sizeof v[t].ids), "wrong outcome %s token %u", names[mode], t);
-            if (v[t].replay_mask) for (unsigned j = 0; j < s.hidden; ++j)
-                require(out[t*s.hidden+j] == 0.0f, "replay leaked partial output");
+            const float *y = out + t*s.hidden;
+            if (replay[t]) {
+                for (unsigned j = 0; j < s.hidden; ++j)
+                    require(y[j] == 0.0f && routed[t*s.hidden+j] == 0.0f, "replay leaked partial output");
+            } else {
+                check_split_combine(names[mode], s, &w, work, out, t, mid, split.midpoint_gain);
+                if (mode == RESEARCH && split.midpoint_gain != 0.0f) {
+                    bool same = !memcmp(legacy_output + t*s.hidden, y, s.hidden*sizeof(*y));
+                    require(same == (split.midpoint_gain == 1.0f), "wrong token %u output change at gain %.9g",
+                            t, split.midpoint_gain);
+                }
+            }
         }
-        if (mode == RESEARCH) cpu_split_row(c, &w, ws_b.contents, out, routes, 0, MULTI);
-        printf("split_grouped_case=%s rows=%d parity=bitwise\n", names[mode], ROWS);
+        if (mode == RESEARCH && split.midpoint_gain == 0.0f) {
+            memcpy(legacy_projections, work, w.routed);
+            memcpy(legacy_output, out, out_bytes);
+            cpu_split_row(c, &b, &w, work, out, routes, 0, MULTI);
+            cpu_split_row(c, &b, &w, work, out, routes, 1, OTHER_GROUP);
+        }
+        printf("split_grouped_case=%s rows=%d gain_layer=L%02u gain=%.9g parity=bitwise\n",
+               names[mode], ROWS, split.layer, split.midpoint_gain);
     }
+    free(legacy_projections);
+    for (unsigned id = 0; id < s.experts; ++id) { r[id] = s.experts-1-id; h[id] = 1; }
+    reject_split_gains("moe_encode_batched_split (B9)", moe_encode_batched_split, m, c->resident, split, &b, ROWS);
+    reject_split_gains("moe_encode_batched_split (B1)", moe_encode_batched_split, m, c->resident, split, &b, 1);
     id<MTLCommandBuffer> cmd = [queue commandBuffer];
     id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
     split.policy = (moe_split_policy)99;

@@ -41,6 +41,8 @@ def main():
     parser.add_argument('split', type=Path, nargs='?')
     parser.add_argument('budget_mib', type=int, nargs='?')
     parser.add_argument('state_mib', type=int, nargs='?')
+    parser.add_argument('--legacy-midpoint-gain', action='store_true',
+                        help='force 1.0 instead of the verified Qwen4 per-layer gains (split-research only)')
     a = parser.parse_args()
     if a.timeout < 1 or (a.split is None) != (a.budget_mib is None) or (a.split is None) != (a.state_mib is None):
         parser.error('Use a positive timeout and provide all three split arguments or none')
@@ -59,6 +61,8 @@ def main():
             str(a.repeats), str(a.warmups), str(a.ranges)]
     if a.split is not None:
         args += [str(a.split), str(a.budget_mib), str(a.state_mib)]
+    if a.legacy_midpoint_gain:
+        args.append('--legacy-midpoint-gain')
     machine = subprocess.check_output(['sysctl', '-n', 'hw.model'], text=True).strip()
     with a.receipt.open('xb') as out:
         emit(out, {'kind': 'run', 'started_utc': now(), 'artifacts': observed, 'build': build,
@@ -66,6 +70,7 @@ def main():
                    'base_manifest_sha256': digest(base_manifest),
                    'split_manifest_sha256': digest(a.split / 'split_manifest.json') if a.split is not None else None,
                    'prompt_file_sha256': digest(a.prompts), 'mode': a.mode, 'scenario': a.scenario,
+                   'legacy_midpoint_gain': a.legacy_midpoint_gain,
                    'requested_tile': a.tile, 'prompt_key': a.key, 'warmups': a.warmups, 'repeats': a.repeats,
                    'ranges': bool(a.ranges), 'timeout_seconds': a.timeout,
                    'metal_validation': {key: os.environ.get(key, '0') for key in ('MTL_DEBUG_LAYER', 'MTL_SHADER_VALIDATION')},

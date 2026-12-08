@@ -115,6 +115,24 @@ static inline q4bp_u32 q4bp_merge4(q4bp_u8 hi_byte, q4bp_u8 lo_byte) {
 extern "C" {
 #endif
 
+/* Missed-expert output gains, indexed by main decoder layer, for Q4 pack
+ * 8efc6d133ee4afebcfb5b526ab2cf6c7. Frozen gain_only.json at 3ab43f1,
+ * SHA-256 4737e7f06735740c411203b6e5f4cca1bbf19b507a28629b052f38c53ef16deb.
+ * Not part of the sidecar ABI; exact Q4 and shared outputs do not use these. */
+static inline float q4bp_qwen4_hi2_miss_gain(uint32_t layer) {
+    static const float gains[] = {
+        0.993047953f, 0.925654233f, 0.932285905f, 0.923475385f, 0.917683423f,
+        0.89224726f, 0.884464979f, 0.891014814f, 0.902080119f, 0.920125663f,
+        0.906096697f, 0.901845694f, 0.852482438f, 0.868432939f, 0.912145913f,
+        0.879543662f, 0.813894689f, 0.836072087f, 0.92049098f, 0.835621774f,
+        0.842066109f, 0.827619672f, 0.836144865f, 0.856247008f, 0.86162746f,
+        0.857711077f, 0.839763403f, 0.82894206f, 0.829712033f, 0.782749593f,
+        0.81655091f, 0.820883274f, 0.782679439f, 0.783292413f, 0.81579411f,
+        0.793827295f, 0.74255383f, 0.74422276f, 0.968072593f, 0.97475177f,
+    };
+    return layer < sizeof(gains) / sizeof(gains[0]) ? gains[layer] : 1.0f;
+}
+
 typedef struct q4bp q4bp;
 enum {                                  /* values below 6 match PACKFMT_* */
     Q4BP_OK = 0, Q4BP_NOT_FOUND = 1, Q4BP_INVALID = 2, Q4BP_IO = 3, Q4BP_CHECKSUM = 4, Q4BP_NOMEM = 5,

@@ -73,6 +73,8 @@ def capture(a):
             raise ValueError('split path and budget arguments are only valid for split captures')
     elif a.mode == 'resident' or not 0 < a.budget_mib or not 0 <= a.state_mib < a.budget_mib:
         raise ValueError('split capture requires a split path and 0 <= state reserve < budget')
+    if a.legacy_midpoint_gain and a.mode != 'split-research':
+        raise ValueError('--legacy-midpoint-gain requires split-research')
     if a.timeout <= 0:
         raise ValueError('timeout must be positive')
     build = a.build.resolve(strict=True)
@@ -92,6 +94,8 @@ def capture(a):
     split_sha256 = digest(split_manifest) if split_manifest else None
     args = [str(build / 'decode_step'), a.mode, str(pack), str(a.output.resolve()), str(split) if split else '-',
             str(a.budget_mib), str(a.state_mib)]
+    if a.legacy_midpoint_gain:
+        args.append('--legacy-midpoint-gain')
     a.output.mkdir()
     started = datetime.now(UTC).isoformat(timespec='seconds')
     with (a.output / 'stdout.log').open('xb') as stdout, (a.output / 'stderr.log').open('xb') as stderr:
@@ -112,6 +116,7 @@ def capture(a):
             files.append('routes.u32le')
         if (native['mode'] != a.mode or any(native[k] != value for k, value in row.items())
                 or native['deferred_engram'] != a.gate['transport']['deferred_engram']
+                or native['legacy_midpoint_gain'] is not a.legacy_midpoint_gain
                 or native['counts']['physical_tiles'] != a.gate['transport']['physical_tiles']
                 or native['top1'] != top1(decode_logits((a.output / LOGITS).read_bytes(), row['vocab']))):
             raise ValueError('native receipt disagrees with preregistered row, transport or logits')
@@ -205,6 +210,30 @@ def compare(a):
     return 1 if passed is False else 0
 
 
+def compare_midpoint_ab(a):
+    row = a.gate['row']
+    default, default_sha, x = load(a.default, row, a.prereg_sha256)
+    legacy, legacy_sha, y = load(a.legacy, row, a.prereg_sha256)
+    if (default['origin'] != 'split-research' or legacy['origin'] != 'split-research'
+            or default['native']['legacy_midpoint_gain'] is not False
+            or legacy['native']['legacy_midpoint_gain'] is not True):
+        raise ValueError('expected default and --legacy-midpoint-gain split-research captures, in that order')
+    if any(default[key] != legacy[key] for key in (
+            'model', 'split_manifest_sha256', 'runtime_build', 'budget_mib', 'state_reserve_mib',
+            'architecture', 'os_version', 'metal_validation')):
+        raise ValueError('A/B requires matched model, sidecar, build, budgets and Metal environment')
+    dx, dy = default['native'], legacy['native']
+    if (dx['device'] != dy['device'] or not sum(dx['counts']['rank_midpoints'])
+            or dx['counts']['rank_midpoints'] != dy['counts']['rank_midpoints']):
+        raise ValueError('A/B requires the same Metal device and realized cold midpoints in both arms')
+    result = metrics(x, y)
+    if not result['max_abs']:
+        raise ValueError('default and legacy logits did not differ; use the calibrated Qwen4 pack')
+    print(json.dumps({'default_receipt_sha256': default_sha, 'legacy_receipt_sha256': legacy_sha,
+                      **result}, sort_keys=True))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True)
@@ -216,6 +245,8 @@ def main():
     cap.add_argument('--split', type=Path)
     cap.add_argument('--budget-mib', type=int, default=0)
     cap.add_argument('--state-mib', type=int, default=0)
+    cap.add_argument('--legacy-midpoint-gain', action='store_true',
+                     help='force 1.0 instead of the verified Qwen4 per-layer gains (split-research only)')
     cap.add_argument('--timeout', type=int, default=120)
     cap.set_defaults(run=capture)
     imp = sub.add_parser('reference', help='seal external raw FP32 after the same four-token input; identity is caller-attested')
@@ -231,6 +262,10 @@ def main():
     cmp.add_argument('candidate', type=Path)
     cmp.add_argument('output', type=Path, help='new comparison JSON; writes a sibling .sha256')
     cmp.set_defaults(run=compare)
+    ab = sub.add_parser('compare-midpoint-ab', help='check that default and legacy cold Qwen4 midpoint logits differ')
+    ab.add_argument('default', type=Path, help='split-research capture directory')
+    ab.add_argument('legacy', type=Path, help='split-research capture directory with --legacy-midpoint-gain')
+    ab.set_defaults(run=compare_midpoint_ab)
     args = parser.parse_args()
     try:
         args.gate, args.prereg_sha256 = preregistered()
