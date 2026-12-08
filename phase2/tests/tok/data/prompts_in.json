@@ -1,0 +1,636 @@
+{
+ "format": "q4-prompt-inputs-v1",
+ "source": "phase1/reference/prompts.py build_specs()",
+ "prompts": [
+  {
+   "name": "chat_sky",
+   "domain": "chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Why is the sky blue? Please explain it so a ten-year-old can follow."
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "The user wants a simple explanation of Rayleigh scattering. Keep it concrete: sunlight is a mix of colours, short blue waves bounce off air more, and sunsets look red because the light crosses more air.",
+     "content": "Sunlight looks white, but it is really a mix of all the colours of the rainbow. When that light travels through the air, it bumps into tiny gas molecules. Blue light has short, wiggly waves, so it gets bounced around much more than red light does. That scattered blue light reaches your eyes from every part of the sky, so the whole sky looks blue.\n\nAt sunset the light has to cross much more air to reach you. Most of the blue gets scattered away on the way, and the reds and oranges are what is left."
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "chat_kyoto",
+   "domain": "chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "I have three days in Kyoto in November. What should I prioritise?"
+    },
+    {
+     "role": "assistant",
+     "content": "Spend day one in Higashiyama: Kiyomizu-dera, the Sannenzaka lanes and Yasaka Shrine in the evening. Day two suits Arashiyama and the Sagano bamboo grove, then Tenryu-ji for its autumn garden. Day three can cover Fushimi Inari at dawn and a slow afternoon at Tofuku-ji, which is famous for its maple valley."
+    },
+    {
+     "role": "user",
+     "content": "I don't like crowds. Does that change anything?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Crowds in November peak at Kiyomizu-dera and Arashiyama. Suggest early starts and quieter alternatives.",
+     "content": "Yes. Reach Kiyomizu-dera and Fushimi Inari right at opening, before the tour groups. Swap Arashiyama for Ohara or Kurama in the north, where the autumn leaves are just as good and the paths are quiet. Tofuku-ji gets busy at midday, so go late in the afternoon instead."
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "chat_status",
+   "domain": "chat",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Rewrite this as three short bullet points for a status update: \"We finished the migration of the billing database over the weekend, which went mostly well, although two nightly jobs failed on Sunday because of a missing index. We added the index on Monday morning and re-ran both jobs successfully. Next week we plan to decommission the old cluster once finance has signed off.\""
+    },
+    {
+     "role": "assistant",
+     "content": "- Billing database migration completed over the weekend.\n- Two nightly jobs failed on Sunday (missing index); index added Monday and both jobs re-run successfully.\n- Old cluster to be decommissioned next week after finance sign-off."
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "code_merge",
+   "domain": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Write a Python function that merges two sorted singly linked lists into one sorted list, reusing the existing nodes."
+    },
+    {
+     "role": "assistant",
+     "content": "```python\nclass ListNode:\n    def __init__(self, val=0, next=None):\n        self.val = val\n        self.next = next\n\n\ndef merge_sorted(a, b):\n    dummy = tail = ListNode()\n    while a and b:\n        if a.val <= b.val:\n            tail.next, a = a, a.next\n        else:\n            tail.next, b = b, b.next\n        tail = tail.next\n    tail.next = a or b\n    return dummy.next\n```\n\nThe dummy head avoids special-casing the first node, and the loop relinks the existing nodes in place, so it runs in O(n + m) time with O(1) extra space."
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "code_sql",
+   "domain": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Tables: orders(id, customer_id, total, created_at) and customers(id, name, country). Write a PostgreSQL query returning the top 3 customers by total spend in 2025 within each country."
+    },
+    {
+     "role": "assistant",
+     "content": "```sql\nWITH spend AS (\n    SELECT c.country, c.id, c.name, SUM(o.total) AS total_spend\n    FROM orders o\n    JOIN customers c ON c.id = o.customer_id\n    WHERE o.created_at >= DATE '2025-01-01' AND o.created_at < DATE '2026-01-01'\n    GROUP BY c.country, c.id, c.name\n), ranked AS (\n    SELECT *, ROW_NUMBER() OVER (PARTITION BY country ORDER BY total_spend DESC) AS rn\n    FROM spend\n)\nSELECT country, id, name, total_spend\nFROM ranked\nWHERE rn <= 3\nORDER BY country, total_spend DESC;\n```"
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "code_lru",
+   "domain": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Implement an LRU cache in C++ with O(1) get and put."
+    },
+    {
+     "role": "assistant",
+     "content": "```cpp\n#include <list>\n#include <unordered_map>\n\nclass LRUCache {\n public:\n  explicit LRUCache(size_t cap) : cap_(cap) {}\n\n  int get(int key) {\n    auto it = index_.find(key);\n    if (it == index_.end()) return -1;\n    items_.splice(items_.begin(), items_, it->second);\n    return it->second->second;\n  }\n\n  void put(int key, int value) {\n    auto it = index_.find(key);\n    if (it != index_.end()) {\n      it->second->second = value;\n      items_.splice(items_.begin(), items_, it->second);\n      return;\n    }\n    if (items_.size() == cap_) {\n      index_.erase(items_.back().first);\n      items_.pop_back();\n    }\n    items_.emplace_front(key, value);\n    index_[key] = items_.begin();\n  }\n\n private:\n  size_t cap_;\n  std::list<std::pair<int, int>> items_;\n  std::unordered_map<int, std::list<std::pair<int, int>>::iterator> index_;\n};\n```"
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "code_debounce",
+   "domain": "code",
+   "messages": [
+    {
+     "role": "user",
+     "content": "This JavaScript debounce fires on every call instead of waiting. Fix it.\n\n```js\nfunction debounce(fn, ms) {\n  let timer;\n  return function (...args) {\n    timer = setTimeout(() => fn.apply(this, args), ms);\n  };\n}\n```"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "The timer is never cleared, so every call schedules its own run. Clear the pending timer first.",
+     "content": "The pending timer is never cancelled, so each call schedules its own run. Clear it first:\n\n```js\nfunction debounce(fn, ms) {\n  let timer;\n  return function (...args) {\n    clearTimeout(timer);\n    timer = setTimeout(() => fn.apply(this, args), ms);\n  };\n}\n```"
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "tool_weather",
+   "domain": "tool",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather like in Lisbon right now? Use celsius."
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "I need live weather data, so call get_weather for Lisbon.",
+     "tool_calls": [
+      {
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Lisbon",
+         "unit": "celsius"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "create_calendar_event",
+      "description": "Create a calendar event.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "title": {
+         "type": "string"
+        },
+        "start": {
+         "type": "string",
+         "description": "ISO 8601 start time"
+        },
+        "end": {
+         "type": "string",
+         "description": "ISO 8601 end time"
+        },
+        "attendees": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "title",
+        "start",
+        "end"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search_flights",
+      "description": "Search flights between two airports.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "origin": {
+         "type": "string"
+        },
+        "destination": {
+         "type": "string"
+        },
+        "date": {
+         "type": "string"
+        },
+        "passengers": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "origin",
+        "destination",
+        "date"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "tool_event",
+   "domain": "tool",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Book a meeting called 'Q3 planning' on 2026-04-02 from 14:00 to 15:30 with ana@example.com and raj@example.com."
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "function": {
+        "name": "create_calendar_event",
+        "arguments": {
+         "title": "Q3 planning",
+         "start": "2026-04-02T14:00:00",
+         "end": "2026-04-02T15:30:00",
+         "attendees": [
+          "ana@example.com",
+          "raj@example.com"
+         ]
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "create_calendar_event",
+      "description": "Create a calendar event.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "title": {
+         "type": "string"
+        },
+        "start": {
+         "type": "string",
+         "description": "ISO 8601 start time"
+        },
+        "end": {
+         "type": "string",
+         "description": "ISO 8601 end time"
+        },
+        "attendees": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "title",
+        "start",
+        "end"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search_flights",
+      "description": "Search flights between two airports.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "origin": {
+         "type": "string"
+        },
+        "destination": {
+         "type": "string"
+        },
+        "date": {
+         "type": "string"
+        },
+        "passengers": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "origin",
+        "destination",
+        "date"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "tool_roundtrip",
+   "domain": "tool",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find me one-way flights from SFO to JFK on 2026-05-10 for 2 passengers."
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "function": {
+        "name": "search_flights",
+        "arguments": {
+         "origin": "SFO",
+         "destination": "JFK",
+         "date": "2026-05-10",
+         "passengers": 2
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "{\"flights\": [{\"id\": \"UA 534\", \"depart\": \"07:15\", \"arrive\": \"15:48\", \"price_usd\": 389}, {\"id\": \"B6 416\", \"depart\": \"10:05\", \"arrive\": \"18:40\", \"price_usd\": 352}]}"
+    },
+    {
+     "role": "assistant",
+     "content": "Two options on 2026-05-10 for 2 passengers:\n- UA 534 departs 07:15 and arrives 15:48 at $389 per person.\n- B6 416 departs 10:05 and arrives 18:40 at $352 per person.\nB6 416 is the cheaper choice; UA 534 gets you there earlier."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "create_calendar_event",
+      "description": "Create a calendar event.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "title": {
+         "type": "string"
+        },
+        "start": {
+         "type": "string",
+         "description": "ISO 8601 start time"
+        },
+        "end": {
+         "type": "string",
+         "description": "ISO 8601 end time"
+        },
+        "attendees": {
+         "type": "array",
+         "items": {
+          "type": "string"
+         }
+        }
+       },
+       "required": [
+        "title",
+        "start",
+        "end"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "search_flights",
+      "description": "Search flights between two airports.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "origin": {
+         "type": "string"
+        },
+        "destination": {
+         "type": "string"
+        },
+        "date": {
+         "type": "string"
+        },
+        "passengers": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "origin",
+        "destination",
+        "date"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "tool_json_extract",
+   "domain": "tool",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Extract the invoice fields as strict JSON with keys vendor, invoice_number, date and total_eur.\n\n\"Invoice INV-2291 from Nordlicht GmbH, issued on 12 February 2026. Services rendered: 3 workshops at EUR 410.00 each plus EUR 58.50 travel. Payable within 14 days.\""
+    },
+    {
+     "role": "assistant",
+     "content": "{\"vendor\": \"Nordlicht GmbH\", \"invoice_number\": \"INV-2291\", \"date\": \"2026-02-12\", \"total_eur\": 1288.5}"
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "math_trains",
+   "domain": "math",
+   "messages": [
+    {
+     "role": "user",
+     "content": "A train leaves a station at 08:15 travelling at 72 km/h. A second train leaves the same station at 09:00 on the same track at 96 km/h. At what time does the second train catch the first?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Head start: 45 minutes = 0.75 h, so 0.75 * 72 = 54 km. Closing speed 96 - 72 = 24 km/h. Catch-up time 54 / 24 = 2.25 h after 09:00.",
+     "content": "The first train has a 45-minute head start, which is 0.75 h x 72 km/h = 54 km. The second train closes the gap at 96 - 72 = 24 km/h, so it needs 54 / 24 = 2.25 hours. 2 hours 15 minutes after 09:00 is **11:15**."
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "math_quadratic",
+   "domain": "math",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Solve 3x^2 - 12x + 9 = 0 and give the sum of the squares of the roots."
+    },
+    {
+     "role": "assistant",
+     "content": "Divide by 3: x^2 - 4x + 3 = 0, which factors as (x - 1)(x - 3) = 0, so the roots are 1 and 3. The sum of their squares is 1^2 + 3^2 = 1 + 9 = **10**. (Check with Vieta: (x1 + x2)^2 - 2 x1 x2 = 16 - 6 = 10.)"
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "math_arrangements",
+   "domain": "math",
+   "messages": [
+    {
+     "role": "user",
+     "content": "In how many ways can 5 distinct books be arranged on a shelf if two particular books must not be next to each other?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Total arrangements 5! = 120. Treat the two books as a block: 4! arrangements times 2 internal orders = 48 where they are adjacent. 120 - 48 = 72.",
+     "content": "Count all arrangements and subtract the ones where the two books are adjacent. All arrangements: 5! = 120. Adjacent: glue the pair into one block, giving 4! = 24 orders of the block with the rest, times 2 for the order inside the block, so 48. The answer is 120 - 48 = **72**."
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "ml_zh",
+   "domain": "multilingual",
+   "messages": [
+    {
+     "role": "user",
+     "content": "请用中文解释什么是梯度下降，并给出一个简单的例子。"
+    },
+    {
+     "role": "assistant",
+     "content": "梯度下降是一种通过不断调整参数来最小化损失函数的优化方法。每一步都沿着损失函数下降最快的方向（也就是负梯度方向）移动一小步，步子的大小由学习率决定。\n\n举个简单的例子：要最小化 f(x) = x^2，它的梯度是 2x。假设从 x = 4 出发，学习率为 0.1，那么第一步得到 x = 4 - 0.1 × 8 = 3.2，第二步得到 x = 3.2 - 0.1 × 6.4 = 2.56。参数会一步步逼近最小值 x = 0。"
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "ml_es",
+   "domain": "multilingual",
+   "messages": [
+    {
+     "role": "user",
+     "content": "¿Puedes explicarme la diferencia entre \"ser\" y \"estar\" con ejemplos?"
+    },
+    {
+     "role": "assistant",
+     "content": "Claro. \"Ser\" se usa para identidad y características permanentes: \"Mi hermana es médica\" (profesión) o \"El cielo es azul\" (característica). \"Estar\" se usa para estados, ubicaciones y situaciones temporales: \"Hoy estoy cansado\" (estado) o \"El libro está sobre la mesa\" (ubicación).\n\nAlgunos adjetivos cambian de significado: \"Es aburrido\" quiere decir que la persona es aburrida, mientras que \"Está aburrido\" significa que se siente aburrido ahora."
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "ml_ja",
+   "domain": "multilingual",
+   "messages": [
+    {
+     "role": "user",
+     "content": "東京から京都まで新幹線で行く場合、どのような点に注意すればよいですか？"
+    },
+    {
+     "role": "assistant",
+     "content": "東京駅から東海道新幹線の「のぞみ」に乗ると、京都駅まで約2時間15分で着きます。注意点は次の通りです。\n1. 繁忙期（連休やお盆、年末年始）は混むので、指定席を早めに予約しましょう。\n2. 大きな荷物（特大荷物）は事前に座席の予約が必要です。\n3. 東京駅の乗り換えは広いので、時間に余裕を持って行動してください。\n4. 京都駅に着いたら、市バスや地下鉄、JR奈良線など目的地に合わせて乗り換えます。"
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "ml_ar",
+   "domain": "multilingual",
+   "messages": [
+    {
+     "role": "user",
+     "content": "اشرح لي بإيجاز كيف تعمل الطاقة الشمسية."
+    },
+    {
+     "role": "assistant",
+     "content": "تعمل الألواح الشمسية بتحويل ضوء الشمس إلى كهرباء مباشرة. تتكون الخلايا الشمسية من مادة شبه موصلة، غالبًا السيليكون، وعندما تسقط عليها فوتونات الضوء فإنها تحرر إلكترونات داخل المادة. ويؤدي المجال الكهربائي داخل الخلية إلى دفع هذه الإلكترونات في اتجاه واحد، فينشأ تيار كهربائي مستمر. ثم يحوّل العاكس هذا التيار إلى تيار متردد يصلح لتشغيل الأجهزة في المنازل."
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "long_ledger",
+   "domain": "long",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Below is a service log. Read it and answer the question at the end.\n\n[2026-03-14T09:03:58Z] notify-queue eu-west-2 ERROR E1082 latency_ms=1740 write conflict detected\n[2026-03-14T09:05:05Z] auth-core us-east-1 INFO E8220 latency_ms=1442 health probe ok\n[2026-03-14T09:09:41Z] auth-core us-east-1 ERROR E3539 latency_ms=1918 checksum mismatch\n[2026-03-14T09:13:10Z] search-index eu-west-2 INFO E9210 latency_ms=265 request completed\n[2026-03-14T09:16:40Z] payments-gw us-east-1 INFO E6296 latency_ms=1141 config reloaded\n[2026-03-14T09:18:20Z] search-index ap-south-1 WARN E6539 latency_ms=1050 retry scheduled\n[2026-03-14T09:21:34Z] notify-queue eu-west-2 WARN E2719 latency_ms=937 queue depth high\n[2026-03-14T09:22:51Z] auth-core us-east-1 WARN E7037 latency_ms=694 retry scheduled\n[2026-03-14T09:23:21Z] notify-queue eu-west-2 WARN E6097 latency_ms=1803 retry scheduled\n[2026-03-14T09:24:22Z] auth-core ap-south-1 INFO E2482 latency_ms=843 health probe ok\n[2026-03-14T09:26:59Z] notify-queue eu-west-2 ERROR E8071 latency_ms=109 connection reset by peer\n[2026-03-14T09:27:02Z] notify-queue us-east-1 INFO E6560 latency_ms=792 health probe ok\n[2026-03-14T09:28:21Z] notify-queue ap-south-1 INFO E6303 latency_ms=1066 health probe ok\n[2026-03-14T09:29:50Z] payments-gw us-east-1 WARN E6869 latency_ms=724 slow upstream response\n[2026-03-14T09:31:53Z] auth-core ap-south-1 INFO E3976 latency_ms=1736 request completed\n[2026-03-14T09:32:52Z] auth-core eu-west-2 WARN E5934 latency_ms=669 queue depth high\n[2026-03-14T09:35:16Z] payments-gw us-east-1 INFO E4557 latency_ms=887 config reloaded\n[2026-03-14T09:39:11Z] payments-gw ap-south-1 WARN E3338 latency_ms=523 certificate expires soon\n[2026-03-14T09:43:52Z] billing-batch ap-south-1 INFO E3106 latency_ms=349 request completed\n[2026-03-14T09:44:34Z] media-cdn eu-west-2 WARN E4420 latency_ms=1564 retry scheduled\n[2026-03-14T09:48:41Z] payments-gw eu-west-2 INFO E7233 latency_ms=1852 health probe ok\n[2026-03-14T09:49:42Z] search-index ap-south-1 INFO E8710 latency_ms=1315 cache refreshed\n[2026-03-14T09:50:22Z] search-index us-east-1 WARN E6915 latency_ms=1133 slow upstream response\n[2026-03-14T09:52:46Z] notify-queue eu-west-2 INFO E3191 latency_ms=784 config reloaded\n[2026-03-14T09:54:43Z] payments-gw ap-south-1 WARN E7298 latency_ms=1230 retry scheduled\n[2026-03-14T09:55:14Z] search-index eu-west-2 INFO E7606 latency_ms=43 config reloaded\n[2026-03-14T09:56:21Z] payments-gw ap-south-1 ERROR E6246 latency_ms=1323 upstream timeout\n[2026-03-14T10:00:54Z] auth-core eu-west-2 INFO E5957 latency_ms=1462 health probe ok\n[2026-03-14T10:04:03Z] notify-queue eu-west-2 INFO E3542 latency_ms=206 config reloaded\n[2026-03-14T10:08:19Z] payments-gw ap-south-1 INFO E8349 latency_ms=1294 cache refreshed\n[2026-03-14T10:12:17Z] payments-gw us-east-1 WARN E9936 latency_ms=1433 retry scheduled\n[2026-03-14T10:15:55Z] media-cdn us-east-1 WARN E9720 latency_ms=1915 queue depth high\n[2026-03-14T10:19:01Z] payments-gw ap-south-1 ERROR E6265 latency_ms=1756 connection reset by peer\n[2026-03-14T10:23:52Z] notify-queue ap-south-1 INFO E1994 latency_ms=466 cache refreshed\n[2026-03-14T10:27:26Z] search-index us-east-1 INFO E7491 latency_ms=454 request completed\n[2026-03-14T10:28:01Z] notify-queue ap-south-1 WARN E5712 latency_ms=132 slow upstream response\n[2026-03-14T10:29:03Z] billing-batch us-east-1 INFO E9224 latency_ms=1878 cache refreshed\n[2026-03-14T10:31:41Z] auth-core us-east-1 ERROR E7423 latency_ms=1068 upstream timeout\n[2026-03-14T10:35:45Z] notify-queue eu-west-2 ERROR E5296 latency_ms=165 upstream timeout\n[2026-03-14T10:36:22Z] notify-queue us-east-1 ERROR E9452 latency_ms=166 connection reset by peer\n[2026-03-14T10:40:21Z] billing-batch ap-south-1 WARN E3160 latency_ms=799 queue depth high\n[2026-03-14T10:42:39Z] notify-queue us-east-1 ERROR E9891 latency_ms=1161 checksum mismatch\n[2026-03-14T10:44:31Z] auth-core ap-south-1 INFO E9659 latency_ms=1474 config reloaded\n[2026-03-14T10:48:52Z] auth-core us-east-1 WARN E1445 latency_ms=1022 slow upstream response\n[2026-03-14T10:50:36Z] auth-core ap-south-1 WARN E6448 latency_ms=895 slow upstream response\n[2026-03-14T10:51:27Z] media-cdn ap-south-1 WARN E2891 latency_ms=267 queue depth high\n[2026-03-14T10:54:00Z] auth-core eu-west-2 INFO E6762 latency_ms=875 request completed\n[2026-03-14T10:56:58Z] billing-batch ap-south-1 ERROR E2179 latency_ms=1395 upstream timeout\n[2026-03-14T10:59:19Z] search-index eu-west-2 INFO E8659 latency_ms=1405 request completed\n[2026-03-14T11:01:38Z] search-index ap-south-1 INFO E9590 latency_ms=768 cache refreshed\n[2026-03-14T11:03:26Z] notify-queue eu-west-2 WARN E6531 latency_ms=1780 retry scheduled\n[2026-03-14T11:05:48Z] payments-gw eu-west-2 INFO E4117 latency_ms=1705 request completed\n[2026-03-14T11:09:12Z] media-cdn us-east-1 ERROR E9322 latency_ms=1362 upstream timeout\n[2026-03-14T11:11:30Z] notify-queue ap-south-1 WARN E8062 latency_ms=941 certificate expires soon\n[2026-03-14T11:14:47Z] media-cdn us-east-1 INFO E7520 latency_ms=465 health probe ok\n[2026-03-14T11:16:51Z] media-cdn ap-south-1 WARN E9854 latency_ms=256 certificate expires soon\n[2026-03-14T11:19:39Z] billing-batch ap-south-1 WARN E8952 latency_ms=1762 retry scheduled\n[2026-03-14T11:23:43Z] notify-queue eu-west-2 INFO E2155 latency_ms=1024 cache refreshed\n\nQuestion: Which ERROR entry has the highest latency_ms? Give the service, region, code and latency. Then tell me how many WARN entries come from the region eu-west-2."
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Scan the ERROR lines for the largest latency_ms, then count WARN lines whose region is eu-west-2.",
+     "content": "The slowest ERROR entry is from auth-core in us-east-1: code E3539 with a latency of 1918 ms (checksum mismatch). There are 5 WARN entries from eu-west-2."
+    }
+   ],
+   "tools": null
+  },
+  {
+   "name": "long_registry",
+   "domain": "long",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Feature registry:\n\nFEATURE_011 = profile:fjord-garnet limit:3415\nFEATURE_012 = profile:delta-basalt limit:2628\nFEATURE_013 = profile:harbor-garnet limit:4915\nFEATURE_014 = profile:amber-basalt limit:3699\nFEATURE_015 = profile:delta-amber limit:2608\nFEATURE_016 = profile:delta-cedar limit:5751\nFEATURE_017 = profile:delta-harbor limit:1874\nFEATURE_018 = profile:amber-ember limit:8801\nFEATURE_019 = profile:juniper-amber limit:3100\nFEATURE_020 = profile:garnet-cedar limit:8475\nFEATURE_021 = profile:amber-juniper limit:5986\nFEATURE_022 = profile:cedar-basalt limit:688\nFEATURE_023 = profile:basalt-juniper limit:493\nFEATURE_024 = profile:juniper-garnet limit:1396\nFEATURE_025 = profile:basalt-fjord limit:6079\nFEATURE_026 = profile:delta-cedar limit:1729\nFEATURE_027 = profile:delta-fjord limit:6163\nFEATURE_028 = profile:amber-fjord limit:8409\nFEATURE_029 = profile:cedar-basalt limit:665\nFEATURE_030 = profile:fjord-fjord limit:1388\nFEATURE_031 = profile:harbor-garnet limit:3314\nFEATURE_032 = profile:fjord-fjord limit:920\nFEATURE_033 = profile:cedar-juniper limit:2883\nFEATURE_034 = profile:indigo-basalt limit:8166\nFEATURE_035 = profile:ember-basalt limit:2896\nFEATURE_036 = profile:cedar-indigo limit:136\nFEATURE_037 = profile:ember-fjord limit:6556\nFEATURE_038 = profile:cedar-basalt limit:3940\nFEATURE_039 = profile:amber-harbor limit:6297\nFEATURE_040 = profile:ember-garnet limit:3581\nFEATURE_041 = profile:garnet-delta limit:4531\nFEATURE_042 = profile:garnet-garnet limit:180\nFEATURE_043 = profile:harbor-juniper limit:5101\nFEATURE_044 = profile:fjord-garnet limit:2705\nFEATURE_045 = profile:harbor-indigo limit:7545\nFEATURE_046 = profile:juniper-delta limit:5545\nFEATURE_047 = profile:cedar-harbor limit:5055\nFEATURE_048 = profile:indigo-juniper limit:1492\nFEATURE_049 = profile:juniper-basalt limit:2151\nFEATURE_050 = profile:delta-garnet limit:6333\nFEATURE_051 = profile:amber-harbor limit:774\nFEATURE_052 = profile:fjord-fjord limit:661\nFEATURE_053 = profile:indigo-garnet limit:8194\nFEATURE_054 = profile:amber-basalt limit:7903\nFEATURE_055 = profile:fjord-fjord limit:6663\n\nQuestion: report the profile and limit for FEATURE_017, FEATURE_034 and FEATURE_049, and tell me which feature has the largest limit."
+    },
+    {
+     "role": "assistant",
+     "content": "- FEATURE_017: profile delta-harbor, limit 1874\n- FEATURE_034: profile indigo-basalt, limit 8166\n- FEATURE_049: profile juniper-basalt, limit 2151\nThe largest limit in the registry is 8801, set on FEATURE_018."
+    }
+   ],
+   "tools": null
+  }
+ ]
+}
