@@ -9,7 +9,7 @@ and read missing experts from SSD.
 | Item | State |
 |---|---|
 | ⏳ Plan | This document, 2026-12-07 |
-| 🔄 Phase 0 feasibility receipts | [M1 hardware probe](phase0/probe/results/m1-probe.md) complete; full-corpus routing trace in progress |
+| 🔄 Phase 0 feasibility receipts | [120-document trace, simulation, and four-target projections](phase0/RESULTS.md) complete. The 16 GB M1 clears the modeled 12 tok/s gate. llama.cpp and oMLX baselines remain unrun. |
 | Hardware | Direct probe hosts: 8 GB M1 and 24 GB M4 Pro (`Mac16,8`). The 16 GB M1 projection uses the 8 GB M1 probe. |
 | ⚠️ Disk | Workstation 15 GB free, `m1-worker` 8.9 GB free (observed 2026-12-07). The packed model needs about 31 GB |
 
