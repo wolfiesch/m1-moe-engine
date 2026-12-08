@@ -79,9 +79,12 @@ static NSError *where(NSError *e, NSString *context) {
     for (uint32_t i = 0; i < n; ++i) ids[i] = (uint32_t)inputs[i];
     NSError *err = nil; double t0 = now_s();
     BOOL ok = [_target verifyInputs:ids count:n argmax:rows error:&err];
-    _stats->target_verify_s += now_s() - t0;
+    double elapsed = now_s() - t0;
+    _stats->target_verify_s += elapsed;
     if (!ok) { _cbError = where(err, [NSString stringWithFormat:@"target verify of %u rows at committed %u", n, _committed]); return 1; }
     _stats->target_decode_passes++;
+    _stats->verify_count[n]++;
+    _stats->verify_wall_s[n] += elapsed;
     for (uint32_t i = 0; i < n; ++i) argmax[i] = (int32_t)rows[i];
     *consumed = n;
     uint32_t matched = 0;
@@ -125,9 +128,12 @@ static NSError *where(NSError *e, NSString *context) {
     }
     uint32_t tokens[Q4_SPEC_MAX_DRAFT]; NSError *err = nil; double t0 = now_s();
     BOOL ok = [_draft proposeAnchor:(uint32_t)pending count:maxK tokens:tokens error:&err];
-    _stats->propose_s += now_s() - t0;
+    double elapsed = now_s() - t0;
+    _stats->propose_s += elapsed;
     if (!ok) { _cbError = where(err, [NSString stringWithFormat:@"drafter propose of %u tokens at committed %u", maxK, c]); return 1; }
     _stats->propose_calls++;
+    _stats->propose_count[maxK]++;
+    _stats->propose_wall_s[maxK] += elapsed;
     for (uint32_t i = 0; i < maxK; ++i) out[i] = (int32_t)tokens[i];
     *count = maxK;
     *consumed = 0;   /* propose leaves the drafter context untouched: nothing for the ledger to roll back */

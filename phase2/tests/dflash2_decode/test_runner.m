@@ -280,11 +280,21 @@ static void run_case(id<MTLDevice> dev, Case c, int seed) {
     }
     if (c.mode == M_NEVER && ss.drafted) CHECK(ss.matched == 0 && t.replayCalls == ss.target_replay_rounds, "%s never-draft matched %llu", tag, ss.matched);
     /* every round is the target's own argmax chain */
+    uint64_t seenWidths[Q4_SPEC_MAX_BATCH + 1] = {0};
+    uint64_t plannedWidths[Q4_SPEC_MAX_DRAFT + 1] = {0};
     for (NSDictionary *row in r.roundTrace) {
         const NSArray *tg = row[@"target"]; const uint32_t at = [row[@"committed"] unsignedIntValue];
+        seenWidths[tg.count]++;
+        /* One pending token already exists. Leave room for the verifier's bonus token.
+         * Proposal precedes draft-EOS clipping, so it can be wider than the verified suffix. */
+        plannedWidths[MIN(c.k, c.max_new - (at - c.count) - 2)]++;
         /* rows after the first rejected draft were computed from a wrong input: only 0...matched follow the chain */
         for (NSUInteger i = 0; i <= [row[@"matched"] unsignedIntegerValue] && i < tg.count; ++i)
             CHECK([tg[i] unsignedIntValue] == truth.seq[at + i + 1], "%s round at %u: target row %lu != chain", tag, at, (unsigned long)i);
+    }
+    for (unsigned w = 1; w <= Q4_SPEC_MAX_BATCH; ++w) {
+        CHECK(ss.verify_count[w] == seenWidths[w], "%s verify width %u differs from trace", tag, w);
+        if (w <= Q4_SPEC_MAX_DRAFT) CHECK(ss.propose_count[w] == plannedWidths[w], "%s propose width %u differs from remaining budget", tag, w);
     }
     free(truth.seq); free(truth.hash);
 }

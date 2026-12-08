@@ -60,6 +60,9 @@ typedef struct {
     uint64_t context_appends;        /* appendContext calls that had rows to add */
     uint64_t context_rows;           /* committed rows the drafter actually added (prefill + rounds) */
     uint64_t propose_calls;
+    /* Indexed by actual width; EOS/remaining-budget tails must not enter full-width averages. */
+    uint64_t propose_count[Q4_SPEC_MAX_DRAFT + 1], verify_count[Q4_SPEC_MAX_BATCH + 1];
+    double propose_wall_s[Q4_SPEC_MAX_DRAFT + 1], verify_wall_s[Q4_SPEC_MAX_BATCH + 1];
     uint32_t context_start;          /* first position the drafter holds (0 = whole prompt) */
     uint32_t context_length;         /* drafter context rows' end at the last committed position */
     double prefill_s, decode_s;      /* wall clock of prompt prefill (target + context ingest) and of the generation loop */

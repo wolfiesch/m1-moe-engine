@@ -1,4 +1,4 @@
-/* Real full-model witness: DFlash2-drafted speculative greedy vs plain greedy on ONE resident target.
+/* Full-model witness: DFlash2 speculative versus plain greedy on one target with the same expert mode.
  *
  *   dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,NAME|all] [--prompt-file FILE.json] [--k 1,2,..7] [--max-new N] [--repeats R] [--eos config|ID,ID] [--trace]
  *
@@ -27,6 +27,19 @@
 
 static int die(NSString *m) { fprintf(stderr, "dflash2_run: %s\n", m.UTF8String); return 1; }
 static double now_s(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
+
+static BOOL parse_mib(const char *text, uint64_t *bytes) {
+    uint64_t n = 0, limit = UINT64_MAX >> 20;
+    if (!text[0]) return NO;
+    for (; *text; ++text) {
+        if (*text < '0' || *text > '9') return NO;
+        unsigned digit = (unsigned)(*text - '0');
+        if (n > (limit-digit)/10) return NO;
+        n = 10*n + digit;
+    }
+    *bytes = n << 20;
+    return YES;
+}
 
 static id json_file(NSString *path, NSError **err) {
     NSData *d = [NSData dataWithContentsOfFile:path options:0 error:err];
@@ -90,12 +103,22 @@ static NSArray *hist_array(const uint64_t *h) {
     NSMutableArray *a = [NSMutableArray array]; for (int i = 0; i <= Q4_SPEC_MAX_DRAFT; ++i) [a addObject:@(h[i])]; return a;
 }
 
+static NSDictionary *width_stats(const uint64_t *count, const double *wall, unsigned maxWidth) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    for (unsigned i = 1; i <= maxWidth; ++i) {
+        if (count[i]) d[[@(i) stringValue]] = @{@"calls":@(count[i]), @"wall_s":@(wall[i])};
+    }
+    return d;
+}
+
 static NSDictionary *stats_dict(const Q4DFlash2Stats *s) {
     return @{@"stop": @(s->stop), @"n_tokens": @(s->n_tokens), @"rounds": @(s->rounds), @"drafted": @(s->drafted), @"matched": @(s->matched),
              @"emitted": @(s->emitted), @"verified_inputs": @(s->verified_inputs), @"matched_hist": hist_array(s->matched_hist),
              @"no_draft_rounds": @(s->no_draft_rounds), @"target_prefill_passes": @(s->target_prefill_passes),
              @"target_decode_passes": @(s->target_decode_passes), @"target_replay_rounds": @(s->target_replay_rounds),
              @"context_appends": @(s->context_appends), @"context_rows": @(s->context_rows), @"propose_calls": @(s->propose_calls),
+             @"propose_by_width": width_stats(s->propose_count, s->propose_wall_s, Q4_SPEC_MAX_DRAFT),
+             @"verify_by_width": width_stats(s->verify_count, s->verify_wall_s, Q4_SPEC_MAX_BATCH),
              @"context_start": @(s->context_start), @"context_length": @(s->context_length),
              @"prefill_s": @(s->prefill_s), @"decode_s": @(s->decode_s), @"target_verify_s": @(s->target_verify_s),
              @"target_resolve_s": @(s->target_resolve_s), @"context_s": @(s->context_s), @"propose_s": @(s->propose_s)};
@@ -127,6 +150,9 @@ static id target_profile(Q4Decoder *decoder, BOOL enabled) {
              @"gpu_completion_host_waits":@(p.gpu_host_waits), @"rollback_buffers":@(p.rollback_buffers),
              @"prefix_restore_buffers":@(p.prefix_restore_buffers), @"prefix_replay_tiles":@(p.prefix_replay_tiles),
              @"prefix_checkpoint_bytes":@(memory.prefix_checkpoint_bytes),
+             @"exact_recovery_buffers":@(p.exact_recovery_buffers), @"split_replays":@(p.split_replays),
+             @"split_low_slots":@(memory.split_low_slots), @"split_charged_bytes":@(memory.split_cache_charged_bytes),
+             @"low_io_join_ns":@(p.cache_join_ns),
              @"deferred_forward_buffers":@(p.deferred_buffers), @"cpu_ple_join_ns":@(p.ple_join_ns),
              @"encoded_to_rows_ready_ns":@(p.deferred_submit_delay_ns)};
 }
@@ -137,19 +163,43 @@ static BOOL write_json(NSDictionary *root, NSString *path) {
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--prefix-commit] [--profile-target]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--prefix-commit] [--profile-target] [--draft-batch-head] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
+    NSString *splitDir = nil, *expertMode = @"resident";
     BOOL profileTarget = NO;
+    NSString *draftPacked = nil;
+    unsigned draftBits = 0;
+    BOOL draftBatchHead = NO;
     for (int i = 4; i < argc; ++i) {
         const char *a = argv[i]; BOOL more = i + 1 < argc;
         if (!strcmp(a, "--trace")) trace = YES;
         else if (!strcmp(a, "--target-dense")) targetOptions.batchedAffine = YES;
+        else if (!strcmp(a, "--target-split") && argc - i > 4) {
+            NSString *mode = @(argv[++i]); splitDir = @(argv[++i]);
+            if ([mode isEqualToString:@"exact"]) targetOptions.expertMode = Q4DecoderExpertSplitExact;
+            else if ([mode isEqualToString:@"research"]) targetOptions.expertMode = Q4DecoderExpertSplitResearchMidpoint;
+            else return die(@"--target-split mode must be exact or research");
+            expertMode = [@"split-" stringByAppendingString:mode];
+            if (!splitDir.length || !parse_mib(argv[++i], &targetOptions.splitMemoryBudgetBytes) ||
+                !parse_mib(argv[++i], &targetOptions.splitStateReserveBytes) ||
+                targetOptions.splitStateReserveBytes >= targetOptions.splitMemoryBudgetBytes)
+                return die(@"--target-split requires DIR and 0 <= STATE_MIB < BUDGET_MIB");
+            targetOptions.tileLimit = 8;
+        }
         else if (!strcmp(a, "--target-deferred")) targetOptions.deferredEngram = YES;
         else if (!strcmp(a, "--prefix-commit")) targetOptions.prefixCommit = YES;
         else if (!strcmp(a, "--target-b1-affine")) targetOptions.b1Affine = YES;
         else if (!strcmp(a, "--profile-target")) profileTarget = YES;
+        else if (!strcmp(a, "--draft-batch-head")) draftBatchHead = YES;
+        else if (!strcmp(a, "--draft-packed") && more) draftPacked = @(argv[++i]);
+        else if (!strcmp(a, "--draft-bits") && more) {
+            const char *bits = argv[++i];
+            if (!strcmp(bits, "4")) draftBits = 4;
+            else if (!strcmp(bits, "8")) draftBits = 8;
+            else return die(@"--draft-bits must be exactly 4 or 8");
+        }
         else if (!strcmp(a, "--prompts") && more) promptsArg = [NSString stringWithUTF8String:argv[++i]];
         else if (!strcmp(a, "--prompt-file") && more) promptFile = [NSString stringWithUTF8String:argv[++i]];
         else if (!strcmp(a, "--k") && more) kArg = [NSString stringWithUTF8String:argv[++i]];
@@ -158,6 +208,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--repeats") && more) repeats = strtol(argv[++i], NULL, 10);
         else return die([NSString stringWithFormat:@"unknown or incomplete argument %s", a]);
     }
+    if ((draftPacked != nil) != (draftBits != 0) || (draftPacked && !draftPacked.length))
+        return die(@"--draft-packed DIR and --draft-bits 4|8 must be supplied together");
     if (maxNew < 1 || maxNew > 4096 || repeats < 1 || repeats > 100) return die(@"--max-new must be 1...4096 and --repeats 1...100");
     NSMutableArray<NSNumber *> *ks = [NSMutableArray array];
     for (NSString *p in [kArg componentsSeparatedByString:@","]) {
@@ -190,38 +242,55 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (!base.length) return die(@"DFlash2 README.md has no front-matter base_model");
     BOOL baseMatches = [base isEqualToString:manifest[@"source"][@"repo"]];
     NSString *did = baseMatches ? tid : [NSString stringWithFormat:@"%@ (draft base_model; pack is %@)", base, tid];
-    NSString *artifact = [dfDir stringByAppendingPathComponent:@"model.safetensors"];
-    double t0 = now_s(); NSString *sha = sha256_file(artifact); double shaS = now_s() - t0;
-    if (!sha) return die(@"cannot hash DFlash2 model.safetensors");
-    if (![sha isEqualToString:@DFLASH2_SOURCE_SHA256]) return die([NSString stringWithFormat:@"DFlash2 model.safetensors sha256 %@ != pinned %s", sha, DFLASH2_SOURCE_SHA256]);
+    /* Native raw loading verifies the source SHA; packed loading verifies its pinned source
+     * and payload digest. Do not require or fault the 790 MB BF16 file for packed runs. */
+    double t0;
 
+    uint64_t baseReserve = targetOptions.splitStateReserveBytes;
+    if (splitDir) {
+        NSString *payload = draftPacked ? [draftPacked stringByAppendingPathComponent:@"weights.bin"] :
+                                          [dfDir stringByAppendingPathComponent:@"model.safetensors"];
+        NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:payload error:&err];
+        uint64_t bytes = [attrs fileSize];
+        if (!attrs || !bytes || bytes >= targetOptions.splitMemoryBudgetBytes - baseReserve)
+            return die(@"Draft payload plus state reserve exhausts split budget or payload is missing");
+        targetOptions.splitStateReserveBytes += bytes;
+    }
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"decoder.metallib"]] error:&err];
     if (!lib) return die(err.localizedDescription ?: @"Metal unavailable");
     NSMutableArray *memory = [NSMutableArray arrayWithObject:mem(device, @"start")];
     t0 = now_s();
     Q4Decoder *dec = [[Q4Decoder alloc] initWithPackDirectory:pack config:cfg device:device library:lib
-                                              splitDirectory:nil options:targetOptions error:&err];
+                                              splitDirectory:splitDir options:targetOptions error:&err];
     if (!dec) return die(err.localizedDescription);
     double decS = now_s() - t0; [memory addObject:mem(device, @"after trunk load")];
     [dec setStepProfilingEnabled:profileTarget gpuRanges:NO];
     t0 = now_s();
-    Q4DFlash2 *df = [[Q4DFlash2 alloc] initWithDecoder:dec weightsDirectory:dfDir library:lib error:&err];
+    Q4DFlash2 *df = [[Q4DFlash2 alloc] initWithDecoder:dec weightsDirectory:dfDir library:lib
+                                      packedDirectory:draftPacked bits:draftBits batchedHead:draftBatchHead error:&err];
     if (!df) return die(err.localizedDescription ?: @"DFlash2 init failed");
     double dfS = now_s() - t0; [memory addObject:mem(device, @"after DFlash2 load")];
-    Q4DFlash2Runner *runner = [[Q4DFlash2Runner alloc] initWithTarget:dec draft:df targetIdentity:tid draftIdentity:did draftName:@"qwen4-dflash2-162f0a55" artifactSHA256:sha];
-    Q4SpecRunner *plainRunner = [[Q4SpecRunner alloc] initWithTarget:dec draft:nil targetIdentity:tid draftIdentity:did draftName:@"none (plain greedy)" artifactSHA256:sha];
+    Q4DFlash2Runner *runner = [[Q4DFlash2Runner alloc] initWithTarget:dec draft:df targetIdentity:tid draftIdentity:did
+        draftName:@"qwen4-dflash2-162f0a55" artifactSHA256:df.weightPayloadSHA256];
+    Q4SpecRunner *plainRunner = [[Q4SpecRunner alloc] initWithTarget:dec draft:nil targetIdentity:tid draftIdentity:did draftName:@"none (plain greedy)" artifactSHA256:df.weightPayloadSHA256];
 
     NSMutableDictionary *root = [@{
         @"tool": @"phase2/tests/dflash2_decode/dflash2_run.m", @"pack": pack, @"dflash2_dir": dfDir, @"pack_id": manifest[@"pack_id"] ?: @"",
         @"target_identity": tid, @"draft_identity": did, @"draft_base_model": base, @"draft_base_matches_pack_repo": @(baseMatches),
-        @"dflash2_artifact_sha256": sha, @"dflash2_artifact_hash_s": @(shaS), @"dflash2_pinned_revision": @DFLASH2_SOURCE_REVISION,
+        @"dflash2_artifact_sha256": df.weightPayloadSHA256, @"dflash2_source_sha256": @DFLASH2_SOURCE_SHA256,
+        @"dflash2_pinned_revision": @DFLASH2_SOURCE_REVISION,
         @"hardware": @{@"model": sysctl_str("hw.model"), @"cpu": sysctl_str("machdep.cpu.brand_string"), @"os": NSProcessInfo.processInfo.operatingSystemVersionString,
                        @"physical_memory_bytes": @(NSProcessInfo.processInfo.physicalMemory), @"metal_device": device.name},
+        @"draft_options":@{@"storage":draftPacked ? @"native-affine" : @"bf16", @"bits":@(draftBits ?: 16),
+                           @"batched_head":@(draftBatchHead), @"payload_bytes":@(df.weightPayloadBytes),
+                           @"payload_sha256":df.weightPayloadSHA256},
         @"options": @{@"prompts": names, @"prompt_file": promptFile ? [NSString stringWithFormat:@"%@ (sha256 %@)", promptFile, promptFileSha] : @"prompt_tokens.json next to the executable", @"k": ks, @"max_new": @(maxNew), @"repeats": @(repeats), @"eos": eosArg ?: @"none (fixed-count)", @"trace": @(trace)},
         @"target_options":@{@"batched_affine":@(targetOptions.batchedAffine), @"deferred_engram":@(targetOptions.deferredEngram),
                             @"prefix_commit":@(targetOptions.prefixCommit), @"b1_affine":@(targetOptions.b1Affine),
-                            @"step_profile":@(profileTarget), @"expert_mode":@"resident"},
+                            @"step_profile":@(profileTarget), @"expert_mode":expertMode,
+                            @"budget_bytes":@(targetOptions.splitMemoryBudgetBytes), @"base_state_bytes":@(baseReserve),
+                            @"state_plus_draft_payload_bytes":@(targetOptions.splitStateReserveBytes)},
         @"load_s": @{@"trunk": @(decS), @"dflash2": @(dfS)}, @"memory": memory,
         @"clock": @"CLOCK_UPTIME_RAW wall per generation; plain = single-token appends on the same decoder (tap capture off); DFlash2 shares the decoder queue/embedding/lm_head and reads committed target taps",
         @"complete": @NO,
@@ -267,6 +336,10 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             fprintf(stderr, "[%s r%ld] plain  n=%llu decode_s=%.3f prefill_s=%.3f load=%.2f\n", name.UTF8String, r, ps.n_tokens, ps.decode_s, ps.prefill_s, load[0]);
             for (NSNumber *kn in ks) {
                 o.k = kn.unsignedIntValue; Q4DFlash2Stats ss; getloadavg(load, 1);
+                const uint64_t headsBefore = df.batchedHeadDispatches, packedBefore = df.packedProjectionDispatches;
+                const uint64_t tiledBefore = df.batchedPackedProjectionDispatches;
+                const double gpuBefore = df.totalProposeGPUSeconds;
+                const uint64_t timedBefore = df.timedProposeCommandBuffers;
                 if (profileTarget) [dec clearStepProfile];
                 if (![runner generate:p count:(uint32_t)count options:o output:spec stats:&ss error:&err]) {
                     root[@"error"] = [NSString stringWithFormat:@"%@ spec k=%u r%ld: %@", name, o.k, r, err.localizedDescription]; write_json(root, outPath);
@@ -275,6 +348,12 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                 int64_t div = first_divergence(spec, ss.n_tokens, plain, ps.n_tokens);
                 NSMutableDictionary *rec = [@{@"prompt": name, @"prompt_tokens": @(count), @"repeat": @(r), @"mode": @"spec", @"k": kn, @"loadavg1": @(load[0]),
                     @"stats": stats_dict(&ss), @"tokens": u32_array(spec, ss.n_tokens), @"identical_to_plain": @(div < 0), @"first_divergence": @(div)} mutableCopy];
+                rec[@"draft_dispatches"] = @{@"batched_head":@(df.batchedHeadDispatches-headsBefore),
+                                               @"packed_projections":@(df.packedProjectionDispatches-packedBefore),
+                                               @"tiled_packed_projections":@(df.batchedPackedProjectionDispatches-tiledBefore)};
+                const uint64_t timed = df.timedProposeCommandBuffers - timedBefore;
+                rec[@"draft_gpu"] = @{@"sampled_s":@(df.totalProposeGPUSeconds - gpuBefore),
+                                      @"sampled_calls":@(timed), @"all_calls_timed":@(ss.propose_calls && timed == ss.propose_calls)};
                 if (profileTarget) rec[@"target_profile"] = target_profile(dec,YES);
                 if (div >= 0) {
                     exitCode = 3;
