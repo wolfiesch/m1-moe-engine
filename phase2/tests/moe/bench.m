@@ -4,6 +4,7 @@
 #include <time.h>
 
 enum { BANKS = 16, WARMUPS = 16, SAMPLES = 64, COMMAND_TIMEOUT_S = 5, TOTAL_TIMEOUT_S = 45 };
+
 static uint32_t rng(uint32_t *s) {
     uint32_t x = *s;
     x ^= x << 13;
@@ -30,10 +31,8 @@ static uint64_t projection_macs(q4_affine_view v) { return (uint64_t)v.rows * v.
 static q4_u32 expert_id(q4_u32 bank, q4_u32 slot) { return (17 * bank + 29 * slot) % MOE_MAX_EXPERTS; }
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
 
-static void check_bank(const moe_workspace *w, id<MTLBuffer> space, id<MTLBuffer> output,
-                       q4_u32 bank, q4_u32 hidden) {
-    const q4_router_topk *top = contents_at(space, w->topk);
-    const q4_u32 *missing = contents_at(space, w->missing);
+static void check_bank_result(const q4_router_topk *top, q4_u32 missing, const float *out,
+                              q4_u32 bank, q4_u32 hidden) {
     q4_u32 seen = 0;
     float sum = 0.0f;
     for (q4_u32 k = 0; k < Q4_ROUTER_K; ++k) {
@@ -41,15 +40,21 @@ static void check_bank(const moe_workspace *w, id<MTLBuffer> space, id<MTLBuffer
             if (top->ids[k] == expert_id(bank, slot)) seen |= 1u << slot;
         sum += top->weights[k];
     }
-    require(*missing == 0 && seen == (1u << Q4_ROUTER_K) - 1 && fabsf(sum - 1.0f) <= 3e-7f,
+    require(missing == 0 && seen == (1u << Q4_ROUTER_K) - 1 && fabsf(sum - 1.0f) <= 3e-7f,
             "bank %u routed incorrectly", bank);
-    const float *out = output.contents;
     float maxabs = 0.0f;
     for (q4_u32 h = 0; h < hidden; ++h) {
         require(isfinite(out[h]), "bank %u computed a nonfinite output", bank);
         maxabs = fmaxf(maxabs, fabsf(out[h]));
     }
     require(maxabs > 0.0f, "bank %u did not compute a nonzero result", bank);
+}
+
+static void check_bank(const moe_workspace *w, id<MTLBuffer> space, id<MTLBuffer> output,
+                       q4_u32 bank, q4_u32 hidden) {
+    const q4_router_topk *top = contents_at(space, w->topk);
+    const q4_u32 *missing = contents_at(space, w->missing);
+    check_bank_result(top, *missing, output.contents, bank, hidden);
 }
 
 static const char *const stage_names[] = {"router_projection", "topk", "gate_up", "down", "combine"};
@@ -94,11 +99,15 @@ static void power_state(const char *phase) {
     printf("power_state phase=%s thermal_state=%ld low_power=%d\n", phase, (long)p.thermalState, p.lowPowerModeEnabled);
 }
 
+#include "chain.h"
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         bool profile = argc == 3 && strcmp(argv[2], "profile") == 0;
         bool check = argc == 3 && !strcmp(argv[2], "check");
-        require(argc == 2 || profile || check, "usage: moe-bench METALLIB [profile | check]");
+        bool chain = argc == 4 && !strcmp(argv[3], "chain");
+        require(argc == 2 || profile || check || chain,
+                "usage: moe-bench METALLIB [profile | check] | HALF2 SCALAR chain");
         uint64_t start = now_ns(), deadline = start + TOTAL_TIMEOUT_S * (uint64_t)NSEC_PER_SEC;
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         id<MTLLibrary> lib = load_library(device, argv[1]);
@@ -115,7 +124,7 @@ int main(int argc, const char *argv[]) {
         id<MTLBuffer> resident[BANKS], slabs[BANKS], table[BANKS];
         id<MTLBuffer> input = buffer(device, s.hidden * sizeof(float));
         id<MTLBuffer> space = buffer(device, w.bytes);
-        id<MTLBuffer> output = buffer(device, s.hidden * sizeof(float));
+        id<MTLBuffer> output = buffer(device, (chain ? CHAIN_STEPS : 1) * s.hidden * sizeof(float));
         moe_buffers b = {input, space, output, 0, 0, 0};
         uint32_t seed = 0x977AC4E3;
         float *x = input.contents;
@@ -177,6 +186,15 @@ int main(int argc, const char *argv[]) {
             macs += projection_macs(packed[k].gate_up) + projection_macs(packed[k].down);
         }
         uint64_t bytes = resident_weight_bytes + expert_weight_bytes;
+        if (chain) {
+            M1MoE *scalar = make_moe(device, load_library(device, argv[2]), &v, s.intermediate);
+            printf("device=%s apple9_or_newer=%d h=%u i=%u shared_i=%u experts=%u topk=%u router_bits=%u\n",
+                   device.name.UTF8String, [device supportsFamily:MTLGPUFamilyApple9],
+                   s.hidden, s.intermediate, s.shared_intermediate, s.experts, Q4_ROUTER_K, v.router.bits);
+            run_chain(device, queue, scalar, moe,
+                      (chain_buffers){resident, slabs, table, b, &w, s.hidden * sizeof(float)}, bytes, macs, start, deadline);
+            return 0;
+        }
         uint64_t stage_bytes[MOE_STAGE_COUNT] = {
             [MOE_STAGE_PROJECT] = weight_bytes(v.router) + weight_bytes(v.shared_router),
             [MOE_STAGE_GATE_UP] = weight_bytes(v.shared_gate) + weight_bytes(v.shared_up),

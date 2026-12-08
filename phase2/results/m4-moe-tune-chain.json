@@ -1,0 +1,23 @@
+{
+  "started": "2026-12-08T08:48:17.891081+00:00",
+  "commands": [
+    "chain"
+  ],
+  "timeout_s": 520,
+  "source_sha256": {
+    "include/q4_contract.h": "9e66e23e2778aa8cea78628bdb6eee023e0e452c6cf1ee6a0d17126163326cd6",
+    "src/kernels/moe.h": "a78cd03d905003293b0a4f7ab6e44d32f4cce6426f45997dcf50ea161ab939c8",
+    "src/kernels/moe.m": "296c3a6d163e68c1d2c460f233d8726a9bdc32350da683e26924a8465ab6935b",
+    "src/kernels/moe.metal": "d9f1288249c5a60083efa56dfb13cd87defab3c49b643f72813ed790f4f4804d",
+    "phase2/tests/moe/bench.m": "599af8bcf3b41241bc8fa9356d2183337fb22cad64a9620c12035ea3628a0baf",
+    "phase2/tests/moe/support.h": "226e1dd6da3763e176a0a52af23e9ec6e79aff325ac1d9e78bcc8af1fc48e4c7",
+    "phase2/tests/moe/seeded_check.h": "d896b766b4496fd76eea2b9acfc10c355cb251b891841793c21b423adcef4d0a",
+    "phase2/tests/moe/chain.h": "e0fba9a5b968db6f7d056e629c0d920cdfdd8493593ad684c870cc3d50890fc4",
+    "phase2/tests/moe/run.sh": "512b436f7f558026a477780ad364f7fa7073576c4201f7077e40cb3d61957634"
+  },
+  "verified_source": true,
+  "log_sha256": "444209113828bf9f92e1cb45a087e148f274160968ca9195f92be40e637687e7",
+  "exit": 0,
+  "workspace_removed": true,
+  "log": "m4-moe-tune-chain.log"
+}
