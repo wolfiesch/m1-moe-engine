@@ -216,7 +216,8 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     [e setBytes:&s length:sizeof(s) atIndex:4];
     [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
     if (capture) [e setBuffer:prefixStates offset:prefixOffset atIndex:6];
-    grid(e, update, s.value_dim, s.value_heads);
+    const BOOL sharded = s.key_dim == 128 && s.value_dim % 4 == 0 && update.threadExecutionWidth == 32;
+    grid(e, update, (NSUInteger)s.value_dim * (sharded ? 8 : 1), s.value_heads);
     barrier(e);
 
     [e setComputePipelineState:_kernels[NormKernel]];
