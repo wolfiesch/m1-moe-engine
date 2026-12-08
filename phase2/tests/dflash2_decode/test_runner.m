@@ -52,6 +52,7 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
     Bank _comm, _tent;
 }
 @property int failVerifyAt, failResolveAt, failAppendAt;
+@property(nonatomic) uint32_t prefillTileLimit;
 /* 0 none; 1 committed flag drops after the first resolve; 2 keep-all never publishes the verify tile; 3 taps vanish after the first resolve */
 @property int tapBug;
 @property BOOL captureEnabled;
@@ -64,6 +65,7 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
     if (!(self = [super init])) return nil;
     _hid = [d newBufferWithLength:TILE * 4 * TW * sizeof(float) options:MTLResourceStorageModeShared];
     _tap = [d newBufferWithLength:Q4_DFLASH2_TAP_COUNT * TILE * TW * sizeof(float) options:MTLResourceStorageModeShared];
+    _prefillTileLimit = TILE;
     _failVerifyAt = _failResolveAt = _failAppendAt = -1; return self;
 }
 - (void)poison { memset(_tap.contents, 0xFF, _tap.length); }   /* taps are borrowed until the next call */
@@ -80,7 +82,7 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
     if ((int)_appendCalls++ == _failAppendAt) { _cap = 0; if (e) *e = err_of(@"injected append failure"); return NO; }
     [self poison];
     for (uint32_t s = 0; s < n;) {
-        uint32_t c = MIN((uint32_t)TILE, n - s);
+        uint32_t c = MIN(_prefillTileLimit, n - s);
         Bank b = {.first = _cursor, .count = c};
         for (uint32_t i = 0; i < c; ++i) { _h = mix(_h, ids[s + i]); b.hash[i] = _h; }
         if (_captureEnabled) { _comm = b; _capturedTiles++; }
@@ -242,6 +244,7 @@ static void run_case(id<MTLDevice> dev, Case c, int seed) {
     expected_of(&truth, c.count, c.max_new, eos, n_eos, want, &wantN, &wantStop);
 
     FakeTarget *t = [[FakeTarget alloc] initWithDevice:dev]; FakeDraft *d = [[FakeDraft alloc] initWithMode:c.mode truth:truth];
+    t.prefillTileLimit = seed % 2 ? TILE : 8;
     Q4DFlash2Runner *r = make_runner(t, d);
     Q4SpecRunner *plainRunner = [[Q4SpecRunner alloc] initWithTarget:t draft:nil targetIdentity:kId draftIdentity:kId draftName:@"none" artifactSHA256:kSha];
     Q4SpecOptions o = {.k = c.k, .max_new = c.max_new, .eos = eos, .n_eos = n_eos, .trace = YES};
@@ -260,7 +263,7 @@ static void run_case(id<MTLDevice> dev, Case c, int seed) {
     CHECK(ss.n_tokens == wantN && !memcmp(spec, want, wantN * sizeof(uint32_t)) && ss.stop == wantStop, "%s spec sequence/stop differ from plain greedy (stop %d vs %d)", tag, ss.stop, wantStop);
     CHECK(ss.rounds == t.verifyCalls && ss.target_decode_passes == t.verifyCalls && t.resolveCalls == t.verifyCalls, "%s pass accounting %llu/%u/%u", tag, ss.rounds, t.verifyCalls, t.resolveCalls);
     CHECK(ss.target_replay_rounds == t.replayCalls, "%s replay accounting %llu/%u", tag, ss.target_replay_rounds, t.replayCalls);
-    CHECK(ss.target_prefill_passes == (c.count + TILE - 1) / TILE, "%s prefill passes %llu", tag, ss.target_prefill_passes);
+    CHECK(ss.target_prefill_passes == 1 + (c.count - 1) / t.prefillTileLimit, "%s prefill passes %llu", tag, ss.target_prefill_passes);
     uint64_t histMatched = 0, histRounds = 0;
     for (uint32_t m = 0; m <= Q4_SPEC_MAX_DRAFT; ++m) { histMatched += m * ss.matched_hist[m]; histRounds += ss.matched_hist[m]; }
     CHECK(histMatched == ss.matched && ss.matched <= ss.drafted, "%s matched histogram %llu vs %llu", tag, histMatched, ss.matched);
@@ -363,7 +366,7 @@ static void test_refusals(id<MTLDevice> dev) {
 int main(void) { @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) { printf("no Metal device (needed only for host-visible buffers)\n"); return 2; }
-    static const uint32_t counts[] = {1, 2, 31, 32, 33, 64, 70}, news[] = {1, 2, 3, 9, 40};
+    static const uint32_t counts[] = {1, 2, 31, 32, 33, 35, 46, 64, 70}, news[] = {1, 2, 3, 9, 40};
     int cases = 0;
     for (uint32_t k = 1; k <= Q4_SPEC_MAX_DRAFT; ++k)
         for (int m = 0; m < 4; ++m)

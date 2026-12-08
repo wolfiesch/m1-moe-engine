@@ -6,7 +6,6 @@
 #include <time.h>
 
 _Static_assert(Q4_SPEC_MAX_BATCH == Q4_NATIVE_TRANSACTION_MAX, "speculation width must match the decoder transaction width");
-_Static_assert(Q4_SPEC_PREFILL_TILE <= 32, "decoder tile limit is 32");
 
 static double now_s(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
 
@@ -206,8 +205,9 @@ static int ops_resolve_draft(void *ctx, uint32_t consumed, uint32_t keep) {
     if (![_target resetWithCapacity:capacity error:&err]) { if (error) *error = where(err, @"target reset"); return NO; }
     if (![_draft resetWithCapacity:capacity error:&err]) { if (error) *error = where(err, @"draft reset"); return NO; }
     uint32_t first = 0, scratch = 0;
+    const uint32_t tile = MIN((uint32_t)Q4_SPEC_PREFILL_TILE, _target.prefillTileLimit);
     for (uint32_t s = 0; s < count;) {
-        const uint32_t n = MIN((uint32_t)Q4_SPEC_PREFILL_TILE, count - s); const BOOL last = s + n == count;
+        const uint32_t n = MIN(tile, count - s); const BOOL last = s + n == count;
         if (![_target append:prompt + s count:n logits:NULL greedy:last ? &first : NULL error:&err]) { if (error) *error = where(err, [NSString stringWithFormat:@"target prefill chunk at %u", s]); return NO; }
         stats->target_prefill_passes++;
         if (!last) {   /* the last chunk's tile needs the first generated token: it is the first propose */
@@ -263,7 +263,7 @@ static int ops_resolve_draft(void *ctx, uint32_t consumed, uint32_t keep) {
     double t0 = now_s();
     if (![_target resetWithCapacity:count + o.max_new error:&err] ||
         ![_target append:prompt count:count logits:NULL greedy:&tok error:&err]) { if (error) *error = err; return NO; }
-    stats->target_prefill_passes = (count + Q4_SPEC_PREFILL_TILE - 1) / Q4_SPEC_PREFILL_TILE;
+    stats->target_prefill_passes = 1 + (count - 1) / _target.prefillTileLimit;
     stats->prefill_s = now_s() - t0;
     t0 = now_s();
     uint64_t n = 0; int stop = SD_STOP_NONE;

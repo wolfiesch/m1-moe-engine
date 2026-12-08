@@ -11,7 +11,7 @@
  *
  * DFlash2 state: the drafter attends to a K/V context built from the target's COMMITTED taps (HC mixed attention
  * reads at layers 20/24/28/32/36), one row per committed position. This runner enables tap capture on the target,
- * ingests the taps of every 32-token prefill chunk (so the drafter sees the whole prompt from position 0) and, before
+ * ingests the taps of each physical prefill tile (so the drafter sees the whole prompt from position 0) and, before
  * each round, the retained taps from the previous resolve. Tentative suffix rows never reach the drafter.
  * The anchor is the pending token at position
  * contextLength == committed positions; propose is stateless with respect to the drafter context, so a rejected
@@ -54,7 +54,7 @@ typedef struct {
     uint64_t drafted, matched, emitted, verified_inputs; /* sd_decode_stats */
     uint64_t matched_hist[Q4_SPEC_MAX_DRAFT + 1];        /* draft-carrying rounds by number of matching drafts */
     uint64_t no_draft_rounds;        /* verify passes with no draft (final-token tail): rounds == sum(matched_hist) + no_draft_rounds */
-    uint64_t target_prefill_passes;  /* decoder appends issued for the prompt (32-token tiles) */
+    uint64_t target_prefill_passes;  /* decoder appends issued for the prompt */
     uint64_t target_decode_passes;   /* verify passes */
     uint64_t target_replay_rounds;   /* resolves which executed an accepted-prefix forward pass */
     uint64_t context_appends;        /* appendContext calls that had rows to add */
