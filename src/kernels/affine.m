@@ -51,6 +51,22 @@ id<MTLComputePipelineState> q4_affine_b1_pipeline(id<MTLDevice> device, id<MTLLi
     return p;
 }
 
+BOOL q4_affine_tail_mma_shape(q4_affine_view v) {
+    return v.group == Q4_GROUP_SIZE &&
+           ((v.bits == 4 && v.rows == 248320 && v.cols == 2048) ||
+            (v.bits == 8 && v.rows == 8192 && v.cols == 256));
+}
+
+id<MTLComputePipelineState> q4_affine_tail_mma_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, q4_affine_view v) {
+    if (!q4_affine_tail_mma_shape(v) || ![device.name isEqualToString:@"Apple M4 Pro"]) return nil;
+    if (@available(macOS 14.0, *)) {
+        if (![device supportsFamily:MTLGPUFamilyApple9]) return nil;
+        id<MTLComputePipelineState> p = pipeline(device,lib,v.bits == 4 ? @"affine_mma_q4" : @"affine_mma_q8",NULL);
+        if (p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= Q4_AFFINE_MMA_THREADS) return p;
+    }
+    return nil;
+}
+
 static BOOL span(NSUInteger total, q4_range r, uint64_t required) {
     return r.bytes == required && r.offset <= total && required <= total - r.offset;
 }
@@ -60,7 +76,7 @@ static NSUInteger width(uint32_t kind) {
 static BOOL activation(NSUInteger total, NSUInteger off, NSUInteger bytes, uint64_t elements) {
     return bytes && off % bytes == 0 && off <= total && elements <= (total - off) / bytes;
 }
-typedef enum { BaselineDispatch, BatchDispatch, B1Dispatch } AffineDispatch;
+typedef enum { BaselineDispatch, BatchDispatch, B1Dispatch, TailMMADispatch } AffineDispatch;
 
 static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p, AffineDispatch dispatch,
                    id<MTLBuffer> weights, q4_affine_view v,
@@ -77,7 +93,7 @@ static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState>
     [enc setComputePipelineState:p];
     [enc setBuffer:weights offset:0 atIndex:0]; [enc setBuffer:input offset:0 atIndex:1]; [enc setBuffer:output offset:0 atIndex:2];
     [enc setBytes:&v length:sizeof v atIndex:3]; [enc setBytes:offsets length:sizeof offsets atIndex:4];
-    if (dispatch != B1Dispatch) [enc setBytes:types length:sizeof types atIndex:5];
+    if (dispatch == BaselineDispatch || dispatch == BatchDispatch) [enc setBytes:types length:sizeof types atIndex:5];
     if (dispatch == BatchDispatch) {
         [enc setBytes:&tokens length:sizeof tokens atIndex:6];
         const NSUInteger rows = ((NSUInteger)v.rows + Q4_AFFINE_BATCH_ROWS - 1) / Q4_AFFINE_BATCH_ROWS;
@@ -88,6 +104,10 @@ static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState>
         const NSUInteger rows = ((NSUInteger)v.rows + Q4_AFFINE_B1_ROWS - 1) / Q4_AFFINE_B1_ROWS;
         [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(Q4_AFFINE_B1_ROWS * p.threadExecutionWidth, 1, 1)];
+    } else if (dispatch == TailMMADispatch) {
+        [enc setBytes:&tokens length:sizeof tokens atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(v.rows / Q4_AFFINE_MMA_ROWS,1,1)
+             threadsPerThreadgroup:MTLSizeMake(Q4_AFFINE_MMA_THREADS,1,1)];
     } else {
         [enc dispatchThreadgroups:MTLSizeMake(v.rows,tokens,1) threadsPerThreadgroup:MTLSizeMake(p.threadExecutionWidth,1,1)];
     }
@@ -132,4 +152,12 @@ BOOL q4_affine_encode_b1_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipe
                              id<MTLBuffer> output, NSUInteger outputOffset) {
     return encode(enc, p, B1Dispatch, weights, v, input, inputOffset, output, outputOffset,
                   1, Q4_DTYPE_F32, Q4_DTYPE_F32);
+}
+
+BOOL q4_affine_encode_tail_mma_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
+                                   id<MTLBuffer> weights, q4_affine_view v,
+                                   id<MTLBuffer> input, NSUInteger inputOffset,
+                                   id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens) {
+    return tokens >= 4 && tokens <= 8 && q4_affine_tail_mma_shape(v) &&
+           encode(enc,p,TailMMADispatch,weights,v,input,inputOffset,output,outputOffset,tokens,Q4_DTYPE_F32,Q4_DTYPE_F32);
 }

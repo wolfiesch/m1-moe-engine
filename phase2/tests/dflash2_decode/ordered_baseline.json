@@ -1,0 +1,22 @@
+{
+  "schema": "ordered-target-baseline-v1",
+  "source_base": "d2e306de8efde2bebe14d5dabca86c8db13354af",
+  "split_budget_mib": 15258,
+  "quality_profile": {"expert_mode": "split-research", "heavy_exact_min_misses_of_eight": 3, "lo2_preseed": false},
+  "selected_tail": {"widths": [4, 5, 6, 7, 8], "projections": ["final_hc_up_q8", "lm_head_q4"]},
+  "scope": {
+    "numerical": "Packed versus selected; split-exact; full-vocabulary logits, routes and rollback.",
+    "width": "Matched, warmed 24-ID continuation; split-research, no heavy recovery or preseed. Not a timing result for the quality profile.",
+    "quality": "Fresh process per prefix and arm; heavy exact recovery on in both arms. Do not preload the 1024-slot seed for this profile.",
+    "turns": "Five native plain and speculative turns observed. Token parity failed on all five; not a matched speed comparison."
+  },
+  "receipts_relative_to_archive_root": {
+    "target-a-final-m4-5DE3v69h/overlay.sha256": "7da50ead14423b917084b617910d7202733e98a6ffd512dfae783803eddbae94",
+    "target-a-postreboot-vIe8K9nu/evidence/gate-report.json": "2749f895708817c12ce9f23bd0bf26dae4a215fa755b52e8a5966d17f6d102d0",
+    "target-a-postreboot-vIe8K9nu/evidence/runs/width/qualification.json": "a4b780b639e5a8eed3296755043d60a262908fd618956872f40e1a8bf3230281",
+    "target-a-postreboot-vIe8K9nu/evidence/turns-selection.json": "58a0cfb9628879b4d193000fcc3ad80fdb611a7f813d66d481429b43892b3c5c",
+    "target-a-postreboot-vIe8K9nu/evidence/runs/turns/qualification.json": "a1314c20bf0a2d442b0bdfd0d319c6bf8ff75e407a08b37c638a35edf4840425",
+    "quality-repin-d8yxzNAw/reference/bundle.lock.json": "b62df66e7346b3c321ea02cb11bee2dd8907361f6d52689046f650b8cc2daae8",
+    "quality-repin-d8yxzNAw/evidence/runs/seeded-quality-01/summary.json": "b8eccb47d593c21e8f3bbd6bc4499c9078182a052009b27f80d3f70c504b1552"
+  }
+}

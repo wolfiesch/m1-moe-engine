@@ -15,6 +15,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly, nullable) id<MTLBuffer> greedy;  /* one U32 ID for the last tile position */
 @end
 
+typedef NS_OPTIONS(uint32_t, Q4EdgeTailDispatches) {
+    Q4EdgeFinalHCUpMMA = 1u << 0,
+    Q4EdgeLMHeadMMA = 1u << 1,
+};
+
 /* One sequence and at most one active tile. Methods take place on the caller's
  * serial runner thread; the object owns a private CPU Engram prefetch queue.
  * Pack is borrowed until no object/active tile remains; resident is retained.
@@ -86,6 +91,15 @@ NS_ASSUME_NONNULL_BEGIN
  * Returns shared U32[tokenCount], ready after the caller's GPU work completes. */
 - (nullable id<MTLBuffer>)encodeGreedyRows:(id<MTLComputeCommandEncoder>)encoder hidden:(hc_slice)hidden
                                  tokenCount:(uint32_t)tokenCount error:(NSError **)error;
+/* Optional paired PSOs. NO leaves the previous path active (unsupported
+ * device, pack geometry, or library). Only full-row verification uses them. */
+- (BOOL)prepareFinalTailMMAWithLibrary:(id<MTLLibrary>)library;
+/* If requested, logits are shared FP32 [tokenCount,vocab], produced by the
+ * same dispatch as the argmax input. `dispatches` flags actual MMA encodes. */
+- (nullable id<MTLBuffer>)encodeGreedyRows:(id<MTLComputeCommandEncoder>)encoder hidden:(hc_slice)hidden
+                                 tokenCount:(uint32_t)tokenCount
+                                      logits:(id<MTLBuffer> _Nullable __autoreleasing * _Nullable)logits
+                                  dispatches:(Q4EdgeTailDispatches * _Nullable)dispatches error:(NSError **)error;
 @end
 NS_ASSUME_NONNULL_END
 #endif

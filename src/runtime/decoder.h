@@ -47,6 +47,8 @@ typedef struct {
     uint32_t tileLimit;              /* 0: resident/research 32, split exact 8 */
     uint64_t splitMemoryBudgetBytes; /* includes resident/high/low/cache metadata */
     uint64_t splitStateReserveBytes; /* base state/scratch charge; opt-in prefix arena is charged separately */
+    BOOL finalTailMMA;              /* off by default; M4 Pro, full-row B4–8 verify, selected HC-up and head only */
+    BOOL forceExactSplit;           /* split-exact only: lockstep per-layer exact fetch, no causal prefetch */
 } q4_decoder_options;
 
 typedef struct {
@@ -54,6 +56,7 @@ typedef struct {
     uint64_t command_buffers, gpu_host_waits, gpu_timestamped_buffers;
     uint64_t deferred_buffers, deferred_submit_delay_ns; /* after encode until rows ready for submit */
     uint64_t b1_affine_dispatches, b1_affine_head_range_dispatches;
+    uint64_t final_hc_up_mma_dispatches, lm_head_mma_dispatches;
     uint64_t prefix_restore_buffers, prefix_replay_tiles;
     uint64_t tiles, tile_rows[Q4_DECODER_MAX_TILE+1], fast_split_tiles, split_replays, rollback_buffers;
     uint64_t exact_recovery_buffers, exact_pread_calls, exact_pread_bytes;
@@ -115,6 +118,7 @@ typedef struct {
  * trace is tentative until keep-all; keep-zero invalidates a pending trace. */
 - (BOOL)getSplitRouteTrace:(q4_decoder_route_trace *)out;
 @property(nonatomic, readonly) uint32_t vocabSize;
+@property(nonatomic, readonly) BOOL finalTailMMAAvailable; /* requested and both selected PSOs available */
 - (BOOL)resetWithCapacity:(uint32_t)capacity error:(NSError **)error;
 /* Append real IDs to the current sequence. Return only the last position's
  * requested outputs. On error, reset before using the decoder again. */
@@ -124,6 +128,9 @@ typedef struct {
  * Resolve the batch before another append. `keep` counts consumed INPUTS,
  * not emitted tokens; zero restores the state before the anchor. */
 - (BOOL)verifyInputs:(const uint32_t *)ids count:(uint32_t)count argmax:(uint32_t *)rows error:(NSError **)error;
+/* Optional full FP32 [count,vocabSize] output from the same dispatch as argmax. */
+- (BOOL)verifyInputs:(const uint32_t *)ids count:(uint32_t)count argmax:(uint32_t *)rows
+               logits:(float *)logits error:(NSError **)error;
 - (BOOL)resolveKeeping:(uint32_t)keep error:(NSError **)error;
 @property(nonatomic, readonly) BOOL lastResolveReplayed; /* last successful resolve ran a nonempty prefix forward */
 /* Last completed tile, before head mixing, [lastTileCount,4,H]. Borrowed
