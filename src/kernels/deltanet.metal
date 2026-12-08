@@ -139,14 +139,75 @@ static void update_rows(device const float *qkv, device const float *gates, devi
     }
 }
 
+// Eight lanes own consecutive 16-key slices of one column. Pass the running
+// accumulator between slices rather than summing independently rounded dots.
+template <bool Capture>
+static void update_sharded(device const float *qkv, device const float *gates, device float *state,
+                           device float *core, constant q4_deltanet_shape &s, uint tokens,
+                           uint2 pos, device float *prefix) {
+    const uint lane = pos.x % 32, shard = lane / 4, v = (pos.x / 32) * 4 + lane % 4;
+    const uint h = pos.y, valueWidth = s.value_heads * s.value_dim, keyWidth = s.key_heads * 128;
+    const uint channels = 2 * keyWidth + valueWidth, col = h * s.value_dim + v;
+    const uint key = (h / (s.value_heads / s.key_heads)) * 128 + shard * 16;
+    const ulong base = (ulong(h) * 128 + shard * 16) * s.value_dim + v;
+    const ulong stride = ulong(128) * valueWidth + ulong(s.conv_width - 1) * channels;
+    float local[16];
+#define D2(F,I) F(I) F((I)+1)
+#define D4(F,I) D2(F,I) D2(F,(I)+2)
+#define D8(F,I) D4(F,I) D4(F,(I)+4)
+#define D16(F) D8(F,0) D8(F,8)
+#define LOAD(i) local[i] = state[base + ulong(i) * s.value_dim];
+    D16(LOAD)
+    for (uint t = 0; t < tokens; ++t) {
+        const device float *row = qkv + ulong(t) * channels;
+        const device float *q = row + key, *k = q + keyWidth;
+        const ulong gate = 2 * (ulong(t) * s.value_heads + h);
+        const float decay = gates[gate + 1];
+        float kv = 0;
+        for (uint part = 0; part < 8; ++part) {
+#define DOT(i) kv = fma(local[i] * decay, k[i], kv);
+            if (shard == part) { D16(DOT) }
+            kv = simd_shuffle(kv, ushort(4 * part + lane % 4));
+        }
+        const float d = (row[2 * keyWidth + col] - kv) * gates[gate];
+#define NEXT(i) local[i] = fma(k[i], d, local[i] * decay);
+        D16(NEXT)
+        if (Capture && t + 1 < tokens) {
+            device float *dest = prefix + ulong(t) * stride + base;
+#define SNAP(i) dest[ulong(i) * s.value_dim] = local[i];
+            D16(SNAP)
+        }
+        float y = 0;
+        for (uint part = 0; part < 8; ++part) {
+#define OUT(i) y = fma(local[i], q[i], y);
+            if (shard == part) { D16(OUT) }
+            y = simd_shuffle(y, ushort(4 * part + lane % 4));
+        }
+        if (shard == 7) core[ulong(t) * valueWidth + col] = y;
+    }
+#define STORE(i) state[base + ulong(i) * s.value_dim] = local[i];
+    D16(STORE)
+#undef LOAD
+#undef DOT
+#undef NEXT
+#undef SNAP
+#undef OUT
+#undef STORE
+#undef D2
+#undef D4
+#undef D8
+#undef D16
+}
+
 kernel void deltanet_update(device const float *qkv [[buffer(0)]],
                              device const float *gates [[buffer(1)]],
                              device float *state [[buffer(2)]],
                              device float *core [[buffer(3)]],
                              constant q4_deltanet_shape &s [[buffer(4)]],
                              constant uint &tokens [[buffer(5)]],
-                             uint2 pos [[thread_position_in_grid]]) {
-    update_rows<false>(qkv, gates, state, core, s, tokens, pos, nullptr);
+                             uint2 pos [[thread_position_in_grid]], uint2 size [[threads_per_grid]]) {
+    if (size.x != s.value_dim) update_sharded<false>(qkv, gates, state, core, s, tokens, pos, nullptr);
+    else update_rows<false>(qkv, gates, state, core, s, tokens, pos, nullptr);
 }
 
 kernel void deltanet_update_prefix(device const float *qkv [[buffer(0)]],
@@ -156,8 +217,9 @@ kernel void deltanet_update_prefix(device const float *qkv [[buffer(0)]],
                                     constant q4_deltanet_shape &s [[buffer(4)]],
                                     constant uint &tokens [[buffer(5)]],
                                     device float *prefix [[buffer(6)]],
-                                    uint2 pos [[thread_position_in_grid]]) {
-    update_rows<true>(qkv, gates, state, core, s, tokens, pos, prefix);
+                                    uint2 pos [[thread_position_in_grid]], uint2 size [[threads_per_grid]]) {
+    if (size.x != s.value_dim) update_sharded<true>(qkv, gates, state, core, s, tokens, pos, prefix);
+    else update_rows<true>(qkv, gates, state, core, s, tokens, pos, prefix);
 }
 
 // Qwen4's RMSNormGated uses weight directly, then sigmoid(z), not SiLU(z)
