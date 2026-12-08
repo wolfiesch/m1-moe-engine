@@ -1,0 +1,1202 @@
+{
+  "format": "m1moe-resident-kl-frontier-summary-v1",
+  "complete": true,
+  "missing_variants": [],
+  "omissions": [
+    {
+      "what": "mtp_fc",
+      "why": "multi-token-prediction head is not on the HF text forward path; no golden logits exist to measure it against"
+    },
+    {
+      "what": "routed experts",
+      "why": "not a resident class; exact in every variant unless --expert-bits"
+    },
+    {
+      "what": "norms, convolutions, recurrence constants, biases",
+      "why": "never quantised by the packer"
+    },
+    {
+      "what": "joint (multi-class) plans",
+      "why": "per-class frontiers only, by design"
+    }
+  ],
+  "raw_sha256": {
+    "manifest.json": "b3902933282e2f7ab5c7b482f46180bcd81c3fe647c2aa889c3eeb6df887dcb6",
+    "frontier.json": "24d2ee82e2da1e4cc138379bf05b836e92150c3475dffff5b3d9cb3777ad6458"
+  },
+  "validated_variant_jsons": 44,
+  "raw_location": "reference-output/search/{manifest,frontier}.json in the completed Phase 1 run",
+  "scratch_check": {
+    "mounted": true,
+    "run_source_exists": false
+  },
+  "classes": {
+    "attn_proj": {
+      "bits": {
+        "4": {
+          "effective_bits_per_weight": 4.5,
+          "estimated_bytes": 168689664,
+          "kl": 0.034764239169960874,
+          "kl_golden_domains": {
+            "chat": 0.037868784978315466,
+            "code": 0.01845671176599164,
+            "long": 0.04497244894881027,
+            "math": 0.008945426819225367,
+            "multilingual": 0.04321686226673845,
+            "tool": 0.05600299358171995
+          },
+          "kl_golden_macro": 0.034764239169960874,
+          "kl_golden_max": 2.6643737269509784,
+          "kl_golden_p99": 0.36834879336945553,
+          "kl_golden_pooled": 0.030924653470431003,
+          "kl_isolated_macro": 0.03447584335864887,
+          "kl_isolated_p99": 0.3980421179665721,
+          "result": "variants/attn_proj@4.json",
+          "router_overlap_mean": 0.8176921215457029,
+          "router_overlap_min_layer": 0.7032127808988764,
+          "top1_vs_baseline": 0.9549679585212413,
+          "top1_vs_golden": 0.9506975819883906
+        },
+        "5": {
+          "effective_bits_per_weight": 5.5,
+          "estimated_bytes": 206176256,
+          "kl": 0.020004852779258595,
+          "kl_golden_domains": {
+            "chat": 0.02171662254304827,
+            "code": 0.007176992968914981,
+            "long": 0.02977759193250169,
+            "math": 0.005867083992473438,
+            "multilingual": 0.028456601118415664,
+            "tool": 0.02769471952724055
+          },
+          "kl_golden_macro": 0.020004852779258595,
+          "kl_golden_max": 1.2899315251692336,
+          "kl_golden_p99": 0.2519875790694439,
+          "kl_golden_pooled": 0.01747846299797806,
+          "kl_isolated_macro": 0.01936354874019339,
+          "kl_isolated_p99": 0.24307689182789574,
+          "result": "variants/attn_proj@5.json",
+          "router_overlap_mean": 0.8607427213027635,
+          "router_overlap_min_layer": 0.7540379213483146,
+          "top1_vs_baseline": 0.9622114722620726,
+          "top1_vs_golden": 0.9551432243390215
+        },
+        "6": {
+          "effective_bits_per_weight": 6.5,
+          "estimated_bytes": 243662848,
+          "kl": 0.012748599890820264,
+          "kl_golden_domains": {
+            "chat": 0.010381451676121995,
+            "code": 0.008410433946823791,
+            "long": 0.010309657637464109,
+            "math": 0.004705233172755351,
+            "multilingual": 0.02211286102635615,
+            "tool": 0.014670360190954163
+          },
+          "kl_golden_macro": 0.012748599890820264,
+          "kl_golden_max": 1.0301539200251926,
+          "kl_golden_p99": 0.1751114253910729,
+          "kl_golden_pooled": 0.012238206229681343,
+          "kl_isolated_macro": 0.012181208186944847,
+          "kl_isolated_p99": 0.11980557915803093,
+          "result": "variants/attn_proj@6.json",
+          "router_overlap_mean": 0.8828581697919831,
+          "router_overlap_min_layer": 0.7790335323033708,
+          "top1_vs_baseline": 0.9688984631118518,
+          "top1_vs_golden": 0.9679502765129046
+        },
+        "8": {
+          "effective_bits_per_weight": 8.5,
+          "estimated_bytes": 318636032,
+          "kl": 0.01280490260810808,
+          "kl_golden_domains": {
+            "chat": 0.012624563503197947,
+            "code": 0.004548604964159206,
+            "long": 0.01801211535073096,
+            "math": 0.003885725705199199,
+            "multilingual": 0.021048244420892273,
+            "tool": 0.015192097169388234
+          },
+          "kl_golden_macro": 0.01280490260810808,
+          "kl_golden_max": 1.0688238442930043,
+          "kl_golden_p99": 0.15298706572780252,
+          "kl_golden_pooled": 0.011632045451665853,
+          "kl_isolated_macro": 0.007027341643511444,
+          "kl_isolated_p99": 0.10653121745335718,
+          "result": "variants/attn_proj@8.json",
+          "router_overlap_mean": 0.9100666897585789,
+          "router_overlap_min_layer": 0.8114905196629213,
+          "top1_vs_baseline": 0.9791502787781652,
+          "top1_vs_golden": 0.9669844434107722
+        }
+      },
+      "complete": true,
+      "kl_nonincreasing_in_bits": false,
+      "layers": 10,
+      "params": 299892736,
+      "tensors": 44
+    },
+    "deltanet_ab": {
+      "bits": {
+        "4": {
+          "effective_bits_per_weight": 4.5,
+          "estimated_bytes": 2211840,
+          "kl": 0.011999175104675764,
+          "kl_golden_domains": {
+            "chat": 0.010902280909661418,
+            "code": 0.007226629601469409,
+            "long": 0.01783316181992394,
+            "math": 0.002959183435622941,
+            "multilingual": 0.020687776078107078,
+            "tool": 0.010958711654178228
+          },
+          "kl_golden_macro": 0.011999175104675764,
+          "kl_golden_max": 0.938481405015835,
+          "kl_golden_p99": 0.15169736314073978,
+          "kl_golden_pooled": 0.011200929530995425,
+          "kl_isolated_macro": 0.006874857121551663,
+          "kl_isolated_p99": 0.09292892596801283,
+          "result": "variants/deltanet_ab@4.json",
+          "router_overlap_mean": 0.8953289589185391,
+          "router_overlap_min_layer": 0.7872849367977528,
+          "top1_vs_baseline": 0.982054139584427,
+          "top1_vs_golden": 0.9696948687174923
+        },
+        "5": {
+          "effective_bits_per_weight": 5.5,
+          "estimated_bytes": 2703360,
+          "kl": 0.013020412028413239,
+          "kl_golden_domains": {
+            "chat": 0.011036126783534925,
+            "code": 0.005823097261512314,
+            "long": 0.012538382601722015,
+            "math": 0.003703926582385984,
+            "multilingual": 0.02117919994217247,
+            "tool": 0.019521330328926494
+          },
+          "kl_golden_macro": 0.013020412028413239,
+          "kl_golden_max": 1.3458294987306205,
+          "kl_golden_p99": 0.14932823301893966,
+          "kl_golden_pooled": 0.011613125792879946,
+          "kl_isolated_macro": 0.0076810870449270895,
+          "kl_isolated_p99": 0.10829029890639327,
+          "result": "variants/deltanet_ab@5.json",
+          "router_overlap_mean": 0.9041920865519664,
+          "router_overlap_min_layer": 0.7993548103932584,
+          "top1_vs_baseline": 0.9807455862221702,
+          "top1_vs_golden": 0.9730082459270482
+        },
+        "6": {
+          "effective_bits_per_weight": 6.5,
+          "estimated_bytes": 3194880,
+          "kl": 0.012177986525300916,
+          "kl_golden_domains": {
+            "chat": 0.010605024550470809,
+            "code": 0.0055750863294121815,
+            "long": 0.017885758952632287,
+            "math": 0.003032417336106704,
+            "multilingual": 0.020041301748417204,
+            "tool": 0.014850558836873851
+          },
+          "kl_golden_macro": 0.012177986525300916,
+          "kl_golden_max": 0.6705281874447026,
+          "kl_golden_p99": 0.16718116675824368,
+          "kl_golden_pooled": 0.010827174433886816,
+          "kl_isolated_macro": 0.008156101915136358,
+          "kl_isolated_p99": 0.12883251542322438,
+          "result": "variants/deltanet_ab@6.json",
+          "router_overlap_mean": 0.9029861964536516,
+          "router_overlap_min_layer": 0.7938685042134831,
+          "top1_vs_baseline": 0.9771330175653175,
+          "top1_vs_golden": 0.9694109859255621
+        },
+        "8": {
+          "effective_bits_per_weight": 8.5,
+          "estimated_bytes": 4177920,
+          "kl": 0.011189349062124694,
+          "kl_golden_domains": {
+            "chat": 0.01072033164559522,
+            "code": 0.005566319892416512,
+            "long": 0.02001841590514607,
+            "math": 0.0036295579460599633,
+            "multilingual": 0.019773501348697736,
+            "tool": 0.007550424913056818
+          },
+          "kl_golden_macro": 0.011189349062124694,
+          "kl_golden_max": 0.956326175697365,
+          "kl_golden_p99": 0.1790945893835731,
+          "kl_golden_pooled": 0.01056876391199538,
+          "kl_isolated_macro": 0.004770267534177921,
+          "kl_isolated_p99": 0.05582408296263922,
+          "result": "variants/deltanet_ab@8.json",
+          "router_overlap_mean": 0.9243048850070223,
+          "router_overlap_min_layer": 0.8272910814606742,
+          "top1_vs_baseline": 0.9838244782296917,
+          "top1_vs_golden": 0.9700679825243655
+        }
+      },
+      "complete": true,
+      "kl_nonincreasing_in_bits": false,
+      "layers": 30,
+      "params": 3932160,
+      "tensors": 60
+    },
+    "deltanet_proj": {
+      "bits": {
+        "4": {
+          "effective_bits_per_weight": 4.5,
+          "estimated_bytes": 566231040,
+          "kl": 0.027431978795340515,
+          "kl_golden_domains": {
+            "chat": 0.027832657833202067,
+            "code": 0.014848775630061713,
+            "long": 0.041203802051537876,
+            "math": 0.010325315468245357,
+            "multilingual": 0.050787861088885854,
+            "tool": 0.014801431181436224
+          },
+          "kl_golden_macro": 0.027431978795340515,
+          "kl_golden_max": 1.112141913323784,
+          "kl_golden_p99": 0.3465393028865651,
+          "kl_golden_pooled": 0.026097191971127354,
+          "kl_isolated_macro": 0.028613420851614346,
+          "kl_isolated_p99": 0.40289017093597834,
+          "result": "variants/deltanet_proj@4.json",
+          "router_overlap_mean": 0.8271352703651684,
+          "router_overlap_min_layer": 0.7008426966292135,
+          "top1_vs_baseline": 0.952886520397712,
+          "top1_vs_golden": 0.955199531742919
+        },
+        "5": {
+          "effective_bits_per_weight": 5.5,
+          "estimated_bytes": 692060160,
+          "kl": 0.01748895972934588,
+          "kl_golden_domains": {
+            "chat": 0.013837863491595255,
+            "code": 0.008455535527725034,
+            "long": 0.037351517696020936,
+            "math": 0.005457603924790717,
+            "multilingual": 0.02714459305994922,
+            "tool": 0.017790106994029983
+          },
+          "kl_golden_macro": 0.01748895972934588,
+          "kl_golden_max": 0.9915567052989358,
+          "kl_golden_p99": 0.23170649749714986,
+          "kl_golden_pooled": 0.015594546994458183,
+          "kl_isolated_macro": 0.018761152257106048,
+          "kl_isolated_p99": 0.28764005378262003,
+          "result": "variants/deltanet_proj@5.json",
+          "router_overlap_mean": 0.8651806091994383,
+          "router_overlap_min_layer": 0.7495172050561798,
+          "top1_vs_baseline": 0.9660513918861969,
+          "top1_vs_golden": 0.9659205260041288
+        },
+        "6": {
+          "effective_bits_per_weight": 6.5,
+          "estimated_bytes": 817889280,
+          "kl": 0.01319586901298493,
+          "kl_golden_domains": {
+            "chat": 0.01484637123528665,
+            "code": 0.004727719370718,
+            "long": 0.015389859684284602,
+            "math": 0.0030732017036632516,
+            "multilingual": 0.023000529539961834,
+            "tool": 0.014332197616156613
+          },
+          "kl_golden_macro": 0.01319586901298493,
+          "kl_golden_max": 0.8959538351858534,
+          "kl_golden_p99": 0.18955990644583742,
+          "kl_golden_pooled": 0.01207085968552174,
+          "kl_isolated_macro": 0.011070065425294942,
+          "kl_isolated_p99": 0.14208987191784617,
+          "result": "variants/deltanet_proj@6.json",
+          "router_overlap_mean": 0.8799387728230336,
+          "router_overlap_min_layer": 0.7673147823033708,
+          "top1_vs_baseline": 0.9737420937856949,
+          "top1_vs_golden": 0.9654428003271575
+        },
+        "8": {
+          "effective_bits_per_weight": 8.5,
+          "estimated_bytes": 1069547520,
+          "kl": 0.011990790347291592,
+          "kl_golden_domains": {
+            "chat": 0.012383744055520202,
+            "code": 0.0053495863507146855,
+            "long": 0.019926654377785045,
+            "math": 0.002836662348431658,
+            "multilingual": 0.019653647411000327,
+            "tool": 0.011930951023690005
+          },
+          "kl_golden_macro": 0.011990790347291592,
+          "kl_golden_max": 0.7212505223624619,
+          "kl_golden_p99": 0.1691775723731727,
+          "kl_golden_pooled": 0.01104714303764467,
+          "kl_isolated_macro": 0.008528364290156255,
+          "kl_isolated_p99": 0.14446634539654404,
+          "result": "variants/deltanet_proj@8.json",
+          "router_overlap_mean": 0.9004937675561798,
+          "router_overlap_min_layer": 0.7906645014044944,
+          "top1_vs_baseline": 0.9787344212198811,
+          "top1_vs_golden": 0.9696704663824396
+        }
+      },
+      "complete": true,
+      "kl_nonincreasing_in_bits": true,
+      "layers": 30,
+      "params": 1006632960,
+      "tensors": 90
+    },
+    "embedding": {
+      "bits": {
+        "4": {
+          "effective_bits_per_weight": 4.5,
+          "estimated_bytes": 286064640,
+          "kl": 0.014066789633516574,
+          "kl_golden_domains": {
+            "chat": 0.011535973334907903,
+            "code": 0.005638178757084717,
+            "long": 0.02477781868194822,
+            "math": 0.00393611072300684,
+            "multilingual": 0.021705643438463634,
+            "tool": 0.018343100487430417
+          },
+          "kl_golden_macro": 0.014066789633516574,
+          "kl_golden_max": 1.0111068295287258,
+          "kl_golden_p99": 0.18267031305312584,
+          "kl_golden_pooled": 0.012301323414682803,
+          "kl_isolated_macro": 0.012040745582976181,
+          "kl_isolated_p99": 0.14792858311271573,
+          "result": "variants/embedding@4.json",
+          "router_overlap_mean": 0.8744074789325843,
+          "router_overlap_min_layer": 0.7664369733146067,
+          "top1_vs_baseline": 0.9732334629233366,
+          "top1_vs_golden": 0.9632796688203346
+        },
+        "5": {
+          "effective_bits_per_weight": 5.5,
+          "estimated_bytes": 349634560,
+          "kl": 0.013026854026630558,
+          "kl_golden_domains": {
+            "chat": 0.01248753834826523,
+            "code": 0.004540628059807352,
+            "long": 0.016196945909437776,
+            "math": 0.0032423324501478206,
+            "multilingual": 0.02060715060649444,
+            "tool": 0.01888142643710239
+          },
+          "kl_golden_macro": 0.013026854026630558,
+          "kl_golden_max": 0.8159654717800722,
+          "kl_golden_p99": 0.15927101177680625,
+          "kl_golden_pooled": 0.01146094911287715,
+          "kl_isolated_macro": 0.00996376350325944,
+          "kl_isolated_p99": 0.13677420219232778,
+          "result": "variants/embedding@5.json",
+          "router_overlap_mean": 0.8861476255266855,
+          "router_overlap_min_layer": 0.7804599719101124,
+          "top1_vs_baseline": 0.9766617952486777,
+          "top1_vs_golden": 0.9695436086574277
+        },
+        "6": {
+          "effective_bits_per_weight": 6.5,
+          "estimated_bytes": 413204480,
+          "kl": 0.011232865134352782,
+          "kl_golden_domains": {
+            "chat": 0.010947116645207706,
+            "code": 0.005151346177832237,
+            "long": 0.018880099399709832,
+            "math": 0.003751103593973215,
+            "multilingual": 0.018658378027131182,
+            "tool": 0.01012000764855184
+          },
+          "kl_golden_macro": 0.011232865134352782,
+          "kl_golden_max": 0.7253545453375162,
+          "kl_golden_p99": 0.15942933724142885,
+          "kl_golden_pooled": 0.010654396846655085,
+          "kl_isolated_macro": 0.008839671870152832,
+          "kl_isolated_p99": 0.13239198254536763,
+          "result": "variants/embedding@6.json",
+          "router_overlap_mean": 0.8970083172401686,
+          "router_overlap_min_layer": 0.7887991573033708,
+          "top1_vs_baseline": 0.9854769592821974,
+          "top1_vs_golden": 0.9728644072860805
+        },
+        "8": {
+          "effective_bits_per_weight": 8.5,
+          "estimated_bytes": 540344320,
+          "kl": 0.011830690663367756,
+          "kl_golden_domains": {
+            "chat": 0.011800483243860177,
+            "code": 0.007316449263200692,
+            "long": 0.015535055230543961,
+            "math": 0.003138703812191673,
+            "multilingual": 0.021246753412226812,
+            "tool": 0.00909084992734179
+          },
+          "kl_golden_macro": 0.011830690663367756,
+          "kl_golden_max": 1.4990476785625995,
+          "kl_golden_p99": 0.1669786809136722,
+          "kl_golden_pooled": 0.011396951212025526,
+          "kl_isolated_macro": 0.005680599208803269,
+          "kl_isolated_p99": 0.087901634668559,
+          "result": "variants/embedding@8.json",
+          "router_overlap_mean": 0.9118449350421347,
+          "router_overlap_min_layer": 0.8086595856741573,
+          "top1_vs_baseline": 0.9863491539113403,
+          "top1_vs_golden": 0.97447985254013
+        }
+      },
+      "complete": true,
+      "kl_nonincreasing_in_bits": false,
+      "layers": null,
+      "params": 508559360,
+      "tensors": 1
+    },
+    "engram_fusion": {
+      "bits": {
+        "4": {
+          "effective_bits_per_weight": 4.5,
+          "estimated_bytes": 11796480,
+          "kl": 0.012580944518581926,
+          "kl_golden_domains": {
+            "chat": 0.014061959191666884,
+            "code": 0.0062108439862459805,
+            "long": 0.01708969842498124,
+            "math": 0.00315396348942711,
+            "multilingual": 0.020344772227864,
+            "tool": 0.012996892889864968
+          },
+          "kl_golden_macro": 0.012580944518581926,
+          "kl_golden_max": 0.8866411494914288,
+          "kl_golden_p99": 0.19359538056230144,
+          "kl_golden_pooled": 0.012060944054777138,
+          "kl_isolated_macro": 0.008907183937479126,
+          "kl_isolated_p99": 0.15101312622858673,
+          "result": "variants/engram_fusion@4.json",
+          "router_overlap_mean": 0.8870906934240852,
+          "router_overlap_min_layer": 0.7807672050561798,
+          "top1_vs_baseline": 0.9750429307714001,
+          "top1_vs_golden": 0.9670264561208192
+        },
+        "5": {
+          "effective_bits_per_weight": 5.5,
+          "estimated_bytes": 14417920,
+          "kl": 0.011637013197910438,
+          "kl_golden_domains": {
+            "chat": 0.011583639936955607,
+            "code": 0.005011583023641513,
+            "long": 0.012871695999424292,
+            "math": 0.0032010004945748323,
+            "multilingual": 0.020053510455514924,
+            "tool": 0.013509742049306148
+          },
+          "kl_golden_macro": 0.011637013197910438,
+          "kl_golden_max": 0.7857229481148089,
+          "kl_golden_p99": 0.15289991846367798,
+          "kl_golden_pooled": 0.010971502259149583,
+          "kl_isolated_macro": 0.008899414419549475,
+          "kl_isolated_p99": 0.12378849941171502,
+          "result": "variants/engram_fusion@5.json",
+          "router_overlap_mean": 0.8935015125324114,
+          "router_overlap_min_layer": 0.7883163623595506,
+          "top1_vs_baseline": 0.9793371966076668,
+          "top1_vs_golden": 0.9718392625052737
+        },
+        "6": {
+          "effective_bits_per_weight": 6.5,
+          "estimated_bytes": 17039360,
+          "kl": 0.012494024483775401,
+          "kl_golden_domains": {
+            "chat": 0.012398465758688193,
+            "code": 0.009085674724374954,
+            "long": 0.022937658912640095,
+            "math": 0.0035678584845520297,
+            "multilingual": 0.0198080974567149,
+            "tool": 0.008731172293644838
+          },
+          "kl_golden_macro": 0.012494024483775401,
+          "kl_golden_max": 0.906355187538774,
+          "kl_golden_p99": 0.1558071577437167,
+          "kl_golden_pooled": 0.01223455033782629,
+          "kl_isolated_macro": 0.010206668583557121,
+          "kl_isolated_p99": 0.107350024775496,
+          "result": "variants/engram_fusion@6.json",
+          "router_overlap_mean": 0.9007361216148084,
+          "router_overlap_min_layer": 0.7962605337078652,
+          "top1_vs_baseline": 0.9771011993791218,
+          "top1_vs_golden": 0.9702047920703284
+        },
+        "8": {
+          "effective_bits_per_weight": 8.5,
+          "estimated_bytes": 22282240,
+          "kl": 0.011408143517181566,
+          "kl_golden_domains": {
+            "chat": 0.011854602279388775,
+            "code": 0.006116573395154558,
+            "long": 0.01844527277606128,
+            "math": 0.0034595070366367675,
+            "multilingual": 0.020126091730068824,
+            "tool": 0.007606404408775426
+          },
+          "kl_golden_macro": 0.011408143517181566,
+          "kl_golden_max": 0.6966621887368944,
+          "kl_golden_p99": 0.14543835197417374,
+          "kl_golden_pooled": 0.010818302424602279,
+          "kl_isolated_macro": 0.0063427352248955704,
+          "kl_isolated_p99": 0.10365205761273746,
+          "result": "variants/engram_fusion@8.json",
+          "router_overlap_mean": 0.9236626917675022,
+          "router_overlap_min_layer": 0.8297708918539326,
+          "top1_vs_baseline": 0.9833973642589835,
+          "top1_vs_golden": 0.9722048696398674
+        }
+      },
+      "complete": true,
+      "kl_nonincreasing_in_bits": false,
+      "layers": 1,
+      "params": 20971520,
+      "tensors": 2
+    },
+    "engram_table": {
+      "bits": {
+        "4": {
+          "effective_bits_per_weight": 4.5,
+          "estimated_bytes": 11520258048,
+          "kl": 0.01263386887818742,
+          "kl_golden_domains": {
+            "chat": 0.013049217806698954,
+            "code": 0.005096939146716203,
+            "long": 0.01605709768623929,
+            "math": 0.0027110270024904588,
+            "multilingual": 0.021073802754685154,
+            "tool": 0.015306776338071528
+          },
+          "kl_golden_macro": 0.01263386887818742,
+          "kl_golden_max": 0.9972743215089848,
+          "kl_golden_p99": 0.1564263726968276,
+          "kl_golden_pooled": 0.011725676307179137,
+          "kl_isolated_macro": 0.011329674513869863,
+          "kl_isolated_p99": 0.12560762955004764,
+          "result": "variants/engram_table@4.json",
+          "router_overlap_mean": 0.8813100961538459,
+          "router_overlap_min_layer": 0.7742714185393258,
+          "top1_vs_baseline": 0.9766004794246482,
+          "top1_vs_golden": 0.9696392206316347
+        },
+        "5": {
+          "effective_bits_per_weight": 5.5,
+          "estimated_bytes": 14080315392,
+          "kl": 0.012569195781289151,
+          "kl_golden_domains": {
+            "chat": 0.010845096873245873,
+            "code": 0.006516714565216403,
+            "long": 0.01883026641173735,
+            "math": 0.00357127969238464,
+            "multilingual": 0.021164656500495514,
+            "tool": 0.01331996560027604
+          },
+          "kl_golden_macro": 0.012569195781289151,
+          "kl_golden_max": 0.7982347015575273,
+          "kl_golden_p99": 0.1790558972387429,
+          "kl_golden_pooled": 0.011650298555577558,
+          "kl_isolated_macro": 0.008192549264075416,
+          "kl_isolated_p99": 0.1204227571293066,
+          "result": "variants/engram_table@5.json",
+          "router_overlap_mean": 0.8948418593344858,
+          "router_overlap_min_layer": 0.7899841994382022,
+          "top1_vs_baseline": 0.9799396850558469,
+          "top1_vs_golden": 0.9666515962080364
+        },
+        "6": {
+          "effective_bits_per_weight": 6.5,
+          "estimated_bytes": 16640372736,
+          "kl": 0.012171801268783223,
+          "kl_golden_domains": {
+            "chat": 0.01306738311461051,
+            "code": 0.00578458277024913,
+            "long": 0.01379461904558788,
+            "math": 0.004056998709968232,
+            "multilingual": 0.020408860968599108,
+            "tool": 0.012611242042178856
+          },
+          "kl_golden_macro": 0.012171801268783223,
+          "kl_golden_max": 0.7842273505915371,
+          "kl_golden_p99": 0.16013508241523572,
+          "kl_golden_pooled": 0.011491564046489959,
+          "kl_isolated_macro": 0.007492743426323186,
+          "kl_isolated_p99": 0.11948670868115961,
+          "result": "variants/engram_table@6.json",
+          "router_overlap_mean": 0.902043269230769,
+          "router_overlap_min_layer": 0.7984331109550562,
+          "top1_vs_baseline": 0.9815652099255203,
+          "top1_vs_golden": 0.9747649817916709
+        },
+        "8": {
+          "effective_bits_per_weight": 8.5,
+          "estimated_bytes": 21760487424,
+          "kl": 0.012483755818410625,
+          "kl_golden_domains": {
+            "chat": 0.011769302556764906,
+            "code": 0.006666723453393718,
+            "long": 0.02498239904518054,
+            "math": 0.0036950588604193727,
+            "multilingual": 0.020209937447745758,
+            "tool": 0.009965344345676854
+          },
+          "kl_golden_macro": 0.012483755818410625,
+          "kl_golden_max": 1.1837535848354093,
+          "kl_golden_p99": 0.19737209555029242,
+          "kl_golden_pooled": 0.011661437738609842,
+          "kl_isolated_macro": 0.005504114970624474,
+          "kl_isolated_p99": 0.06913872475293566,
+          "result": "variants/engram_table@8.json",
+          "router_overlap_mean": 0.9116012586430423,
+          "router_overlap_min_layer": 0.8116441362359551,
+          "top1_vs_baseline": 0.9876924970429325,
+          "top1_vs_golden": 0.9699416893293143
+        }
+      },
+      "complete": true,
+      "kl_nonincreasing_in_bits": false,
+      "layers": 1,
+      "params": 20480458752,
+      "tensors": 128
+    },
+    "hyper_connections": {
+      "bits": {
+        "4": {
+          "effective_bits_per_weight": 4.5,
+          "estimated_bytes": 199692288,
+          "kl": 0.0479664219417003,
+          "kl_golden_domains": {
+            "chat": 0.047677266904562525,
+            "code": 0.024792116498974323,
+            "long": 0.08325491777120174,
+            "math": 0.013744921415147066,
+            "multilingual": 0.07730488482997343,
+            "tool": 0.043999440700956946
+          },
+          "kl_golden_macro": 0.0479664219417003,
+          "kl_golden_max": 3.7757476633225617,
+          "kl_golden_p99": 0.5841978088537042,
+          "kl_golden_pooled": 0.046681436961145927,
+          "kl_isolated_macro": 0.043776217211395296,
+          "kl_isolated_p99": 0.5547473298966596,
+          "result": "variants/hyper_connections@4.json",
+          "router_overlap_mean": 0.7778325798806179,
+          "router_overlap_min_layer": 0.6503247893258427,
+          "top1_vs_baseline": 0.9542899542181732,
+          "top1_vs_golden": 0.9449270284991961
+        },
+        "5": {
+          "effective_bits_per_weight": 5.5,
+          "estimated_bytes": 244068352,
+          "kl": 0.022280938685528367,
+          "kl_golden_domains": {
+            "chat": 0.024961833320646547,
+            "code": 0.010796709792227459,
+            "long": 0.02811365855015729,
+            "math": 0.006903529474739661,
+            "multilingual": 0.03582013803636926,
+            "tool": 0.023236523195923998
+          },
+          "kl_golden_macro": 0.022280938685528367,
+          "kl_golden_max": 1.2954558379938415,
+          "kl_golden_p99": 0.2730540381467054,
+          "kl_golden_pooled": 0.02119598332183459,
+          "kl_isolated_macro": 0.024158938513738414,
+          "kl_isolated_p99": 0.2626567759904005,
+          "result": "variants/hyper_connections@5.json",
+          "router_overlap_mean": 0.8432326413272472,
+          "router_overlap_min_layer": 0.726343047752809,
+          "top1_vs_baseline": 0.9627109422844065,
+          "top1_vs_golden": 0.9576858084739704
+        },
+        "6": {
+          "effective_bits_per_weight": 6.5,
+          "estimated_bytes": 288444416,
+          "kl": 0.020562740136649323,
+          "kl_golden_domains": {
+            "chat": 0.014034084052514616,
+            "code": 0.007539267500196213,
+            "long": 0.030254985528172892,
+            "math": 0.004445569142809363,
+            "multilingual": 0.02597812178891087,
+            "tool": 0.04326284467692298
+          },
+          "kl_golden_macro": 0.020562740136649323,
+          "kl_golden_max": 3.0840605032307655,
+          "kl_golden_p99": 0.20883926813757744,
+          "kl_golden_pooled": 0.01655277988979821,
+          "kl_isolated_macro": 0.01610830950414859,
+          "kl_isolated_p99": 0.17631309411869495,
+          "result": "variants/hyper_connections@6.json",
+          "router_overlap_mean": 0.8716105600421347,
+          "router_overlap_min_layer": 0.7608628862359551,
+          "top1_vs_baseline": 0.9672324551613413,
+          "top1_vs_golden": 0.9662082338996653
+        },
+        "8": {
+          "effective_bits_per_weight": 8.5,
+          "estimated_bytes": 377196544,
+          "kl": 0.012271861083060873,
+          "kl_golden_domains": {
+            "chat": 0.012244191827712664,
+            "code": 0.005285857638043572,
+            "long": 0.011037622430925844,
+            "math": 0.0036172423220997615,
+            "multilingual": 0.01858991072042397,
+            "tool": 0.01908019741441036
+          },
+          "kl_golden_macro": 0.012271861083060873,
+          "kl_golden_max": 1.2441191700397365,
+          "kl_golden_p99": 0.14387837981756402,
+          "kl_golden_pooled": 0.011079144783966518,
+          "kl_isolated_macro": 0.009766969782718593,
+          "kl_isolated_p99": 0.13038269825585355,
+          "result": "variants/hyper_connections@8.json",
+          "router_overlap_mean": 0.8980830846207866,
+          "router_overlap_min_layer": 0.7908620084269663,
+          "top1_vs_baseline": 0.9746493886340167,
+          "top1_vs_golden": 0.9706070616467469
+        }
+      },
+      "complete": true,
+      "kl_nonincreasing_in_bits": true,
+      "layers": 40,
+      "params": 355008512,
+      "tensors": 250
+    },
+    "indexer": {
+      "bits": {
+        "4": {
+          "effective_bits_per_weight": 4.5,
+          "estimated_bytes": 8110080,
+          "kl": 0.01238315498183615,
+          "kl_golden_domains": {
+            "chat": 0.012015480393944554,
+            "code": 0.0064521436751914935,
+            "long": 0.018093808842741678,
+            "math": 0.003655086697967325,
+            "multilingual": 0.01946080558652745,
+            "tool": 0.013938106322751524
+          },
+          "kl_golden_macro": 0.01238315498183615,
+          "kl_golden_max": 1.0685453098900646,
+          "kl_golden_p99": 0.17409553551146137,
+          "kl_golden_pooled": 0.01151671652436671,
+          "kl_isolated_macro": 6.672905297525059e-05,
+          "kl_isolated_p99": 0.0008869608519189298,
+          "result": "variants/indexer@4.json",
+          "router_overlap_mean": 0.9894473124810204,
+          "router_overlap_min_layer": 0.9772428019662921,
+          "top1_vs_baseline": 0.9988262910798121,
+          "top1_vs_golden": 0.9731180980258781
+        },
+        "5": {
+          "effective_bits_per_weight": 5.5,
+          "estimated_bytes": 9912320,
+          "kl": 0.012371133309873586,
+          "kl_golden_domains": {
+            "chat": 0.012015480393944554,
+            "code": 0.0064521436751914935,
+            "long": 0.017949548779190923,
+            "math": 0.003655086697967325,
+            "multilingual": 0.01946080558652745,
+            "tool": 0.013938106322751524
+          },
+          "kl_golden_macro": 0.012371133309873586,
+          "kl_golden_max": 1.0685453098900646,
+          "kl_golden_p99": 0.17409553551146137,
+          "kl_golden_pooled": 0.011509883659448696,
+          "kl_isolated_macro": 5.4447558221647653e-05,
+          "kl_isolated_p99": 0.0010092865162336978,
+          "result": "variants/indexer@5.json",
+          "router_overlap_mean": 0.983574888969025,
+          "router_overlap_min_layer": 0.9569215238764045,
+          "top1_vs_baseline": 0.9976525821596244,
+          "top1_vs_golden": 0.974291806946066
+        },
+        "6": {
+          "effective_bits_per_weight": 6.5,
+          "estimated_bytes": 11714560,
+          "kl": 0.012297832010344845,
+          "kl_golden_domains": {
+            "chat": 0.012015480393944554,
+            "code": 0.0064521436751914935,
+            "long": 0.017069933184846016,
+            "math": 0.003655086697967325,
+            "multilingual": 0.01946080558652745,
+            "tool": 0.013938106322751524
+          },
+          "kl_golden_macro": 0.012297832010344845,
+          "kl_golden_max": 1.0685453098900646,
+          "kl_golden_p99": 0.17409553551146137,
+          "kl_golden_pooled": 0.011468220746040765,
+          "kl_isolated_macro": 5.242768185639152e-05,
+          "kl_isolated_p99": 0.0007655748294701719,
+          "result": "variants/indexer@6.json",
+          "router_overlap_mean": 0.9934929443136956,
+          "router_overlap_min_layer": 0.9849894662921348,
+          "top1_vs_baseline": 0.9976525821596244,
+          "top1_vs_golden": 0.974291806946066
+        },
+        "8": {
+          "effective_bits_per_weight": 8.5,
+          "estimated_bytes": 15319040,
+          "kl": 0.01236038727145667,
+          "kl_golden_domains": {
+            "chat": 0.012015480393944554,
+            "code": 0.0064521436751914935,
+            "long": 0.017820596318187915,
+            "math": 0.003655086697967325,
+            "multilingual": 0.01946080558652745,
+            "tool": 0.013938106322751524
+          },
+          "kl_golden_macro": 0.01236038727145667,
+          "kl_golden_max": 1.0685453098900646,
+          "kl_golden_p99": 0.17409553551146137,
+          "kl_golden_pooled": 0.011503775837746751,
+          "kl_isolated_macro": 5.879135789632812e-05,
+          "kl_isolated_p99": 0.0008062876035098291,
+          "result": "variants/indexer@8.json",
+          "router_overlap_mean": 0.9928778849073794,
+          "router_overlap_min_layer": 0.9829266151685393,
+          "top1_vs_baseline": 0.9964788732394366,
+          "top1_vs_golden": 0.974291806946066
+        }
+      },
+      "complete": true,
+      "kl_nonincreasing_in_bits": false,
+      "layers": 10,
+      "params": 14417920,
+      "tensors": 11
+    },
+    "lm_head": {
+      "bits": {
+        "4": {
+          "effective_bits_per_weight": 4.5,
+          "estimated_bytes": 286064640,
+          "kl": 0.017781782926390825,
+          "kl_golden_domains": {
+            "chat": 0.016814020173019938,
+            "code": 0.008259036463711657,
+            "long": 0.02724183944222078,
+            "math": 0.006477839483165257,
+            "multilingual": 0.029768812670858565,
+            "tool": 0.016865662711049858
+          },
+          "kl_golden_macro": 0.017781782926390825,
+          "kl_golden_max": 0.8722959101644443,
+          "kl_golden_p99": 0.23668301746067752,
+          "kl_golden_pooled": 0.016781864671863673,
+          "kl_isolated_macro": 0.0050807723949073446,
+          "kl_isolated_p99": 0.051661400716805486,
+          "result": "variants/lm_head@4.json",
+          "router_overlap_mean": null,
+          "router_overlap_min_layer": null,
+          "top1_vs_baseline": 0.9742458827627379,
+          "top1_vs_golden": 0.9591811907439967
+        },
+        "5": {
+          "effective_bits_per_weight": 5.5,
+          "estimated_bytes": 349634560,
+          "kl": 0.013771905755357408,
+          "kl_golden_domains": {
+            "chat": 0.014444184191078856,
+            "code": 0.0068210225302084496,
+            "long": 0.019219955541714868,
+            "math": 0.004069033546409027,
+            "multilingual": 0.0217495768158051,
+            "tool": 0.015062851269883016
+          },
+          "kl_golden_macro": 0.013771905755357408,
+          "kl_golden_max": 1.026104372645156,
+          "kl_golden_p99": 0.20057461978547445,
+          "kl_golden_pooled": 0.01286066489868367,
+          "kl_isolated_macro": 0.0012003803911484821,
+          "kl_isolated_p99": 0.013187087817545665,
+          "result": "variants/lm_head@5.json",
+          "router_overlap_mean": null,
+          "router_overlap_min_layer": null,
+          "top1_vs_baseline": 0.9868259678150532,
+          "top1_vs_golden": 0.9699267025508397
+        },
+        "6": {
+          "effective_bits_per_weight": 6.5,
+          "estimated_bytes": 413204480,
+          "kl": 0.012749790549083359,
+          "kl_golden_domains": {
+            "chat": 0.012894031988601014,
+            "code": 0.006819808688625103,
+            "long": 0.01811202133441446,
+            "math": 0.003803438805397303,
+            "multilingual": 0.019817657007714953,
+            "tool": 0.014198967633097075
+          },
+          "kl_golden_macro": 0.012749790549083359,
+          "kl_golden_max": 1.1096824389081434,
+          "kl_golden_p99": 0.1911092659964127,
+          "kl_golden_pooled": 0.011913339064943192,
+          "kl_isolated_macro": 0.00030598293195675466,
+          "kl_isolated_p99": 0.003612940270029821,
+          "result": "variants/lm_head@6.json",
+          "router_overlap_mean": null,
+          "router_overlap_min_layer": null,
+          "top1_vs_baseline": 0.9949264272614466,
+          "top1_vs_golden": 0.9726612721821962
+        },
+        "8": {
+          "effective_bits_per_weight": 8.5,
+          "estimated_bytes": 540344320,
+          "kl": 0.012343416559889353,
+          "kl_golden_domains": {
+            "chat": 0.011973155217829242,
+            "code": 0.006473191799787069,
+            "long": 0.017554300208352316,
+            "math": 0.0036550350616810982,
+            "multilingual": 0.019513863172052094,
+            "tool": 0.013911172417784423
+          },
+          "kl_golden_macro": 0.012343416559889353,
+          "kl_golden_max": 1.0592561117254624,
+          "kl_golden_p99": 0.17893042717046326,
+          "kl_golden_pooled": 0.011510777324312702,
+          "kl_isolated_macro": 1.822694027570153e-05,
+          "kl_isolated_p99": 0.00017128395264661298,
+          "result": "variants/lm_head@8.json",
+          "router_overlap_mean": null,
+          "router_overlap_min_layer": null,
+          "top1_vs_baseline": 0.9994725738396625,
+          "top1_vs_golden": 0.9748192331064036
+        }
+      },
+      "complete": true,
+      "kl_nonincreasing_in_bits": true,
+      "layers": null,
+      "params": 508559360,
+      "tensors": 1
+    },
+    "router": {
+      "bits": {
+        "4": {
+          "effective_bits_per_weight": 4.5,
+          "estimated_bytes": 12091392,
+          "kl": 0.025712447321046574,
+          "kl_golden_domains": {
+            "chat": 0.023422941190210253,
+            "code": 0.0130774926204134,
+            "long": 0.03970236537187921,
+            "math": 0.00837062144350062,
+            "multilingual": 0.03817241993131492,
+            "tool": 0.032293816089243185
+          },
+          "kl_golden_macro": 0.025712447321046574,
+          "kl_golden_max": 1.682866140898523,
+          "kl_golden_p99": 0.34924911347815446,
+          "kl_golden_pooled": 0.023734344211521693,
+          "kl_isolated_macro": 0.02929386025916977,
+          "kl_isolated_p99": 0.33657325610676325,
+          "result": "variants/router@4.json",
+          "router_overlap_mean": 0.8105660770716291,
+          "router_overlap_min_layer": 0.6779318820224719,
+          "top1_vs_baseline": 0.9547953794500761,
+          "top1_vs_golden": 0.957590474968312
+        },
+        "5": {
+          "effective_bits_per_weight": 5.5,
+          "estimated_bytes": 14778368,
+          "kl": 0.01533042980365505,
+          "kl_golden_domains": {
+            "chat": 0.015942938428763063,
+            "code": 0.008953279690448538,
+            "long": 0.029916310995650293,
+            "math": 0.0046137322449001225,
+            "multilingual": 0.024578431250805444,
+            "tool": 0.010646826083785258
+          },
+          "kl_golden_macro": 0.01533042980365505,
+          "kl_golden_max": 0.6897466864295172,
+          "kl_golden_p99": 0.21013051612418085,
+          "kl_golden_pooled": 0.01459603545409926,
+          "kl_isolated_macro": 0.017357551314239193,
+          "kl_isolated_p99": 0.2485516621123029,
+          "result": "variants/router@5.json",
+          "router_overlap_mean": 0.851755617977528,
+          "router_overlap_min_layer": 0.7340897120786517,
+          "top1_vs_baseline": 0.9710317607105136,
+          "top1_vs_golden": 0.9636780860414395
+        },
+        "6": {
+          "effective_bits_per_weight": 6.5,
+          "estimated_bytes": 17465344,
+          "kl": 0.014211657631051438,
+          "kl_golden_domains": {
+            "chat": 0.010754559106861801,
+            "code": 0.004900307347698825,
+            "long": 0.014775611650274108,
+            "math": 0.0028480385573212558,
+            "multilingual": 0.025607113181681535,
+            "tool": 0.02096856517676739
+          },
+          "kl_golden_macro": 0.014211657631051438,
+          "kl_golden_max": 0.7144684270323587,
+          "kl_golden_p99": 0.18071268671118962,
+          "kl_golden_pooled": 0.012517929860657634,
+          "kl_isolated_macro": 0.011395410571294883,
+          "kl_isolated_p99": 0.17170848583323636,
+          "result": "variants/router@6.json",
+          "router_overlap_mean": 0.875707733497191,
+          "router_overlap_min_layer": 0.7629915730337079,
+          "top1_vs_baseline": 0.9712843012121156,
+          "top1_vs_golden": 0.9670817432530764
+        },
+        "8": {
+          "effective_bits_per_weight": 8.5,
+          "estimated_bytes": 22839296,
+          "kl": 0.01240472271687765,
+          "kl_golden_domains": {
+            "chat": 0.013832284454047042,
+            "code": 0.005033032656795232,
+            "long": 0.01801834648146325,
+            "math": 0.0030638050519831523,
+            "multilingual": 0.01874400084038372,
+            "tool": 0.015374039637133267
+          },
+          "kl_golden_macro": 0.01240472271687765,
+          "kl_golden_max": 0.6804226741578083,
+          "kl_golden_p99": 0.18085665061446124,
+          "kl_golden_pooled": 0.011511351827124325,
+          "kl_isolated_macro": 0.0072189169965074405,
+          "kl_isolated_p99": 0.10781201410189023,
+          "result": "variants/router@8.json",
+          "router_overlap_mean": 0.9002342652738763,
+          "router_overlap_min_layer": 0.7938685042134831,
+          "top1_vs_baseline": 0.9774853568302037,
+          "top1_vs_golden": 0.973719687152864
+        }
+      },
+      "complete": true,
+      "kl_nonincreasing_in_bits": true,
+      "layers": 40,
+      "params": 21495808,
+      "tensors": 41
+    },
+    "shared_expert": {
+      "bits": {
+        "4": {
+          "effective_bits_per_weight": 4.5,
+          "estimated_bytes": 72595584,
+          "kl": 0.02020126290161419,
+          "kl_golden_domains": {
+            "chat": 0.014754859180493848,
+            "code": 0.010431950936704432,
+            "long": 0.02523007406799913,
+            "math": 0.005901950549662208,
+            "multilingual": 0.0366791840234817,
+            "tool": 0.02248500367360254
+          },
+          "kl_golden_macro": 0.02020126290161419,
+          "kl_golden_max": 1.8152502078904498,
+          "kl_golden_p99": 0.24929505258356996,
+          "kl_golden_pooled": 0.018988518461346717,
+          "kl_isolated_macro": 0.017300278371965645,
+          "kl_isolated_p99": 0.21684910130107743,
+          "result": "variants/shared_expert@4.json",
+          "router_overlap_mean": 0.8711030767205056,
+          "router_overlap_min_layer": 0.7551571278089888,
+          "top1_vs_baseline": 0.9725683561963917,
+          "top1_vs_golden": 0.9648802064057115
+        },
+        "5": {
+          "effective_bits_per_weight": 5.5,
+          "estimated_bytes": 88727936,
+          "kl": 0.013553946590073711,
+          "kl_golden_domains": {
+            "chat": 0.014705252777234975,
+            "code": 0.006533605868273876,
+            "long": 0.013421438272949147,
+            "math": 0.003176630029695884,
+            "multilingual": 0.024870978805546118,
+            "tool": 0.012891003520443783
+          },
+          "kl_golden_macro": 0.013553946590073711,
+          "kl_golden_max": 1.0395303977149226,
+          "kl_golden_p99": 0.17238318238690034,
+          "kl_golden_pooled": 0.012799927663691561,
+          "kl_isolated_macro": 0.01027369814808032,
+          "kl_isolated_p99": 0.11840257523805263,
+          "result": "variants/shared_expert@5.json",
+          "router_overlap_mean": 0.8864691230688202,
+          "router_overlap_min_layer": 0.7748639396067416,
+          "top1_vs_baseline": 0.9722185085695791,
+          "top1_vs_golden": 0.9728445272043157
+        },
+        "6": {
+          "effective_bits_per_weight": 6.5,
+          "estimated_bytes": 104860288,
+          "kl": 0.012804823993060127,
+          "kl_golden_domains": {
+            "chat": 0.009466445098279862,
+            "code": 0.005558398427694932,
+            "long": 0.011461768035676653,
+            "math": 0.00403759845446952,
+            "multilingual": 0.021075626825723243,
+            "tool": 0.020422177721493243
+          },
+          "kl_golden_macro": 0.012804823993060127,
+          "kl_golden_max": 0.9705016032504192,
+          "kl_golden_p99": 0.21501324432084873,
+          "kl_golden_pooled": 0.01130415531655367,
+          "kl_isolated_macro": 0.0098403852244063,
+          "kl_isolated_p99": 0.12730706809302736,
+          "result": "variants/shared_expert@6.json",
+          "router_overlap_mean": 0.8924442591292134,
+          "router_overlap_min_layer": 0.7828739466292135,
+          "top1_vs_baseline": 0.9791313797174305,
+          "top1_vs_golden": 0.9671254066994058
+        },
+        "8": {
+          "effective_bits_per_weight": 8.5,
+          "estimated_bytes": 137124992,
+          "kl": 0.01412996068516543,
+          "kl_golden_domains": {
+            "chat": 0.012115416117593194,
+            "code": 0.007819069697341082,
+            "long": 0.013856235530469226,
+            "math": 0.0033191737495944216,
+            "multilingual": 0.019570542530709206,
+            "tool": 0.025242172985165477
+          },
+          "kl_golden_macro": 0.01412996068516543,
+          "kl_golden_max": 2.046217647360499,
+          "kl_golden_p99": 0.15098519321747875,
+          "kl_golden_pooled": 0.012617422829559733,
+          "kl_isolated_macro": 0.009038095446881665,
+          "kl_isolated_p99": 0.12837969261515078,
+          "result": "variants/shared_expert@8.json",
+          "router_overlap_mean": 0.9043638079353933,
+          "router_overlap_min_layer": 0.7951852176966292,
+          "top1_vs_baseline": 0.980599127305357,
+          "top1_vs_golden": 0.967888622038313
+        }
+      },
+      "complete": true,
+      "kl_nonincreasing_in_bits": false,
+      "layers": 40,
+      "params": 129058816,
+      "tensors": 164
+    }
+  },
+  "expert_bits": 0,
+  "kl_budget": null,
+  "noise_floor": {
+    "kl_golden_macro": 0.012335326589925318,
+    "note": "fp32 baseline (nothing quantised) vs BF16 golden; included in every kl_golden figure",
+    "top1_vs_golden": 0.974291806946066
+  },
+  "metric": {
+    "definition": "macro mean over search prompts of the per-prompt mean forward KL(reference || variant) at the eval positions, nats; reference = BF16 golden logits (golden) or the fp32 baseline logits (isolated)",
+    "primary": "golden"
+  },
+  "semantics": "Each class is quantised alone, all other weights exact. These are per-class frontiers, not a joint budget: KL does not add across classes, so a combined plan must be validated as a whole."
+}

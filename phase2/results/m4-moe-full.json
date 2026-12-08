@@ -1,0 +1,22 @@
+{
+  "format": "m1moe-metal-hardware-v1",
+  "started": "2026-12-08T08:13:00.909263+00:00",
+  "source_sha256": {
+    "include/q4_contract.h": "9e66e23e2778aa8cea78628bdb6eee023e0e452c6cf1ee6a0d17126163326cd6",
+    "src/kernels/moe.h": "2c33e54538d1f2f23f05fa2edb0f207c90c5485ddd478908fcbb8ffa872729a7",
+    "src/kernels/moe.m": "bb8f9f94a6e4b0faf4686abc5d43fba845bbd091855948d62c61dfb2c2e41a4a",
+    "src/kernels/moe.metal": "62089221fb5cb711e068154983c27d252faf2fa03abce1b242b456c8da4a6a34",
+    "phase2/tests/moe/bench.m": "900be377fb5db7dc2ea3e91b391d45d7dd047967b69963023e1aba82de8f815e",
+    "phase2/tests/moe/support.h": "226e1dd6da3763e176a0a52af23e9ec6e79aff325ac1d9e78bcc8af1fc48e4c7",
+    "phase2/tests/moe/run.sh": "ccd079db246fc2a4cc59a4c8d9138595661f8e3c898033daf867732d8efbe311"
+  },
+  "output_sha256": "214e36123555f72a815c8b4b325b3eb25d75ef9e831befce3534440cf1802950",
+  "raw": "m4-moe-full.log",
+  "scenario": "single-token complete GPU MoE, 16 independent rotating resident banks; no disk reads, no checkpoint",
+  "gpu_duration_weight_GB_s_p50": 38.529879,
+  "host_roundtrip_us_p50": 552.896,
+  "command": "bash phase2/tests/moe/run.sh bench",
+  "controller_timeout_s": 160,
+  "ssh_workspace_removed": true,
+  "free_bytes_after_cleanup": 69885251584
+}

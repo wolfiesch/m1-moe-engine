@@ -1,0 +1,15 @@
+{
+  "status": "complete",
+  "run": "phase1-run.HgLBhQoU",
+  "min_free_bytes": {
+    "/": 95987343360,
+    "/mnt/t5-scratch": 66644152320
+  },
+  "stages": [
+    "stage_source",
+    "phase1"
+  ],
+  "started_unix": 1796706569.4393232,
+  "scratch_removed": true,
+  "ended_unix": 1796717763.3641756
+}

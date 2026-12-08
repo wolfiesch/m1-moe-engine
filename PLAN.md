@@ -159,10 +159,10 @@ are measured. At this geometry the three FP16 matrices alone total 240 MiB
 across 40 blocks; compiled programs, extra chunk shapes and surfaces are extra.
 No device program-count limit or multi-model load budget has been established.
 
-For speculative decode, require a compatible baked draft, target verification,
-state rollback and measured acceptance against Metal-only decoding. Native MTP
-and a separately trained DFlash2 draft are distinct. Projection throughput cannot
-establish either draft's speedup.
+Use Metal for speculative decode. Start with the bundled `blk.40` MTP weights;
+then evaluate the separate [DFlash2 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8).
+Require target verification, correct rollback and measured end-to-end benefit
+over greedy Metal decode at the same memory budget. Reserve ANE for prefill.
 
 ### Phase 1: converter, reference, quantization
 
@@ -177,7 +177,12 @@ all verbatim resident tensors, sampled quantized matrices and 2,048 Engram rows.
 The [BF16 golden manifest](phase1/results/golden-manifest.json.gz) covers
 40 layers and all 20 prompts. The search uses 12 of those prompts (5,696
 tokens) and evaluates each class at 4/5/6/8 bits against BF16 logits.
-The bit plan remains provisional until the KL study and joint evaluation.
+The packed bit plan remains provisional pending a joint evaluation.
+
+The [completed search frontier](phase1/results/kl-20261208/summary.json)
+includes 11 resident classes at all four widths, with no configured KL budget.
+Routed experts were unquantized during this sweep. It cannot establish a joint
+packed-model plan or the quality of approximate expert misses.
 
 - Read the pinned `Qwen/Qwen4-35B-A3B` BF16 checkpoint, revision
   `e45bb9529f2e6c3f4c2c91984926a3e1619f296d`. Keep the 33 shards on T5
@@ -210,6 +215,57 @@ and [packed targets](phase2/oracle/results/) present.
 
 The four independent checks do not establish 40-layer decoding, LM head or
 sampler parity, memory fit, or the model-level quality gate below.
+
+**Execution order**
+
+1. **P0: 40-layer Metal baseline.** Start from token IDs, prefetch Engram before
+   layer 0, route on GPU and submit all 40 layers without host synchronization
+   between layers. Check full-vocabulary logits. Separately tune the M4 native
+   MoE toward 175–250 logical weight GB/s, measured over the complete MoE
+   dispatch. The [baseline](phase2/results/m4-moe-full.json) is 38.53 GB/s;
+   this metric is neither physical DRAM traffic nor decoder throughput.
+2. **P1: Metal speculation.** Verify bundled MTP first, then DFlash2 with its
+   own draft state and target taps. Compare identical target output, committed
+   tokens per verification, wall time and resident bytes. No ANE decode rollout.
+3. **P2: exact hi2+lo2 on hit, midpoint hi2 on miss.** Against the same Q4
+   weights, test 3% and 12% misses across all 40 layers and 20 locked prompts.
+   Compare against BF16 and exact Q4; report achieved rates, selection policy,
+   per-prompt tails and top-1 changes. Integrate resident hi2 and asynchronous
+   low-plane LRU `pread` only after this gate. Test stalls and SSD bytes
+   separately from quality.
+4. **P3: baked prefill only.** After M4 MoE tuning, compare L00 shared-expert
+   SwiGLU running on ANE concurrently with native routed Metal work against
+   packed all-Metal on identical inputs. Include handoff, combine, p50/p90/p99,
+   numerical error and loaded footprint. Expand to chunked dense projections
+   only with a measured benefit.
+
+**Bit-plane evidence supplied by the experimenter (L00–L03 only).** All
+525,336,576 expert codes reconstructed exactly. At 100% misses, midpoint
+centers `[1.5, 5.5, 9.5, 13.5]` gave layer relative L2 0.1070 versus 0.1308
+for empirical centers `[1.877, 5.732, 9.267, 13.122]`.
+
+| Miss case | Relative L2 vs Q4 | Cosine vs Q4 | Relative L2 vs BF16 |
+|---|---:|---:|---:|
+| Exact Q4 | 0 | 1 | 0.0429 |
+| ~3.1% | 0.0085 | 0.999956 | 0.0440 |
+| 12.5%, bottom one of eight | 0.0103 | 0.999950 | 0.0434 |
+
+Budget arithmetic in decimal bytes: 10,240 × 983,040 = 10,066,329,600 for
+all high planes and their group-64 FP16 scale+bias. Each low plane is 786,432
+bytes versus 1,769,472 bytes for the original full expert. The 2.25× ratio is
+a payload ratio, not measured SSD bandwidth or stall time.
+
+| Engine budget | Low slots, experts only | After also reserving `resident.bin` |
+|---|---:|---:|
+| 16 GB | 7,545 | 5,263 |
+| 12 GB | 2,458 | 176 |
+| 10 GB | 0 (high planes do not fit) | 0 |
+
+The [native pack manifest](phase1/results/packed-manifest.json.gz) records
+1,794,572,288 bytes for `resident.bin`. Even the right column excludes KV,
+recurrent state, scratch, descriptors and I/O buffers. Cache capacity does
+not predict hit rate without a routing trace. Test fit under pressure before
+choosing a default; changes to group size or metadata need a new quality gate.
 
 **Gate:** greedy decoding matches the reference for 256 tokens on all 20
 prompts; KL is within the Phase 1 budget; the tool-call suite parses.
