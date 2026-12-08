@@ -344,9 +344,17 @@ static void run_attribution(id<MTLDevice> device, id<MTLCommandQueue> queue, id<
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc == 2 && !strcmp(argv[1], "cpu")) { check_batch_cpu(); return 0; }
+        if (argc == 3 && !strcmp(argv[1], "split-test")) {
+            id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+            id<MTLLibrary> lib = load_library(device, argv[2]);
+            id<MTLCommandQueue> queue = [device newCommandQueue];
+            require(queue != nil, "Metal command queue unavailable");
+            check_batched_split(device, queue, lib);
+            return 0;
+        }
         require(argc == 5 && (!strcmp(argv[1], "test") || !strcmp(argv[1], "bench") ||
                 !strcmp(argv[1], "hybrid-test") || !strcmp(argv[1], "hybrid-bench") || !strcmp(argv[1], "attrib")),
-                "usage: batched-test {cpu | {test|bench|hybrid-test|hybrid-bench|attrib} METALLIB SOURCE_FIXTURE PACKED_ORACLE}");
+                "usage: batched-test {cpu | split-test METALLIB | {test|bench|hybrid-test|hybrid-bench|attrib} METALLIB SOURCE_FIXTURE PACKED_ORACLE}");
         bool attribution = !strcmp(argv[1], "attrib");
         native_path path = !strncmp(argv[1], "hybrid-", sizeof("hybrid-") - 1) ? HYBRID : GROUPED;
         bool timing = !strcmp(argv[1], path == HYBRID ? "hybrid-bench" : "bench");

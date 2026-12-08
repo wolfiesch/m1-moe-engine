@@ -1,4 +1,5 @@
 #import "moe.h"
+#include <math.h>
 
 _Static_assert(sizeof(moe_resident_views) == 320, "MoE resident ABI");
 _Static_assert(sizeof(moe_expert_view) == 128, "MoE expert ABI");
@@ -296,6 +297,7 @@ static BOOL split_matrix(q4bp_matrix m, q4_u32 rows, q4_u32 cols, q4_u64 *hi_end
 static BOOL check_split_buffers(M1MoE *moe, const moe_split_buffers *split, q4_u32 tokens) {
     if (!moe->split_classify || !split || !split->geometry || !split->high || !split->ready || !split->verdicts)
         return NO;
+    if (!isfinite(split->midpoint_gain) || split->midpoint_gain < 0.0f) return NO;
     moe_shape s = moe->shape;
     if ((split->policy != MOE_SPLIT_BOUNDED_BOTTOM && split->policy != MOE_SPLIT_RESEARCH_ACTUAL_MISSES) ||
         (split->policy == MOE_SPLIT_RESEARCH_ACTUAL_MISSES && !split->high_present))
@@ -423,15 +425,21 @@ static void encode_tiled_shared(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<M
 }
 
 static void encode_combine(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_buffers *b,
-                           q4_u32 tokens, const moe_workspace *w, id<MTLComputePipelineState> state) {
-    [e setComputePipelineState:state];
+                           q4_u32 tokens, const moe_workspace *w, const moe_split_buffers *split) {
+    [e setComputePipelineState:split ? moe->split_combine : moe->combine];
     WORK(0, topk);
     WORK(1, shared_gate);
     WORK(2, down);
     WORK(3, shared);
     WORK(4, routed);
     [e setBuffer:b->output offset:b->output_offset atIndex:5];
-    WORK(6, missing);
+    if (split) {
+        [e setBuffer:split->verdicts offset:split->verdicts_offset atIndex:6];
+        const float gain = split->midpoint_gain == 0.0f ? 1.0f : split->midpoint_gain;
+        BYTES(8, gain);
+    } else {
+        WORK(6, missing);
+    }
     BYTES(7, moe->shape.hidden);
     [e dispatchThreads:MTLSizeMake(moe->shape.hidden, tokens, 1)
         threadsPerThreadgroup:MTLSizeMake(moe->simd_threads, 1, 1)];
@@ -446,7 +454,7 @@ static void encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuf
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     encode_down(moe, e, b, tokens, w, Q4_ROUTER_K + 1, moe->down);
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    encode_combine(moe, e, b, tokens, w, moe->combine);
+    encode_combine(moe, e, b, tokens, w, NULL);
 }
 
 static void encode_split_classify(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_split_buffers *split,
@@ -503,7 +511,7 @@ static void encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<
     rows(e, moe->simd_threads, moe->shape.hidden / MOE_DOWN_ROWS_PER_SIMD, tokens, Q4_ROUTER_K + 1);
 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    encode_combine(moe, e, b, tokens, w, moe->split_combine);
+    encode_combine(moe, e, b, tokens, w, split);
 }
 
 #define BATCH(arg, member) [e setBuffer:b->workspace offset:b->workspace_offset + bw->member atIndex:arg]
@@ -580,7 +588,7 @@ static void encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuf
                        threadsPerThreadgroup:threads];
 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    encode_combine(moe, e, b, tokens, w, split ? moe->split_combine : moe->combine);
+    encode_combine(moe, e, b, tokens, w, split);
 }
 #undef BATCH
 #undef WORK
@@ -634,7 +642,7 @@ BOOL moe_encode_hybrid(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer>
     encode_down(moe, e, b, tokens, &w, Q4_ROUTER_K, moe->down);
     encode_tiled_shared(moe, e, resident, experts, b, tokens, &w, YES);
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    encode_combine(moe, e, b, tokens, &w, moe->combine);
+    encode_combine(moe, e, b, tokens, &w, NULL);
     return YES;
 }
 
@@ -701,7 +709,7 @@ BOOL moe_encode_stage(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBu
         if (stage == MOE_STAGE_GATE_UP) encode_gate_up(moe, encoder, b, tokens, &w, Q4_ROUTER_K + 1, moe->gate_up);
         else encode_down(moe, encoder, b, tokens, &w, Q4_ROUTER_K + 1, moe->down);
         return YES;
-    case MOE_STAGE_COMBINE: encode_combine(moe, encoder, b, tokens, &w, moe->combine); return YES;
+    case MOE_STAGE_COMBINE: encode_combine(moe, encoder, b, tokens, &w, NULL); return YES;
     case MOE_STAGE_COUNT: break;
     }
     return NO;

@@ -125,6 +125,11 @@ static BOOL prewarm_lo2(q4_bitcache *cache, const char *path, const uint32_t *la
                                     clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-begin};
     return YES;
 }
+
+/* Base pack ID of the frozen table in q4_bitplanes.h, not a geometry match. */
+static const uint8_t calibrated_midpoint_pack_id[16] = {
+    0x8e,0xfc,0x6d,0x13,0x3e,0xe4,0xaf,0xeb,0xcf,0xb5,0xb5,0x26,0xab,0x2c,0xf6,0xc7
+};
 typedef struct {
     uint64_t start, prior_ple_ns, ranges;
 } step_encode_timing;
@@ -224,6 +229,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     q4_bitcache_key _causalKeys[RouteKeysPerToken];
     BOOL _causalValid;
     id<MTLBuffer> _verdictBuffer, _highPresent;
+    BOOL _calibratedMidpoint;
     q4_decoder_route_trace _trace;
     BOOL _profileEnabled;
     q4_decoder_profile _profile;
@@ -246,6 +252,9 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     if ([cfg[@"num_hidden_layers"] integerValue] != Q4_DECODER_LAYERS || [cfg[@"hc_count"] integerValue] != 4 ||
         ![cfg[@"max_position_embeddings"] unsignedIntValue]) {
         reject(error,@"Expected a 40-layer, four-stream text configuration"); return nil;
+    }
+    if (options.legacyMidpointGain && options.expertMode != Q4DecoderExpertSplitResearchMidpoint) {
+        reject(error,@"Legacy midpoint gain requires research split mode"); return nil;
     }
     _maxPositions = [cfg[@"max_position_embeddings"] unsignedIntValue];
     _layerCount = [cfg[@"num_hidden_layers"] unsignedIntValue];
@@ -308,6 +317,8 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             reject(error,@"Split target geometry or low budget cannot hold one exact layer tile"); return nil;
         }
         if (!exact) {
+            _calibratedMidpoint = !options.legacyMidpointGain &&
+                !memcmp(f->base_pack_id,calibrated_midpoint_pack_id,sizeof calibrated_midpoint_pack_id);
             _highPresent = [device newBufferWithLength:_cacheSize.layers*ExpertCount*sizeof(uint32_t)
                                                options:MTLResourceStorageModeShared];
             if (!_highPresent) { reject(error,@"Could not allocate split high-presence table"); return nil; }
@@ -609,6 +620,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         .layer = layer, .low_slots = (q4_u32)_cacheSize.low.slots, .geometry = &q4_bitcache_get_format(_cache)->geometry,
         .policy = _highPresent ? MOE_SPLIT_RESEARCH_ACTUAL_MISSES : MOE_SPLIT_BOUNDED_BOTTOM,
         .high_present = _highPresent, .high_present_offset = _highPresent ? offset : 0,
+        .midpoint_gain = _calibratedMidpoint ? q4bp_qwen4_hi2_miss_gain(layer) : 1.0f,
     };
 }
 - (BOOL)inspectSplit:(q4_bitcache_command *)snapshot tokens:(uint32_t)n recovery:(BOOL)recovery

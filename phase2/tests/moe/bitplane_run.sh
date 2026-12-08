@@ -18,8 +18,8 @@ if [[ "$mode" == pack ]]; then
     "$build/bitplane-test" pack phase2/fixtures/L00
     exit 0
 fi
-xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -Wall -Werror -c src/kernels/moe.metal -o "$build/moe.air"
+xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -Wall -Wextra -Werror -c src/kernels/moe.metal -o "$build/moe.air"
 xcrun -sdk macosx metallib "$build/moe.air" -o "$build/moe.metallib"
 if [[ "$mode" == test ]]; then
-    "$build/bitplane-test" "$build/moe.metallib" phase2/fixtures/L00 phase2/oracle/results/L00
+    MTL_DEBUG_LAYER=1 "$build/bitplane-test" "$build/moe.metallib" phase2/fixtures/L00 phase2/oracle/results/L00
 fi

@@ -360,20 +360,25 @@ kernel void moe_split_combine(device const q4_router_topk *topk [[buffer(0)]],
                               device const float *shared [[buffer(3)]],
                               device float *routed [[buffer(4)]],
                               device float *out [[buffer(5)]],
-                              device const uint *replay [[buffer(6)]],
+                              device const moe_split_verdict *verdicts [[buffer(6)]],
                               constant uint &hidden [[buffer(7)]],
+                              constant float &midpoint_gain [[buffer(8)]],
                               uint2 pos [[thread_position_in_grid]]) {
     uint row = pos.x, token = pos.y;
     ulong i = ulong(token) * hidden + row;
-    if (replay[token]) {
+    if (verdicts[token].replay_mask) {
         routed[i] = 0.0f;
         out[i] = 0.0f;
         return;
     }
     float sum = 0.0f;
+    const uint mid_mask = verdicts[token].midpoint_mask;
     #pragma unroll
-    for (uint k = 0; k < Q4_ROUTER_K; ++k)
-        sum = fma(topk[token].weights[k], down[(ulong(token) * Q4_ROUTER_K + k) * hidden + row], sum);
+    for (uint k = 0; k < Q4_ROUTER_K; ++k) {
+        float w = topk[token].weights[k];
+        if (mid_mask & (1u << k)) w *= midpoint_gain;
+        sum = fma(w, down[(ulong(token) * Q4_ROUTER_K + k) * hidden + row], sum);
+    }
     routed[i] = sum;
     out[i] = fma(shared_gate[token], shared[i], sum);
 }

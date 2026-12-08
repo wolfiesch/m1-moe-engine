@@ -1,5 +1,6 @@
 #import "support.h"
 #include "../../diff/fixture.h"
+#include "split_checks.h"
 
 // The real v1 geometry from q4_bitplanes.h's packed expert layout. The fixture
 // contains base Q4 planes; the joined sidecar/cache integration tests the file reader.
@@ -11,7 +12,7 @@ static const q4bp_geometry geometry = {
     .down = {2048, 512, {655360, 262144}, {917504, 32768}, {950272, 32768}, {524288, 262144}},
 };
 
-enum { TEST_TOKENS = 2, BOTTOM = 1u << (Q4_ROUTER_K - 1) };
+enum { BOTTOM = 1u << (Q4_ROUTER_K - 1) };
 
 static fixture *open_fixture(const char *path) {
     fixture *f = NULL;
@@ -137,7 +138,7 @@ static void check_midpoint(moe_shape s, const uint8_t *base, moe_expert_view v, 
     compare_cpu("combined", output, combined, s.hidden);
 }
 
-static void run_gpu(const fixture *f, const fixture *oracle, const char *library) {
+static void run_gpu(const fixture *f, const fixture *oracle, const char *library, q4_u32 tokens) {
     fixture_identity a = fixture_get_identity(f), b = fixture_get_identity(oracle);
     require(a.layer == 0 && b.layer == 0 && !memcmp(a.pack_id, b.pack_id, sizeof a.pack_id),
             "expected matching L00 packed fixtures");
@@ -158,8 +159,8 @@ static void run_gpu(const fixture *f, const fixture *oracle, const char *library
     NSError *error = nil;
     M1MoE *split_moe = moe_create_split(device, lib, &views, s.intermediate, &error);
     require(split_moe != nil, "split pipeline: %s", error.localizedDescription.UTF8String ?: "unknown error");
-    moe_workspace w = layout(moe, TEST_TOKENS);
-    size_t token_bytes = s.hidden * sizeof(float), io_bytes = TEST_TOKENS * token_bytes;
+    moe_workspace w = layout(moe, tokens);
+    size_t token_bytes = s.hidden * sizeof(float), io_bytes = tokens * token_bytes;
     fixture_tensor_view x = get_tensor(oracle, "moe.in", Q4_DTYPE_F32, 8 * token_bytes);
     // The C descriptors and contents pointers borrow these Objective-C objects.
     __attribute__((objc_precise_lifetime)) id<MTLBuffer> input = buffer(device, 16 + io_bytes);
@@ -177,13 +178,13 @@ static void run_gpu(const fixture *f, const fixture *oracle, const char *library
     memset(exact, 0, w.bytes);
     id<MTLCommandBuffer> cmd = [queue commandBuffer];
     id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
-    require(moe_encode_router(moe, e, resident, &exact_b, TEST_TOKENS), "natural router encode failed");
+    require(moe_encode_router(moe, e, resident, &exact_b, tokens), "natural router encode failed");
     finish(cmd, e);
     const q4_router_topk *routes = (const void *)(exact + w.topk);
     fixture_tensor_view ids = get_tensor(oracle, "moe.router.out.2", Q4_DTYPE_I64, 8 * Q4_ROUTER_K * sizeof(int64_t));
     const int64_t *packed_ids = ids.data;
     bool selected[MOE_MAX_EXPERTS] = {false};
-    for (q4_u32 t = 0; t < TEST_TOKENS; ++t)
+    for (q4_u32 t = 0; t < tokens; ++t)
         for (q4_u32 k = 0; k < Q4_ROUTER_K; ++k) {
             q4_u32 id = routes[t].ids[k];
             require(id < s.experts, "natural router ID %u invalid", id);
@@ -207,8 +208,8 @@ static void run_gpu(const fixture *f, const fixture *oracle, const char *library
     __attribute__((objc_precise_lifetime)) id<MTLBuffer> high = buffer(device, geometry.hi_first + s.experts * geometry.hi_stride);
     id<MTLBuffer> low = buffer(device, slots * geometry.lo_stride);
     id<MTLBuffer> ready = buffer(device, 16 + s.experts * sizeof(q4_u32));
-    id<MTLBuffer> eligible = buffer(device, 16 + TEST_TOKENS * sizeof(q4_u32));
-    __attribute__((objc_precise_lifetime)) id<MTLBuffer> verdicts = buffer(device, 16 + TEST_TOKENS * sizeof(moe_split_verdict));
+    id<MTLBuffer> eligible = buffer(device, 16 + tokens * sizeof(q4_u32));
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> verdicts = buffer(device, 16 + tokens * sizeof(moe_split_verdict));
     moe_split_buffers split = {.high = high, .low = low, .ready = ready, .eligible = eligible, .verdicts = verdicts,
         .high_offset = geometry.hi_first, .ready_offset = 16, .eligible_offset = 16, .verdicts_offset = 16,
         .layer = 0, .low_slots = slots, .geometry = &geometry};
@@ -227,17 +228,30 @@ static void run_gpu(const fixture *f, const fixture *oracle, const char *library
     }
     cmd = [queue commandBuffer];
     e = [cmd computeCommandEncoder];
-    require(moe_encode_experts(moe, e, resident, slab, table, &exact_b, TEST_TOKENS), "native expert encode failed");
+    require(moe_encode_experts(moe, e, resident, slab, table, &exact_b, tokens), "native expert encode failed");
     finish(cmd, e);
 
     const q4_u32 first = routes[0].ids[0], bottom = routes[0].ids[Q4_ROUTER_K - 1];
     enum { HIT, MIDPOINT, STRICT, OTHER_RANK, TWO_MISSES, BAD_SLOT, BAD_POLICY, EMPTY };
     const char *cases[] = {"all hit", "admitted bottom", "exact-only bottom", "nonbottom miss", "two misses",
                           "invalid low slot", "unknown eligibility", "zero low slots"};
-    for (unsigned c = HIT; c <= EMPTY; ++c) {
+    const float gain_l00 = checked_split_gain(0), gain_l36 = checked_split_gain(36);
+    const struct { unsigned kind; q4_u32 layer; float gain; } scenarios[] = {
+        {HIT, 0, 0.0f}, {HIT, 0, 1.0f}, {HIT, 0, gain_l00}, {HIT, 36, gain_l36},
+        {MIDPOINT, 0, 0.0f}, {MIDPOINT, 0, 1.0f}, {MIDPOINT, 0, gain_l00}, {MIDPOINT, 36, gain_l36},
+        {STRICT, 36, gain_l36}, {OTHER_RANK, 36, gain_l36}, {TWO_MISSES, 36, gain_l36},
+        {BAD_SLOT, 36, gain_l36}, {BAD_POLICY, 36, gain_l36}, {EMPTY, 36, gain_l36},
+    };
+    float legacy_output[s.hidden];
+    uint8_t *legacy_projections = malloc(w.routed);
+    require(legacy_projections != NULL, "legacy workspace snapshot allocation failed");
+    for (size_t i = 0; i < sizeof scenarios / sizeof scenarios[0]; ++i) {
+        unsigned c = scenarios[i].kind;
+        split.layer = scenarios[i].layer;
+        split.midpoint_gain = scenarios[i].gain;
         memcpy(lookup, original, s.experts * sizeof(*lookup));
+        memset(policy, 0, tokens * sizeof(*policy));
         policy[0] = c == BAD_POLICY ? 2 : 1;
-        policy[1] = 0;
         split.eligible = c == STRICT ? nil : eligible;
         split.low = c == EMPTY ? nil : low;
         split.low_slots = c == EMPTY ? 0 : slots;
@@ -247,25 +261,25 @@ static void run_gpu(const fixture *f, const fixture *oracle, const char *library
         if (c == EMPTY) memset(lookup, 0xff, s.experts * sizeof(*lookup));
         memset(split_work, 0, w.bytes);
         memset(contents_at(split_output, split_b.output_offset), 0xff, io_bytes);
-        memset(verdict, 0xff, TEST_TOKENS * sizeof(*verdict));
+        memset(verdict, 0xff, tokens * sizeof(*verdict));
         cmd = [queue commandBuffer];
         e = [cmd computeCommandEncoder];
-        if (c == MIDPOINT) {
-            require(moe_encode_router(split_moe, e, resident, &split_b, TEST_TOKENS) &&
-                    moe_encode_split_experts(split_moe, e, resident, &split, &split_b, TEST_TOKENS),
+        if (c == MIDPOINT && split.midpoint_gain == 0.0f) {
+            require(moe_encode_router(split_moe, e, resident, &split_b, tokens) &&
+                    moe_encode_split_experts(split_moe, e, resident, &split, &split_b, tokens),
                     "router + split expert encode failed");
         } else {
-            require(moe_encode_split(split_moe, e, resident, &split, &split_b, TEST_TOKENS), "%s encode failed", cases[c]);
+            require(moe_encode_split(split_moe, e, resident, &split, &split_b, tokens), "%s encode failed", cases[c]);
         }
         finish(cmd, e);
         const q4_u32 *replay = (const void *)(split_work + w.missing);
         const float *routed = (const void *)(split_work + w.routed);
-        for (q4_u32 t = 0; t < TEST_TOKENS; ++t) {
+        for (q4_u32 t = 0; t < tokens; ++t) {
             q4_u32 missing = 0, midpoint = c == MIDPOINT && t == 0 ? BOTTOM : 0;
             for (q4_u32 k = 0; k < Q4_ROUTER_K; ++k)
                 if (lookup[routes[t].ids[k]] >= split.low_slots) missing |= 1u << k;
             q4_u32 denied = missing & ~midpoint;
-            require(verdict[t].layer == 0 && verdict[t].token == t && verdict[t].missing_mask == missing &&
+            require(verdict[t].layer == split.layer && verdict[t].token == t && verdict[t].missing_mask == missing &&
                     verdict[t].midpoint_mask == midpoint && verdict[t].replay_mask == denied && replay[t] == denied &&
                     !memcmp(verdict[t].ids, routes[t].ids, sizeof verdict[t].ids), "%s token %u invalid verdict", cases[c], t);
             const float *y = out + t * s.hidden;
@@ -276,26 +290,45 @@ static void run_gpu(const fixture *f, const fixture *oracle, const char *library
             } else if (!midpoint) {
                 require(!memcmp(y, exact_out + t * s.hidden, token_bytes), "%s token %u exact hit drift", cases[c], t);
             }
+            if (!denied) check_split_combine(cases[c], s, &w, split_work, out, t, midpoint, split.midpoint_gain);
         }
         if (c == HIT) require(!memcmp(split_work, exact, w.bytes), "exact hit intermediate FP32 values differ");
-        if (c == MIDPOINT)
-            check_midpoint(s, slab.contents, entries[bottom], contents_at(input, exact_b.input_offset), routes, &w,
-                           exact, split_work, out);
-        printf("L00 split case passed: %s\n", cases[c]);
+        if (c == MIDPOINT) {
+            if (split.midpoint_gain == 0.0f) {
+                memcpy(legacy_projections, split_work, w.routed);
+                memcpy(legacy_output, out, token_bytes);
+                check_midpoint(s, slab.contents, entries[bottom], contents_at(input, exact_b.input_offset), routes, &w,
+                               exact, split_work, out);
+            } else {
+                require(!memcmp(legacy_projections, split_work, w.routed), "midpoint gain changed scalar projections");
+                bool same = !memcmp(legacy_output, out, token_bytes);
+                require(same == (split.midpoint_gain == 1.0f), "wrong scalar midpoint output change at gain %.9g",
+                        split.midpoint_gain);
+            }
+        }
+        printf("fixture=L00 scalar_rows=%u gain_layer=L%02u gain=%.9g case=%s passed\n",
+               tokens, split.layer, split.midpoint_gain, cases[c]);
     }
+    free(legacy_projections);
 
-    cmd = [queue commandBuffer];
-    e = [cmd computeCommandEncoder];
     split.low = low;
     split.low_slots = slots;
-    require(!moe_encode_split(moe, e, resident, &split, &split_b, TEST_TOKENS), "default MoE accepted opt-in encode");
+    split.eligible = eligible;
+    memcpy(lookup, original, s.experts * sizeof(*lookup));
+    policy[0] = 1;
+    reject_split_gains("moe_encode_split", moe_encode_split, split_moe, resident, split, &split_b, tokens);
+    reject_split_gains("moe_encode_split_experts", moe_encode_split_experts, split_moe, resident, split, &split_b,
+                       tokens);
+    cmd = [queue commandBuffer];
+    e = [cmd computeCommandEncoder];
+    require(!moe_encode_split(moe, e, resident, &split, &split_b, tokens), "default MoE accepted opt-in encode");
     split.ready_offset = ready.length;
-    require(!moe_encode_split(split_moe, e, resident, &split, &split_b, TEST_TOKENS), "short readiness table accepted");
+    require(!moe_encode_split(split_moe, e, resident, &split, &split_b, tokens), "short readiness table accepted");
     split.ready_offset = 16;
     q4bp_geometry bad = geometry;
     bad.down.hi.offset = geometry.hi_stride - 2;
     split.geometry = &bad;
-    require(!moe_encode_split(split_moe, e, resident, &split, &split_b, TEST_TOKENS), "out-of-range high geometry accepted");
+    require(!moe_encode_split(split_moe, e, resident, &split, &split_b, tokens), "out-of-range high geometry accepted");
     [e endEncoding];
     puts("L00 split MoE exact-hit, bounded-midpoint, fail-closed replay checks passed");
 }
@@ -318,7 +351,8 @@ int main(int argc, const char *argv[]) {
             puts("L00 expert 2 exact Q4 byte split/merge and original metadata verified (CPU only)");
         } else {
             fixture *oracle = open_fixture(argv[3]);
-            run_gpu(f, oracle, argv[1]);
+            run_gpu(f, oracle, argv[1], 1);
+            run_gpu(f, oracle, argv[1], 2);
             fixture_close(oracle);
         }
         fixture_close(f);
