@@ -2,7 +2,10 @@
 #define M1MOE_AFFINE_H
 #include "../../include/q4_contract.h"
 
-enum { Q4_AFFINE_BATCH_ROWS = 4, Q4_AFFINE_BATCH_TOKENS = 8, Q4_AFFINE_B1_ROWS = 4 };
+enum {
+    Q4_AFFINE_BATCH_ROWS = 4, Q4_AFFINE_BATCH_TOKENS = 8, Q4_AFFINE_B1_ROWS = 4,
+    Q4_AFFINE_MMA_ROWS = 64, Q4_AFFINE_MMA_THREADS = 128
+};
 
 #ifndef __METAL_VERSION__
 #import <Metal/Metal.h>
@@ -51,6 +54,15 @@ BOOL q4_affine_encode_b1_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipe
                              id<MTLBuffer> weights, q4_affine_view v,
                              id<MTLBuffer> input, NSUInteger inputOffset,
                              id<MTLBuffer> output, NSUInteger outputOffset);
+
+/* Selected final mixer-up (Q8 8192x256) / LM head (Q4 248320x2048) only.
+ * An unavailable PSO or ineligible view must leave the encoder untouched. */
+BOOL q4_affine_tail_mma_shape(q4_affine_view v);
+id<MTLComputePipelineState> q4_affine_tail_mma_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, q4_affine_view v);
+BOOL q4_affine_encode_tail_mma_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
+                                   id<MTLBuffer> weights, q4_affine_view v,
+                                   id<MTLBuffer> input, NSUInteger inputOffset,
+                                   id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens);
 
 /* Borrowed on the calling thread until restored. This only selects B1 for
  * q4_affine_encode_batched calls with exactly one FP32 input/output row.

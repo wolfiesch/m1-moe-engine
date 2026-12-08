@@ -9,6 +9,8 @@
  * are exact; wall times are one clock per run and carry the load average seen when the run started. The JSON
  * artifact is rewritten after every prompt. No fallback: any engine error ends the run and is recorded.
  * --cold-first-turn plain|spec instead records exactly one generation on the fresh decoder without either warmup.
+ * --arm plain|spec selects one isolated, no-warmup process, optionally with the pinned --ordered-turns fixture.
+ * The ordered timing build records host-side ID availability, not HTTP or text emission.
  * Prompts are processed shortest first when `all`. Exit: 0 all sequences identical, 3 a spec run differed from plain
  * greedy (or plain was not repeatable), 1 an engine/setup error.
  *
@@ -28,6 +30,7 @@
 #include <sys/resource.h>
 #include <sys/sysctl.h>
 #include <time.h>
+#import "timing_receipt.h"
 
 static int die(NSString *m) { fprintf(stderr, "dflash2_run: %s\n", m.UTF8String); return 1; }
 static double now_s(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
@@ -151,6 +154,8 @@ static id target_profile(Q4Decoder *decoder, BOOL enabled) {
     for (unsigned n=1;n<=Q4_DECODER_MAX_TILE;++n)
         if (p.tile_rows[n]) hist[@(n).stringValue] = @(p.tile_rows[n]);
     return @{@"tile_rows":hist, @"command_buffers":@(p.command_buffers),
+             @"final_hc_up_mma_dispatches":@(p.final_hc_up_mma_dispatches),
+             @"lm_head_mma_dispatches":@(p.lm_head_mma_dispatches),
              @"tiles":@(p.tiles), @"fast_split_tiles":@(p.fast_split_tiles),
              @"gpu_completion_host_waits":@(p.gpu_host_waits), @"rollback_buffers":@(p.rollback_buffers),
              @"prefix_restore_buffers":@(p.prefix_restore_buffers), @"prefix_replay_tiles":@(p.prefix_replay_tiles),
@@ -178,8 +183,9 @@ static BOOL write_json(NSDictionary *root, NSString *path) {
     return j && [j writeToFile:path atomically:YES];
 }
 
-static NSDictionary *cold_turn(NSString *mode, NSString *name, NSArray *ids, Q4SpecOptions o,
-                               Q4Decoder *decoder, Q4SpecRunner *plain, Q4DFlash2Runner *spec, NSError **error) {
+static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4SpecOptions o,
+                              BOOL profile, BOOL timed, Q4Decoder *decoder, Q4SpecRunner *plain,
+                              Q4DFlash2Runner *spec, NSError **error) {
     const uint32_t count = (uint32_t)ids.count;
     uint32_t *prompt = malloc(count * sizeof *prompt);
     uint32_t *tokens = malloc(o.max_new * sizeof *tokens);
@@ -192,13 +198,24 @@ static NSDictionary *cold_turn(NSString *mode, NSString *name, NSArray *ids, Q4S
     const BOOL speculative = [mode isEqualToString:@"spec"];
     Q4SpecStats ps;
     Q4DFlash2Stats ss;
-    [decoder clearStepProfile];
+    if (profile) [decoder clearStepProfile];
     double load = 0;
     getloadavg(&load,1);
-    const double begin = now_s();
+#ifdef M1MOE_ORDERED_TIMING
+    ReadyEvents ready;
+    if (timed) {
+        ready.n = 0; ready.max_new = o.max_new; ready.invalid = NO;
+        timing_active = &ready;
+    }
+#endif
+    const uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const BOOL ok = speculative ? [spec generate:prompt count:count options:o output:tokens stats:&ss error:error]
                                 : [plain generatePlain:prompt count:count options:o output:tokens stats:&ps error:error];
-    const double wall = now_s()-begin;
+    const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#ifdef M1MOE_ORDERED_TIMING
+    if (timed) timing_active = NULL;
+#endif
+    const double wall = (end - begin) * 1e-9;
     free(prompt);
     if (!ok) { free(tokens); return nil; }
     const uint64_t n = speculative ? ss.n_tokens : ps.n_tokens;
@@ -206,21 +223,47 @@ static NSDictionary *cold_turn(NSString *mode, NSString *name, NSArray *ids, Q4S
     NSMutableDictionary *record = [@{@"prompt":name, @"prompt_tokens":@(count), @"repeat":@0, @"mode":mode,
         @"k":@(speculative ? o.k : 0), @"loadavg1":@(load), @"turn_wall_s":@(wall),
         @"first_token_ready_s":@(speculative ? ss.prefill_s : ps.prefill_s),
-        @"target_profile":target_profile(decoder,YES), @"tokens":u32_array(tokens,n),
+        @"target_profile":target_profile(decoder,profile), @"tokens":u32_array(tokens,n),
         @"stats":speculative ? stats_dict(&ss) : plain_stats_dict(&ps),
         @"eos_token_id":stop == SD_STOP_EOS && n ? @(tokens[n-1]) : NSNull.null} mutableCopy];
+#ifdef M1MOE_ORDERED_TIMING
+    if (timed) {
+        const uint64_t cycles = speculative ? ss.rounds : ps.target_decode_passes;
+        const uint32_t perBatch = speculative ? 1 + o.k : 1;
+        BOOL valid = n <= o.max_new && cycles < n &&
+            ((stop == SD_STOP_LENGTH && n == o.max_new) ||
+             (stop == SD_STOP_EOS && n && o.n_eos && sd_is_eos(&(sd_limits){.eos=o.eos,.n_eos=o.n_eos}, (int32_t)tokens[n-1])));
+        for (uint32_t i = 1; i < ready.n; ++i)
+            valid &= ready.end_count[i] - ready.end_count[i-1] <= perBatch;
+        NSDictionary *timing = valid ? timing_metrics(&ready, (uint32_t)n, (uint32_t)cycles, begin, end) : nil;
+        if (!timing) {
+            free(tokens);
+            if (error) *error = [NSError errorWithDomain:@"m1moe.timing" code:1 userInfo:
+                @{NSLocalizedDescriptionKey:@"invalid stop, output count, or host ID availability timeline"}];
+            return nil;
+        }
+        [record addEntriesFromDictionary:timing];
+        record[@"observed_target_stop_ids"] = native_stop_id_positions(tokens,n);
+        record[@"finish_reason"] = stop == SD_STOP_EOS ? @"stop" : @"length";
+        record[@"first_token_ready_s"] = @([timing[@"ttft_ready_ms"] doubleValue] * 1e-3);
+    }
+#else
+    (void)timed;
+#endif
     free(tokens);
     if (speculative && o.trace) record[@"rounds_trace"] = [spec.roundTrace copy];
     return record;
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--prefix-commit] [--profile-target] [--draft-batch-head] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--cold-first-turn plain|spec]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json]]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
     NSString *splitDir = nil, *expertMode = @"resident";
     NSString *coldMode = nil;
+    NSString *arm = nil, *turnFile = nil;
+    BOOL maxNewSet = NO;
     BOOL profileTarget = NO;
     NSString *draftPacked = nil;
     unsigned draftBits = 0;
@@ -243,6 +286,13 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         }
         else if (!strcmp(a, "--target-lo2-seed") && more && !targetOptions.lo2SeedFile) targetOptions.lo2SeedFile = argv[++i];
         else if (!strcmp(a, "--target-heavy-exact")) targetOptions.heavyExact = YES;
+        else if (!strcmp(a, "--final-tail-mma")) targetOptions.finalTailMMA = YES;
+        else if (!strcmp(a, "--arm") && more && !arm) {
+            arm = @(argv[++i]);
+            if (!([arm isEqualToString:@"plain"] || [arm isEqualToString:@"spec"]))
+                return die(@"--arm requires plain or spec");
+        }
+        else if (!strcmp(a, "--ordered-turns") && more && !turnFile) turnFile = @(argv[++i]);
         else if (!strcmp(a, "--cold-first-turn") && more && !coldMode) {
             coldMode = @(argv[++i]);
             if (!([coldMode isEqualToString:@"plain"] || [coldMode isEqualToString:@"spec"]))
@@ -266,9 +316,24 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--prompt-file") && more) promptFile = [NSString stringWithUTF8String:argv[++i]];
         else if (!strcmp(a, "--k") && more) kArg = [NSString stringWithUTF8String:argv[++i]];
         else if (!strcmp(a, "--eos") && more) eosArg = [NSString stringWithUTF8String:argv[++i]];
-        else if (!strcmp(a, "--max-new") && more) maxNew = strtol(argv[++i], NULL, 10);
+        else if (!strcmp(a, "--max-new") && more) { maxNew = strtol(argv[++i], NULL, 10); maxNewSet = YES; }
         else if (!strcmp(a, "--repeats") && more) repeats = strtol(argv[++i], NULL, 10);
         else return die([NSString stringWithFormat:@"unknown or incomplete argument %s", a]);
+    }
+#ifndef M1MOE_ORDERED_TIMING
+    if (arm) return die(@"--arm requires a --timing build");
+#endif
+    if ((arm && (coldMode || trace || repeats != 1)) || (turnFile && !arm))
+        return die(@"--arm uses one process, no warmup, no --trace or --cold-first-turn, and --repeats 1");
+    if (turnFile) {
+        if (promptFile || ![promptsArg isEqualToString:@"all"] || (maxNewSet && maxNew != NativeReplayMaxNew) ||
+            targetOptions.expertMode != Q4DecoderExpertSplitResearchMidpoint || targetOptions.lo2SeedFile ||
+            targetOptions.legacyMidpointGain || targetOptions.heavyExact)
+            return die(@"--ordered-turns uses the pinned order, natural EOS, cap 160, and unseeded calibrated split-research");
+        maxNew = NativeReplayMaxNew;
+        eosArg = eosArg ?: @"248046,248044";
+    } else if (arm && [promptsArg isEqualToString:@"all"]) {
+        return die(@"--arm requires explicit --prompts in request order, or --ordered-turns");
     }
     if (targetOptions.legacyMidpointGain && targetOptions.expertMode != Q4DecoderExpertSplitResearchMidpoint)
         return die(@"--target-legacy-midpoint-gain requires --target-split research");
@@ -284,17 +349,26 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     }
     NSError *err = nil;
     NSString *dir = NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent.path;
+    if (arm && ks.count != 1) return die(@"--arm requires one k");
+    const BOOL loadDraft = ![arm isEqualToString:@"plain"];
+    if (turnFile && loadDraft && ks.firstObject.unsignedIntValue != 4)
+        return die(@"--ordered-turns spec requires --k 4");
     NSDictionary *cfgRoot = json_file([dir stringByAppendingPathComponent:@"config.json"], &err), *cfg = cfgRoot[@"text_config"];
-    NSDictionary *prompts = json_file(promptFile ?: [dir stringByAppendingPathComponent:@"prompt_tokens.json"], &err);
-    if (!cfg || !prompts) return die(err.localizedDescription ?: @"missing config.json / prompt_tokens.json next to the executable");
-    NSString *promptFileSha = promptFile ? sha256_file(promptFile) : nil;
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
-    if ([promptsArg isEqualToString:@"all"]) names = [[[prompts allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-        NSComparisonResult c = [prompts[a][@"n_tokens"] compare:prompts[b][@"n_tokens"]]; return c ?: [a compare:b]; }] mutableCopy];
-    else for (NSString *n in [promptsArg componentsSeparatedByString:@","]) { if (!prompts[n]) return die([@"unknown prompt " stringByAppendingString:n]); [names addObject:n]; }
-
-    if (coldMode && (names.count != 1 || repeats != 1 || ks.count != 1))
-        return die(@"--cold-first-turn requires one selected prompt, --repeats 1, and a single k");
+    NSDictionary *prompts = turnFile ? native_replay_prompts(turnFile, &err) :
+        json_file(promptFile ?: [dir stringByAppendingPathComponent:@"prompt_tokens.json"], &err);
+    if (!cfg || !prompts) return die(err.localizedDescription ?: (turnFile ? @"pinned native-turns.json SHA256 mismatch" : @"missing config.json / prompt_tokens.json next to the executable"));
+    NSString *promptFileSha = turnFile ? NativeTurnsSHA : promptFile ? sha256_file(promptFile) : nil;
+    NSArray<NSString *> *names;
+    if (turnFile) names = native_replay_names();
+    else if ([promptsArg isEqualToString:@"all"]) names = [[prompts allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        NSComparisonResult c = [prompts[a][@"n_tokens"] compare:prompts[b][@"n_tokens"]]; return c ?: [a compare:b]; }];
+    else {
+        names = [promptsArg componentsSeparatedByString:@","];
+        for (NSString *n in names) if (!prompts[n]) return die([@"unknown prompt " stringByAppendingString:n]);
+    }
+    if (arm) for (NSString *n in names)
+        if (!timing_ids_valid(prompts[n][@"input_ids"], [cfg[@"vocab_size"] unsignedIntValue]))
+            return die([@"invalid input IDs for " stringByAppendingString:n]);
     int32_t eosIds[8]; uint32_t nEos = 0;
     if (eosArg) {
         NSArray *list;
@@ -303,11 +377,13 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         for (id e in list) { if (nEos == 8) return die(@"too many stop tokens"); eosIds[nEos++] = (int32_t)[e intValue]; }
     }
 
+    if (turnFile && (nEos != 2 || eosIds[0] != 248046 || eosIds[1] != 248044))
+        return die(@"--ordered-turns requires natural stop IDs 248046,248044");
     /* identities: the draft must name the repository the pack was built from; the artifact must be the pinned file */
     NSDictionary *manifest = json_file([pack stringByAppendingPathComponent:@"manifest.json"], &err);
     NSString *tid = identity_of(manifest[@"source"]);
     if (!tid) return die(@"pack manifest.json carries no source{repo,revision,config_sha256}");
-    NSString *base = readme_base_model([dfDir stringByAppendingPathComponent:@"README.md"]);
+    NSString *base = loadDraft ? readme_base_model([dfDir stringByAppendingPathComponent:@"README.md"]) : manifest[@"source"][@"repo"];
     if (!base.length) return die(@"DFlash2 README.md has no front-matter base_model");
     BOOL baseMatches = [base isEqualToString:manifest[@"source"][@"repo"]];
     NSString *did = baseMatches ? tid : [NSString stringWithFormat:@"%@ (draft base_model; pack is %@)", base, tid];
@@ -316,6 +392,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     double t0;
 
     uint64_t baseReserve = targetOptions.splitStateReserveBytes;
+    uint64_t draftReserve = 0;
     if (splitDir) {
         NSString *payload = draftPacked ? [draftPacked stringByAppendingPathComponent:@"weights.bin"] :
                                           [dfDir stringByAppendingPathComponent:@"model.safetensors"];
@@ -324,6 +401,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         if (!attrs || !bytes || bytes >= targetOptions.splitMemoryBudgetBytes - baseReserve)
             return die(@"Draft payload plus state reserve exhausts split budget or payload is missing");
         targetOptions.splitStateReserveBytes += bytes;
+        draftReserve = bytes;
     }
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"decoder.metallib"]] error:&err];
@@ -333,34 +411,44 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     Q4Decoder *dec = [[Q4Decoder alloc] initWithPackDirectory:pack config:cfg device:device library:lib
                                               splitDirectory:splitDir options:targetOptions error:&err];
     if (!dec) return die(err.localizedDescription);
+    if (targetOptions.finalTailMMA && !dec.finalTailMMAAvailable) return die(@"selected final-tail MMA is unavailable");
+    if (turnFile && !dec.usesCalibratedMidpointGain)
+        return die(@"--ordered-turns requires calibrated research midpoint gains for this pack");
     q4_decoder_memory initialTargetMemory;
     [dec getMemoryFootprint:&initialTargetMemory];
     if (initialTargetMemory.heavy_rollback_bytes > baseReserve)
         return die(@"Heavy-exact rollback snapshot must fit in STATE_MIB, excluding the draft payload");
     double decS = now_s() - t0; [memory addObject:mem(device, @"after trunk load")];
     [dec setStepProfilingEnabled:profileTarget gpuRanges:NO];
-    t0 = now_s();
-    Q4DFlash2 *df = [[Q4DFlash2 alloc] initWithDecoder:dec weightsDirectory:dfDir library:lib
-                                      packedDirectory:draftPacked bits:draftBits batchedHead:draftBatchHead error:&err];
-    if (!df) return die(err.localizedDescription ?: @"DFlash2 init failed");
-    double dfS = now_s() - t0; [memory addObject:mem(device, @"after DFlash2 load")];
-    Q4DFlash2Runner *runner = [[Q4DFlash2Runner alloc] initWithTarget:dec draft:df targetIdentity:tid draftIdentity:did
-        draftName:@"qwen4-dflash2-162f0a55" artifactSHA256:df.weightPayloadSHA256];
-    Q4SpecRunner *plainRunner = [[Q4SpecRunner alloc] initWithTarget:dec draft:nil targetIdentity:tid draftIdentity:did draftName:@"none (plain greedy)" artifactSHA256:df.weightPayloadSHA256];
+    Q4DFlash2 *df = loadDraft ? [[Q4DFlash2 alloc] initWithDecoder:dec weightsDirectory:dfDir library:lib
+                                      packedDirectory:draftPacked bits:draftBits batchedHead:draftBatchHead error:&err] : nil;
+    if (loadDraft && !df) return die(err.localizedDescription ?: @"DFlash2 init failed");
+    double dfS = loadDraft ? now_s() - t0 : 0;
+    if (loadDraft) [memory addObject:mem(device, @"after DFlash2 load")];
+    Q4DFlash2Runner *runner = df ? [[Q4DFlash2Runner alloc] initWithTarget:dec draft:df targetIdentity:tid draftIdentity:did
+        draftName:@"qwen4-dflash2-162f0a55" artifactSHA256:df.weightPayloadSHA256] : nil;
+    Q4SpecRunner *plainRunner = ![arm isEqualToString:@"spec"] ? [[Q4SpecRunner alloc] initWithTarget:dec draft:nil
+        targetIdentity:tid draftIdentity:did draftName:@"none (plain greedy)" artifactSHA256:df.weightPayloadSHA256 ?: @DFLASH2_SOURCE_SHA256] : nil;
 
     NSMutableDictionary *root = [@{
         @"tool": @"phase2/tests/dflash2_decode/dflash2_run.m", @"pack": pack, @"dflash2_dir": dfDir, @"pack_id": manifest[@"pack_id"] ?: @"",
-        @"target_identity": tid, @"draft_identity": did, @"draft_base_model": base, @"draft_base_matches_pack_repo": @(baseMatches),
-        @"dflash2_artifact_sha256": df.weightPayloadSHA256, @"dflash2_source_sha256": @DFLASH2_SOURCE_SHA256,
+        @"target_identity":tid, @"draft_identity":df ? did : (id)NSNull.null, @"draft_base_model":df ? base : (id)NSNull.null,
+        @"draft_base_matches_pack_repo":df ? @(baseMatches) : NSNull.null,
+        @"dflash2_artifact_sha256":df.weightPayloadSHA256 ?: (id)NSNull.null, @"dflash2_source_sha256":@DFLASH2_SOURCE_SHA256,
         @"dflash2_pinned_revision": @DFLASH2_SOURCE_REVISION,
         @"hardware": @{@"model": sysctl_str("hw.model"), @"cpu": sysctl_str("machdep.cpu.brand_string"), @"os": NSProcessInfo.processInfo.operatingSystemVersionString,
                        @"physical_memory_bytes": @(NSProcessInfo.processInfo.physicalMemory), @"metal_device": device.name},
-        @"draft_options":@{@"storage":draftPacked ? @"native-affine" : @"bf16", @"bits":@(draftBits ?: 16),
-                           @"batched_head":@(draftBatchHead), @"payload_bytes":@(df.weightPayloadBytes),
-                           @"payload_sha256":df.weightPayloadSHA256},
-        @"options": @{@"prompts": names, @"prompt_file": promptFile ? [NSString stringWithFormat:@"%@ (sha256 %@)", promptFile, promptFileSha] : @"prompt_tokens.json next to the executable", @"k": ks, @"max_new": @(maxNew), @"repeats": @(repeats), @"eos": eosArg ?: @"none (fixed-count)", @"trace": @(trace)},
+        @"draft_options":@{@"storage":df ? (draftPacked ? @"native-affine" : @"bf16") : @"none", @"bits":@(df ? (draftBits ?: 16) : 0),
+                           @"batched_head":@(df && draftBatchHead), @"payload_bytes":@(df.weightPayloadBytes),
+                           @"payload_sha256":df.weightPayloadSHA256 ?: (id)NSNull.null, @"budget_reserved_bytes":@(draftReserve)},
+        @"options": @{@"prompts": names, @"prompt_file": turnFile ? @"pinned native-turns.json" :
+                           (promptFile ? [NSString stringWithFormat:@"%@ (sha256 %@)", promptFile, promptFileSha] : @"prompt_tokens.json next to the executable"),
+                      @"prompt_file_sha256":promptFileSha ?: (id)NSNull.null, @"k": arm && !loadDraft ? @[@0] : ks,
+                      @"max_new": @(maxNew), @"repeats": @(repeats), @"eos": eosArg ?: @"none (fixed-count, no logits mask)",
+                      @"stop_ids": u32_array((const uint32_t *)eosIds,nEos), @"trace": @(trace)},
         @"target_options":@{@"batched_affine":@(targetOptions.batchedAffine), @"deferred_engram":@(targetOptions.deferredEngram),
                             @"prefix_commit":@(targetOptions.prefixCommit), @"b1_affine":@(targetOptions.b1Affine),
+                            @"final_tail_mma":@(targetOptions.finalTailMMA), @"final_tail_mma_available":@(dec.finalTailMMAAvailable),
                             @"legacy_midpoint_gain":@(targetOptions.legacyMidpointGain),
                             @"midpoint_gain_mode":dec.usesCalibratedMidpointGain ? @"calibrated" :
                                 (targetOptions.expertMode == Q4DecoderExpertSplitResearchMidpoint ? @"unity" : @"not_applicable"),
@@ -373,7 +461,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     } mutableCopy];
     NSMutableArray *runs = [NSMutableArray array], *warm = [NSMutableArray array];
     root[@"runs"] = runs; root[@"warmup"] = warm;
-    if (coldMode || targetOptions.lo2SeedFile || targetOptions.heavyExact) {
+    if (arm || coldMode || targetOptions.lo2SeedFile || targetOptions.heavyExact) {
         q4_decoder_seed_startup seed;
         const BOOL seeded = [dec getLo2SeedStartup:&seed];
         root[@"target_startup"] = @{@"low_slot_capacity":@(initialTargetMemory.split_low_slots),
@@ -381,6 +469,40 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             @"lo2_seed_pread_calls":@(seed.pread_calls), @"lo2_seed_pread_bytes":@(seed.pread_bytes),
             @"lo2_seed_wall_ns":@(seed.wall_ns), @"heavy_exact":@(targetOptions.heavyExact),
             @"heavy_exact_min_misses_per_token_layer":@3, @"heavy_rollback_bytes":@(initialTargetMemory.heavy_rollback_bytes)};
+    }
+    if (arm) {
+        root[@"arm"] = @{@"mode":arm, @"pid":@(getpid()), @"processes":@1, @"warmup_runs":@0,
+            @"ordered_replay":@(turnFile != nil), @"max_decode_batch":@(loadDraft ? 1 + ks.firstObject.unsignedIntValue : 1),
+            @"sequence":@"fresh target sequence each request; DFlash2 resets context; no cross-request prompt prefix or KV reuse",
+            @"cache":@"one process across requests; exact slot budget shared by plain/spec; expert low-plane cache retained; OS file cache not purged"};
+        root[@"clock"] = @"CLOCK_UPTIME_RAW: generation entry to first native ready ID and to return; plain after output write, DFlash2 first ID after prefill/context ingest and later cohorts after successful resolve and copy. No IPC, tokenization, SSE, metric reduction, or receipt I/O.";
+        const Q4SpecOptions o = {.k=ks.firstObject.unsignedIntValue, .max_new=(uint32_t)maxNew,
+            .eos=nEos ? eosIds : NULL, .n_eos=nEos};
+        for (NSString *name in names) @autoreleasepool {
+            NSDictionary *entry = prompts[name];
+            NSArray *inputIDs = entry[@"input_ids"];
+            NSDictionary *record = arm_turn(arm,name,inputIDs,o,profileTarget,YES,dec,plainRunner,runner,&err);
+            if (!record) {
+                root[@"error"] = [NSString stringWithFormat:@"%@: %@", name, err.localizedDescription ?: @"generation failed"];
+                root[@"exit_code"] = @1;
+                if (!write_json(root,outPath)) return die(@"cannot write incomplete artifact");
+                return die(root[@"error"]);
+            }
+            NSMutableDictionary *indexed = [record mutableCopy];
+            indexed[@"input_ids"] = inputIDs;
+            indexed[@"turn"] = @(runs.count);
+            indexed[@"prompt_cached_tokens"] = @0;
+            indexed[@"expert_cache_state"] = runs.count ? @"same-process retained" : @"first request, no conditioning";
+            if (entry[@"domain"]) indexed[@"domain"] = entry[@"domain"];
+            [runs addObject:indexed];
+            [memory addObject:mem(device, [@"after turn " stringByAppendingString:name])];
+            if (!write_json(root,outPath)) return die(@"cannot write partial artifact");
+        }
+        root[@"complete"] = @YES; root[@"exit_code"] = @0;
+        if (!write_json(root,outPath)) return die(@"cannot write artifact");
+        fprintf(stderr,"dflash2_run: wrote %s (%lu %s turns, one process, no warmup)\n",
+                outPath.UTF8String,(unsigned long)runs.count,arm.UTF8String);
+        return 0;
     }
     if (coldMode) {
         root[@"cold_first_turn"] = @{@"mode":coldMode, @"prior_prompt_count":@0, @"warmup_runs":@0,
@@ -390,7 +512,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         if (![ids isKindOfClass:NSArray.class] || !ids.count || ids.count > 4096) return die(@"cold prompt must have 1...4096 input IDs");
         Q4SpecOptions o = {.k = ks.firstObject.unsignedIntValue, .max_new = (uint32_t)maxNew,
                           .eos = nEos ? eosIds : NULL, .n_eos = nEos, .trace = trace};
-        NSDictionary *record = cold_turn(coldMode,name,ids,o,dec,plainRunner,runner,&err);
+        NSDictionary *record = arm_turn(coldMode,name,ids,o,YES,NO,dec,plainRunner,runner,&err);
         [memory addObject:mem(device, @"after cold first turn")];
         if (record) [runs addObject:record];
         else root[@"error"] = err.localizedDescription ?: @"cold first turn failed";

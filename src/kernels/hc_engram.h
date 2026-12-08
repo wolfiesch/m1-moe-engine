@@ -70,6 +70,11 @@ NSUInteger hc_ple_workspace_bytes(hc_tile tile, const hc_ple_weights *weights);
 BOOL hc_encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
                    const hc_mix_weights *weights, hc_slice hidden, hc_slice mixed,
                    hc_slice injection, hc_slice workspace);
+/* Final no-inject mix only. Try the optional up-projection PSO, with the
+ * identical packed/scalar fallback. `usedMMA` reports the dispatch encoded. */
+BOOL hc_encode_final_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                         const hc_mix_weights *weights, hc_slice hidden, hc_slice mixed, hc_slice workspace,
+                         id<MTLComputePipelineState> upMMA, BOOL *usedMMA);
 BOOL hc_encode_combine(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
                        hc_slice hidden, hc_slice block, hc_slice injection, hc_slice output);
 

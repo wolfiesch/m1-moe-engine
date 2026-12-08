@@ -136,6 +136,7 @@ typedef struct {
 typedef struct {
     Q4EdgeResult *__strong output;
     id<MTLBuffer> __strong decisions;
+    id<MTLBuffer> __strong verificationLogits;
     unsigned residual;
 } tile_result;
 
@@ -269,6 +270,9 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         split != (splitPath.length != 0) || (split && !options.splitMemoryBudgetBytes)) {
         reject(error,@"Invalid expert mode, split directory/budget or physical tile limit"); return nil;
     }
+    if (options.forceExactSplit && !exact) {
+        reject(error,@"Lockstep exact fetch requires split-exact mode"); return nil;
+    }
     if ((seedFile && (!split || !seedFile[0])) ||
         (options.heavyExact && options.expertMode != Q4DecoderExpertSplitResearchMidpoint)) {
         reject(error,@"Low-plane seed requires split mode; heavy exact requires research split"); return nil;
@@ -286,6 +290,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     if (!_layers) return nil;
     _edges = [[Q4NativeEdges alloc] initWithPack:_pack device:device library:lib resident:_layers.residentBuffer textConfig:cfg error:error];
     if (!_edges) return nil;
+    _finalTailMMAAvailable = options.finalTailMMA && [_edges prepareFinalTailMMAWithLibrary:lib];
     if (split) {
         const uint32_t verifyWidth = MIN(_configuredTileLimit, Q4_NATIVE_TRANSACTION_MAX);
         const uint64_t prefixBytes = options.prefixCommit ?
@@ -603,8 +608,15 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     id<MTLComputeCommandEncoder> enc = q4_layer_compute_encoder(cb,range,YES,YES);
     if (!enc) return reject(error,@"Could not begin output encoder");
     const hc_slice hidden = whole(_residual[result->residual]);
-    if (verify) result->decisions = [_edges encodeGreedyRows:enc hidden:hidden tokenCount:n error:error];
-    else {
+    if (verify) {
+        id<MTLBuffer> __autoreleasing captured = nil;
+        Q4EdgeTailDispatches dispatches = 0;
+        result->decisions = [_edges encodeGreedyRows:enc hidden:hidden tokenCount:n logits:logits ? &captured : NULL
+                                        dispatches:_profileEnabled ? &dispatches : NULL error:error];
+        result->verificationLogits = captured;
+        if (dispatches & Q4EdgeFinalHCUpMMA) ++_profile.final_hc_up_mma_dispatches;
+        if (dispatches & Q4EdgeLMHeadMMA) ++_profile.lm_head_mma_dispatches;
+    } else {
         uint32_t row = n-1;
         result->output = [_edges encodeOutput:enc hidden:hidden tokenCount:n logitsRows:logits ? &row : NULL
                                        count:logits ? 1 : 0 greedyLast:greedy error:error];
@@ -728,7 +740,8 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             if (status) return cache_error(error,@"Binding split readiness",status);
         }
         const BOOL prefix = verify && _options.prefixCommit && chunk.tokenCount>1;
-        if (![self beginTile:chunk command:cb transaction:transaction checkpoint:verify && !recovery
+        const BOOL checkpoint = verify && (!recovery || _options.forceExactSplit);
+        if (![self beginTile:chunk command:cb transaction:transaction checkpoint:checkpoint
                     deferred:_options.deferredEngram && !recovery prefix:prefix timing:&timing error:error]) return NO;
         if (_profileEnabled && recovery) ++_profile.exact_recovery_tiles;
         unsigned tapSlot = 0, cur = 0;
@@ -794,7 +807,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         (void)q4_bitcache_prefetch(_prediction,_causalKeys,RouteKeysPerToken); /* backpressure is not a wait */
 }
 - (void)prefetchCommittedRoutes {
-    if (!_cache || !_trace.committed || !_trace.verdicts) return;
+    if (!_cache || _options.forceExactSplit || !_trace.committed || !_trace.verdicts) return;
     for (unsigned l=0; l<_layerCount; ++l) {
         const moe_split_verdict *v = _trace.verdicts+l*_tileLimit+_trace.tokenCount-1;
         for (unsigned k=0; k<Q4_ROUTER_K; ++k)
@@ -816,6 +829,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     verifying:(uint32_t *)targets forceExact:(BOOL)forceExact error:(NSError **)error {
     _trace.verdicts = NULL; _trace.committed = NO;
     if (![self cacheHealthy:error]) return NO;
+    forceExact |= _options.forceExactSplit;
     Q4EdgeChunk *chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL
                                            deferredRows:_options.deferredEngram && !forceExact error:error];
     if (!chunk) return NO; /* Engram I/O starts before any encoder. */
@@ -861,7 +875,10 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             if (![_edges finishChunk:chunk success:YES error:error]) return NO;
         }
         chunk = nil;
-        if (logits) memcpy(logits,result.output.logits.contents,(size_t)_edges.vocabSize*sizeof(float));
+        if (logits) {
+            id<MTLBuffer> output = targets ? result.verificationLogits : result.output.logits;
+            memcpy(logits,output.contents,(size_t)(targets ? n : 1)*_edges.vocabSize*sizeof(float));
+        }
         if (greedy) memcpy(greedy,result.output.greedy.contents,sizeof *greedy);
         _lastBuffer = _residual[result.residual]; _lastTileCount = n;
         if (taps) tap_record(&_taps,targets != NULL,_cursor,n);
@@ -898,10 +915,15 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     @finally { if (begin) _profile.host_wall_ns += [self profileClock]-begin; }
 }
 - (BOOL)verifyInputs:(const uint32_t *)ids count:(uint32_t)n argmax:(uint32_t *)rows error:(NSError **)error {
+    return [self verifyInputs:ids count:n argmax:rows logits:NULL error:error];
+}
+
+- (BOOL)verifyInputs:(const uint32_t *)ids count:(uint32_t)n argmax:(uint32_t *)rows
+               logits:(float *)logits error:(NSError **)error {
     if (!_cursor || !_capacity || _pending || !rows || !ids || !n || n > Q4_SPARSE_ATTN_SPECULATION_MAX ||
         n > _tileLimit || n > _capacity-_cursor) return reject(error,@"Verify requires a committed prefix and room for 1–8 inputs");
     const uint64_t begin = [self profileClock];
-    const BOOL ok = [self tile:ids count:n logits:NULL greedy:NULL verifying:rows forceExact:NO error:error];
+    const BOOL ok = [self tile:ids count:n logits:logits greedy:NULL verifying:rows forceExact:NO error:error];
     if (!ok) { [_txn invalidate]; _capacity = 0; }
     if (begin) _profile.host_wall_ns += [self profileClock]-begin;
     return ok;

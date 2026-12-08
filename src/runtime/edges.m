@@ -219,6 +219,7 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
     id<MTLBuffer> _resident;
     Q4HCMetal *_hc;
     id<MTLComputePipelineState> _embed, _select, _affine, _affineBatch, _argmaxPartial, _argmaxFinish;
+    id<MTLComputePipelineState> _finalHCUpMMA, _lmHeadMMA;
     hc_weight _embedding, _head;
     hc_mix_weights _mixer;
     NSDictionary<NSNumber *,Q4EdgePLE *> *_ple;
@@ -578,8 +579,20 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
     return YES;
 }
 
+- (BOOL)prepareFinalTailMMAWithLibrary:(id<MTLLibrary>)library {
+    const q4_affine_view up = _mixer.up.layout.affine, head = _head.layout.affine;
+    if (up.bits != 8 || head.bits != 4 || !q4_affine_tail_mma_shape(up) || !q4_affine_tail_mma_shape(head)) return NO;
+    id<MTLComputePipelineState> upPSO = q4_affine_tail_mma_pipeline(_device,library,up);
+    id<MTLComputePipelineState> headPSO = upPSO ? q4_affine_tail_mma_pipeline(_device,library,head) : nil;
+    if (!headPSO) return NO;
+    _finalHCUpMMA = upPSO;
+    _lmHeadMMA = headPSO;
+    return YES;
+}
+
 - (id<MTLBuffer>)encodeFinalMixer:(id<MTLComputeCommandEncoder>)enc hidden:(hc_slice)hidden
-                             count:(uint32_t)count error:(NSError **)error {
+                             count:(uint32_t)count upMMA:(id<MTLComputePipelineState>)upMMA
+                            usedMMA:(BOOL *)usedMMA error:(NSError **)error {
     const hc_tile tile = {count,_hiddenSize,_rmsEpsilon};
     const NSUInteger workBytes = hc_mix_workspace_bytes(tile,_mixer.rank);
     if (!workBytes || workBytes > _device.maxBufferLength) {
@@ -591,7 +604,7 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
     if (!mixed || !work) { failure(error,PACKFMT_NOMEM,@"Cannot allocate final mixer workspace"); return nil; }
     /* The final mixer is the output norm (phase1/reference/golden.py:176–186).
      * Its RMSNorm lives inside the four-stream no-inject mix, never after it. */
-    if (!hc_encode_mix(_hc,enc,tile,&_mixer,hidden,(hc_slice){mixed,0},(hc_slice){0},(hc_slice){work,0})) {
+    if (!hc_encode_final_mix(_hc,enc,tile,&_mixer,hidden,(hc_slice){mixed,0},(hc_slice){work,0},upMMA,usedMMA)) {
         failure(error,PACKFMT_INVALID,@"Cannot encode final mixer"); return nil;
     }
     return mixed;
@@ -630,17 +643,32 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
 
 - (id<MTLBuffer>)encodeGreedyRows:(id<MTLComputeCommandEncoder>)enc hidden:(hc_slice)hidden
                               tokenCount:(uint32_t)count error:(NSError **)error {
+    return [self encodeGreedyRows:enc hidden:hidden tokenCount:count logits:NULL dispatches:NULL error:error];
+}
+
+- (id<MTLBuffer>)encodeGreedyRows:(id<MTLComputeCommandEncoder>)enc hidden:(hc_slice)hidden
+                              tokenCount:(uint32_t)count logits:(id<MTLBuffer> __autoreleasing *)capturedLogits
+                              dispatches:(Q4EdgeTailDispatches *)dispatches error:(NSError **)error {
     const uint32_t width = _hiddenSize*Q4_HC_STREAMS;
     const NSUInteger rowBytes = (NSUInteger)_vocabSize*sizeof(float);
     if (!enc || !count || count > UINT32_MAX/width || count > _device.maxBufferLength/rowBytes ||
         !slice_fits(hidden,(NSUInteger)count*width*sizeof(float))) {
         failure(error,PACKFMT_INVALID,@"Invalid greedy output tile"); return nil;
     }
-    id<MTLBuffer> logits = [_device newBufferWithLength:(NSUInteger)count*rowBytes options:MTLResourceStorageModePrivate];
+    const MTLResourceOptions storage = capturedLogits ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
+    id<MTLBuffer> logits = [_device newBufferWithLength:(NSUInteger)count*rowBytes options:storage];
     if (!logits) { failure(error,PACKFMT_NOMEM,@"Cannot allocate temporary greedy logits"); return nil; }
-    id<MTLBuffer> mixed = [self encodeFinalMixer:enc hidden:hidden count:count error:error];
-    if (!mixed || ![self encodeLogits:enc mixed:(hc_slice){mixed,0} output:logits count:count error:error]) return nil;
-    return [self encodeArgmax:enc logits:(hc_slice){logits,0} count:count error:error];
+    BOOL usedUpMMA = NO;
+    id<MTLBuffer> mixed = [self encodeFinalMixer:enc hidden:hidden count:count
+                                          upMMA:_finalHCUpMMA usedMMA:&usedUpMMA error:error];
+    if (!mixed) return nil;
+    const BOOL usedHeadMMA = _lmHeadMMA && q4_affine_encode_tail_mma_f32(enc,_lmHeadMMA,_resident,_head.layout.affine,
+                                                                        mixed,0,logits,0,count);
+    if (!usedHeadMMA && ![self encodeLogits:enc mixed:(hc_slice){mixed,0} output:logits count:count error:error]) return nil;
+    if (dispatches) *dispatches = (usedUpMMA ? Q4EdgeFinalHCUpMMA : 0) | (usedHeadMMA ? Q4EdgeLMHeadMMA : 0);
+    id<MTLBuffer> ids = [self encodeArgmax:enc logits:(hc_slice){logits,0} count:count error:error];
+    if (ids && capturedLogits) *capturedLogits = logits;
+    return ids;
 }
 
 - (Q4EdgeResult *)encodeOutput:(id<MTLComputeCommandEncoder>)enc hidden:(hc_slice)hidden
@@ -694,7 +722,7 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
         [enc dispatchThreads:MTLSizeMake(width,rows,1) threadsPerThreadgroup:MTLSizeMake(_select.threadExecutionWidth,1,1)];
         input = (hc_slice){selected,0};
     }
-    id<MTLBuffer> mixed = [self encodeFinalMixer:enc hidden:input count:rows error:error];
+    id<MTLBuffer> mixed = [self encodeFinalMixer:enc hidden:input count:rows upMMA:nil usedMMA:NULL error:error];
     if (!mixed ||
         (count && ![self encodeLogits:enc mixed:(hc_slice){mixed,0} output:result.logits count:count error:error]) ||
         (addGreedy && ![self encodeLogits:enc mixed:(hc_slice){mixed,(NSUInteger)count*_hiddenSize*sizeof(float)}
