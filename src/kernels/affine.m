@@ -118,6 +118,14 @@ BOOL q4_affine_encode_batched(id<MTLComputeCommandEncoder> enc,
                   tokens, inputDtype, outputDtype);
 }
 
+BOOL q4_affine_encode_tile_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> batch,
+                               id<MTLBuffer> weights, q4_affine_view v,
+                               id<MTLBuffer> input, NSUInteger inputOffset,
+                               id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens) {
+    return tokens >= 4 && encode(enc, batch, BatchDispatch, weights, v, input, inputOffset,
+                                 output, outputOffset, tokens, Q4_DTYPE_F32, Q4_DTYPE_F32);
+}
+
 BOOL q4_affine_encode_b1_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
                              id<MTLBuffer> weights, q4_affine_view v,
                              id<MTLBuffer> input, NSUInteger inputOffset,

@@ -114,10 +114,12 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
     id<MTLCommandQueue> _queue;
     dflash2_weights _w;
     BOOL _weightsOpen;
+    unsigned _packedBits;
+    BOOL _batchedHead;
     id<MTLBuffer> _wbuf, _embedBuf, _lmBuf;
     q4_affine_view _embedView, _lmView;
 
-    id<MTLComputePipelineState> _affine, _pGemv, _pEmbed, _pRms, _pHead, _pRing, _pGather, _pConv, _pAttn, _pSilu,
+    id<MTLComputePipelineState> _affine, _affineBatch, _pGemv, _pEmbed, _pRms, _pHead, _pRing, _pGather, _pConv, _pAttn, _pSilu,
         _pAdd, _pTopChunk, _pTopMerge, _pScores, _pWalk;
 
     /* context */
@@ -134,14 +136,22 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
     uint32_t _vocab, _length, _start;
     BOOL _haveContext, _broken, _fault;
     double _appendSeconds, _proposeSeconds;
+    uint32_t _encodedPackedProjections, _encodedBatchedPackedProjections;
 }
 
 @synthesize vocabSize = _vocab, contextLength = _length, contextStart = _start;
+@synthesize weightPayloadSHA256 = _weightPayloadSHA256;
+@synthesize packedProjectionDispatches = _packedProjectionDispatches;
+@synthesize batchedPackedProjectionDispatches = _batchedPackedProjectionDispatches;
+@synthesize batchedHeadDispatches = _batchedHeadDispatches;
+@synthesize totalProposeGPUSeconds = _totalProposeGPUSeconds;
+@synthesize timedProposeCommandBuffers = _timedProposeCommandBuffers;
 
 - (uint32_t)ringCapacity { return kRing; }
 - (double)lastAppendGPUSeconds { return _appendSeconds; }
 - (double)lastProposeGPUSeconds { return _proposeSeconds; }
 - (NSDictionary<NSString *, id<MTLBuffer>> *)debugBuffers { return _debug; }
+- (NSUInteger)weightPayloadBytes { return (NSUInteger)_w.file_bytes; }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device
                          queue:(id<MTLCommandQueue>)queue
@@ -153,10 +163,32 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
                         lmHead:(id<MTLBuffer>)lmHeadBuffer
                     lmHeadView:(q4_affine_view)lmHeadView
                          error:(NSError **)error {
+    return [self initWithDevice:device queue:queue library:library weightsDirectory:weightsDirectory
+                   verifySHA256:verifySHA256 packedDirectory:nil bits:0 batchedHead:NO
+                      embedding:embeddingBuffer embedView:embeddingView lmHead:lmHeadBuffer lmHeadView:lmHeadView
+                          error:error];
+}
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+                         queue:(id<MTLCommandQueue>)queue
+                       library:(id<MTLLibrary>)library
+              weightsDirectory:(NSString *)weightsDirectory
+                  verifySHA256:(BOOL)verifySHA256
+               packedDirectory:(NSString *)packedDirectory
+                          bits:(unsigned)bits
+                   batchedHead:(BOOL)batchedHead
+                     embedding:(id<MTLBuffer>)embeddingBuffer
+                     embedView:(q4_affine_view)embeddingView
+                        lmHead:(id<MTLBuffer>)lmHeadBuffer
+                    lmHeadView:(q4_affine_view)lmHeadView
+                         error:(NSError **)error {
     if (!(self = [super init])) return nil;
-    if (!device || !queue || !library || !weightsDirectory || !embeddingBuffer || !lmHeadBuffer ||
-        queue.device != device) {
-        df2_fail(error, @"DFlash2: device, queue, library, weights directory, embedding and lm_head are required");
+    if (!device || !queue || !library || !embeddingBuffer || !lmHeadBuffer || queue.device != device) {
+        df2_fail(error, @"DFlash2: device, queue, library, embedding and lm_head are required");
+        return nil;
+    }
+    if (packedDirectory ? (bits != 4 && bits != 8) : (!weightsDirectory || bits != 0)) {
+        df2_fail(error, @"DFlash2: provide a packed directory with 4 or 8 bits, or a raw weights directory with 0 bits");
         return nil;
     }
     if (!native_matrix(embeddingView, DFLASH2_VOCAB, kH, embeddingBuffer.length) ||
@@ -171,14 +203,20 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
     _lmBuf = lmHeadBuffer;
     _lmView = lmHeadView;
     _vocab = DFLASH2_VOCAB;
+    _packedBits = bits;
+    _batchedHead = batchedHead;
 
     char msg[512] = "";
-    if (dflash2_weights_open(weightsDirectory.fileSystemRepresentation, verifySHA256 ? DFLASH2_OPEN_VERIFY_SHA256 : 0,
-                             &_w, msg, sizeof msg)) {
+    const int load = packedDirectory
+        ? dflash2_weights_open_packed(packedDirectory.fileSystemRepresentation, bits, &_w, msg, sizeof msg)
+        : dflash2_weights_open(weightsDirectory.fileSystemRepresentation, verifySHA256 ? DFLASH2_OPEN_VERIFY_SHA256 : 0,
+                               &_w, msg, sizeof msg);
+    if (load) {
         df2_fail(error, [NSString stringWithFormat:@"DFlash2: cannot open weights: %s", msg]);
         return nil;
     }
     _weightsOpen = YES;
+    if (_w.payload_sha256[0]) _weightPayloadSHA256 = @(_w.payload_sha256);
     _wbuf = dflash2_weights_newBuffer(&_w, device);
     if (!_wbuf) {
         df2_fail(error, @"DFlash2: Metal refused the memory-mapped weights buffer");
@@ -188,8 +226,16 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
 
     _affine = q4_affine_pipeline(device, library, error);
     if (!_affine) return nil;
+    if (bits || batchedHead) {
+        _affineBatch = q4_affine_batch_pipeline(device, library, error);
+        if (!_affineBatch) return nil;
+    }
+    if (!bits) {
+        _pGemv = df2_pipeline(device, library, @"df2_gemv", 128, error);
+        if (!_pGemv) return nil;
+    }
     struct { NSString *name; NSUInteger threads; __strong id<MTLComputePipelineState> *slot; } kernels[] = {
-        {@"df2_gemv", 128, &_pGemv},         {@"df2_embed", 256, &_pEmbed},       {@"df2_rms_rows", 256, &_pRms},
+        {@"df2_embed", 256, &_pEmbed},       {@"df2_rms_rows", 256, &_pRms},
         {@"df2_head_norm_rope", 128, &_pHead}, {@"df2_ring_copy", 1, &_pRing},    {@"df2_gather_feats", 1, &_pGather},
         {@"df2_conv_mix", 1, &_pConv},       {@"df2_attention", 256, &_pAttn},    {@"df2_silu_mul", 1, &_pSilu},
         {@"df2_add", 1, &_pAdd},             {@"df2_topk_chunk", 256, &_pTopChunk}, {@"df2_topk_merge", 256, &_pTopMerge},
@@ -257,6 +303,17 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
                weightsDirectory:(NSString *)weightsDirectory
                         library:(id<MTLLibrary>)library
                           error:(NSError **)error {
+    return [self initWithDecoder:decoder weightsDirectory:weightsDirectory library:library
+                 packedDirectory:nil bits:0 batchedHead:NO error:error];
+}
+
+- (instancetype)initWithDecoder:(Q4Decoder *)decoder
+               weightsDirectory:(NSString *)weightsDirectory
+                        library:(id<MTLLibrary>)library
+                packedDirectory:(NSString *)packedDirectory
+                           bits:(unsigned)bits
+                    batchedHead:(BOOL)batchedHead
+                          error:(NSError **)error {
     /* Embedding and lm_head are the exact matrices the decoder's edges bound and validated against
      * its own pack and resident buffer: nothing is re-resolved from an independent path. */
     id<MTLBuffer> embed = nil, lm = nil;
@@ -266,10 +323,9 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
         df2_fail(error, @"DFlash2: the decoder exposes no native embedding / lm_head");
         return nil;
     }
-    /* The draft checkpoint is hashed once per load (790 MB) and rejected on any deviation from the pin. */
     return [self initWithDevice:decoder.queue.device queue:decoder.queue library:library
-               weightsDirectory:weightsDirectory verifySHA256:YES embedding:embed embedView:embedView lmHead:lm
-                     lmHeadView:lmView error:error];
+               weightsDirectory:weightsDirectory verifySHA256:YES packedDirectory:packedDirectory bits:bits
+                    batchedHead:batchedHead embedding:embed embedView:embedView lmHead:lm lmHeadView:lmView error:error];
 }
 
 - (void)dealloc {
@@ -301,7 +357,32 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
            M:(uint32_t)M
            x:(id<MTLBuffer>)x xOff:(NSUInteger)xo xStride:(uint32_t)xs
            y:(id<MTLBuffer>)y yOff:(NSUInteger)yo yStride:(uint32_t)ys {
-    if (t->rank != 2 || t->shape[0] != N || t->shape[1] != K || K % 256 || N % 16 || !M || M > 8) {
+    if (t->rank != 2 || t->shape[0] != N || t->shape[1] != K || !M || M > kBlock ||
+        t->affine.bits != _packedBits) {
+        _fault = YES;
+        return;
+    }
+    if (_packedBits) {
+        /* All affine call sites start at a byte offset into contiguous FP32 rows, not a
+         * different leading dimension. Nonzero xo (selector skips the anchor) is supported. */
+        const q4_affine_view v = t->affine;
+        if (v.rows != N || v.cols != K || xs != K || ys != N) {
+            _fault = YES;
+            return;
+        }
+        const BOOL tiled = M >= 4;
+        const BOOL encoded = tiled
+            ? q4_affine_encode_tile_f32(e, _affineBatch, _wbuf, v, x, xo, y, yo, M)
+            : q4_affine_encode(e, _affine, _wbuf, v, x, xo, y, yo, M, Q4_DTYPE_F32, Q4_DTYPE_F32);
+        if (!encoded) {
+            _fault = YES;
+            return;
+        }
+        ++_encodedPackedProjections;
+        _encodedBatchedPackedProjections += tiled;
+        return;
+    }
+    if (K % 256 || N % 16) {
         _fault = YES;
         return;
     }
@@ -431,6 +512,7 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
     _broken = YES; /* until this tile has fully landed */
     id<MTLCommandBuffer> cmd = [_queue commandBuffer];
     id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
+    _encodedPackedProjections = _encodedBatchedPackedProjections = 0;
     for (uint32_t j0 = 0; j0 < rows; j0 += kBlock) {
         const uint32_t r = MIN((uint32_t)kBlock, rows - j0);
         const df2_gather_args g = {.rows = r, .width = kH, .row0 = skip + j0, .out_stride = kFeat};
@@ -464,6 +546,8 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
         return df2_fail(error, @"DFlash2: internal tensor shape mismatch while encoding context");
     }
     if (![self run:cmd seconds:&_appendSeconds error:error]) return NO;
+    _packedProjectionDispatches += _encodedPackedProjections;
+    _batchedPackedProjectionDispatches += _encodedBatchedPackedProjections;
     _broken = NO;
     if (!_haveContext) {
         _haveContext = YES;
@@ -490,6 +574,7 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
     df2_rope_table(_tabBlock.contents, _length, kBlock);
 
     _fault = NO;
+    _encodedPackedProjections = _encodedBatchedPackedProjections = 0;
     _broken = YES;
     id<MTLCommandBuffer> cmd = [_queue commandBuffer];
     id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
@@ -558,7 +643,11 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
 
     /* Selector: target lm_head over final rows 1...n, top 16, scores, greedy walk. */
     const NSUInteger hiddenBytes = (NSUInteger)kH * sizeof(float);
-    if (!q4_affine_encode(e, _affine, _lmBuf, _lmView, _final, hiddenBytes, _logits, 0, n, Q4_DTYPE_F32, Q4_DTYPE_F32)) {
+    const BOOL tiledHead = _batchedHead && n >= 4;
+    const BOOL headEncoded = tiledHead
+        ? q4_affine_encode_tile_f32(e, _affineBatch, _lmBuf, _lmView, _final, hiddenBytes, _logits, 0, n)
+        : q4_affine_encode(e, _affine, _lmBuf, _lmView, _final, hiddenBytes, _logits, 0, n, Q4_DTYPE_F32, Q4_DTYPE_F32);
+    if (!headEncoded) {
         [e endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];
@@ -621,6 +710,13 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
             return df2_fail(error, @"DFlash2: selector produced an out-of-range token");
         }
         tokens[i] = walk[8 + i];
+    }
+    _packedProjectionDispatches += _encodedPackedProjections;
+    _batchedPackedProjectionDispatches += _encodedBatchedPackedProjections;
+    _batchedHeadDispatches += tiledHead;
+    if (isfinite(_proposeSeconds) && _proposeSeconds > 0) {
+        _totalProposeGPUSeconds += _proposeSeconds;
+        ++_timedProposeCommandBuffers;
     }
     _broken = NO;
     return YES;

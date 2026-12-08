@@ -2,9 +2,9 @@
 using namespace metal;
 #include "../../include/q4_contract.h"
 
-/* DFlash2 drafter kernels. Raw BF16 weights (one shared buffer, byte offsets in the args), FP32
- * activations and K/V rings, precise math (compile with -fno-fast-math). The target's embedding
- * is read from its Q4 affine table; the target lm_head product is q4_affine_project (affine.metal). */
+/* DFlash2 drafter kernels. FP32 activations and K/V rings; precise math (compile with
+ * -fno-fast-math). Raw BF16 tensors use byte offsets into the draft buffer, also in packed
+ * mode. Packed dense projections and the target lm_head run in affine.metal. */
 
 constant constexpr uint kGroup = 256;
 constant constexpr uint kSimds = kGroup / 32;
@@ -405,7 +405,7 @@ kernel void df2_topk_merge(device const float *part_v [[buffer(0)]], device cons
 /* ---------------------------------------------------------------- candidate selector */
 
 struct df2_score_args {
-    ulong pred_off, succ_off;   /* codebooks [vocab, 256] BF16 */
+    ulong pred_off, succ_off;   /* gathered codebook rows [vocab, 256], always raw BF16 */
     uint rows;                  /* proposals (hidden rows 1...rows) */
     uint rank;
     uint pad0, pad1;

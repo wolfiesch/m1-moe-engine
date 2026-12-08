@@ -36,6 +36,13 @@ BOOL q4_affine_encode_batched(id<MTLComputeCommandEncoder> enc,
                               id<MTLBuffer> input, NSUInteger inputOffset, id<MTLBuffer> output, NSUInteger outputOffset,
                               uint32_t tokens, uint32_t inputDtype, uint32_t outputDtype);
 
+/* Explicit FP32 tile dispatch for four or more token rows. Does not consult
+ * or change the target's thread-local batch or B1 settings. */
+BOOL q4_affine_encode_tile_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> batch,
+                               id<MTLBuffer> weights, q4_affine_view v,
+                               id<MTLBuffer> input, NSUInteger inputOffset,
+                               id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens);
+
 /* Explicit one-token FP32→FP32 candidate. The caller selects it only for
  * that shape and retains q4_affine_encode as the unchanged baseline.
  * Native group-64 Q4/Q8 views and byte offsets have the same contract. */

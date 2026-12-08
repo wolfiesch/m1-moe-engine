@@ -14,9 +14,10 @@ NS_ASSUME_NONNULL_BEGIN
  * greedy predecessor walk. There is no CPU forward; the host only builds RoPE tables
  * (double -> float) and reads the proposed token ids back.
  *
- * Weights are the raw BF16 checkpoint in ONE shared no-copy buffer (dflash2_weights). Activations
- * and the K/V rings are FP32 (rings: 5 layers x 2 x 2048 slots x 256 floats ~ 21 MB).
- * Embedding and lm_head are the TARGET's resident Q4 affine matrices, read in place.
+ * Draft weights live in one shared no-copy buffer: either the raw BF16 checkpoint or a packed
+ * payload with affine dense projections and raw BF16 norms, conv bases and selector codebooks.
+ * Activations and K/V rings are FP32 (rings: 5 x 2 x 2048 x 256 floats ~ 21 MB).
+ * Embedding and lm_head are the TARGET's resident native affine matrices, read in place.
  *
  * Context semantics (what the drafter attends to):
  *   - appendContext: ONLY COMMITTED target tap slices (q4_dflash2_target_taps.committed == YES).
@@ -53,6 +54,24 @@ NS_ASSUME_NONNULL_BEGIN
                               embedView:(q4_affine_view)embeddingView
                                  lmHead:(id<MTLBuffer>)lmHeadBuffer
                              lmHeadView:(q4_affine_view)lmHeadView
+                                  error:(NSError *_Nullable *_Nullable)error;
+
+/* Explicit modes. With a packedDirectory and 4 or 8 bits, only the validated packed payload
+ * is opened; weightsDirectory and verifySHA256 are not used. Without a packedDirectory,
+ * bits must be 0 and the raw checkpoint is opened as above. Independently, batchedHead
+ * tiles the target lm_head for 4...7 proposals; 1...3 always use the baseline. */
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device
+                                  queue:(id<MTLCommandQueue>)queue
+                                library:(id<MTLLibrary>)library
+                       weightsDirectory:(nullable NSString *)weightsDirectory
+                           verifySHA256:(BOOL)verifySHA256
+                        packedDirectory:(nullable NSString *)packedDirectory
+                                   bits:(unsigned)bits
+                            batchedHead:(BOOL)batchedHead
+                              embedding:(id<MTLBuffer>)embeddingBuffer
+                              embedView:(q4_affine_view)embeddingView
+                                 lmHead:(id<MTLBuffer>)lmHeadBuffer
+                             lmHeadView:(q4_affine_view)lmHeadView
                                   error:(NSError *_Nullable *_Nullable)error NS_DESIGNATED_INITIALIZER;
 
 /* Target-decoder entry: queue plus the embedding and lm_head matrices the decoder's edges bound
@@ -63,6 +82,24 @@ NS_ASSUME_NONNULL_BEGIN
                         weightsDirectory:(NSString *)weightsDirectory
                                  library:(id<MTLLibrary>)library
                                    error:(NSError *_Nullable *_Nullable)error;
+- (nullable instancetype)initWithDecoder:(Q4Decoder *)decoder
+                        weightsDirectory:(nullable NSString *)weightsDirectory
+                                 library:(id<MTLLibrary>)library
+                         packedDirectory:(nullable NSString *)packedDirectory
+                                    bits:(unsigned)bits
+                             batchedHead:(BOOL)batchedHead
+                                   error:(NSError *_Nullable *_Nullable)error;
+
+/* Verified full file digest (nil only for an explicitly unverified BF16 load), and
+ * payload bytes excluding page padding and target weights. */
+@property(nonatomic, readonly, nullable) NSString *weightPayloadSHA256;
+@property(nonatomic, readonly) NSUInteger weightPayloadBytes;
+/* Cumulative, successful dispatches, not reset with context. Each packed projection
+ * counts once regardless of number of rows or dispatch kind; tiled is the subset
+ * with at least four rows. The target head and codebook gathers are not projections. */
+@property(nonatomic, readonly) uint64_t packedProjectionDispatches;
+@property(nonatomic, readonly) uint64_t batchedPackedProjectionDispatches;
+@property(nonatomic, readonly) uint64_t batchedHeadDispatches;
 
 @property(nonatomic, readonly) uint32_t vocabSize;
 /* Next position (one past the last committed context row) and the first position held. */
@@ -109,6 +146,10 @@ NS_ASSUME_NONNULL_BEGIN
  * propose command buffer, in seconds. Single raw observations, not benchmarks. */
 @property(nonatomic, readonly) double lastAppendGPUSeconds;
 @property(nonatomic, readonly) double lastProposeGPUSeconds;
+/* Cumulative GPU seconds of successful proposals with available timestamps, and the
+ * corresponding number of timed buffers. Neither is reset with context. */
+@property(nonatomic, readonly) double totalProposeGPUSeconds;
+@property(nonatomic, readonly) uint64_t timedProposeCommandBuffers;
 @end
 
 NS_ASSUME_NONNULL_END
