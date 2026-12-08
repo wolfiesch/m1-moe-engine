@@ -160,8 +160,8 @@ static void rows(id<MTLComputeCommandEncoder> e, NSUInteger threads, NSUInteger 
 #define BUFFER(arg, buf) [e setBuffer:(buf) offset:0 atIndex:arg]
 #define BYTES(arg, value) [e setBytes:&(value) length:sizeof(value) atIndex:arg]
 
-static void encode_router(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
-                          const moe_buffers *b, q4_u32 tokens, const moe_workspace *w) {
+static void encode_project(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
+                           const moe_buffers *b, q4_u32 tokens, const moe_workspace *w) {
     [e setComputePipelineState:moe->router_project];
     BUFFER(0, resident);
     [e setBuffer:b->input offset:b->input_offset atIndex:1];
@@ -170,8 +170,10 @@ static void encode_router(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuff
     BYTES(4, moe->views);
     WORK(5, shared_gate);
     rows(e, moe->simd_threads, (NSUInteger)moe->shape.experts + 1, tokens, 1);
+}
 
-    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+static void encode_topk(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_buffers *b,
+                        q4_u32 tokens, const moe_workspace *w) {
     [e setComputePipelineState:moe->router_topk];
     WORK(0, logits);
     WORK(1, topk);
@@ -179,23 +181,34 @@ static void encode_router(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuff
     [e dispatchThreadgroups:MTLSizeMake(tokens, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
-static void encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
-                           id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b,
-                           q4_u32 tokens, const moe_workspace *w) {
+static void encode_router(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
+                          const moe_buffers *b, q4_u32 tokens, const moe_workspace *w) {
+    encode_project(moe, e, resident, b, tokens, w);
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [e setComputePipelineState:moe->gate_up];
+    encode_topk(moe, e, b, tokens, w);
+}
+
+static void bind_experts(id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident, id<MTLBuffer> slab,
+                         id<MTLBuffer> experts, const moe_buffers *b, const moe_workspace *w) {
     BUFFER(0, resident);
     BUFFER(1, slab);
     BUFFER(2, experts);
     WORK(3, topk);
+}
+
+static void encode_gate_up(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_buffers *b,
+                           q4_u32 tokens, const moe_workspace *w) {
+    [e setComputePipelineState:moe->gate_up];
     [e setBuffer:b->input offset:b->input_offset atIndex:4];
     WORK(5, activated);
     BYTES(6, moe->views);
     BYTES(7, moe->shape);
     rows(e, moe->simd_threads, MAX(moe->shape.intermediate, moe->shape.shared_intermediate),
          tokens, Q4_ROUTER_K + 1);
+}
 
-    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+static void encode_down(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_buffers *b,
+                        q4_u32 tokens, const moe_workspace *w) {
     [e setComputePipelineState:moe->down];
     WORK(4, activated);
     WORK(5, down);
@@ -203,9 +216,11 @@ static void encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuf
     BYTES(7, moe->views.shared_down);
     BYTES(8, moe->shape);
     WORK(9, missing);
-    rows(e, moe->simd_threads, moe->shape.hidden, tokens, Q4_ROUTER_K + 1);
+    rows(e, moe->simd_threads, moe->shape.hidden / MOE_DOWN_ROWS_PER_SIMD, tokens, Q4_ROUTER_K + 1);
+}
 
-    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+static void encode_combine(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_buffers *b,
+                           q4_u32 tokens, const moe_workspace *w) {
     [e setComputePipelineState:moe->combine];
     WORK(0, topk);
     WORK(1, shared_gate);
@@ -217,6 +232,18 @@ static void encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuf
     BYTES(7, moe->shape.hidden);
     [e dispatchThreads:MTLSizeMake(moe->shape.hidden, tokens, 1)
         threadsPerThreadgroup:MTLSizeMake(moe->simd_threads, 1, 1)];
+}
+
+static void encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
+                           id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b,
+                           q4_u32 tokens, const moe_workspace *w) {
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    bind_experts(e, resident, slab, experts, b, w);
+    encode_gate_up(moe, e, b, tokens, w);
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    encode_down(moe, e, b, tokens, w);
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    encode_combine(moe, e, b, tokens, w);
 }
 #undef WORK
 #undef BUFFER
@@ -249,3 +276,26 @@ BOOL moe_encode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> 
     encode_experts(moe, encoder, resident, slab, experts, b, tokens, &w);
     return YES;
 }
+
+#ifdef M1MOE_MOE_BENCH_STAGES
+BOOL moe_encode_stage(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                      id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b,
+                      q4_u32 tokens, moe_stage stage) {
+    moe_workspace w;
+    if (!check_buffers(moe, encoder, resident, b, tokens, &w, stage == MOE_STAGE_COMBINE)) return NO;
+    switch (stage) {
+    case MOE_STAGE_PROJECT: encode_project(moe, encoder, resident, b, tokens, &w); return YES;
+    case MOE_STAGE_TOPK: encode_topk(moe, encoder, b, tokens, &w); return YES;
+    case MOE_STAGE_GATE_UP:
+    case MOE_STAGE_DOWN:
+        if (!check_expert_buffers(moe, slab, experts)) return NO;
+        bind_experts(encoder, resident, slab, experts, b, &w);
+        if (stage == MOE_STAGE_GATE_UP) encode_gate_up(moe, encoder, b, tokens, &w);
+        else encode_down(moe, encoder, b, tokens, &w);
+        return YES;
+    case MOE_STAGE_COMBINE: encode_combine(moe, encoder, b, tokens, &w); return YES;
+    case MOE_STAGE_COUNT: break;
+    }
+    return NO;
+}
+#endif

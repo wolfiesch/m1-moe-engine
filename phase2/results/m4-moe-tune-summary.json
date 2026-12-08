@@ -1,0 +1,40 @@
+{
+  "format": "m1moe-metal-moe-tuning-v1",
+  "before_commit": "8234e56cf3587789b0e1c624f2239e4863b6ae83",
+  "before_raw": "phase2/results/m4-moe-full.log",
+  "isolated_stage_raw": "phase2/results/m4-moe-paired-down.log",
+  "comparison_receipt": "phase2/results/m4-moe-tune-interleaved.json",
+  "comparison_raw": "phase2/results/m4-moe-tune-interleaved.log",
+  "comparison_raw_sha256": "e9fcb4948b030176101a5e000bb5335d13dcddb483083562caf960da527dbd2d",
+  "comparison_source_patch": "phase2/results/m4-moe-tune-source.patch",
+  "comparison_source_patch_sha256": "19a870c4d7ed71d3281d2341f264aba227a739e004c4f53d7f96d657648d9354",
+  "comparison_source_sha256": "79a1be0ea5f5d312bb858f561cbac8260a9fede0623d3a8759402d3cfdec6456",
+  "comparison_command_from_before_plus_patch": "bash phase2/tests/moe/run.sh compare",
+  "scenario": "Apple M4 Pro; one token, one serialized command buffer per full cached MoE; no provisioning or I/O; all six variant orders per warm bank in one process and queue; 16 banks; 16483456 logical packed weight bytes per token",
+  "sample_counts_per_variant": {"first_gpu_use": 16, "warmups": 96, "warm_rotating": 96},
+  "selected": "paired-down",
+  "decision": "Paired-down won GPU time in 84/96 warm triplets against single and 71/96 against paired-all (one tie), with the best GPU p50 and p90. Paired-all had better host tails but did not improve the GPU target. No clock frequency was measured.",
+  "warm_rotating": {
+    "single": {"gpu_us_p50": 112.729, "gpu_us_p90": 159.166, "gpu_us_p99": 199.091, "host_us_p50": 239.979, "host_us_p90": 297.792, "host_us_p99": 356.923, "logical_weight_gb_s_p50": 146.223},
+    "paired-down": {"gpu_us_p50": 104.562, "gpu_us_p90": 150.750, "gpu_us_p99": 188.174, "host_us_p50": 233.937, "host_us_p90": 300.188, "host_us_p99": 351.384, "logical_weight_gb_s_p50": 157.643},
+    "paired-all": {"gpu_us_p50": 108.167, "gpu_us_p90": 154.791, "gpu_us_p99": 188.366, "host_us_p50": 236.478, "host_us_p90": 292.833, "host_us_p99": 320.524, "logical_weight_gb_s_p50": 152.389}
+  },
+  "first_gpu_use_ordered_triplets": {
+    "single": {"gpu_us_p50": 427.062, "gpu_us_max": 438.251},
+    "paired-down": {"gpu_us_p50": 399.230, "gpu_us_max": 3848.875},
+    "paired-all": {"gpu_us_p50": 404.583, "gpu_us_max": 415.541}
+  },
+  "target": {"logical_weight_gb_s": 220, "gpu_us_at_target": 74.925, "selected_median_gap_gb_s": 62.357},
+  "correctness": {
+    "m4_interleaved_seeded": "All three variants passed independent scalar packed projections, exact selected IDs and full/isolated output checks on both banks.",
+    "m5_final_seeded": "Passed Metal API validation and exact full/isolated output equality on both banks.",
+    "m5_final_l00_moe_packed_relative_l2": 0.0000014575487,
+    "m5_final_layer_packed_relative_l2": {"L00": 1.42237897e-6, "L01": 7.15031372e-7, "L02": 7.53738721e-7, "L03": 4.93562682e-7}
+  },
+  "limits": [
+    "Logical weight GB/s is computed from packed plane bytes and full GPU duration, not physical DRAM bandwidth or model throughput.",
+    "First-GPU-use triplets are not cache-flushed; positions after the first variant may reuse data. Their sequence and outliers are retained in raw data.",
+    "Gate/up was the largest isolated diagnostic stage. Do not add isolated GPU command durations or attribute the fixed-order warm result to a tile change.",
+    "The M4 timing applies to the recorded interleaved build. Production retains the winning tile and was revalidated numerically on M5 after removing experimental paths, not retimed on M4."
+  ]
+}

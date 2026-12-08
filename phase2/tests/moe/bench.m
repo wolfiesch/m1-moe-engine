@@ -1,9 +1,9 @@
 #import "support.h"
+#include "seeded_check.h"
 #include <inttypes.h>
 #include <time.h>
 
 enum { BANKS = 16, WARMUPS = 16, SAMPLES = 64, COMMAND_TIMEOUT_S = 5, TOTAL_TIMEOUT_S = 45 };
-
 static uint32_t rng(uint32_t *s) {
     uint32_t x = *s;
     x ^= x << 13;
@@ -52,9 +52,53 @@ static void check_bank(const moe_workspace *w, id<MTLBuffer> space, id<MTLBuffer
     require(maxabs > 0.0f, "bank %u did not compute a nonzero result", bank);
 }
 
+static const char *const stage_names[] = {"router_projection", "topk", "gate_up", "down", "combine"};
+
+static void run_isolated(id<MTLCommandQueue> queue, M1MoE *moe, id<MTLBuffer> resident,
+                         id<MTLBuffer> slab, id<MTLBuffer> table, const moe_buffers *b,
+                         uint64_t deadline, const char *phase, unsigned iteration, q4_u32 bank,
+                         const uint64_t *stage_bytes, const uint64_t *stage_macs) {
+    for (moe_stage stage = MOE_STAGE_PROJECT; stage < MOE_STAGE_COUNT; ++stage) {
+        uint64_t begin = now_ns();
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
+        require(moe_encode_stage(moe, e, resident, slab, table, b, 1, stage),
+                "MoE stage %s encode failed", stage_names[stage]);
+        uint64_t before_submit = now_ns();
+        require(before_submit < deadline, "benchmark exceeded overall timeout");
+        finish_before(cmd, e, MIN(COMMAND_TIMEOUT_S * (uint64_t)NSEC_PER_SEC, deadline - before_submit));
+        uint64_t elapsed = now_ns() - begin;
+        if (phase) {
+            double gpu_ns = (cmd.GPUEndTime - cmd.GPUStartTime) * 1e9;
+            require(cmd.GPUStartTime > 0 && gpu_ns > 0, "Metal stage %s GPU timing unavailable", stage_names[stage]);
+            printf("%s,%u,%u,%s,%.0f,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+                   phase, iteration, bank, stage_names[stage], gpu_ns, elapsed, stage_bytes[stage], stage_macs[stage]);
+        }
+    }
+}
+
+static id<MTLCommandBuffer> run_full(id<MTLCommandQueue> queue, M1MoE *moe, id<MTLBuffer> resident,
+                                    id<MTLBuffer> slab, id<MTLBuffer> table,
+                                    const moe_buffers *b, uint64_t deadline) {
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
+    require(moe_encode(moe, e, resident, slab, table, b, 1), "MoE encode failed");
+    uint64_t before_submit = now_ns();
+    require(before_submit < deadline, "benchmark exceeded overall timeout");
+    finish_before(cmd, e, MIN(COMMAND_TIMEOUT_S * (uint64_t)NSEC_PER_SEC, deadline - before_submit));
+    return cmd;
+}
+
+static void power_state(const char *phase) {
+    NSProcessInfo *p = NSProcessInfo.processInfo;
+    printf("power_state phase=%s thermal_state=%ld low_power=%d\n", phase, (long)p.thermalState, p.lowPowerModeEnabled);
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        require(argc == 2, "usage: moe-bench METALLIB");
+        bool profile = argc == 3 && strcmp(argv[2], "profile") == 0;
+        bool check = argc == 3 && !strcmp(argv[2], "check");
+        require(argc == 2 || profile || check, "usage: moe-bench METALLIB [profile | check]");
         uint64_t start = now_ns(), deadline = start + TOTAL_TIMEOUT_S * (uint64_t)NSEC_PER_SEC;
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         id<MTLLibrary> lib = load_library(device, argv[1]);
@@ -76,7 +120,7 @@ int main(int argc, const char *argv[]) {
         uint32_t seed = 0x977AC4E3;
         float *x = input.contents;
         for (q4_u32 h = 0; h < s.hidden; ++h) x[h] = 0.05f + (rng(&seed) & 255) / 2560.0f;
-        for (q4_u32 i = 0; i < BANKS; ++i) {
+        for (q4_u32 i = 0; i < (check ? 2 : BANKS); ++i) {
             resident[i] = buffer(device, resident_bytes);
             slabs[i] = buffer(device, slab_bytes);
             table[i] = buffer(device, s.experts * sizeof(moe_expert_view));
@@ -104,6 +148,25 @@ int main(int argc, const char *argv[]) {
             }
         }
 
+        if (check) {
+            printf("seeded_check device=%s\n", device.name.UTF8String);
+            for (q4_u32 bank = 0; bank < 2; ++bank) {
+                run_full(queue, moe, resident[bank], slabs[bank], table[bank], &b, deadline);
+                check_bank(&w, space, output, bank, s.hidden);
+                check_seeded(resident[bank], slabs[bank], table[bank], &v, s, &b, &w, bank, "full");
+                float full[s.hidden];
+                memcpy(full, output.contents, sizeof full);
+                memset(space.contents, 0, space.length);
+                memset(output.contents, 0, output.length);
+                run_isolated(queue, moe, resident[bank], slabs[bank], table[bank], &b, deadline,
+                             NULL, 0, bank, NULL, NULL);
+                check_seeded(resident[bank], slabs[bank], table[bank], &v, s, &b, &w, bank, "isolated");
+                require(!memcmp(full, output.contents, sizeof full), "full and isolated outputs differ");
+            }
+            puts("status=seeded-correctness-passed");
+            return 0;
+        }
+
         uint64_t resident_weight_bytes = weight_bytes(v.router) + weight_bytes(v.shared_gate) + weight_bytes(v.shared_up)
                                        + weight_bytes(v.shared_down) + weight_bytes(v.shared_router);
         uint64_t expert_weight_bytes = 0;
@@ -114,6 +177,22 @@ int main(int argc, const char *argv[]) {
             macs += projection_macs(packed[k].gate_up) + projection_macs(packed[k].down);
         }
         uint64_t bytes = resident_weight_bytes + expert_weight_bytes;
+        uint64_t stage_bytes[MOE_STAGE_COUNT] = {
+            [MOE_STAGE_PROJECT] = weight_bytes(v.router) + weight_bytes(v.shared_router),
+            [MOE_STAGE_GATE_UP] = weight_bytes(v.shared_gate) + weight_bytes(v.shared_up),
+            [MOE_STAGE_DOWN] = weight_bytes(v.shared_down),
+        };
+        uint64_t stage_macs[MOE_STAGE_COUNT] = {
+            [MOE_STAGE_PROJECT] = projection_macs(v.router) + projection_macs(v.shared_router),
+            [MOE_STAGE_GATE_UP] = projection_macs(v.shared_gate) + projection_macs(v.shared_up),
+            [MOE_STAGE_DOWN] = projection_macs(v.shared_down),
+        };
+        for (q4_u32 k = 0; k < Q4_ROUTER_K; ++k) {
+            stage_bytes[MOE_STAGE_GATE_UP] += weight_bytes(packed[k].gate_up);
+            stage_bytes[MOE_STAGE_DOWN] += weight_bytes(packed[k].down);
+            stage_macs[MOE_STAGE_GATE_UP] += projection_macs(packed[k].gate_up);
+            stage_macs[MOE_STAGE_DOWN] += projection_macs(packed[k].down);
+        }
         printf("device=%s apple9_or_newer=%d scenario=1-token-cached-Q4-MoE-with-Q8-router h=%u i=%u shared_i=%u experts=%u topk=%u\n",
                device.name.UTF8String, [device supportsFamily:MTLGPUFamilyApple9],
                s.hidden, s.intermediate, s.shared_intermediate, s.experts, Q4_ROUTER_K);
@@ -121,30 +200,37 @@ int main(int argc, const char *argv[]) {
                BANKS, BANKS, WARMUPS, SAMPLES, COMMAND_TIMEOUT_S, TOTAL_TIMEOUT_S);
         printf("resident_weight_bytes=%" PRIu64 " expert_weight_bytes=%" PRIu64 " working_set_weight_bytes=%" PRIu64 "\n",
                resident_weight_bytes, expert_weight_bytes, bytes * BANKS);
-        puts("scope=one-serialized-command-buffer/routing+shared+routed+combine; excludes provisioning and I/O");
         puts("cache=first-GPU-use after CPU initialization, then rotating through independent banks; no cache flush");
-        puts("byte_rate=logical Q+FP16-scale+FP16-bias planes/GPU duration; not measured DRAM traffic");
-        puts("phase,iteration,bank,gpu_ns,host_encode_submit_wait_ns,weight_bytes,projection_macs,effective_weight_GB_s");
+        if (profile) {
+            puts("scope=one-serialized-command-buffer-per-stage; includes GPU command overhead and different cache/scheduling from full MoE");
+            puts("do-not-sum-stage-durations-as-full-MoE; weight_bytes covers packed weight planes only");
+            puts("phase,iteration,bank,stage,gpu_ns,host_encode_submit_wait_ns,weight_bytes,projection_macs");
+        } else {
+            puts("scope=one-serialized-command-buffer/routing+shared+routed+combine; excludes provisioning and I/O");
+            puts("byte_rate=logical Q+FP16-scale+FP16-bias planes/GPU duration; not measured DRAM traffic");
+            puts("phase,iteration,bank,gpu_ns,host_encode_submit_wait_ns,weight_bytes,projection_macs,effective_weight_GB_s");
+        }
         for (unsigned i = 0; i < BANKS + WARMUPS + SAMPLES; ++i) {
             @autoreleasepool {
                 q4_u32 bank = i % BANKS;
-                uint64_t begin = now_ns();
-                require(begin < deadline, "benchmark exceeded overall timeout");
-                id<MTLCommandBuffer> cmd = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
-                require(moe_encode(moe, e, resident[bank], slabs[bank], table[bank], &b, 1), "MoE encode failed");
-                uint64_t before_submit = now_ns();
-                require(before_submit < deadline, "benchmark exceeded overall timeout");
-                finish_before(cmd, e, MIN(COMMAND_TIMEOUT_S * (uint64_t)NSEC_PER_SEC, deadline - before_submit));
-                uint64_t elapsed = now_ns() - begin;
-                double gpu_ns = (cmd.GPUEndTime - cmd.GPUStartTime) * 1e9;
-                require(cmd.GPUStartTime > 0 && gpu_ns > 0, "Metal GPU timing unavailable at sample %u", i);
                 const char *phase = i < BANKS ? "first_gpu_use" : i < BANKS + WARMUPS ? "warmup" : "warm_rotating";
-                printf("%s,%u,%u,%.0f,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%.6f\n",
-                       phase, i, bank, gpu_ns, elapsed, bytes, macs, (double)bytes / gpu_ns);
+                if (i == 0 || i == BANKS || i == BANKS + WARMUPS) power_state(phase);
+                if (profile) {
+                    run_isolated(queue, moe, resident[bank], slabs[bank], table[bank], &b, deadline,
+                                 phase, i, bank, stage_bytes, stage_macs);
+                } else {
+                    uint64_t begin = now_ns();
+                    id<MTLCommandBuffer> cmd = run_full(queue, moe, resident[bank], slabs[bank], table[bank], &b, deadline);
+                    uint64_t elapsed = now_ns() - begin;
+                    double gpu_ns = (cmd.GPUEndTime - cmd.GPUStartTime) * 1e9;
+                    require(cmd.GPUStartTime > 0 && gpu_ns > 0, "Metal GPU timing unavailable at sample %u", i);
+                    printf("%s,%u,%u,%.0f,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%.6f\n",
+                           phase, i, bank, gpu_ns, elapsed, bytes, macs, (double)bytes / gpu_ns);
+                }
                 if (i < BANKS) check_bank(&w, space, output, bank, s.hidden);
             }
         }
+        power_state("end");
         printf("status=complete runtime_ns=%" PRIu64 "\n", now_ns() - start);
     }
     return 0;

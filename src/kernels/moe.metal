@@ -187,8 +187,10 @@ kernel void moe_gate_up(device const uchar *resident [[buffer(0)]],
         AffineRow up = affine_row(slab, e.gate_up, 2 * row + 1);
         gu = affine_dot<true, true>(gate, up, x, lane);
     }
-    if (lane == 0) activated[activated_offset(shape, group.y, group.z) + row] =
-        (gu.x * sigmoid(gu.x)) * gu.y;
+    if (lane == 0) {
+        ulong offset = activated_offset(shape, group.y, group.z) + row;
+        activated[offset] = (gu.x * sigmoid(gu.x)) * gu.y;
+    }
 }
 
 kernel void moe_down(device const uchar *resident [[buffer(0)]],
@@ -205,14 +207,19 @@ kernel void moe_down(device const uchar *resident [[buffer(0)]],
                      uint3 threads [[threads_per_threadgroup]],
                      uint simd [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
-    uint row = output_row(group.x, simd, threads.x);
+    // Two output rows reuse the activation loads and groupwise bias sums
+    // without changing the FP32 reduction order for either row.
+    uint row = output_row(group.x, simd, threads.x) * MOE_DOWN_ROWS_PER_SIMD;
     if (row >= shape.hidden) return;
     device const float *x = activated + activated_offset(shape, group.y, group.z);
     if (group.z == Q4_ROUTER_K) {
         AffineRow a = affine_row(resident, shared_view, row);
-        float result = affine_dot<false>(a, a, x, lane).x;
+        AffineRow b = affine_row(resident, shared_view, row + 1);
+        float2 result = affine_dot<true>(a, b, x, lane);
         if (lane == 0) {
-            shared[ulong(group.y) * shape.hidden + row] = result;
+            ulong y = ulong(group.y) * shape.hidden + row;
+            shared[y] = result.x;
+            shared[y + 1] = result.y;
             if (row == 0) {
                 uint mask = 0;
                 #pragma unroll
@@ -225,8 +232,13 @@ kernel void moe_down(device const uchar *resident [[buffer(0)]],
         constant moe_expert_view &e = experts[topk[group.y].ids[group.z]];
         if (!present(e)) return;
         AffineRow a = affine_row(slab, e.down, row);
-        float result = affine_dot<false, true>(a, a, x, lane).x;
-        if (lane == 0) down[(ulong(group.y) * Q4_ROUTER_K + group.z) * shape.hidden + row] = result;
+        AffineRow b = affine_row(slab, e.down, row + 1);
+        float2 result = affine_dot<true, true>(a, b, x, lane);
+        if (lane == 0) {
+            ulong y = (ulong(group.y) * Q4_ROUTER_K + group.z) * shape.hidden + row;
+            down[y] = result.x;
+            down[y + 1] = result.y;
+        }
     }
 }
 

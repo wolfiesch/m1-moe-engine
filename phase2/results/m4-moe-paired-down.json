@@ -1,0 +1,26 @@
+{
+  "started": "2026-12-08T08:18:56.397040+00:00",
+  "commands": [
+    "profile single",
+    "check paired-down",
+    "bench single",
+    "bench paired-down",
+    "profile paired-down"
+  ],
+  "timeout_s": 520,
+  "source_sha256": {
+    "include/q4_contract.h": "9e66e23e2778aa8cea78628bdb6eee023e0e452c6cf1ee6a0d17126163326cd6",
+    "src/kernels/moe.h": "86b287f5ee7045565bdce4795da8efec2d5abdbb7afbcbaf7559a3237074f3fb",
+    "src/kernels/moe.m": "eb0fbdfbeea46120c4a90c4d8449177e87e4917c5fac47d5ac12cc7ef6b50f7a",
+    "src/kernels/moe.metal": "455a70ea4081b222be9bd72c2e66c3685bacc67cdbce8ae2e21a1267215da759",
+    "phase2/tests/moe/bench.m": "c2b9b94169ed9181bee403be558d8c1923bca92640c634385ded4ea9cf39cfcc",
+    "phase2/tests/moe/support.h": "226e1dd6da3763e176a0a52af23e9ec6e79aff325ac1d9e78bcc8af1fc48e4c7",
+    "phase2/tests/moe/seeded_check.h": "d896b766b4496fd76eea2b9acfc10c355cb251b891841793c21b423adcef4d0a",
+    "phase2/tests/moe/run.sh": "1afeda5584ab2b5dac87228072ff699f811a848ba2f4759ead14de26e990eabb"
+  },
+  "verified_source": true,
+  "log_sha256": "5330ab01ffeb7785ab07be3419bfa5937a6a96acc088fd2f7c1a845ca67b0de4",
+  "exit": 0,
+  "workspace_removed": true,
+  "log": "m4-moe-paired-down.log"
+}

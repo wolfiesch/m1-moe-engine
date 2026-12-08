@@ -1,0 +1,22 @@
+{
+  "started": "2026-12-08T08:27:04.191362+00:00",
+  "commands": [
+    "compare"
+  ],
+  "timeout_s": 520,
+  "source_sha256": {
+    "include/q4_contract.h": "9e66e23e2778aa8cea78628bdb6eee023e0e452c6cf1ee6a0d17126163326cd6",
+    "src/kernels/moe.h": "ecf931d03efa37d408b62b8c3cfc1fdd9bf6cd35f33e8bf75f2cff2991305775",
+    "src/kernels/moe.m": "de6a96c798706da3cfc28ad3bc8ec31f837be9499ee924ef099579ed97a54015",
+    "src/kernels/moe.metal": "c5d52b6e0f470d89cba6789de591cbba729b8115664d0f322e579c3cb9420de0",
+    "phase2/tests/moe/bench.m": "840d97909a4a6bd2c041844617d7d54483411eeff202a10459fc207256198bc6",
+    "phase2/tests/moe/support.h": "226e1dd6da3763e176a0a52af23e9ec6e79aff325ac1d9e78bcc8af1fc48e4c7",
+    "phase2/tests/moe/seeded_check.h": "d896b766b4496fd76eea2b9acfc10c355cb251b891841793c21b423adcef4d0a",
+    "phase2/tests/moe/run.sh": "b05043b247b36c4c543db32c1b8ffdcb4e70a6016d4af106a1be1338782395bf"
+  },
+  "verified_source": true,
+  "log_sha256": "e9fcb4948b030176101a5e000bb5335d13dcddb483083562caf960da527dbd2d",
+  "exit": 0,
+  "workspace_removed": true,
+  "log": "m4-moe-tune-interleaved.log"
+}

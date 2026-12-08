@@ -18,7 +18,7 @@ typedef struct {
     q4_u32 hidden, intermediate, shared_intermediate, experts;
 } moe_shape;
 
-enum { MOE_MAX_EXPERTS = 256 };
+enum { MOE_MAX_EXPERTS = 256, MOE_DOWN_ROWS_PER_SIMD = 2 };
 
 #ifndef __METAL_VERSION__
 #import <Metal/Metal.h>
@@ -74,6 +74,16 @@ BOOL moe_encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder,
                         const moe_buffers *buffers, q4_u32 tokens);
 BOOL moe_encode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
                 id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers, q4_u32 tokens);
+#ifdef M1MOE_MOE_BENCH_STAGES
+typedef enum {
+    MOE_STAGE_PROJECT, MOE_STAGE_TOPK, MOE_STAGE_GATE_UP, MOE_STAGE_DOWN, MOE_STAGE_COMBINE, MOE_STAGE_COUNT
+} moe_stage;
+/* For isolated diagnostics only. Encode each stage in order in a separate
+ * command buffer on the same queue. Earlier stage results must be complete. */
+BOOL moe_encode_stage(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                      id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers,
+                      q4_u32 tokens, moe_stage stage);
+#endif
 #ifdef __cplusplus
 }
 #endif

@@ -5,12 +5,12 @@ root=$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 cd -- "$root"
 mode=${1:-test}
 usage() {
-    printf 'usage: %s [test [SOURCE_FIXTURE [PACKED_ORACLE]] | bench | build-bench]\n' "$0" >&2
+    printf 'usage: %s [test [SOURCE_FIXTURE [PACKED_ORACLE]] | bench | profile | check | build-bench]\n' "$0" >&2
     exit 2
 }
 case "$mode" in
     test) [[ $# -le 3 ]] || usage ;;
-    bench|build-bench) [[ $# -eq 1 ]] || usage ;;
+    bench|profile|check|build-bench) [[ $# -eq 1 ]] || usage ;;
     *) usage ;;
 esac
 
@@ -26,22 +26,26 @@ if [[ "$mode" == test ]]; then
     "${cc[@]}" "$tests/fixture_test.m" phase2/diff/{fixture,diff}.c src/packfmt/internal.c -o "$build/fixture-test"
     "$build/fixture-test" "$build/moe.metallib" "${2:-phase2/fixtures/L00}" "${3:-phase2/oracle/results/L00}"
 else
-    "${cc[@]}" "$tests/bench.m" -o "$build/moe-bench"
+    "${cc[@]}" -DM1MOE_MOE_BENCH_STAGES "$tests/bench.m" -o "$build/moe-bench"
     if [[ "$mode" == build-bench ]]; then
         exit 0
     fi
-    if [[ "${MTL_DEBUG_LAYER:-0}" != 0 || "${MTL_SHADER_VALIDATION:-0}" != 0 ]]; then
+    if [[ "$mode" != check && ( "${MTL_DEBUG_LAYER:-0}" != 0 || "${MTL_SHADER_VALIDATION:-0}" != 0 ) ]]; then
         printf 'Benchmark requires Metal validation layers disabled.\n' >&2
         exit 2
     fi
     printf 'timestamp_utc=%s machine=%s arch=%s macos=%s\n' \
         "$(date -u +%FT%TZ)" "$(sysctl -n hw.model)" "$(uname -m)" "$(sw_vers -productVersion)"
-    printf 'build=fresh-local release=-O3 metal_standard=metal3.0 fast_math=off\n'
+    printf 'build=fresh-local release=-O3 metal_standard=metal3.0 fast_math=off variant=paired-down mode=%s\n' "$mode"
     printf 'clang=%s\n' "$(xcrun -sdk macosx clang -dumpversion)"
     printf 'metal=%s\n' "$(xcrun -sdk macosx metal --version | awk '/^Apple metal version / {print $4}')"
     printf 'source_sha256=%s\n' "$(shasum -a 256 include/q4_contract.h src/kernels/moe.{h,m,metal} \
-        "$tests"/{support.h,bench.m,run.sh} | shasum -a 256 | cut -d ' ' -f1)"
+        "$tests"/{support.h,seeded_check.h,bench.m,run.sh} | shasum -a 256 | cut -d ' ' -f1)"
     printf 'binary_sha256=%s\n' "$(shasum -a 256 "$build/moe-bench" | cut -d ' ' -f1)"
     printf 'metallib_sha256=%s\n' "$(shasum -a 256 "$build/moe.metallib" | cut -d ' ' -f1)"
-    "$build/moe-bench" "$build/moe.metallib"
+    if [[ "$mode" == bench ]]; then
+        "$build/moe-bench" "$build/moe.metallib"
+    else
+        "$build/moe-bench" "$build/moe.metallib" "$mode"
+    fi
 fi
