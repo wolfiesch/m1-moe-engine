@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Phase 0 pipeline on pc-worker. Stages are idempotent; run one or several:
-#   run_pc.sh build | corpus | smoke | trace | sim | analyze
+#   run_pc.sh build | corpus | wait_model | smoke | self | trace | sim | analyze
 # Layout (override with M1MOE_ROOT): $ROOT/{llama.cpp,models,src,corpus,traces,results,logs,tmp}
 set -euo pipefail
 
@@ -35,6 +35,26 @@ stage_smoke() {
   "$BIN/trace_router" -m "$MODEL" --manifest "$ROOT/corpus/smoke.tsv" --out "$ROOT/traces/smoke" \
     --threads "$THREADS" --ctx 32768 --ubatch 2048 --dump-router --x-docs "$(head -n1 "$ROOT/corpus/smoke.tsv" | cut -f1)"
   PYTHONPATH=$LLAMA/gguf-py uv run --script "$SRC/analysis/analyze.py" pregate --trace "$ROOT/traces/smoke" --out "$ROOT/traces/smoke/pregate.json"
+}
+
+stage_wait_model() {
+  until [[ -f $MODEL && -f $MODEL2 ]]; do sleep 30; done
+  echo "model present: $(du -shc "$MODEL" "$MODEL2" | tail -1)"
+}
+
+stage_self() {
+  # The model's own reasoning output: decode-time routing is mostly self-generated tokens.
+  if grep -q $'\tself\t' "$ROOT/corpus/manifest.tsv"; then echo "self docs already in manifest"; return; fi
+  "$LLAMA/build/bin/llama-server" -m "$MODEL" --jinja --host 127.0.0.1 --port 18080 \
+    -t "$THREADS" -c 32768 --parallel 4 > "$ROOT/logs/self-server.log" 2>&1 &
+  local pid=$!
+  trap 'kill $pid 2>/dev/null || true' RETURN
+  until curl -sf http://127.0.0.1:18080/health > /dev/null; do
+    kill -0 $pid || { tail -20 "$ROOT/logs/self-server.log"; return 1; }
+    sleep 5
+  done
+  uv run --script "$SRC/corpus/gen_self.py" --corpus "$ROOT/corpus" --max-tokens 2048
+  cat "$ROOT/corpus/manifest_self.tsv" >> "$ROOT/corpus/manifest.tsv"
 }
 
 stage_trace() {
