@@ -20,6 +20,13 @@ read costs on self-generated tokens in the held-out replay. These are budget
 projections, not running-engine numbers or measurements of Lima contention.
 The 16 GB M1 projection uses the 8 GB machine's SSD and GPU probe.
 
+The [llama.cpp baseline](phase0/results/m4-baseline/summary.json) on this
+24 GB M4 used the original 33.75 GiB UD-Q4_K_XL GGUF and an unpurged page
+cache. With routed experts on CPU, pp512 / pp2048 / tg128 averaged
+**16.3 / 17.7 / 3.7 tok/s**; CPU-only averaged **14.2 / 14.7 / 4.9**.
+The memory guard stopped partial expert offload before a complete series.
+Full offload, MLX inference and Splash were not measured.
+
 Keep the quality gate: compare top-1 and KL to the reference using llama.cpp
 UD-Q4_K_XL as a baseline, and require valid JSON on the tool-call suite.
 
@@ -30,7 +37,7 @@ Attention), each followed by MoE with 256 experts, 8 routed + 1 shared,
 expert width 512, hidden 2048, DSV4-style hyper-connections (`hc_count=4`,
 four 2048-wide residual streams, mixer rank 256), a one-layer MTP head, and a 20B n-gram table
 (`per_layer_token_embd`, 128 × 160,003,584). Gather the PLE rows once at input
-for fusion at layer 2 [4].
+for fusion at the second decoder layer (zero-based `L01`, not `L02`) [4].
 
 | Component | Params | 4-bit size | Read per token | Where it lives |
 |---|---|---|---|---|
@@ -134,6 +141,29 @@ to the experiment backlog; it does not quietly lower the target.
 **Projection gate passed:** M1 16 GB exceeds 12 tok/s; M4 Pro exceeds 20
 tok/s at both budgets. Real engine fit, throughput and quality are separate gates.
 
+### Phase 0.5: ANE + Metal on M4 Pro
+
+[Splash already splits dense FFNs between ANE and GPU during prefill](https://github.com/incoai/splash/blob/fff7d4e0e6ad34ffb47ed743f824c5727e7915dd/docs/internals.md#neural-engine-prefill).
+**Decision: Metal-first core; no dynamic-weight ANE backend.** In the
+[M4 hardware gate](phase0/probe/results/m4-ane-probe.md), none of six dynamic
+prefill cases met the handoff budget. With a weight rewrite on each call,
+useful throughput was 1.48–3.13 TFLOPS. The isolated Q4 Metal logical byte rate
+is not full-model decode bandwidth.
+
+Test an optional strictly baked sidecar independently. First compare one fused
+shared-expert block with Metal, including activation exchange and final combine
+latency. Its routed siblings can run in parallel once the MoE input is ready;
+the attention that produces that input is a dependency. Expand to 40 resident
+blocks only after correctness, overlap, load footprint and end-to-end benefit
+are measured. At this geometry the three FP16 matrices alone total 240 MiB
+across 40 blocks; compiled programs, extra chunk shapes and surfaces are extra.
+No device program-count limit or multi-model load budget has been established.
+
+For speculative decode, require a compatible baked draft, target verification,
+state rollback and measured acceptance against Metal-only decoding. Native MTP
+and a separately trained DFlash2 draft are distinct. Projection throughput cannot
+establish either draft's speedup.
+
 ### Phase 1: converter, reference, quantization
 
 [Worker launch receipt](phase1/results/launch-20261207.json) ·
@@ -144,6 +174,9 @@ The [33-shard source](phase1/results/source-e45bb952.json) produced
 bytes (29.45 GiB)**. [Verification passed](phase1/results/pack-verification.json):
 full file-section CRC coverage and source-decode checks on 120 experts,
 all verbatim resident tensors, sampled quantized matrices and 2,048 Engram rows.
+The [BF16 golden manifest](phase1/results/golden-manifest.json.gz) covers
+40 layers and all 20 prompts. The search uses 12 of those prompts (5,696
+tokens) and evaluates each class at 4/5/6/8 bits against BF16 logits.
 The bit plan remains provisional until the KL study and joint evaluation.
 
 - Read the pinned `Qwen/Qwen4-35B-A3B` BF16 checkpoint, revision
