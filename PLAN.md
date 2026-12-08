@@ -213,8 +213,13 @@ top-8 MoE and both residuals. No intermediate golden is fed back into the GPU.
 Run `bash phase2/tests/layer/run.sh` with the local [fixtures](phase2/fixtures/)
 and [packed targets](phase2/oracle/results/) present.
 
-The four independent checks do not establish 40-layer decoding, LM head or
-sampler parity, memory fit, or the model-level quality gate below.
+The [native 40-layer runner](phase2/results/m5-native-40layer.json) generated
+greedily from real token IDs and compared one full-vocabulary logit row for
+each of 20 locked prompts. All rows were finite; 17 greedy IDs matched BF16.
+Mean forward KL was 0.3974 nats, worst 2.7622 (`tool_json_extract`). This is
+total error versus BF16, not an arithmetic-only error or a parity pass.
+For width-four target verification, every accepted-prefix length from zero
+through four gave bit-identical subsequent logits to a clean chain.
 
 **Execution order**
 
@@ -222,8 +227,10 @@ sampler parity, memory fit, or the model-level quality gate below.
    layer 0, route on GPU and submit all 40 layers without host synchronization
    between layers. Check full-vocabulary logits. Separately tune the M4 native
    MoE toward 175–250 logical weight GB/s, measured over the complete MoE
-   dispatch. The [baseline](phase2/results/m4-moe-full.json) is 38.53 GB/s;
-   this metric is neither physical DRAM traffic nor decoder throughput.
+   dispatch. The [first run](phase2/results/m4-moe-full.json) measured 38.53.
+   In the [counterbalanced comparison](phase2/results/m4-moe-tune-summary.json)
+   the single-row control reached 146.22 and paired-down reached 157.64.
+   The 175 floor remains unmet. Neither rate measures DRAM traffic or decode.
 2. **P1: Metal speculation.** Verify bundled MTP first, then DFlash2 with its
    own draft state and target taps. Compare identical target output, committed
    tokens per verification, wall time and resident bytes. No ANE decode rollout.
@@ -233,11 +240,12 @@ sampler parity, memory fit, or the model-level quality gate below.
    per-prompt tails and top-1 changes. Integrate resident hi2 and asynchronous
    low-plane LRU `pread` only after this gate. Test stalls and SSD bytes
    separately from quality.
-4. **P3: baked prefill only.** After M4 MoE tuning, compare L00 shared-expert
-   SwiGLU running on ANE concurrently with native routed Metal work against
-   packed all-Metal on identical inputs. Include handoff, combine, p50/p90/p99,
-   numerical error and loaded footprint. Expand to chunked dense projections
-   only with a measured benefit.
+4. **P3: baked prefill only, expansion stopped.** The [integrated L00
+   gate](phase0/probe/results/m4-native-overlap.json) failed the preset
+   elementwise tolerance in all four runs. Native Metal passed. The split
+   had two failing elements among eight distinct rows tiled to 256/512.
+   Faster diagnostic medians are not a validated speedup. Do not stage 40
+   programs or expand to dense projections on this evidence.
 
 **Bit-plane evidence supplied by the experimenter (L00–L03 only).** All
 525,336,576 expert codes reconstructed exactly. At 100% misses, midpoint
