@@ -1,0 +1,230 @@
+#import "hc_engram.h"
+#import "affine.h"
+#include <math.h>
+
+#define HC_PIPELINES(X)  \
+    X(hc_other_projection) X(hc_norm) X(hc_rank_silu) X(hc_mix_out) X(hc_combine) \
+    X(hc_ple_gather) X(hc_ple_gate) X(hc_ple_norm_value) X(hc_ple_fuse) X(hc_ple_state)
+
+@implementation Q4HCMetal {
+@package
+    id<MTLComputePipelineState> affine;
+#define DECLARE(name) id<MTLComputePipelineState> name;
+    HC_PIPELINES(DECLARE)
+#undef DECLARE
+}
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device library:(id<MTLLibrary>)library error:(NSError **)error {
+    if (!(self = [super init])) return nil;
+    affine = q4_affine_pipeline(device, library, error);
+    if (!affine) return nil;
+#define LOAD(name) do { \
+    id<MTLFunction> f = [library newFunctionWithName:@#name]; \
+    if (!f) { \
+        if (error) *error = [NSError errorWithDomain:@"m1moe.hc" code:1 \
+                    userInfo:@{NSLocalizedDescriptionKey:@"Missing Metal function " @#name}]; \
+        return nil; \
+    } \
+    name = [device newComputePipelineStateWithFunction:f error:error]; \
+    if (!name) return nil; \
+} while (0);
+    HC_PIPELINES(LOAD)
+#undef LOAD
+    return self;
+}
+@end
+#undef HC_PIPELINES
+
+static BOOL fits(hc_slice s, NSUInteger size, NSUInteger alignment) {
+    return s.buffer && s.offset % alignment == 0 && s.offset <= s.buffer.length && size <= s.buffer.length - s.offset;
+}
+
+static BOOL range_fits(id<MTLBuffer> b, q4_range r, NSUInteger need, NSUInteger alignment) {
+    return r.bytes == need && r.offset <= NSUIntegerMax && fits((hc_slice){b, (NSUInteger)r.offset}, need, alignment);
+}
+
+static BOOL raw_is(hc_weight w, q4_u32 rank, q4_u32 a, q4_u32 b, q4_u32 c) {
+    if (w.layout.affine.bits) return NO;
+    const q4_tensor_view *v = &w.layout.raw;
+    const NSUInteger step = v->dtype == Q4_DTYPE_F32 ? 4 :
+        (v->dtype == Q4_DTYPE_F16 || v->dtype == Q4_DTYPE_BF16 ? 2 : 0);
+    if (!step || v->rank != rank) return NO;
+    const q4_u32 shape[] = {a,b,c};
+    NSUInteger stride = step;
+    for (q4_u32 i = rank; i--;) {
+        if (v->shape[i] != shape[i] || v->strides[i] != stride) return NO;
+        stride *= shape[i];
+    }
+    return range_fits(w.buffer, v->range, stride, step);
+}
+
+static BOOL matrix_is(hc_weight w, q4_u32 rows, q4_u32 cols) {
+    const q4_affine_view v = w.layout.affine;
+    if (!v.bits) return raw_is(w, 2, rows, cols, 0);
+    if (v.rows != rows || v.cols != cols || cols % Q4_GROUP_SIZE || v.group != Q4_GROUP_SIZE ||
+        (v.bits != 4 && v.bits != 5 && v.bits != 6 && v.bits != 8)) return NO;
+    const NSUInteger groups = (NSUInteger)rows*(cols/Q4_GROUP_SIZE);
+    return range_fits(w.buffer, v.q, groups*8*v.bits, 1) &&
+        range_fits(w.buffer, v.scale, groups*2, 2) && range_fits(w.buffer, v.bias, groups*2, 2);
+}
+
+static void bind(id<MTLComputeCommandEncoder> enc, hc_slice s, NSUInteger i) {
+    [enc setBuffer:s.buffer offset:s.offset atIndex:i];
+}
+
+#define ARG(value, index) [enc setBytes:&(value) length:sizeof(value) atIndex:index]
+
+static void groups(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p, NSUInteger x, NSUInteger y) {
+    [enc dispatchThreadgroups:MTLSizeMake(x,y,1) threadsPerThreadgroup:MTLSizeMake(p.threadExecutionWidth,1,1)];
+}
+
+static void threads(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p, NSUInteger x, NSUInteger y) {
+    [enc dispatchThreads:MTLSizeMake(x,y,1) threadsPerThreadgroup:MTLSizeMake(p.threadExecutionWidth,1,1)];
+}
+
+static void project(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_weight w,
+                    hc_slice x, hc_slice y, q4_u32 rows, q4_u32 tokens) {
+    const q4_affine_view v = w.layout.affine;
+    if (v.bits == 4 || v.bits == 8) {
+        q4_affine_encode(enc, gpu->affine, w.buffer, v, x.buffer, x.offset, y.buffer, y.offset,
+                         tokens, Q4_DTYPE_F32, Q4_DTYPE_F32);
+        return;
+    }
+    [enc setComputePipelineState:gpu->hc_other_projection];
+    bind(enc, (hc_slice){w.buffer,0}, 0);
+    ARG(w.layout,1);
+    bind(enc,x,2); bind(enc,y,3);
+    groups(enc,gpu->hc_other_projection,rows,tokens);
+}
+
+static NSUInteger floats(NSUInteger items) { return items*sizeof(float); }
+static NSUInteger aligned(NSUInteger bytes) { return (bytes+15u)&~(NSUInteger)15u; }
+static hc_slice take(hc_slice *cursor, NSUInteger items) {
+    const hc_slice start = *cursor;
+    cursor->offset += aligned(floats(items));
+    return start;
+}
+
+static BOOL valid_tile(hc_tile tile) {
+    return tile.tokens && tile.hidden && tile.hidden <= UINT32_MAX/Q4_HC_STREAMS/tile.tokens &&
+        isfinite(tile.epsilon) && tile.epsilon > 0.0f;
+}
+
+NSUInteger hc_mix_workspace_bytes(hc_tile tile, q4_u32 rank) {
+    if (!valid_tile(tile) || !rank || rank > UINT32_MAX/tile.tokens) return 0;
+    const NSUInteger wide = floats((NSUInteger)tile.tokens*tile.hidden*Q4_HC_STREAMS);
+    return aligned(wide)*2 + aligned(floats((NSUInteger)tile.tokens*rank));
+}
+
+BOOL hc_encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                   const hc_mix_weights *w, hc_slice hidden, hc_slice mixed,
+                   hc_slice injection, hc_slice workspace) {
+    if (!gpu || !enc || !w) return NO;
+    const NSUInteger scratch = hc_mix_workspace_bytes(tile,w->rank);
+    if (!scratch || !fits(workspace,scratch,16)) return NO;
+    const q4_u32 width = tile.hidden*Q4_HC_STREAMS;
+    const q4_u32 has_inject = w->inject.buffer != nil;
+    const NSUInteger wide_count = (NSUInteger)tile.tokens*width;
+    if (!fits(hidden,floats(wide_count),4) || !fits(mixed,floats((NSUInteger)tile.tokens*tile.hidden),4) ||
+        !raw_is(w->norm,1,width,0,0) || !matrix_is(w->down,w->rank,width) || !matrix_is(w->up,width,w->rank) ||
+        (has_inject && (!matrix_is(w->inject,Q4_HC_STREAMS,width) ||
+                        !fits(injection,floats((NSUInteger)tile.tokens*Q4_HC_STREAMS),4)))) return NO;
+    hc_slice norm = take(&workspace,wide_count), gate = take(&workspace,wide_count);
+    hc_slice lo = take(&workspace,(NSUInteger)tile.tokens*w->rank);
+    [enc setComputePipelineState:gpu->hc_norm];
+    bind(enc,hidden,0); bind(enc,(hc_slice){w->norm.buffer,0},1); ARG(w->norm.layout.raw,2);
+    bind(enc,norm,3); ARG(tile,4);
+    groups(enc,gpu->hc_norm,Q4_HC_STREAMS,tile.tokens);
+    project(gpu,enc,w->down,norm,lo,w->rank,tile.tokens);
+    [enc setComputePipelineState:gpu->hc_rank_silu]; bind(enc,lo,0);
+    threads(enc,gpu->hc_rank_silu,(NSUInteger)tile.tokens*w->rank,1);
+    project(gpu,enc,w->up,lo,gate,width,tile.tokens);
+    if (has_inject) project(gpu,enc,w->inject,norm,injection,Q4_HC_STREAMS,tile.tokens);
+    [enc setComputePipelineState:gpu->hc_mix_out];
+    bind(enc,norm,0); bind(enc,gate,1); bind(enc,mixed,2); bind(enc,has_inject ? injection : mixed,3);
+    ARG(tile,4); ARG(has_inject,5);
+    threads(enc,gpu->hc_mix_out,MAX(tile.hidden,(q4_u32)Q4_HC_STREAMS),tile.tokens);
+    return YES;
+}
+
+BOOL hc_encode_combine(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                       hc_slice hidden, hc_slice block, hc_slice injection, hc_slice output) {
+    if (!gpu || !enc || !valid_tile(tile)) return NO;
+    const NSUInteger mixed = (NSUInteger)tile.tokens*tile.hidden;
+    if (!fits(hidden,floats(mixed*Q4_HC_STREAMS),4) || !fits(output,floats(mixed*Q4_HC_STREAMS),4) ||
+        !fits(block,floats(mixed),4) || !fits(injection,floats((NSUInteger)tile.tokens*Q4_HC_STREAMS),4)) return NO;
+    [enc setComputePipelineState:gpu->hc_combine];
+    bind(enc,hidden,0); bind(enc,block,1); bind(enc,injection,2); bind(enc,output,3); ARG(tile.hidden,4);
+    threads(enc,gpu->hc_combine,tile.hidden*Q4_HC_STREAMS,tile.tokens);
+    return YES;
+}
+
+NSUInteger hc_ple_workspace_bytes(hc_tile tile, const hc_ple_weights *w) {
+    if (!w || !valid_tile(tile) || !w->heads || !w->row_width || !w->kernel || !w->dilation ||
+        (NSUInteger)w->heads*w->row_width > UINT32_MAX/tile.tokens ||
+        (NSUInteger)(w->kernel-1)*w->dilation > UINT32_MAX) return 0;
+    const NSUInteger emb = (NSUInteger)tile.tokens*w->heads*w->row_width;
+    const NSUInteger size = (NSUInteger)tile.tokens*tile.hidden;
+    return aligned(floats(emb)) + aligned(floats(Q4_HC_STREAMS*size)) +
+        aligned(floats(size)) + aligned(floats((NSUInteger)Q4_HC_STREAMS*tile.tokens));
+}
+
+hc_slice hc_encode_ple(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                       const hc_ple_weights *w, hc_slice hidden, hc_ple_io io, hc_slice workspace) {
+    if (!w) return hidden;
+    const hc_slice invalid = {0};
+    const NSUInteger scratch = hc_ple_workspace_bytes(tile,w);
+    if (!gpu || !enc || !scratch || !fits(workspace,scratch,16)) return invalid;
+    const q4_u32 width = tile.hidden*Q4_HC_STREAMS, embed = w->heads*w->row_width;
+    const q4_u32 limit = (w->kernel-1)*w->dilation;
+    const q4_u32 has_indices = io.indices.buffer != nil, has_mask = io.valid.buffer != nil;
+    const q4_u64 table_rows = w->rows.layout.affine.bits ? w->rows.layout.affine.rows : w->rows.layout.raw.shape[0];
+    const NSUInteger wide = (NSUInteger)tile.tokens*width, requests = (NSUInteger)tile.tokens*w->heads;
+    if (!table_rows || table_rows > UINT32_MAX || (!has_indices && table_rows < requests) ||
+        (has_indices && !fits(io.indices,requests*sizeof(q4_u32),4)) || (has_mask && !fits(io.valid,tile.tokens,1)) ||
+        io.previous > limit || (io.previous && !fits(io.history,floats((NSUInteger)io.previous*width),4)) ||
+        (io.next_history.buffer && !fits(io.next_history,floats((NSUInteger)limit*width),4)) ||
+        (io.embedding.buffer && !fits(io.embedding,floats((NSUInteger)tile.tokens*embed),4)) ||
+        (io.delta.buffer && !fits(io.delta,floats(wide),4)) || !fits(hidden,floats(wide),4) ||
+        !fits(io.hidden_out,floats(wide),4) || !matrix_is(w->rows,(q4_u32)table_rows,w->row_width) ||
+        !matrix_is(w->key,width,embed) || !matrix_is(w->value,tile.hidden,embed) ||
+        !raw_is(w->norm_key,1,width,0,0) || !raw_is(w->norm_query,1,width,0,0) ||
+        !raw_is(w->norm_conv,1,width,0,0) || !raw_is(w->conv,3,width,1,w->kernel)) return invalid;
+    hc_slice embedding = take(&workspace,(NSUInteger)tile.tokens*embed);
+    if (io.embedding.buffer) embedding = io.embedding;
+    hc_slice key = take(&workspace,wide), value = take(&workspace,(NSUInteger)tile.tokens*tile.hidden);
+    hc_slice gate = take(&workspace,(NSUInteger)tile.tokens*Q4_HC_STREAMS);
+    const hc_slice normalized = key;  // key is dead after the gate dispatch
+    const hc_slice mask = has_mask ? io.valid : hidden;
+    const hc_slice history = io.previous ? io.history : hidden;
+    const hc_ple_params p = {width,w->heads,w->row_width,w->kernel,w->dilation,io.previous,
+                             has_mask,has_indices,io.delta.buffer != nil};
+    [enc setComputePipelineState:gpu->hc_ple_gather];
+    bind(enc,(hc_slice){w->rows.buffer,0},0); ARG(w->rows.layout,1);
+    bind(enc,has_indices ? io.indices : hidden,2); bind(enc,embedding,3); ARG(p,4);
+    threads(enc,gpu->hc_ple_gather,embed,tile.tokens);
+    project(gpu,enc,w->key,embedding,key,width,tile.tokens);
+    project(gpu,enc,w->value,embedding,value,tile.hidden,tile.tokens);
+    [enc setComputePipelineState:gpu->hc_ple_gate];
+    bind(enc,key,0); bind(enc,hidden,1);
+    bind(enc,(hc_slice){w->norm_key.buffer,0},2); ARG(w->norm_key.layout.raw,3);
+    bind(enc,(hc_slice){w->norm_query.buffer,0},4); ARG(w->norm_query.layout.raw,5);
+    bind(enc,gate,6); ARG(tile,7);
+    groups(enc,gpu->hc_ple_gate,Q4_HC_STREAMS,tile.tokens);
+    [enc setComputePipelineState:gpu->hc_ple_norm_value];
+    bind(enc,value,0); bind(enc,gate,1); bind(enc,(hc_slice){w->norm_conv.buffer,0},2); ARG(w->norm_conv.layout.raw,3);
+    bind(enc,mask,4); bind(enc,normalized,5); ARG(tile,6); ARG(p,7);
+    groups(enc,gpu->hc_ple_norm_value,Q4_HC_STREAMS,tile.tokens);
+    [enc setComputePipelineState:gpu->hc_ple_fuse];
+    bind(enc,hidden,0); bind(enc,value,1); bind(enc,gate,2); bind(enc,normalized,3); bind(enc,history,4);
+    bind(enc,(hc_slice){w->conv.buffer,0},5); ARG(w->conv.layout.raw,6); bind(enc,mask,7); bind(enc,io.hidden_out,8);
+    bind(enc,io.delta.buffer ? io.delta : io.hidden_out,9); ARG(p,10);
+    threads(enc,gpu->hc_ple_fuse,width,tile.tokens);
+    if (limit && io.next_history.buffer) {
+        [enc setComputePipelineState:gpu->hc_ple_state];
+        bind(enc,normalized,0); bind(enc,history,1); bind(enc,io.next_history,2); ARG(p,3); ARG(tile.tokens,4);
+        threads(enc,gpu->hc_ple_state,width,limit);
+    }
+    return io.hidden_out;
+}
+#undef ARG

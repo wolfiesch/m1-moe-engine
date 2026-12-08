@@ -1,0 +1,84 @@
+#ifndef M1MOE_HC_ENGRAM_H
+#define M1MOE_HC_ENGRAM_H
+
+#include "../../include/q4_contract.h"
+
+/* Pointer-free private kernel arguments. All working activations are FP32. */
+typedef struct {
+    q4_u32 tokens, hidden;
+    q4_f32 epsilon;
+} hc_tile;
+
+typedef struct {
+    q4_affine_view affine;
+    q4_tensor_view raw;
+} hc_weight_layout;
+
+typedef struct {
+    q4_u32 width, heads, row_width, taps, dilation, previous, has_mask, has_indices, has_delta;
+} hc_ple_params;
+
+#ifdef __OBJC__
+#import <Metal/Metal.h>
+
+/* Slices are borrowed offsets in bytes. Weights are dense with offsets
+ * relative to buffer, using `affine` when its bits != 0 and `raw` otherwise. */
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> buffer;
+    NSUInteger offset;
+} hc_slice;
+
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> buffer;
+    hc_weight_layout layout;
+} hc_weight;
+
+typedef struct {
+    hc_weight norm, down, up, inject;
+    q4_u32 rank;
+} hc_mix_weights;
+
+typedef struct {
+    hc_weight rows, key, value, norm_key, norm_query, norm_conv, conv;
+    q4_u32 heads, row_width, kernel, dilation;  /* dilation = ngram_size */
+} hc_ple_weights;
+
+typedef struct {
+    hc_slice indices;     /* optional U32 [tokens,heads]; nil means rows already in hash order */
+    hc_slice valid;       /* optional U8 [tokens], same padding mask passed to engram_hash_rows */
+    hc_slice history;     /* optional normalized FP32 [previous,4,H], oldest first */
+    q4_u32 previous;      /* 0 through (kernel - 1) * dilation; omitted past is zero */
+    hc_slice hidden_out;  /* [tokens,4,H]; exact in-place use is allowed */
+    hc_slice embedding;   /* optional output [tokens,heads*row_width] in head order */
+    hc_slice delta;       /* optional output [tokens,4,H], before adding residual */
+    hc_slice next_history; /* optional output [(kernel - 1) * dilation,4,H], not in-place */
+} hc_ple_io;
+
+@interface Q4HCMetal : NSObject
+- (instancetype)initWithDevice:(id<MTLDevice>)device
+                        library:(id<MTLLibrary>)library error:(NSError **)error;
+@end
+
+NSUInteger hc_mix_workspace_bytes(hc_tile tile, q4_u32 rank);
+NSUInteger hc_ple_workspace_bytes(hc_tile tile, const hc_ple_weights *weights);
+
+/* Encode on the caller's ordered compute encoder; never commit or wait. All
+ * outputs, inputs and scratch are distinct except where explicitly allowed.
+ * Activations are dense [T,4,H] for residuals, [T,H] for mixed/block, and [T,4]
+ * for injection (2*sigmoid, not logits). A nil inject weight means head mix. */
+BOOL hc_encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                   const hc_mix_weights *weights, hc_slice hidden, hc_slice mixed,
+                   hc_slice injection, hc_slice workspace);
+BOOL hc_encode_combine(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                       hc_slice hidden, hc_slice block, hc_slice injection, hc_slice output);
+
+/* Nil weights are an exact bypass returning `hidden` without consuming any
+ * PLE inputs or encoding work. Otherwise returns io.hidden_out; nil buffer on
+ * invalid inputs. A supplied row index must be less than the rows in weights.
+ * Call per sequence (including for packed batches); sequence history must be
+ * reset at its start. EOS resets the hash window, not convolution history. */
+hc_slice hc_encode_ple(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                       const hc_ple_weights *weights, hc_slice hidden,
+                       hc_ple_io io, hc_slice workspace);
+#endif
+#endif

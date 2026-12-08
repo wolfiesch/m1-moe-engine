@@ -1,0 +1,73 @@
+#ifndef M1MOE_DELTANET_H
+#define M1MOE_DELTANET_H
+
+#include "../../include/q4_contract.h"
+
+/* Model dimensions, shared by the host and Metal. Query/key heads are repeated
+ * over consecutive value heads; each head is normalized independently. */
+typedef struct {
+    q4_u32 hidden, key_heads, value_heads, key_dim, value_dim, conv_width;
+    q4_f32 rms_epsilon;
+} q4_deltanet_shape;
+
+#ifndef __METAL_VERSION__
+#import <Metal/Metal.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef struct { __unsafe_unretained id<MTLBuffer> buffer; q4_affine_view view; } q4_deltanet_matrix;
+typedef struct { __unsafe_unretained id<MTLBuffer> buffer; q4_tensor_view view; } q4_deltanet_raw;
+
+typedef struct {
+    q4_deltanet_matrix qkv, z, beta, alpha, out;
+    q4_deltanet_raw conv, a_log, dt_bias, norm;
+} q4_deltanet_weights;
+
+typedef NS_ENUM(NSUInteger, Q4DeltaNetStage) {
+    Q4DeltaNetQKV,            /* [T, 2 * key_heads * key_dim + value_heads * value_dim] */
+    Q4DeltaNetZ,              /* [T, value_heads * value_dim] */
+    Q4DeltaNetBetaLogits,     /* [T, value_heads] */
+    Q4DeltaNetAlphaLogits,    /* [T, value_heads] */
+    Q4DeltaNetBeforeNorm,     /* [T, value_heads, value_dim] */
+    Q4DeltaNetAfterNorm,      /* [T, value_heads, value_dim], also the out projection input */
+};
+
+@interface Q4DeltaNet : NSObject
+- (instancetype)init NS_UNAVAILABLE;
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device
+                               library:(id<MTLLibrary>)library
+                                 shape:(q4_deltanet_shape)shape
+                                 error:(NSError * _Nullable * _Nullable)error NS_DESIGNATED_INITIALIZER;
+
+/* Allocate one state per (layer, sequence). Zero the entire buffer before the
+ * first call (e.g. with a blit fill); subsequent calls advance it in place.
+ * FP32 layout: [value_heads, key_dim, value_dim] recurrent state followed by
+ * [conv_width - 1, conv_channels] unactivated QKV history, oldest first. */
+@property(nonatomic, readonly) NSUInteger stateBytes;
+
+/* Scratch may be reused between ordered calls. Ranges are byte offsets from
+ * the workspace base, visible after encode completes, valid until next reuse.
+ * Zero size means an invalid token count, unavailable range, or size overflow. */
+- (NSUInteger)workspaceBytesForTokens:(q4_u32)tokens;
+- (q4_range)workspaceRangeForStage:(Q4DeltaNetStage)stage tokens:(q4_u32)tokens;
+
+/* Single unpadded sequence; input and output are dense FP32 [T, hidden]. Input
+ * is the mixed, normalized hidden handed to linear_attn (not the HC streams).
+ * State and workspace are separate from each other and from I/O, both at offset 0.
+ * I/O offsets must be 4-byte aligned and can designate the same storage. Weight
+ * byte ranges are relative to their own buffers; dense BF16 weights must start
+ * at 4-byte aligned offsets. Weights must not overlap writable storage. The
+ * caller retains resources and orders reuse and submissions on this device.
+ * This method neither commits nor waits. On NO, do not submit the command
+ * buffer: validation of the shared projection bindings may fail mid-encode. */
+- (BOOL)encode:(id<MTLComputeCommandEncoder>)encoder
+       weights:(const q4_deltanet_weights *)weights
+         input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
+        output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
+         state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)workspace
+        tokens:(q4_u32)tokens;
+@end
+
+NS_ASSUME_NONNULL_END
+#endif
+#endif

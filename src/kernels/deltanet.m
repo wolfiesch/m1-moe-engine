@@ -1,0 +1,210 @@
+#import "deltanet.h"
+#import "affine.h"
+#include <math.h>
+
+// The first slots are the public trace stages; the rest are internal scratch.
+enum { Convolved = Q4DeltaNetAfterNorm + 1, Gates, ScratchCount };
+enum { ConvKernel, GateKernel, QKKernel, UpdateKernel, NormKernel, KernelCount };
+
+static void bad_shape(NSError **error) {
+    if (error) *error = [NSError errorWithDomain:@"m1moe.deltanet" code:1
+                                        userInfo:@{NSLocalizedDescriptionKey: @"Invalid DeltaNet dimensions for this Metal device"}];
+}
+
+static BOOL span(id<MTLBuffer> b, uint64_t offset, uint64_t bytes) {
+    return offset <= b.length && bytes <= b.length - offset;
+}
+
+static BOOL matrix(q4_deltanet_matrix m, id<MTLDevice> device, uint32_t rows, uint32_t cols) {
+    return m.buffer.device == device && m.view.rows == rows && m.view.cols == cols;
+}
+
+static BOOL dense_bf16(q4_deltanet_raw raw, id<MTLDevice> device, uint32_t rank, const uint32_t *shape) {
+    q4_tensor_view v = raw.view;
+    if (raw.buffer.device != device || v.dtype != Q4_DTYPE_BF16 || v.rank != rank || (v.range.offset & 3)) return NO;
+    uint64_t bytes = sizeof(q4_bf16_bits);
+    for (uint32_t i = rank; i-- > 0;) {
+        if (v.shape[i] != shape[i] || v.strides[i] != bytes || shape[i] > raw.buffer.length / bytes) return NO;
+        bytes *= shape[i];
+    }
+    return v.range.bytes == bytes && span(raw.buffer, v.range.offset, bytes);
+}
+
+static void barrier(id<MTLComputeCommandEncoder> encoder) {
+    [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
+}
+
+static void grid(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> p,
+                 NSUInteger width, NSUInteger height) {
+    [encoder dispatchThreads:MTLSizeMake(width, height, 1)
+       threadsPerThreadgroup:MTLSizeMake(MIN(width, p.threadExecutionWidth), 1, 1)];
+}
+
+static void rows(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> p,
+                 NSUInteger width, NSUInteger height) {
+    [encoder dispatchThreadgroups:MTLSizeMake(width, height, 1)
+            threadsPerThreadgroup:MTLSizeMake(p.threadExecutionWidth, 1, 1)];
+}
+
+static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> p,
+                    q4_deltanet_matrix w, id<MTLBuffer> in, NSUInteger inOffset,
+                    id<MTLBuffer> out, NSUInteger outOffset, uint32_t tokens) {
+    return q4_affine_encode(encoder, p, w.buffer, w.view, in, inOffset, out, outOffset, tokens,
+                            Q4_DTYPE_F32, Q4_DTYPE_F32);
+}
+
+@implementation Q4DeltaNet {
+    id<MTLDevice> _device;
+    id<MTLComputePipelineState> _projector, _kernels[KernelCount];
+    q4_deltanet_shape _shape;
+    uint32_t _channels, _valueWidth;
+    NSUInteger _recurrentBytes;
+}
+
+- (instancetype)initWithDevice:(id<MTLDevice>)device library:(id<MTLLibrary>)library
+                          shape:(q4_deltanet_shape)s error:(NSError **)error {
+    self = [super init];
+    if (!self) return nil;
+    const uint64_t kw = (uint64_t)s.key_heads * s.key_dim, vw = (uint64_t)s.value_heads * s.value_dim;
+    if (!device || library.device != device || !s.hidden || !kw || !vw || !s.conv_width ||
+        !isfinite(s.rms_epsilon) || s.rms_epsilon <= 0 || s.value_heads % s.key_heads ||
+        s.hidden % Q4_GROUP_SIZE || vw % Q4_GROUP_SIZE || kw > UINT32_MAX / 2 || vw > UINT32_MAX - 2 * kw) {
+        bad_shape(error);
+        return nil;
+    }
+    const uint64_t maxElements = device.maxBufferLength / sizeof(float);
+    const uint64_t channels = 2 * kw + vw;
+    const uint64_t r = (uint64_t)s.key_dim * vw, h = (uint64_t)(s.conv_width - 1) * channels;
+    if (r > maxElements || h > maxElements - r) {
+        bad_shape(error);
+        return nil;
+    }
+    _shape = s;
+    _channels = (uint32_t)channels;
+    _valueWidth = (uint32_t)vw;
+    _recurrentBytes = r * sizeof(float);
+    _stateBytes = (r + h) * sizeof(float);
+    _device = device;
+    _projector = q4_affine_pipeline(device, library, error);
+    if (!_projector) return nil;
+    NSString *names[KernelCount] = {@"deltanet_conv", @"deltanet_gates", @"deltanet_qk_l2", @"deltanet_update", @"deltanet_norm"};
+    for (unsigned i = 0; i < KernelCount; ++i) {
+        id<MTLFunction> f = [library newFunctionWithName:names[i]];
+        if (!f) {
+            if (error) *error = [NSError errorWithDomain:@"m1moe.deltanet" code:2
+                                                userInfo:@{NSLocalizedDescriptionKey: [@"Missing Metal function " stringByAppendingString:names[i]]}];
+            return nil;
+        }
+        _kernels[i] = [device newComputePipelineStateWithFunction:f error:error];
+        if (!_kernels[i]) return nil;
+    }
+    return self;
+}
+
+- (NSUInteger)layoutForTokens:(q4_u32)tokens ranges:(q4_range *)ranges {
+    const uint64_t heads = _shape.value_heads;
+    const uint64_t widths[ScratchCount] = {
+        [Q4DeltaNetQKV] = _channels, [Q4DeltaNetZ] = _valueWidth,
+        [Q4DeltaNetBetaLogits] = heads, [Q4DeltaNetAlphaLogits] = heads,
+        [Q4DeltaNetBeforeNorm] = _valueWidth, [Q4DeltaNetAfterNorm] = _valueWidth,
+        [Convolved] = _channels, [Gates] = 2 * heads,
+    };
+    if (!tokens) return 0;
+    const uint64_t limit = _device.maxBufferLength;
+    uint64_t offset = 0;
+    for (unsigned i = 0; i < ScratchCount; ++i) {
+        const uint64_t rowBytes = widths[i] * sizeof(float);
+        if (tokens > (limit - offset) / rowBytes) return 0;
+        const uint64_t bytes = tokens * rowBytes;
+        if (ranges) ranges[i] = (q4_range){offset, bytes};
+        offset += bytes;
+    }
+    return offset;
+}
+
+- (NSUInteger)workspaceBytesForTokens:(q4_u32)tokens {
+    return [self layoutForTokens:tokens ranges:NULL];
+}
+
+- (q4_range)workspaceRangeForStage:(Q4DeltaNetStage)stage tokens:(q4_u32)tokens {
+    q4_range ranges[ScratchCount];
+    return stage <= Q4DeltaNetAfterNorm && [self layoutForTokens:tokens ranges:ranges] ? ranges[stage] : (q4_range){0};
+}
+
+- (BOOL)encode:(id<MTLComputeCommandEncoder>)e weights:(const q4_deltanet_weights *)w
+         input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
+        output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
+         state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)scratch tokens:(q4_u32)tokens {
+    q4_range r[ScratchCount];
+    const NSUInteger scratchBytes = [self layoutForTokens:tokens ranges:r];
+    const q4_deltanet_shape s = _shape;
+    const uint64_t maxElements = _device.maxBufferLength / sizeof(float);
+    const uint64_t elems = (uint64_t)tokens * s.hidden;
+    if (!scratchBytes || !w || !e || elems > maxElements || ((inputOffset | outputOffset) & 3) ||
+        input.device != _device || output.device != _device || state.device != _device || scratch.device != _device ||
+        state == scratch || state == input || state == output || scratch == input || scratch == output ||
+        !span(input, inputOffset, elems * sizeof(float)) || !span(output, outputOffset, elems * sizeof(float)) ||
+        state.length < _stateBytes || scratch.length < scratchBytes ||
+        !matrix(w->qkv, _device, _channels, s.hidden) || !matrix(w->z, _device, _valueWidth, s.hidden) ||
+        !matrix(w->beta, _device, s.value_heads, s.hidden) || !matrix(w->alpha, _device, s.value_heads, s.hidden) ||
+        !matrix(w->out, _device, s.hidden, _valueWidth) ||
+        !dense_bf16(w->conv, _device, 3, (uint32_t[]){_channels, 1, s.conv_width}) ||
+        !dense_bf16(w->a_log, _device, 1, &s.value_heads) || !dense_bf16(w->dt_bias, _device, 1, &s.value_heads) ||
+        !dense_bf16(w->norm, _device, 1, &s.value_dim)) return NO;
+
+    if (!project(e, _projector, w->qkv, input, inputOffset, scratch, r[Q4DeltaNetQKV].offset, tokens) ||
+        !project(e, _projector, w->z, input, inputOffset, scratch, r[Q4DeltaNetZ].offset, tokens) ||
+        !project(e, _projector, w->beta, input, inputOffset, scratch, r[Q4DeltaNetBetaLogits].offset, tokens) ||
+        !project(e, _projector, w->alpha, input, inputOffset, scratch, r[Q4DeltaNetAlphaLogits].offset, tokens)) return NO;
+    barrier(e);
+
+    [e setComputePipelineState:_kernels[ConvKernel]];
+    [e setBuffer:scratch offset:r[Q4DeltaNetQKV].offset atIndex:0];
+    [e setBuffer:w->conv.buffer offset:w->conv.view.range.offset atIndex:1];
+    // Width 1 has no history; the kernel won't dereference the binding.
+    [e setBuffer:state offset:(s.conv_width > 1 ? _recurrentBytes : 0) atIndex:2];
+    [e setBuffer:scratch offset:r[Convolved].offset atIndex:3];
+    [e setBytes:&s length:sizeof(s) atIndex:4];
+    [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
+    grid(e, _kernels[ConvKernel], _channels, 1);
+
+    [e setComputePipelineState:_kernels[GateKernel]];
+    [e setBuffer:scratch offset:r[Q4DeltaNetBetaLogits].offset atIndex:0];
+    [e setBuffer:scratch offset:r[Q4DeltaNetAlphaLogits].offset atIndex:1];
+    [e setBuffer:w->a_log.buffer offset:w->a_log.view.range.offset atIndex:2];
+    [e setBuffer:w->dt_bias.buffer offset:w->dt_bias.view.range.offset atIndex:3];
+    [e setBuffer:scratch offset:r[Gates].offset atIndex:4];
+    [e setBytes:&s length:sizeof(s) atIndex:5];
+    grid(e, _kernels[GateKernel], s.value_heads, tokens);
+    barrier(e);
+
+    [e setComputePipelineState:_kernels[QKKernel]];
+    [e setBuffer:scratch offset:r[Convolved].offset atIndex:0];
+    [e setBytes:&s length:sizeof(s) atIndex:1];
+    rows(e, _kernels[QKKernel], 2 * s.key_heads, tokens);
+    barrier(e);
+
+    [e setComputePipelineState:_kernels[UpdateKernel]];
+    [e setBuffer:scratch offset:r[Convolved].offset atIndex:0];
+    [e setBuffer:scratch offset:r[Gates].offset atIndex:1];
+    [e setBuffer:state offset:0 atIndex:2];
+    [e setBuffer:scratch offset:r[Q4DeltaNetBeforeNorm].offset atIndex:3];
+    [e setBytes:&s length:sizeof(s) atIndex:4];
+    [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
+    grid(e, _kernels[UpdateKernel], s.value_dim, s.value_heads);
+    barrier(e);
+
+    [e setComputePipelineState:_kernels[NormKernel]];
+    [e setBuffer:scratch offset:r[Q4DeltaNetBeforeNorm].offset atIndex:0];
+    [e setBuffer:scratch offset:r[Q4DeltaNetZ].offset atIndex:1];
+    [e setBuffer:w->norm.buffer offset:w->norm.view.range.offset atIndex:2];
+    [e setBuffer:scratch offset:r[Q4DeltaNetAfterNorm].offset atIndex:3];
+    [e setBytes:&s length:sizeof(s) atIndex:4];
+    rows(e, _kernels[NormKernel], s.value_heads, tokens);
+    barrier(e);
+
+    if (!project(e, _projector, w->out, scratch, r[Q4DeltaNetAfterNorm].offset, output, outputOffset, tokens)) return NO;
+    barrier(e);
+    return YES;
+}
+@end
