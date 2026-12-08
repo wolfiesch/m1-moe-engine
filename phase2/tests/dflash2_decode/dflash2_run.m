@@ -111,18 +111,39 @@ static double median(NSArray<NSNumber *> *v) {
     return s.count % 2 ? [s[s.count / 2] doubleValue] : ([s[s.count / 2 - 1] doubleValue] + [s[s.count / 2] doubleValue]) / 2;
 }
 
+/* Includes prefill, verify, and any rollback/replay. Drafter CBs are outside
+ * this counter domain. Keep the physical histogram rather than assigning
+ * a rejected proposal the latency of an emitted token. */
+static id target_profile(Q4Decoder *decoder, BOOL enabled) {
+    if (!enabled) return NSNull.null;
+    q4_decoder_profile p;
+    if (![decoder getStepProfile:&p]) return NSNull.null;
+    NSMutableDictionary *hist = [NSMutableDictionary dictionary];
+    for (unsigned n=1;n<=Q4_DECODER_MAX_TILE;++n)
+        if (p.tile_rows[n]) hist[@(n).stringValue] = @(p.tile_rows[n]);
+    return @{@"tile_rows":hist, @"command_buffers":@(p.command_buffers),
+             @"gpu_completion_host_waits":@(p.gpu_host_waits), @"rollback_buffers":@(p.rollback_buffers),
+             @"deferred_forward_buffers":@(p.deferred_buffers), @"cpu_ple_join_ns":@(p.ple_join_ns),
+             @"encoded_to_rows_ready_ns":@(p.deferred_submit_delay_ns)};
+}
+
 static BOOL write_json(NSDictionary *root, NSString *path) {
     NSData *j = [NSJSONSerialization dataWithJSONObject:root options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
     return j && [j writeToFile:path atomically:YES];
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--profile-target]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
+    q4_decoder_options targetOptions = {0};
+    BOOL profileTarget = NO;
     for (int i = 4; i < argc; ++i) {
         const char *a = argv[i]; BOOL more = i + 1 < argc;
         if (!strcmp(a, "--trace")) trace = YES;
+        else if (!strcmp(a, "--target-dense")) targetOptions.batchedAffine = YES;
+        else if (!strcmp(a, "--target-deferred")) targetOptions.deferredEngram = YES;
+        else if (!strcmp(a, "--profile-target")) profileTarget = YES;
         else if (!strcmp(a, "--prompts") && more) promptsArg = [NSString stringWithUTF8String:argv[++i]];
         else if (!strcmp(a, "--prompt-file") && more) promptFile = [NSString stringWithUTF8String:argv[++i]];
         else if (!strcmp(a, "--k") && more) kArg = [NSString stringWithUTF8String:argv[++i]];
@@ -173,9 +194,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (!lib) return die(err.localizedDescription ?: @"Metal unavailable");
     NSMutableArray *memory = [NSMutableArray arrayWithObject:mem(device, @"start")];
     t0 = now_s();
-    Q4Decoder *dec = [[Q4Decoder alloc] initWithPackDirectory:pack config:cfg device:device library:lib error:&err];
+    Q4Decoder *dec = [[Q4Decoder alloc] initWithPackDirectory:pack config:cfg device:device library:lib
+                                              splitDirectory:nil options:targetOptions error:&err];
     if (!dec) return die(err.localizedDescription);
     double decS = now_s() - t0; [memory addObject:mem(device, @"after trunk load")];
+    [dec setStepProfilingEnabled:profileTarget gpuRanges:NO];
     t0 = now_s();
     Q4DFlash2 *df = [[Q4DFlash2 alloc] initWithDecoder:dec weightsDirectory:dfDir library:lib error:&err];
     if (!df) return die(err.localizedDescription ?: @"DFlash2 init failed");
@@ -190,6 +213,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         @"hardware": @{@"model": sysctl_str("hw.model"), @"cpu": sysctl_str("machdep.cpu.brand_string"), @"os": NSProcessInfo.processInfo.operatingSystemVersionString,
                        @"physical_memory_bytes": @(NSProcessInfo.processInfo.physicalMemory), @"metal_device": device.name},
         @"options": @{@"prompts": names, @"prompt_file": promptFile ? [NSString stringWithFormat:@"%@ (sha256 %@)", promptFile, promptFileSha] : @"prompt_tokens.json next to the executable", @"k": ks, @"max_new": @(maxNew), @"repeats": @(repeats), @"eos": eosArg ?: @"none (fixed-count)", @"trace": @(trace)},
+        @"target_options":@{@"batched_affine":@(targetOptions.batchedAffine), @"deferred_engram":@(targetOptions.deferredEngram),
+                            @"step_profile":@(profileTarget), @"expert_mode":@"resident"},
         @"load_s": @{@"trunk": @(decS), @"dflash2": @(dfS)}, @"memory": memory,
         @"clock": @"CLOCK_UPTIME_RAW wall per generation; plain = single-token appends on the same decoder (tap capture off); DFlash2 shares the decoder queue/embedding/lm_head and reads committed target taps",
         @"complete": @NO,
@@ -221,6 +246,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         for (long r = 0; r < repeats; ++r) {
             Q4SpecOptions o = {.k = 1, .max_new = (uint32_t)maxNew, .eos = nEos ? eosIds : NULL, .n_eos = nEos, .trace = trace};
             Q4SpecStats ps; double load[1] = {0}; getloadavg(load, 1);
+            if (profileTarget) [dec clearStepProfile];
             if (![plainRunner generatePlain:p count:(uint32_t)count options:o output:plain stats:&ps error:&err]) {
                 root[@"error"] = [NSString stringWithFormat:@"%@ plain r%ld: %@", name, r, err.localizedDescription]; write_json(root, outPath); return die(root[@"error"]);
             }
@@ -229,10 +255,12 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             else repeatable = first_divergence(plain, ps.n_tokens, plain0, plain0N) < 0;
             if (!repeatable) { exitCode = 3; fprintf(stderr, "dflash2_run: %s plain greedy NOT repeatable on repeat %ld\n", name.UTF8String, r); }
             [runs addObject:@{@"prompt": name, @"prompt_tokens": @(count), @"repeat": @(r), @"mode": @"plain", @"k": @0, @"loadavg1": @(load[0]),
+                              @"target_profile":target_profile(dec,profileTarget),
                               @"stats": plain_stats_dict(&ps), @"tokens": u32_array(plain, ps.n_tokens), @"plain_repeatable": @(repeatable)}];
             fprintf(stderr, "[%s r%ld] plain  n=%llu decode_s=%.3f prefill_s=%.3f load=%.2f\n", name.UTF8String, r, ps.n_tokens, ps.decode_s, ps.prefill_s, load[0]);
             for (NSNumber *kn in ks) {
                 o.k = kn.unsignedIntValue; Q4DFlash2Stats ss; getloadavg(load, 1);
+                if (profileTarget) [dec clearStepProfile];
                 if (![runner generate:p count:(uint32_t)count options:o output:spec stats:&ss error:&err]) {
                     root[@"error"] = [NSString stringWithFormat:@"%@ spec k=%u r%ld: %@", name, o.k, r, err.localizedDescription]; write_json(root, outPath);
                     return die(root[@"error"]);
@@ -240,6 +268,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                 int64_t div = first_divergence(spec, ss.n_tokens, plain, ps.n_tokens);
                 NSMutableDictionary *rec = [@{@"prompt": name, @"prompt_tokens": @(count), @"repeat": @(r), @"mode": @"spec", @"k": kn, @"loadavg1": @(load[0]),
                     @"stats": stats_dict(&ss), @"tokens": u32_array(spec, ss.n_tokens), @"identical_to_plain": @(div < 0), @"first_divergence": @(div)} mutableCopy];
+                if (profileTarget) rec[@"target_profile"] = target_profile(dec,YES);
                 if (div >= 0) {
                     exitCode = 3;
                     rec[@"divergence"] = @{@"index": @(div), @"spec": div < (int64_t)ss.n_tokens ? @(spec[div]) : [NSNull null], @"plain": div < (int64_t)ps.n_tokens ? @(plain[div]) : [NSNull null]};

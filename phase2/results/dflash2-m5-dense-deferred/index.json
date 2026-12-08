@@ -1,0 +1,31 @@
+{
+ "schema": "dflash2-dense-deferred/1",
+ "native_build": {
+  "path": "build.json",
+  "sha256": "bb2eab30d8f18c1fcfb49f4f5e9c538436f15fee7924ba479bf97c6726a3e5c3"
+ },
+ "cases": [
+  {
+   "original_private_sha256": "8272bb999075c401a56d0dae648d3537ba0bf460066807d5f821acc0c09d469b",
+   "sanitized": {
+    "path": "chat-eos.json",
+    "sha256": "c55bceeb05c8f2a86ec615942955898a0d6c6c2419ab6603e4bff87c2dddb456"
+   },
+   "mode": "MTL_DEBUG_LAYER=1; correctness only; no throughput claim",
+   "process_timeout_seconds": 150
+  },
+  {
+   "original_private_sha256": "c44ea2997d906e6a8f1934d1727379d74f1ac47ff08e28247769dc90688e07a5",
+   "sanitized": {
+    "path": "fixed.json",
+    "sha256": "e28dd943d6b0e9536b135a51cd8b56182cd9ed393f857aefe75edad56c3d822f"
+   },
+   "mode": "MTL_DEBUG_LAYER=1; correctness only; no throughput claim",
+   "process_timeout_seconds": 150
+  }
+ ],
+ "base_manifest_sha256": "90eb17ccd74d833228f350527b90a4c3c778488ced0953b415e367db5562f3af",
+ "chat_eos_all_24_ids_equal_to_prior_scalar_witness": true,
+ "previous_witness": "../dflash2-m5-chat-case.json",
+ "profile_scope": "Cumulative target-only per generation, including prefill, verify, any restore or replay. Drafter work is excluded from these decoder counters."
+}

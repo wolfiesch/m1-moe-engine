@@ -1,0 +1,437 @@
+{
+ "clock": "CLOCK_UPTIME_RAW wall per generation; plain = single-token appends on the same decoder (tap capture off); DFlash2 shares the decoder queue/embedding/lm_head and reads committed target taps",
+ "complete": true,
+ "dflash2_artifact_hash_s": 0.3190862500341609,
+ "dflash2_artifact_sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+ "dflash2_dir": "pinned-dflash2",
+ "dflash2_pinned_revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+ "draft_base_matches_pack_repo": true,
+ "draft_base_model": "Qwen/Qwen4-35B-A3B",
+ "draft_identity": "Qwen/Qwen4-35B-A3B@e45bb9529f2e6c3f4c2c91984926a3e1619f296d#14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+ "exit_code": 0,
+ "hardware": {
+  "cpu": "Apple M5 Pro",
+  "metal_device": "Apple M5 Pro",
+  "model": "Mac17,9",
+  "os": "Version 26.5.1 (Build 25F80)",
+  "physical_memory_bytes": 68719476736
+ },
+ "load_s": {
+  "dflash2": 2.3723006250802428,
+  "trunk": 6.485364875057712
+ },
+ "memory": [
+  {
+   "at": "start",
+   "metal_allocated_bytes": 65536,
+   "phys_footprint_bytes": 13861344,
+   "resident_bytes": 22052864,
+   "rss_peak_bytes": 22052864
+  },
+  {
+   "at": "after trunk load",
+   "metal_allocated_bytes": 19916587008,
+   "phys_footprint_bytes": 19956382192,
+   "resident_bytes": 4095918080,
+   "rss_peak_bytes": 4455104512
+  },
+  {
+   "at": "after DFlash2 load",
+   "metal_allocated_bytes": 20737114112,
+   "phys_footprint_bytes": 19979009072,
+   "resident_bytes": 2811068416,
+   "rss_peak_bytes": 4455104512
+  },
+  {
+   "at": "after prompt chat_templated_capital",
+   "metal_allocated_bytes": 20902215680,
+   "phys_footprint_bytes": 20243397752,
+   "resident_bytes": 280756224,
+   "rss_peak_bytes": 4455104512
+  },
+  {
+   "at": "end",
+   "metal_allocated_bytes": 20902215680,
+   "phys_footprint_bytes": 20243512440,
+   "resident_bytes": 281559040,
+   "rss_peak_bytes": 4455104512
+  }
+ ],
+ "options": {
+  "eos": "config",
+  "k": [
+   7
+  ],
+  "max_new": 32,
+  "prompt_file": "phase2/tests/dflash2_decode/chat_case/prompt_tokens.json (sha256 b43fde38d58aa69b2b4bf205c38e2c342dba00015fd587b50ee43fd5be76eaf1)",
+  "prompts": [
+   "chat_templated_capital"
+  ],
+  "repeats": 1,
+  "trace": true
+ },
+ "pack": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+ "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+ "runs": [
+  {
+   "k": 0,
+   "loadavg1": 6.02490234375,
+   "mode": "plain",
+   "plain_repeatable": true,
+   "prompt": "chat_templated_capital",
+   "prompt_tokens": 35,
+   "repeat": 0,
+   "stats": {
+    "decode_s": 1.1958187919808552,
+    "n_tokens": 24,
+    "prefill_s": 0.38775575009640306,
+    "stop": 1,
+    "target_decode_passes": 23,
+    "target_prefill_passes": 2
+   },
+   "target_profile": {
+    "command_buffers": 25,
+    "cpu_ple_join_ns": 0,
+    "deferred_forward_buffers": 25,
+    "encoded_to_rows_ready_ns": 3602622,
+    "gpu_completion_host_waits": 25,
+    "rollback_buffers": 0,
+    "tile_rows": {
+     "1": 23,
+     "3": 1,
+     "32": 1
+    }
+   },
+   "tokens": [
+    760,
+    1156,
+    16561,
+    264,
+    4145,
+    57879,
+    3296,
+    321,
+    6587,
+    264,
+    799,
+    1284,
+    17834,
+    4087,
+    13,
+    248069,
+    760,
+    6511,
+    314,
+    9338,
+    369,
+    11751,
+    13,
+    248046
+   ]
+  },
+  {
+   "first_divergence": -1,
+   "identical_to_plain": 1,
+   "k": 7,
+   "loadavg1": 6.02490234375,
+   "mode": "spec",
+   "prompt": "chat_templated_capital",
+   "prompt_tokens": 35,
+   "repeat": 0,
+   "rounds_trace": [
+    {
+     "committed": 35,
+     "drafts": [
+      1156,
+      6587,
+      264,
+      4145,
+      57879,
+      3296,
+      13
+     ],
+     "matched": 1,
+     "pending": 760,
+     "target": [
+      1156,
+      16561,
+      264,
+      799,
+      11,
+      4087,
+      18018,
+      248069
+     ]
+    },
+    {
+     "committed": 37,
+     "drafts": [
+      264,
+      4145,
+      57879,
+      3296,
+      13,
+      248069,
+      760
+     ],
+     "matched": 4,
+     "pending": 16561,
+     "target": [
+      264,
+      4145,
+      57879,
+      3296,
+      321,
+      21134,
+      760,
+      6511
+     ]
+    },
+    {
+     "committed": 42,
+     "drafts": [
+      6587,
+      264,
+      799,
+      2716,
+      4087,
+      13,
+      248069
+     ],
+     "matched": 3,
+     "pending": 321,
+     "target": [
+      6587,
+      264,
+      799,
+      1284,
+      11316,
+      13,
+      248069,
+      760
+     ]
+    },
+    {
+     "committed": 46,
+     "drafts": [
+      17834,
+      4087,
+      13,
+      248069,
+      760,
+      6511,
+      314
+     ],
+     "matched": 7,
+     "pending": 1284,
+     "target": [
+      17834,
+      4087,
+      13,
+      248069,
+      760,
+      6511,
+      314,
+      9338
+     ]
+    },
+    {
+     "committed": 54,
+     "drafts": [
+      369,
+      11751,
+      13,
+      248046
+     ],
+     "matched": 4,
+     "pending": 9338,
+     "target": [
+      369,
+      11751,
+      13,
+      248046,
+      198
+     ]
+    }
+   ],
+   "stats": {
+    "context_appends": 6,
+    "context_length": 54,
+    "context_rows": 54,
+    "context_s": 0.03479033405892551,
+    "context_start": 0,
+    "decode_s": 1.4035850829677656,
+    "drafted": 32,
+    "emitted": 23,
+    "matched": 19,
+    "matched_hist": [
+     0,
+     1,
+     0,
+     1,
+     2,
+     0,
+     0,
+     1
+    ],
+    "n_tokens": 24,
+    "no_draft_rounds": 0,
+    "prefill_s": 0.456897999974899,
+    "propose_calls": 5,
+    "propose_s": 0.27230916707776487,
+    "rounds": 5,
+    "stop": 1,
+    "target_decode_passes": 5,
+    "target_prefill_passes": 2,
+    "target_replay_rounds": 4,
+    "target_resolve_s": 0.3895798329031095,
+    "target_verify_s": 0.7381394989788532,
+    "verified_inputs": 37
+   },
+   "target_profile": {
+    "command_buffers": 15,
+    "cpu_ple_join_ns": 0,
+    "deferred_forward_buffers": 11,
+    "encoded_to_rows_ready_ns": 1813624,
+    "gpu_completion_host_waits": 15,
+    "rollback_buffers": 4,
+    "tile_rows": {
+     "2": 1,
+     "3": 1,
+     "4": 2,
+     "5": 2,
+     "8": 4,
+     "32": 1
+    }
+   },
+   "tokens": [
+    760,
+    1156,
+    16561,
+    264,
+    4145,
+    57879,
+    3296,
+    321,
+    6587,
+    264,
+    799,
+    1284,
+    17834,
+    4087,
+    13,
+    248069,
+    760,
+    6511,
+    314,
+    9338,
+    369,
+    11751,
+    13,
+    248046
+   ]
+  }
+ ],
+ "summary_by_k": {
+  "7": {
+   "accept_rate": 0.59375,
+   "decode_wall_ratio_plain_over_spec": null,
+   "drafted": 32,
+   "emitted": 23,
+   "generated_tokens": 24,
+   "identical_to_plain_runs": 1,
+   "matched": 19,
+   "matched_hist": [
+    0,
+    1,
+    0,
+    1,
+    2,
+    0,
+    0,
+    1
+   ],
+   "plain_decode_s_sum_of_medians": 1.1958187919808552,
+   "rounds": 5,
+   "runs": 1,
+   "spec_decode_s_sum_of_medians": 1.4035850829677656,
+   "speed_claim_note": "fewer than 3 repeats: not a speed claim",
+   "target_replay_rounds": 4,
+   "tokens_per_verify_pass": 4.6
+  }
+ },
+ "target_identity": "Qwen/Qwen4-35B-A3B@e45bb9529f2e6c3f4c2c91984926a3e1619f296d#14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+ "target_options": {
+  "batched_affine": true,
+  "deferred_engram": true,
+  "expert_mode": "resident",
+  "step_profile": true
+ },
+ "tool": "phase2/tests/dflash2_decode/dflash2_run.m",
+ "warmup": [
+  {
+   "memory": {
+    "at": "warmup",
+    "metal_allocated_bytes": 20835172352,
+    "phys_footprint_bytes": 20149533816,
+    "resident_bytes": 989184000,
+    "rss_peak_bytes": 4455104512
+   },
+   "mode": "plain",
+   "prompt": "chat_templated_capital",
+   "stats": {
+    "decode_s": 0.4716040419880301,
+    "n_tokens": 8,
+    "prefill_s": 5.0611929160077125,
+    "stop": 2,
+    "target_decode_passes": 7,
+    "target_prefill_passes": 2
+   }
+  },
+  {
+   "memory": {
+    "at": "warmup",
+    "metal_allocated_bytes": 20901085184,
+    "phys_footprint_bytes": 20233501816,
+    "resident_bytes": 274857984,
+    "rss_peak_bytes": 4455104512
+   },
+   "mode": "spec",
+   "prompt": "chat_templated_capital",
+   "stats": {
+    "context_appends": 3,
+    "context_length": 37,
+    "context_rows": 37,
+    "context_s": 0.28216416598297656,
+    "context_start": 0,
+    "decode_s": 0.33452775003388524,
+    "drafted": 10,
+    "emitted": 7,
+    "matched": 5,
+    "matched_hist": [
+     0,
+     1,
+     0,
+     0,
+     1,
+     0,
+     0,
+     0
+    ],
+    "n_tokens": 8,
+    "no_draft_rounds": 0,
+    "prefill_s": 0.7060673329979181,
+    "propose_calls": 2,
+    "propose_s": 0.05925275094341487,
+    "rounds": 2,
+    "stop": 2,
+    "target_decode_passes": 2,
+    "target_prefill_passes": 2,
+    "target_replay_rounds": 1,
+    "target_resolve_s": 0.059404583065770566,
+    "target_verify_s": 0.21516662498470396,
+    "verified_inputs": 12
+   }
+  }
+ ]
+}
