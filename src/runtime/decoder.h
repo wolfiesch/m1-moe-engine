@@ -39,6 +39,8 @@ typedef struct {
     BOOL deferredEngram;            /* overlap row I/O with encoding; exact recovery stays synchronous */
     BOOL b1Affine;                  /* independent, default off; one-row native FP32 affine only */
     BOOL prefixCommit;              /* keep verified Delta/PLE prefix state instead of running the prefix again */
+    BOOL heavyExact;                /* research only: replay a tile if any token-layer misses >=3/8 */
+    const char *lo2SeedFile;          /* split only: ranked JSON file, borrowed during initialization */
     uint32_t tileLimit;              /* 0: resident/research 32, split exact 8 */
     uint64_t splitMemoryBudgetBytes; /* includes resident/high/low/cache metadata */
     uint64_t splitStateReserveBytes; /* base state/scratch charge; opt-in prefix arena is charged separately */
@@ -52,6 +54,9 @@ typedef struct {
     uint64_t prefix_restore_buffers, prefix_replay_tiles;
     uint64_t tiles, tile_rows[Q4_DECODER_MAX_TILE+1], fast_split_tiles, split_replays, rollback_buffers;
     uint64_t exact_recovery_buffers, exact_pread_calls, exact_pread_bytes;
+    uint64_t split_layer_steps, split_token_layer_steps; /* initial research verdicts inspected, before replay */
+    uint64_t heavy_layer_steps, heavy_token_layer_steps, heavy_candidate_tiles, heavy_replay_tiles;
+    uint64_t exact_recovery_tiles, exact_recovery_layer_steps, exact_prefix_replay_tiles;
     uint64_t split_rank_routes[Q4_ROUTER_K], split_rank_misses[Q4_ROUTER_K], split_rank_midpoints[Q4_ROUTER_K];
     uint64_t gpu_range_ticks[Q4_DECODE_RANGES], gpu_range_samples[Q4_DECODE_RANGES];
     BOOL gpu_ranges_available;
@@ -61,8 +66,13 @@ typedef struct {
     uint64_t metal_allocated_bytes, process_phys_footprint_bytes;
     uint64_t split_high_bytes, split_low_bytes, split_cache_charged_bytes, split_low_slots;
     uint64_t prefix_checkpoint_bytes;
+    uint64_t heavy_rollback_bytes;  /* Delta rollback arena covered by the base state reserve */
     BOOL process_phys_footprint_available;
 } q4_decoder_memory;
+
+typedef struct {
+    uint64_t ranked_keys, slots_filled, pread_calls, pread_bytes, wall_ns;
+} q4_decoder_seed_startup;
 
 /* Borrowed after a successful split tile; verdicts shape is [40, layerStride]
  * and only the first tokenCount rows of each layer are valid. A reset uses
@@ -95,6 +105,8 @@ typedef struct {
 - (void)clearStepProfile;
 - (BOOL)getStepProfile:(q4_decoder_profile *)out;
 - (BOOL)getMemoryFootprint:(q4_decoder_memory *)out;
+/* Startup only, not cleared with the per-step profile. NO if no seed was supplied. */
+- (BOOL)getLo2SeedStartup:(q4_decoder_seed_startup *)out;
 /* Split modes only. Read before the next decode mutation. A verification
  * trace is tentative until keep-all; keep-zero invalidates a pending trace. */
 - (BOOL)getSplitRouteTrace:(q4_decoder_route_trace *)out;

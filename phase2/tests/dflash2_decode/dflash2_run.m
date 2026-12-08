@@ -7,6 +7,7 @@
  * runner (target tap capture on, committed taps ingested by the drafter) and compares the generated ids. Counters
  * are exact; wall times are one clock per run and carry the load average seen when the run started. The JSON
  * artifact is rewritten after every prompt. No fallback: any engine error ends the run and is recorded.
+ * --cold-first-turn plain|spec instead records exactly one generation on the fresh decoder without either warmup.
  * Prompts are processed shortest first when `all`. Exit: 0 all sequences identical, 3 a spec run differed from plain
  * greedy (or plain was not repeatable), 1 an engine/setup error.
  *
@@ -16,6 +17,8 @@
  * check refuses the pair. The checkpoint hash must equal the pinned DFLASH2_SOURCE_SHA256. */
 #import "../../../src/runtime/dflash2_decode.h"
 #import "../../../src/draft/dflash2.h"
+#import "../../../src/draft/spec_verify.h"
+#include <errno.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <mach/mach.h>
 #include <stdio.h>
@@ -147,10 +150,22 @@ static id target_profile(Q4Decoder *decoder, BOOL enabled) {
     for (unsigned n=1;n<=Q4_DECODER_MAX_TILE;++n)
         if (p.tile_rows[n]) hist[@(n).stringValue] = @(p.tile_rows[n]);
     return @{@"tile_rows":hist, @"command_buffers":@(p.command_buffers),
+             @"tiles":@(p.tiles), @"fast_split_tiles":@(p.fast_split_tiles),
              @"gpu_completion_host_waits":@(p.gpu_host_waits), @"rollback_buffers":@(p.rollback_buffers),
              @"prefix_restore_buffers":@(p.prefix_restore_buffers), @"prefix_replay_tiles":@(p.prefix_replay_tiles),
              @"prefix_checkpoint_bytes":@(memory.prefix_checkpoint_bytes),
              @"exact_recovery_buffers":@(p.exact_recovery_buffers), @"split_replays":@(p.split_replays),
+             @"exact_pread_calls":@(p.exact_pread_calls), @"exact_pread_bytes":@(p.exact_pread_bytes),
+             @"exact_recovery_tiles":@(p.exact_recovery_tiles), @"exact_recovery_layer_steps":@(p.exact_recovery_layer_steps),
+             @"exact_prefix_replay_tiles":@(p.exact_prefix_replay_tiles),
+             @"split_layer_steps":@(p.split_layer_steps), @"split_token_layer_steps":@(p.split_token_layer_steps),
+             @"heavy_candidate_tiles":@(p.heavy_candidate_tiles),
+             @"heavy_layer_steps":@(p.heavy_layer_steps), @"heavy_token_layer_steps":@(p.heavy_token_layer_steps),
+             @"heavy_replay_tiles":@(p.heavy_replay_tiles), @"heavy_rollback_bytes":@(memory.heavy_rollback_bytes),
+             @"split_rank_routes":@[@(p.split_rank_routes[0]), @(p.split_rank_routes[1]), @(p.split_rank_routes[2]), @(p.split_rank_routes[3]),
+                                     @(p.split_rank_routes[4]), @(p.split_rank_routes[5]), @(p.split_rank_routes[6]), @(p.split_rank_routes[7])],
+             @"split_rank_misses":@[@(p.split_rank_misses[0]), @(p.split_rank_misses[1]), @(p.split_rank_misses[2]), @(p.split_rank_misses[3]),
+                                     @(p.split_rank_misses[4]), @(p.split_rank_misses[5]), @(p.split_rank_misses[6]), @(p.split_rank_misses[7])],
              @"split_low_slots":@(memory.split_low_slots), @"split_charged_bytes":@(memory.split_cache_charged_bytes),
              @"low_io_join_ns":@(p.cache_join_ns),
              @"deferred_forward_buffers":@(p.deferred_buffers), @"cpu_ple_join_ns":@(p.ple_join_ns),
@@ -162,12 +177,49 @@ static BOOL write_json(NSDictionary *root, NSString *path) {
     return j && [j writeToFile:path atomically:YES];
 }
 
+static NSDictionary *cold_turn(NSString *mode, NSString *name, NSArray *ids, Q4SpecOptions o,
+                               Q4Decoder *decoder, Q4SpecRunner *plain, Q4DFlash2Runner *spec, NSError **error) {
+    const uint32_t count = (uint32_t)ids.count;
+    uint32_t *prompt = malloc(count * sizeof *prompt);
+    uint32_t *tokens = malloc(o.max_new * sizeof *tokens);
+    if (!prompt || !tokens) {
+        free(prompt); free(tokens);
+        if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOMEM userInfo:nil];
+        return nil;
+    }
+    for (uint32_t i=0; i<count; ++i) prompt[i] = [ids[i] unsignedIntValue];
+    const BOOL speculative = [mode isEqualToString:@"spec"];
+    Q4SpecStats ps;
+    Q4DFlash2Stats ss;
+    [decoder clearStepProfile];
+    double load = 0;
+    getloadavg(&load,1);
+    const double begin = now_s();
+    const BOOL ok = speculative ? [spec generate:prompt count:count options:o output:tokens stats:&ss error:error]
+                                : [plain generatePlain:prompt count:count options:o output:tokens stats:&ps error:error];
+    const double wall = now_s()-begin;
+    free(prompt);
+    if (!ok) { free(tokens); return nil; }
+    const uint64_t n = speculative ? ss.n_tokens : ps.n_tokens;
+    const int stop = speculative ? ss.stop : ps.stop;
+    NSMutableDictionary *record = [@{@"prompt":name, @"prompt_tokens":@(count), @"repeat":@0, @"mode":mode,
+        @"k":@(speculative ? o.k : 0), @"loadavg1":@(load), @"turn_wall_s":@(wall),
+        @"first_token_ready_s":@(speculative ? ss.prefill_s : ps.prefill_s),
+        @"target_profile":target_profile(decoder,YES), @"tokens":u32_array(tokens,n),
+        @"stats":speculative ? stats_dict(&ss) : plain_stats_dict(&ps),
+        @"eos_token_id":stop == SD_STOP_EOS && n ? @(tokens[n-1]) : NSNull.null} mutableCopy];
+    free(tokens);
+    if (speculative && o.trace) record[@"rounds_trace"] = [spec.roundTrace copy];
+    return record;
+}
+
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--prefix-commit] [--profile-target] [--draft-batch-head] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--prefix-commit] [--profile-target] [--draft-batch-head] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-lo2-seed FILE] [--target-heavy-exact] [--cold-first-turn plain|spec]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
     NSString *splitDir = nil, *expertMode = @"resident";
+    NSString *coldMode = nil;
     BOOL profileTarget = NO;
     NSString *draftPacked = nil;
     unsigned draftBits = 0;
@@ -187,6 +239,14 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                 targetOptions.splitStateReserveBytes >= targetOptions.splitMemoryBudgetBytes)
                 return die(@"--target-split requires DIR and 0 <= STATE_MIB < BUDGET_MIB");
             targetOptions.tileLimit = 8;
+        }
+        else if (!strcmp(a, "--target-lo2-seed") && more && !targetOptions.lo2SeedFile) targetOptions.lo2SeedFile = argv[++i];
+        else if (!strcmp(a, "--target-heavy-exact")) targetOptions.heavyExact = YES;
+        else if (!strcmp(a, "--cold-first-turn") && more && !coldMode) {
+            coldMode = @(argv[++i]);
+            if (!([coldMode isEqualToString:@"plain"] || [coldMode isEqualToString:@"spec"]))
+                return die(@"--cold-first-turn requires plain or spec");
+            profileTarget = YES;
         }
         else if (!strcmp(a, "--target-deferred")) targetOptions.deferredEngram = YES;
         else if (!strcmp(a, "--prefix-commit")) targetOptions.prefixCommit = YES;
@@ -211,6 +271,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if ((draftPacked != nil) != (draftBits != 0) || (draftPacked && !draftPacked.length))
         return die(@"--draft-packed DIR and --draft-bits 4|8 must be supplied together");
     if (maxNew < 1 || maxNew > 4096 || repeats < 1 || repeats > 100) return die(@"--max-new must be 1...4096 and --repeats 1...100");
+    if ((targetOptions.lo2SeedFile && (!splitDir || !targetOptions.lo2SeedFile[0])) ||
+        (targetOptions.heavyExact && targetOptions.expertMode != Q4DecoderExpertSplitResearchMidpoint))
+        return die(@"--target-lo2-seed requires split mode; --target-heavy-exact requires research split");
     NSMutableArray<NSNumber *> *ks = [NSMutableArray array];
     for (NSString *p in [kArg componentsSeparatedByString:@","]) {
         long k = strtol(p.UTF8String, NULL, 10); if (k < 1 || k > Q4_SPEC_MAX_DRAFT) return die(@"--k values must be 1...7"); [ks addObject:@(k)];
@@ -226,6 +289,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         NSComparisonResult c = [prompts[a][@"n_tokens"] compare:prompts[b][@"n_tokens"]]; return c ?: [a compare:b]; }] mutableCopy];
     else for (NSString *n in [promptsArg componentsSeparatedByString:@","]) { if (!prompts[n]) return die([@"unknown prompt " stringByAppendingString:n]); [names addObject:n]; }
 
+    if (coldMode && (names.count != 1 || repeats != 1 || ks.count != 1))
+        return die(@"--cold-first-turn requires one selected prompt, --repeats 1, and a single k");
     int32_t eosIds[8]; uint32_t nEos = 0;
     if (eosArg) {
         NSArray *list;
@@ -264,6 +329,10 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     Q4Decoder *dec = [[Q4Decoder alloc] initWithPackDirectory:pack config:cfg device:device library:lib
                                               splitDirectory:splitDir options:targetOptions error:&err];
     if (!dec) return die(err.localizedDescription);
+    q4_decoder_memory initialTargetMemory;
+    [dec getMemoryFootprint:&initialTargetMemory];
+    if (initialTargetMemory.heavy_rollback_bytes > baseReserve)
+        return die(@"Heavy-exact rollback snapshot must fit in STATE_MIB, excluding the draft payload");
     double decS = now_s() - t0; [memory addObject:mem(device, @"after trunk load")];
     [dec setStepProfilingEnabled:profileTarget gpuRanges:NO];
     t0 = now_s();
@@ -297,6 +366,34 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     } mutableCopy];
     NSMutableArray *runs = [NSMutableArray array], *warm = [NSMutableArray array];
     root[@"runs"] = runs; root[@"warmup"] = warm;
+    if (coldMode || targetOptions.lo2SeedFile || targetOptions.heavyExact) {
+        q4_decoder_seed_startup seed;
+        const BOOL seeded = [dec getLo2SeedStartup:&seed];
+        root[@"target_startup"] = @{@"low_slot_capacity":@(initialTargetMemory.split_low_slots),
+            @"seeded":@(seeded), @"lo2_seed_ranked_keys":@(seed.ranked_keys), @"lo2_seed_slots_filled":@(seed.slots_filled),
+            @"lo2_seed_pread_calls":@(seed.pread_calls), @"lo2_seed_pread_bytes":@(seed.pread_bytes),
+            @"lo2_seed_wall_ns":@(seed.wall_ns), @"heavy_exact":@(targetOptions.heavyExact),
+            @"heavy_exact_min_misses_per_token_layer":@3, @"heavy_rollback_bytes":@(initialTargetMemory.heavy_rollback_bytes)};
+    }
+    if (coldMode) {
+        root[@"cold_first_turn"] = @{@"mode":coldMode, @"prior_prompt_count":@0, @"warmup_runs":@0,
+                                     @"cache_scope":@"fresh decoder/process; OS file cache not reset"};
+        NSString *name = names.firstObject;
+        NSArray *ids = prompts[name][@"input_ids"];
+        if (![ids isKindOfClass:NSArray.class] || !ids.count || ids.count > 4096) return die(@"cold prompt must have 1...4096 input IDs");
+        Q4SpecOptions o = {.k = ks.firstObject.unsignedIntValue, .max_new = (uint32_t)maxNew,
+                          .eos = nEos ? eosIds : NULL, .n_eos = nEos, .trace = trace};
+        NSDictionary *record = cold_turn(coldMode,name,ids,o,dec,plainRunner,runner,&err);
+        [memory addObject:mem(device, @"after cold first turn")];
+        if (record) [runs addObject:record];
+        else root[@"error"] = err.localizedDescription ?: @"cold first turn failed";
+        root[@"complete"] = @(record != nil);
+        root[@"exit_code"] = @(record ? 0 : 1);
+        if (!write_json(root,outPath)) return die(@"cannot write artifact");
+        if (!record) return die(root[@"error"]);
+        fprintf(stderr,"dflash2_run: wrote %s (one cold %s first turn; no warmup)\n",outPath.UTF8String,coldMode.UTF8String);
+        return 0;
+    }
 
     /* fresh-process warmup on the shortest selected prompt: compiles/caches pipelines for the plain and the speculative path; not measured */
     NSString *wname = names[0];
