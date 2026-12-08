@@ -1,0 +1,484 @@
+{
+ "purpose": "does mlx-lm / oMLX support the Qwen4 architecture, and would an MLX quant fit 24 GB",
+ "steps": {
+  "installed": {
+   "mlx": "0.32.0",
+   "mlx-lm": "0.31.3",
+   "transformers": "5.14.1",
+   "models_matching_qwen": [
+    "qwen",
+    "qwen2",
+    "qwen2_moe",
+    "qwen2_vl",
+    "qwen3",
+    "qwen3_5",
+    "qwen3_5_moe",
+    "qwen3_moe",
+    "qwen3_next",
+    "qwen3_vl",
+    "qwen3_vl_moe"
+   ]
+  },
+  "hf_config": {
+   "repo": "Qwen/Qwen4-35B-A3B",
+   "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+   "top_model_type": "qwen4_moe",
+   "text_model_type": "qwen4_moe_text",
+   "architectures": [
+    "Qwen4MoeForConditionalGeneration"
+   ],
+   "selected": {
+    "model_type": "qwen4_moe_text",
+    "architectures": [
+     "Qwen4MoeForConditionalGeneration"
+    ],
+    "num_hidden_layers": 40,
+    "hidden_size": 2048,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "moe_intermediate_size": 512,
+    "shared_expert_intermediate_size": 512,
+    "vocab_size": 248320,
+    "layer_types": [
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention",
+     "linear_attention",
+     "linear_attention",
+     "linear_attention",
+     "full_attention"
+    ],
+    "full_attention_interval": 4
+   }
+  },
+  "mlx_lm_loader_lookup": {
+   "qwen4_moe": {
+    "supported": false,
+    "output": "ValueError: Model type qwen4_moe not supported."
+   },
+   "qwen4_moe_text": {
+    "supported": false,
+    "output": "ValueError: Model type qwen4_moe_text not supported."
+   }
+  },
+  "newer_mlx_lm": {
+   "installed": "0.31.3",
+   "pypi_latest": "0.32.2",
+   "pypi_latest_qwen_modules": [
+    "qwen",
+    "qwen2",
+    "qwen2_moe",
+    "qwen2_vl",
+    "qwen3",
+    "qwen3_5",
+    "qwen3_5_moe",
+    "qwen3_moe",
+    "qwen3_next",
+    "qwen3_vl",
+    "qwen3_vl_moe"
+   ],
+   "pypi_latest_loader_lookup": {
+    "qwen4_moe": {
+     "supported": false,
+     "output": "ValueError: Model type qwen4_moe not supported."
+    },
+    "qwen4_moe_text": {
+     "supported": false,
+     "output": "ValueError: Model type qwen4_moe_text not supported."
+    }
+   },
+   "github_main_qwen_modules": [
+    "qwen",
+    "qwen2",
+    "qwen2_moe",
+    "qwen2_vl",
+    "qwen3",
+    "qwen3_5",
+    "qwen3_moe",
+    "qwen3_next",
+    "qwen3_vl",
+    "qwen4_exp"
+   ],
+   "github_main_loader_lookup": {
+    "qwen4_moe": {
+     "supported": false,
+     "output": "ValueError: Model type qwen4_moe not supported."
+    },
+    "qwen4_moe_text": {
+     "supported": false,
+     "output": "ValueError: Model type qwen4_moe_text not supported."
+    },
+    "qwen4_exp": {
+     "supported": true,
+     "output": "SUPPORTED Model ModelArgs ~/m4baseline.F0GM0Q/mlx_newer/main/mlx_lm/__init__.py"
+    }
+   },
+   "github_main_qwen4_exp_probe": {
+    "model_args": "OK model_type=qwen4_moe",
+    "model_construct": "OK (lazy, no eval) in 0.0s",
+    "n_params": 55518002048,
+    "n_params_ndim2_div64": 55516284672,
+    "n_tensors": 947,
+    "n_params_by_category": {
+     "ngram": 20480395008,
+     "routed_experts": 32212254720,
+     "other": 2825352320
+    },
+    "active_mem_mib_after_construct": 0.0,
+    "watch": {
+     "returncode": 0,
+     "aborted": false,
+     "abort_reason": null,
+     "wall_s": 0.7,
+     "peak_group_rss_mib": 1.4,
+     "swap_used_mib": {
+      "pre": 5485.9,
+      "peak": 5485.9,
+      "post": 5485.9,
+      "total_post": 7168.0
+     },
+     "pressure_level": {
+      "pre": 1,
+      "max_sampled": 1,
+      "post": 1
+     }
+    }
+   },
+   "github_main_qwen4_files": [
+    "__init__.py",
+    "__pycache__",
+    "checkpoint.py",
+    "config.py",
+    "layers.py",
+    "model.py"
+   ],
+   "github_main_utils_qwen4_lines": [
+    "MODEL_REMAPPING = {",
+    "return MODEL_REMAPPING.get(model_type, model_type)"
+   ],
+   "github_main_qwen4_model_type_refs": [],
+   "github_main_qwen4_latest_commit": {
+    "date": "2026-12-01T07:44:01Z",
+    "sha": "d723a797ef7e",
+    "message": "qwen4_exp: sparse QSA attention + GQA support  (#2112)"
+   }
+  },
+  "hf_mlx_quants": {
+   "search": "Qwen4-35B",
+   "n": 100,
+   "ids": [
+    "0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B",
+    "0xSero/Qwen4-35B-A3B-EXL3-MCG3",
+    "Abiray/Qwen4-35B-A3B-GSQ-RCO-Uncensored-abliterated-GGUF",
+    "Abiray/Qwen4-35B-A3B-Uncensored-abliterated-i1-GGUF",
+    "AtomicChat/Qwen4-35B-A3B-GGUF",
+    "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+    "AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-4bit",
+    "DavidAU/Qwen4-35B-A3B-Turbo-Brilliance-200x-INST-REASON-AI-AGI-NEO-GGUF",
+    "Gryphe/Qwen4-35B-A3B-StyleTune",
+    "Hikari07jp/Qwen4-35B-A3B-Cyber-efficient-Thinking",
+    "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+    "IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-GGUF",
+    "IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-GGUF",
+    "IsValorum/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-Abliterated-GGUF",
+    "IsValorum/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-GGUF",
+    "LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA",
+    "Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB",
+    "Mia-AiLab/Qwen4-35B-A3B-EXL3-2.0bpw",
+    "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+    "MubitLabs/Mubit-Qwen4-35B-A3B-NGram-Memory-512",
+    "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED",
+    "OBLITERATUS/Qwen4-35B-A3B-OBLITERATED-GGUF",
+    "OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF",
+    "OpenUncensored/Qwen4-35B-A3B-Uncensored",
+    "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF",
+    "OpenUncensored/Qwen4-35B-A3B-Uncensored-LoRA",
+    "OsaurusAI/Qwen4-35B-A3B-JANGHT2.3",
+    "OsaurusAI/Qwen4-35B-A3B-JANGHT3.0",
+    "Qwen/Qwen4-35B-A3B",
+    "Qwen/Qwen4-35B-A3B-FP8",
+    "RTorney/Qwen4-35B-A3B-Tarkh-Mobile-GGUF",
+    "RadixArk/Qwen4-35B-A3B-Dflash2",
+    "RadixArk/Qwen4-35B-A3B-NVFP4",
+    "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF",
+    "SC117/Qwen4-35B-A3B-abliterated-Strata",
+    "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+    "Shockem/Qwen4-35B-A3B-Uncensored-NVFP4-Basalt",
+    "StillDeadcode/qwen4-35b-a3b-iq8r-rtn",
+    "StillDeadcode/qwen4-35b-a3b-iqr-v4",
+    "Tech2wild/Qwen4-35B-A3B-W4A16-FP8PLE",
+    "WaveCut/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-NInfer-v3",
+    "Youssofal/Qwen4-35B-A3B-MTPLX-Optimized-Speed",
+    "agentionai/Qwen4-35B-A3B-AP-GGUF",
+    "alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF",
+    "alesha-pro/Qwen4-35B-A3B-Uncensored-GGUF",
+    "anik-jha/Qwen4-35B-A3B-16GB-GGUF",
+    "bartowski/Gryphe_Qwen4-35B-A3B-StyleTune-GGUF",
+    "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF",
+    "bartowski/Qwen4-35B-A3B-GGUF",
+    "davetha/Qwen4-35B-A3B-Radiance-IQ4R-V4",
+    "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit",
+    "dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF",
+    "dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4",
+    "dsif2012/Qwen4-35B-A3B-Uncensored-oQ4e-mtp",
+    "ggml-org/Qwen4-35B-A3B-GGUF",
+    "ggml-org/Qwen4-35B-A3B-GGUF-old",
+    "halofx/Qwen4-35B-A3B-Looping-Adapter",
+    "huawei-csl/Qwen4-35B-A3B-MACaQ-R-2.75bit-GGUF",
+    "huawei-csl/Qwen4-35B-A3B-MACaQ-R-3bit-GGUF",
+    "huawei-csl/Qwen4-35B-A3B-MACaQ-R-Q4-GGUF"
+   ],
+   "mlx_named": [
+    "AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-4bit",
+    "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit",
+    "mlx-community/Qwen4-35B-A3B-3bit-text",
+    "mlx-community/Qwen4-35B-A3B-4bit",
+    "mlx-community/Qwen4-35B-A3B-4bit-text",
+    "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
+    "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    "mlx-community/Qwen4-35B-A3B-oQ6e-mtp",
+    "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+    "orcarouter/Qwen4-35B-A3B-abliterated-MLX",
+    "unsloth/Qwen4-35B-A3B-MLX-4bit"
+   ]
+  },
+  "omlx": {
+   "binary": null,
+   "app": [],
+   "brew": null,
+   "uv_tools": [
+    "nano-pdf",
+    "codegraphcontext",
+    "pypistats",
+    "maturin",
+    "pylint",
+    "mlx-whisper",
+    "huggingface-hub",
+    "harlequin",
+    "weasyprint",
+    "osxphotos",
+    "trafilatura",
+    "internetarchive",
+    "pydeps",
+    "postgres-mcp",
+    "modal",
+    "twine",
+    "prime",
+    "mlx-lm"
+   ],
+   "installed": false
+  },
+  "quant_fit": {
+   "n_params_from_gguf_metadata": null,
+   "n_params_from_mlx_qwen4_exp_model": 55518002048,
+   "metal_device_mib_total_free": [
+    [
+     "18186",
+     "18185"
+    ]
+   ],
+   "device_list_raw": "_device_init: GPU family: MTLGPUFamilyMetal4  (5002)\nggml_metal_device_init: simdgroup reduction   = true\nggml_metal_device_init: simdgroup matrix mul. = true\nggml_metal_device_init: has unified memory    = true\nggml_metal_device_init: has bfloat            = true\nggml_metal_device_init: has tensor            = false\nggml_metal_device_init: use residency sets    = true\nggml_metal_device_init: use shared buffers    = true\nggml_metal_device_init: recommendedMaxWorkingSetSize  = 19069.67 MB\nAvailable devices:\n  MTL0: Apple M4 Pro (18186 MiB, 18185 MiB free)\n  BLAS: Accelerate (0 MiB, 0 MiB free)\n",
+   "mlx_quant_footprint_from_model_shapes": [
+    {
+     "quant": "mlx 4-bit g64 (weights with last dim %64==0 quantized, rest bf16)",
+     "weights_gib_estimate": 29.09,
+     "fits_in_device_working_set": false
+    },
+    {
+     "quant": "mlx 5-bit g64 (weights with last dim %64==0 quantized, rest bf16)",
+     "weights_gib_estimate": 35.55,
+     "fits_in_device_working_set": false
+    },
+    {
+     "quant": "mlx 6-bit g64 (weights with last dim %64==0 quantized, rest bf16)",
+     "weights_gib_estimate": 42.01,
+     "fits_in_device_working_set": false
+    },
+    {
+     "quant": "mlx 8-bit g64 (weights with last dim %64==0 quantized, rest bf16)",
+     "weights_gib_estimate": 54.94,
+     "fits_in_device_working_set": false
+    }
+   ]
+  }
+ },
+ "hf_config": {
+  "architectures": [
+   "Qwen4MoeForConditionalGeneration"
+  ],
+  "image_token_id": 248056,
+  "language_model_only": false,
+  "model_type": "qwen4_moe",
+  "text_config": {
+   "attention_bias": false,
+   "attention_dropout": 0.0,
+   "bos_token_id": 248044,
+   "dtype": "bfloat16",
+   "eos_token_id": 248044,
+   "full_attention_interval": 4,
+   "hc_count": 4,
+   "hc_lowrank": 256,
+   "head_dim": 256,
+   "heads_per_ngram": 8,
+   "hidden_act": "silu",
+   "hidden_size": 2048,
+   "indexer_budget": 2048,
+   "indexer_compress_ratio": 4,
+   "indexer_head_dim": 128,
+   "indexer_kv_heads": 1,
+   "indexer_n_heads": 4,
+   "initializer_range": 0.02,
+   "layer_types": [
+    "linear_attention",
+    "linear_attention",
+    "linear_attention",
+    "full_attention",
+    "linear_attention",
+    "linear_attention",
+    "linear_attention",
+    "full_attention",
+    "linear_attention",
+    "linear_attention",
+    "linear_attention",
+    "full_attention",
+    "linear_attention",
+    "linear_attention",
+    "linear_attention",
+    "full_attention",
+    "linear_attention",
+    "linear_attention",
+    "linear_attention",
+    "full_attention",
+    "linear_attention",
+    "linear_attention",
+    "linear_attention",
+    "full_attention",
+    "linear_attention",
+    "linear_attention",
+    "linear_attention",
+    "full_attention",
+    "linear_attention",
+    "linear_attention",
+    "linear_attention",
+    "full_attention",
+    "linear_attention",
+    "linear_attention",
+    "linear_attention",
+    "full_attention",
+    "linear_attention",
+    "linear_attention",
+    "linear_attention",
+    "full_attention"
+   ],
+   "linear_conv_kernel_dim": 4,
+   "linear_key_head_dim": 128,
+   "linear_num_key_heads": 16,
+   "linear_num_value_heads": 32,
+   "linear_value_head_dim": 128,
+   "make_ngram_vocab_size_divisible_by": 512,
+   "mamba_ssm_dtype": "float32",
+   "max_position_embeddings": 1048576,
+   "model_type": "qwen4_moe_text",
+   "moe_intermediate_size": 512,
+   "mtp": {
+    "hybrid": true,
+    "layer_types": [
+     "full_attention"
+    ],
+    "mtp_use_hidden_state_from_layer": null,
+    "num_hidden_layers": 1,
+    "rope_theta": 10000000
+   },
+   "mtp_num_hidden_layers": 1,
+   "mtp_use_dedicated_embeddings": false,
+   "ngram_size": 3,
+   "ngram_vocab_size_base": 10000000,
+   "num_attention_heads": 16,
+   "num_experts": 256,
+   "num_experts_per_tok": 8,
+   "num_hidden_layers": 40,
+   "num_key_value_heads": 2,
+   "output_gate_type": "sigmoid",
+   "output_router_logits": false,
+   "pad_token_id": null,
+   "partial_rotary_factor": 0.25,
+   "ple_conv_kernel_size": 4,
+   "ple_embed_dim": 2048,
+   "ple_layer_ids": [
+    2
+   ],
+   "rms_norm_eps": 1e-06,
+   "rope_parameters": {
+    "mrope_interleaved": true,
+    "mrope_section": [
+     11,
+     11,
+     10
+    ],
+    "partial_rotary_factor": 0.25,
+    "rope_theta": 10000000,
+    "rope_type": "default"
+   },
+   "router_aux_loss_coef": 0.001,
+   "shared_expert_intermediate_size": 512,
+   "split_ngram_parts": 128,
+   "tie_word_embeddings": false,
+   "use_cache": true,
+   "vocab_size": 248320
+  },
+  "tie_word_embeddings": false,
+  "transformers_version": "5.26.0.dev0",
+  "video_token_id": 248057,
+  "vision_config": {
+   "deepstack_visual_indexes": [],
+   "depth": 27,
+   "hidden_act": "gelu_pytorch_tanh",
+   "hidden_size": 1152,
+   "in_channels": 3,
+   "initializer_range": 0.02,
+   "intermediate_size": 4304,
+   "model_type": "qwen4_moe_vision",
+   "num_heads": 16,
+   "num_position_embeddings": 2304,
+   "out_hidden_size": 2048,
+   "patch_size": 16,
+   "spatial_merge_size": 2,
+   "temporal_patch_size": 2
+  },
+  "vision_end_token_id": 248054,
+  "vision_start_token_id": 248053
+ }
+}

@@ -1,0 +1,126 @@
+{
+ "name": "bench_R3_partial_gpu_experts",
+ "argv": [
+  "/usr/bin/time",
+  "-l",
+  "~/m4baseline.F0GM0Q/build/bin/llama-bench",
+  "-m",
+  "~/m4baseline.F0GM0Q/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "-t",
+  "10",
+  "-r",
+  "3",
+  "-p",
+  "512,2048",
+  "-n",
+  "128",
+  "-o",
+  "json",
+  "-ngl",
+  "99",
+  "-ncmoe",
+  "36",
+  "--repack",
+  "0"
+ ],
+ "cwd": null,
+ "start_utc": "2026-12-08T06:56:56Z",
+ "end_utc": "2026-12-08T06:59:10Z",
+ "wall_s": 134.03,
+ "returncode": -15,
+ "aborted": true,
+ "abort_reason": "memory pressure level >= warn (2) for 120 consecutive samples with swap +774 MiB (baseline level 1, swap 5470 MiB)",
+ "timed_out": false,
+ "samples": 135,
+ "interval_s": 1.0,
+ "guard": {
+  "swap_growth_mib": 1024,
+  "swap_used_max_mib": 8192,
+  "pressure": "abort if level>=4 on 2 consecutive samples, or level>=2 on 120 consecutive samples while swap used is up >= 256 MiB over baseline (baseline<2 only)",
+  "min_free_disk_gib": 8,
+  "timeout_s": 3000.0
+ },
+ "peak_group_rss_mib": 5782.5,
+ "peak_single_proc_rss_mib": 5782.0,
+ "swap_used_mib": {
+  "pre": 5469.9,
+  "peak": 6259.9,
+  "post": 6243.9,
+  "total_post": 7168.0
+ },
+ "pressure_level": {
+  "pre": 1,
+  "max_sampled": 2,
+  "post": 2
+ },
+ "disk_avail_gib": {
+  "pre": 31.08,
+  "min": 31.08,
+  "post": 31.09
+ },
+ "loadavg": {
+  "pre": [
+   4.140625,
+   4.2724609375,
+   4.0908203125
+  ],
+  "post": [
+   4.81298828125,
+   4.3291015625,
+   4.12890625
+  ]
+ },
+ "vz_rss_mib": {
+  "pre": 328.5,
+  "post": 124.2
+ },
+ "vm_stat_page_size": 16384,
+ "vm_counter_deltas": {
+  "Pageins": 4267158,
+  "Pageouts": 971,
+  "Swapins": 2850,
+  "Swapouts": 52608,
+  "Compressions": 9387248,
+  "Decompressions": 9134897,
+  "Translation faults": 16536760
+ },
+ "vm_gauges_pages": {
+  "Pages free": {
+   "pre": 11247,
+   "post": 10989,
+   "min": 3457,
+   "max": 12228
+  },
+  "File-backed pages": {
+   "pre": 361442,
+   "post": 185934,
+   "min": 151704,
+   "max": 449299
+  },
+  "Anonymous pages": {
+   "pre": 503476,
+   "post": 295659,
+   "min": 212135,
+   "max": 503555
+  },
+  "Pages stored in compressor": {
+   "pre": 1838603,
+   "post": 2019052,
+   "min": 1838603,
+   "max": 2118055
+  },
+  "Pages occupied by compressor": {
+   "pre": 441875,
+   "post": 490891,
+   "min": 441875,
+   "max": 576792
+  },
+  "Pages wired down": {
+   "pre": 199003,
+   "post": 533468,
+   "min": 199003,
+   "max": 559395
+  }
+ },
+ "time_l": {}
+}

@@ -1,0 +1,23 @@
+{
+ "decision": "skipped",
+ "checked_utc": "2026-12-08T07:10Z",
+ "ask": "optional strict K=8 4-bit incoai/splash (brew incoai/tap/splash) bar-check on the existing UD-Q4_K_XL GGUF before cleanup, only if supported as-is with no disk/memory risk",
+ "installed_or_run_on_m4": false,
+ "touched_on_m4": "nothing (read-only ssh queries: OS/disk/brew presence/swap); no install, no model-check, no serve",
+ "evidence": {
+  "source": "github.com/incoai/splash README + docs/models.md + docs/server.md + docs/performance.md (main), release 1.7.8 (splash-1.7.8-arm64-macos26.tar.gz 120,531,586 B; brew bottle 98,741,011 B)",
+  "host_meets_stated_requirements": "M3 or newer and macOS 26.4+: M4 Pro on macOS 26.6.2",
+  "family_supported": "Qwen4-35B-A3B GGUF (`qwen4exp`) listed; header acceptance of our converted file not checked (model-check not run)",
+  "quant_type_ok": "UD-Q4_K_XL is a 4-bit K-quant; Q4_K accepted by the loader per docs",
+  "draft_required": "docs: 'Every model decodes with a DFlash2 draft'; no option documented to omit it. Qwen4-35B-A3B's draft is RadixArk/Qwen4-35B-A3B-Dflash2, model.safetensors 790,326,352 B (HF tree API), a new model download that the existing baseline does not hold",
+  "router_k": "No documented routed-expert-count override was found. The target model specifies 8. Target routing in Splash was not measured; sampling top_k and the number of speculative rows are different parameters.",
+  "metric_mismatch": "DFlash2 is a different decode protocol. A matched end-to-end comparison would still be useful with speculation, routes, prompts, output lengths and storage settings disclosed; there is no local Splash timing.",
+  "host_pressure_at_decision": "at the decision minute (2026-12-08T07:10Z) all 60 host samples were kernel pressure level 1 with swap 6211.9 of 7168 MiB used (~87%, 956 MiB free); the level-2 samples (120) occurred earlier during R3, which the guard aborted after 134 s. The run was skipped as a conservative judgement for a 33.75 GiB weight set against a 17.8 GiB Metal working set on a 24 GB host; Splash's own memory behaviour was not measured",
+  "cleanup_state": "weights were deleted at 2026-12-08T07:14:40Z and the temp dir removed; a Splash run now needs a new 33.75 GiB stage (~85 min at the observed ~7 MB/s)"
+ },
+ "reasons_skipped": [
+  "needs a new model (the DFlash2 draft, 790 MB) and a new runtime install",
+  "host swap was 87% full (level 1 at the decision minute, after level 2 earlier in the R3 case that the guard aborted); skipped conservatively, which is not evidence that Splash cannot run this model"
+ ],
+ "if_wanted_later": "stage the GGUF again, `curl` the 1.7.8 tarball into the temp dir (no brew), `splash model-check` on the GGUF header first, then serve under the same guard with --draft-model pointing at a staged local copy"
+}

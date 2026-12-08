@@ -1,0 +1,1 @@
+{"model_args": "OK model_type=qwen4_moe", "model_construct": "OK (lazy, no eval) in 0.0s", "n_params": 55518002048, "n_params_ndim2_div64": 55516284672, "n_tensors": 947, "n_params_by_category": {"ngram": 20480395008, "routed_experts": 32212254720, "other": 2825352320}, "active_mem_mib_after_construct": 0.0}

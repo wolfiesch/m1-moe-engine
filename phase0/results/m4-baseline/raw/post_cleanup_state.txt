@@ -1,0 +1,9 @@
+dir: ~/m4baseline.F0GM0Q
+REMOVED
+m4baseline.F0GM0Q.reaper.log
+m4baseline.F0GM0Q.reaper.sh
+remaining_m4baseline_procs: 0
+reaper_alive: 0
+/dev/disk3s5   971319460 859652428  68397596    93% 10701336 683975960    2%   /System/Volumes/Data
+total = 7168.00M  used = 6211.88M  free = 956.12M  (encrypted)
+2026-12-08T07:16:49Z

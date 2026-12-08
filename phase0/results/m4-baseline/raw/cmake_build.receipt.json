@@ -1,0 +1,116 @@
+{
+ "name": "cmake_build",
+ "argv": [
+  "nice",
+  "-n",
+  "10",
+  "cmake",
+  "--build",
+  "~/m4baseline.F0GM0Q/build",
+  "-j",
+  "6",
+  "--target",
+  "llama-bench",
+  "llama-completion"
+ ],
+ "cwd": null,
+ "start_utc": "2026-12-08T05:18:12Z",
+ "end_utc": "2026-12-08T05:18:53Z",
+ "wall_s": 40.42,
+ "returncode": 0,
+ "aborted": false,
+ "abort_reason": null,
+ "timed_out": false,
+ "samples": 41,
+ "interval_s": 1.0,
+ "guard": {
+  "swap_growth_mib": 1024,
+  "swap_used_max_mib": 8192,
+  "pressure": "abort if level>=4 on 2 consecutive samples, or level>=2 on 5 consecutive samples when baseline<2",
+  "min_free_disk_gib": 8,
+  "timeout_s": 5400.0
+ },
+ "peak_group_rss_mib": 1600.6,
+ "peak_single_proc_rss_mib": 420.4,
+ "swap_used_mib": {
+  "pre": 5485.9,
+  "peak": 5485.9,
+  "post": 5485.9,
+  "total_post": 7168.0
+ },
+ "pressure_level": {
+  "pre": 1,
+  "max_sampled": 1,
+  "post": 1
+ },
+ "disk_avail_gib": {
+  "pre": 63.35,
+  "min": 62.91,
+  "post": 62.9
+ },
+ "loadavg": {
+  "pre": [
+   6.5244140625,
+   4.79052734375,
+   4.150390625
+  ],
+  "post": [
+   8.234375,
+   5.45556640625,
+   4.42236328125
+  ]
+ },
+ "vz_rss_mib": {
+  "pre": 292.6,
+  "post": 327.5
+ },
+ "vm_stat_page_size": 16384,
+ "vm_counter_deltas": {
+  "Pageins": 101784,
+  "Pageouts": 114,
+  "Swapins": 12,
+  "Swapouts": 0,
+  "Compressions": 3446999,
+  "Decompressions": 3454067,
+  "Translation faults": 7863244
+ },
+ "vm_gauges_pages": {
+  "Pages free": {
+   "pre": 4038,
+   "post": 6969,
+   "min": 3554,
+   "max": 35792
+  },
+  "File-backed pages": {
+   "pre": 311530,
+   "post": 298156,
+   "min": 293645,
+   "max": 311555
+  },
+  "Anonymous pages": {
+   "pre": 538630,
+   "post": 565834,
+   "min": 519133,
+   "max": 565834
+  },
+  "Pages stored in compressor": {
+   "pre": 1834309,
+   "post": 1811088,
+   "min": 1811088,
+   "max": 1917774
+  },
+  "Pages occupied by compressor": {
+   "pre": 449072,
+   "post": 433682,
+   "min": 433682,
+   "max": 474523
+  },
+  "Pages wired down": {
+   "pre": 213698,
+   "post": 212800,
+   "min": 212800,
+   "max": 214074
+  }
+ },
+ "time_l": null
+}

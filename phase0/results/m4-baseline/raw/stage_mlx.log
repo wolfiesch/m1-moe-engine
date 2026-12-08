@@ -1,0 +1,541 @@
+[2026-12-08T05:21:31Z] stage mlx start
+{
+ "installed": {
+  "mlx": "0.32.0",
+  "mlx-lm": "0.31.3",
+  "transformers": "5.14.1",
+  "models_matching_qwen": [
+   "qwen",
+   "qwen2",
+   "qwen2_moe",
+   "qwen2_vl",
+   "qwen3",
+   "qwen3_5",
+   "qwen3_5_moe",
+   "qwen3_moe",
+   "qwen3_next",
+   "qwen3_vl",
+   "qwen3_vl_moe"
+  ]
+ },
+ "mlx_lm_loader_lookup": {
+  "qwen4_moe": {
+   "supported": false,
+   "output": "ValueError: Model type qwen4_moe not supported."
+  },
+  "qwen4_moe_text": {
+   "supported": false,
+   "output": "ValueError: Model type qwen4_moe_text not supported."
+  }
+ },
+ "newer_mlx_lm": {
+  "installed": "0.31.3",
+  "pypi_latest": "0.32.2",
+  "pypi_latest_has_qwen_files": [
+   "qwen",
+   "qwen2",
+   "qwen2_moe",
+   "qwen2_vl",
+   "qwen3",
+   "qwen3_5",
+   "qwen3_5_moe",
+   "qwen3_moe",
+   "qwen3_next",
+   "qwen3_vl",
+   "qwen3_vl_moe"
+  ],
+  "github_main_qwen_files": []
+ },
+ "omlx": {
+  "binary": null,
+  "app": [],
+  "brew": null,
+  "uv_tools": [
+   "nano-pdf",
+   "codegraphcontext",
+   "pypistats",
+   "maturin",
+   "pylint",
+   "mlx-whisper",
+   "huggingface-hub",
+   "harlequin",
+   "weasyprint",
+   "osxphotos",
+   "trafilatura",
+   "internetarchive",
+   "pydeps",
+   "postgres-mcp",
+   "modal",
+   "twine",
+   "prime",
+   "mlx-lm"
+  ],
+  "installed": false
+ },
+ "quant_fit": {
+  "n_params_from_gguf_metadata": null,
+  "metal_device_mib_total_free": [
+   [
+    "18186",
+    "18185"
+   ]
+  ],
+  "device_list_raw": "_device_init: GPU family: MTLGPUFamilyMetal4  (5002)\nggml_metal_device_init: simdgroup reduction   = true\nggml_metal_device_init: simdgroup matrix mul. = true\nggml_metal_device_init: has unified memory    = true\nggml_metal_device_init: has bfloat            = true\nggml_metal_device_init: has tensor            = false\nggml_metal_device_init: use residency sets    = true\nggml_metal_device_init: use shared buffers    = true\nggml_metal_device_init: recommendedMaxWorkingSetSize  = 19069.67 MB\nAvailable devices:\n  MTL0: Apple M4 Pro (18186 MiB, 18185 MiB free)\n  BLAS: Accelerate (0 MiB, 0 MiB free)\n"
+ }
+}
+[2026-12-08T05:21:37Z] stage mlx rc=0
+[2026-12-08T05:22:29Z] stage mlx start
+{
+ "installed": {
+  "mlx": "0.32.0",
+  "mlx-lm": "0.31.3",
+  "transformers": "5.14.1",
+  "models_matching_qwen": [
+   "qwen",
+   "qwen2",
+   "qwen2_moe",
+   "qwen2_vl",
+   "qwen3",
+   "qwen3_5",
+   "qwen3_5_moe",
+   "qwen3_moe",
+   "qwen3_next",
+   "qwen3_vl",
+   "qwen3_vl_moe"
+  ]
+ },
+ "mlx_lm_loader_lookup": {
+  "qwen4_moe_text": {
+   "supported": false,
+   "output": "ValueError: Model type qwen4_moe_text not supported."
+  },
+  "qwen4_moe": {
+   "supported": false,
+   "output": "ValueError: Model type qwen4_moe not supported."
+  }
+ },
+ "newer_mlx_lm": {
+  "installed": "0.31.3",
+  "pypi_latest": "0.32.2",
+  "pypi_latest_qwen_modules": [
+   "qwen",
+   "qwen2",
+   "qwen2_moe",
+   "qwen2_vl",
+   "qwen3",
+   "qwen3_5",
+   "qwen3_5_moe",
+   "qwen3_moe",
+   "qwen3_next",
+   "qwen3_vl",
+   "qwen3_vl_moe"
+  ],
+  "pypi_latest_loader_lookup": {
+   "qwen4_moe_text": {
+    "supported": false,
+    "output": "ValueError: Model type qwen4_moe_text not supported."
+   },
+   "qwen4_moe": {
+    "supported": false,
+    "output": "ValueError: Model type qwen4_moe not supported."
+   }
+  },
+  "github_main_qwen_modules": [
+   "qwen",
+   "qwen2",
+   "qwen2_moe",
+   "qwen2_vl",
+   "qwen3",
+   "qwen3_5",
+   "qwen3_moe",
+   "qwen3_next",
+   "qwen3_vl",
+   "qwen4_exp"
+  ],
+  "github_main_loader_lookup": {
+   "qwen4_moe_text": {
+    "supported": false,
+    "output": "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n    import sys, json; import mlx_lm; from mlx_lm.utils import _get_classes\n                      ^^^^^^^^^^^^^\n  File \"~/m4baseline.F0GM0Q/mlx_newer/main/mlx_lm/__init__.py\", line 5, in <module>\n    from ._version import __version__\nModuleNotFoundError: No module named 'mlx_lm._version'"
+   },
+   "qwen4_moe": {
+    "supported": false,
+    "output": "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n    import sys, json; import mlx_lm; from mlx_lm.utils import _get_classes\n                      ^^^^^^^^^^^^^\n  File \"~/m4baseline.F0GM0Q/mlx_newer/main/mlx_lm/__init__.py\", line 5, in <module>\n    from ._version import __version__\nModuleNotFoundError: No module named 'mlx_lm._version'"
+   }
+  },
+  "github_main_qwen4_files": [
+   "__init__.py",
+   "checkpoint.py",
+   "config.py",
+   "layers.py",
+   "model.py"
+  ],
+  "github_main_utils_qwen4_lines": [
+   "MODEL_REMAPPING = {",
+   "return MODEL_REMAPPING.get(model_type, model_type)"
+  ],
+  "github_main_qwen4_model_type_refs": [],
+  "github_main_qwen4_latest_commit": {
+   "date": "2026-12-01T07:44:01Z",
+   "sha": "d723a797ef7e",
+   "message": "qwen4_exp: sparse QSA attention + GQA support  (#2112)"
+  }
+ },
+ "omlx": {
+  "binary": null,
+  "app": [],
+  "brew": null,
+  "uv_tools": [
+   "nano-pdf",
+   "codegraphcontext",
+   "pypistats",
+   "maturin",
+   "pylint",
+   "mlx-whisper",
+   "huggingface-hub",
+   "harlequin",
+   "weasyprint",
+   "osxphotos",
+   "trafilatura",
+   "internetarchive",
+   "pydeps",
+   "postgres-mcp",
+   "modal",
+   "twine",
+   "prime",
+   "mlx-lm"
+  ],
+  "installed": false
+ },
+ "quant_fit": {
+  "n_params_from_gguf_metadata": null,
+  "metal_device_mib_total_free": [
+   [
+    "18186",
+    "18185"
+   ]
+  ],
+  "device_list_raw": "_device_init: GPU family: MTLGPUFamilyMetal4  (5002)\nggml_metal_device_init: simdgroup reduction   = true\nggml_metal_device_init: simdgroup matrix mul. = true\nggml_metal_device_init: has unified memory    = true\nggml_metal_device_init: has bfloat            = true\nggml_metal_device_init: has tensor            = false\nggml_metal_device_init: use residency sets    = true\nggml_metal_device_init: use shared buffers    = true\nggml_metal_device_init: recommendedMaxWorkingSetSize  = 19069.67 MB\nAvailable devices:\n  MTL0: Apple M4 Pro (18186 MiB, 18185 MiB free)\n  BLAS: Accelerate (0 MiB, 0 MiB free)\n"
+ }
+}
+[2026-12-08T05:22:35Z] stage mlx rc=0
+[2026-12-08T05:23:10Z] stage mlx start
+{
+ "installed": {
+  "mlx": "0.32.0",
+  "mlx-lm": "0.31.3",
+  "transformers": "5.14.1",
+  "models_matching_qwen": [
+   "qwen",
+   "qwen2",
+   "qwen2_moe",
+   "qwen2_vl",
+   "qwen3",
+   "qwen3_5",
+   "qwen3_5_moe",
+   "qwen3_moe",
+   "qwen3_next",
+   "qwen3_vl",
+   "qwen3_vl_moe"
+  ]
+ },
+ "mlx_lm_loader_lookup": {
+  "qwen4_moe_text": {
+   "supported": false,
+   "output": "ValueError: Model type qwen4_moe_text not supported."
+  },
+  "qwen4_moe": {
+   "supported": false,
+   "output": "ValueError: Model type qwen4_moe not supported."
+  }
+ },
+ "newer_mlx_lm": {
+  "installed": "0.31.3",
+  "pypi_latest": "0.32.2",
+  "pypi_latest_qwen_modules": [
+   "qwen",
+   "qwen2",
+   "qwen2_moe",
+   "qwen2_vl",
+   "qwen3",
+   "qwen3_5",
+   "qwen3_5_moe",
+   "qwen3_moe",
+   "qwen3_next",
+   "qwen3_vl",
+   "qwen3_vl_moe"
+  ],
+  "pypi_latest_loader_lookup": {
+   "qwen4_moe_text": {
+    "supported": false,
+    "output": "ValueError: Model type qwen4_moe_text not supported."
+   },
+   "qwen4_moe": {
+    "supported": false,
+    "output": "ValueError: Model type qwen4_moe not supported."
+   }
+  },
+  "github_main_qwen_modules": [
+   "qwen",
+   "qwen2",
+   "qwen2_moe",
+   "qwen2_vl",
+   "qwen3",
+   "qwen3_5",
+   "qwen3_moe",
+   "qwen3_next",
+   "qwen3_vl",
+   "qwen4_exp"
+  ],
+  "github_main_loader_lookup": {
+   "qwen4_moe_text": {
+    "supported": false,
+    "output": "ValueError: Model type qwen4_moe_text not supported."
+   },
+   "qwen4_moe": {
+    "supported": false,
+    "output": "ValueError: Model type qwen4_moe not supported."
+   },
+   "qwen4_exp": {
+    "supported": true,
+    "output": "SUPPORTED Model ModelArgs ~/m4baseline.F0GM0Q/mlx_newer/main/mlx_lm/__init__.py"
+   }
+  },
+  "github_main_qwen4_exp_probe": {
+   "model_args": "OK model_type=qwen4_moe",
+   "model_construct": "OK (lazy, no eval) in 0.0s",
+   "n_params": 55518002048,
+   "n_params_ndim2_div64": 55516284672,
+   "n_tensors": 947,
+   "active_mem_mib_after_construct": 0.0,
+   "watch": {
+    "returncode": 0,
+    "aborted": false,
+    "abort_reason": null,
+    "wall_s": 0.72,
+    "peak_group_rss_mib": 1.2,
+    "swap_used_mib": {
+     "pre": 5485.9,
+     "peak": 5485.9,
+     "post": 5485.9,
+     "total_post": 7168.0
+    },
+    "pressure_level": {
+     "pre": 1,
+     "max_sampled": 1,
+     "post": 1
+    }
+   }
+  },
+  "github_main_qwen4_files": [
+   "__init__.py",
+   "__pycache__",
+   "checkpoint.py",
+   "config.py",
+   "layers.py",
+   "model.py"
+  ],
+  "github_main_utils_qwen4_lines": [
+   "MODEL_REMAPPING = {",
+   "return MODEL_REMAPPING.get(model_type, model_type)"
+  ],
+  "github_main_qwen4_model_type_refs": [],
+  "github_main_qwen4_latest_commit": {
+   "date": "2026-12-01T07:44:01Z",
+   "sha": "d723a797ef7e",
+   "message": "qwen4_exp: sparse QSA attention + GQA support  (#2112)"
+  }
+ },
+ "omlx": {
+  "binary": null,
+  "app": [],
+  "brew": null,
+  "uv_tools": [
+   "nano-pdf",
+   "codegraphcontext",
+   "pypistats",
+   "maturin",
+   "pylint",
+   "mlx-whisper",
+   "huggingface-hub",
+   "harlequin",
+   "weasyprint",
+   "osxphotos",
+   "trafilatura",
+   "internetarchive",
+   "pydeps",
+   "postgres-mcp",
+   "modal",
+   "twine",
+   "prime",
+   "mlx-lm"
+  ],
+  "installed": false
+ },
+ "quant_fit": {
+  "n_params_from_gguf_metadata": null,
+  "n_params_from_mlx_qwen4_exp_model": 55518002048,
+  "metal_device_mib_total_free": [
+   [
+    "18186",
+    "18185"
+   ]
+  ],
+  "device_list_raw": "_device_init: GPU family: MTLGPUFamilyMetal4  (5002)\nggml_metal_device_init: simdgroup reduction   = true\nggml_metal_device_init: simdgroup matrix mul. = true\nggml_metal_device_init: has unified memory    = true\nggml_metal_device_init: has bfloat            = true\nggml_metal_device_init: has tensor            = false\nggml_metal_device_init: use residency sets    = true\nggml_metal_device_init: use shared buffers    = true\nggml_metal_device_init: recommendedMaxWorkingSetSize  = 19069.67 MB\nAvailable devices:\n  MTL0: Apple M4 Pro (18186 MiB, 18185 MiB free)\n  BLAS: Accelerate (0 MiB, 0 MiB 
+[2026-12-08T05:23:18Z] stage mlx rc=0
+[2026-12-08T05:23:34Z] stage mlx start
+{
+ "installed": {
+  "mlx": "0.32.0",
+  "mlx-lm": "0.31.3",
+  "transformers": "5.14.1",
+  "models_matching_qwen": [
+   "qwen",
+   "qwen2",
+   "qwen2_moe",
+   "qwen2_vl",
+   "qwen3",
+   "qwen3_5",
+   "qwen3_5_moe",
+   "qwen3_moe",
+   "qwen3_next",
+   "qwen3_vl",
+   "qwen3_vl_moe"
+  ]
+ },
+ "mlx_lm_loader_lookup": {
+  "qwen4_moe": {
+   "supported": false,
+   "output": "ValueError: Model type qwen4_moe not supported."
+  },
+  "qwen4_moe_text": {
+   "supported": false,
+   "output": "ValueError: Model type qwen4_moe_text not supported."
+  }
+ },
+ "newer_mlx_lm": {
+  "installed": "0.31.3",
+  "pypi_latest": "0.32.2",
+  "pypi_latest_qwen_modules": [
+   "qwen",
+   "qwen2",
+   "qwen2_moe",
+   "qwen2_vl",
+   "qwen3",
+   "qwen3_5",
+   "qwen3_5_moe",
+   "qwen3_moe",
+   "qwen3_next",
+   "qwen3_vl",
+   "qwen3_vl_moe"
+  ],
+  "pypi_latest_loader_lookup": {
+   "qwen4_moe": {
+    "supported": false,
+    "output": "ValueError: Model type qwen4_moe not supported."
+   },
+   "qwen4_moe_text": {
+    "supported": false,
+    "output": "ValueError: Model type qwen4_moe_text not supported."
+   }
+  },
+  "github_main_qwen_modules": [
+   "qwen",
+   "qwen2",
+   "qwen2_moe",
+   "qwen2_vl",
+   "qwen3",
+   "qwen3_5",
+   "qwen3_moe",
+   "qwen3_next",
+   "qwen3_vl",
+   "qwen4_exp"
+  ],
+  "github_main_loader_lookup": {
+   "qwen4_moe": {
+    "supported": false,
+    "output": "ValueError: Model type qwen4_moe not supported."
+   },
+   "qwen4_moe_text": {
+    "supported": false,
+    "output": "ValueError: Model type qwen4_moe_text not supported."
+   },
+   "qwen4_exp": {
+    "supported": true,
+    "output": "SUPPORTED Model ModelArgs ~/m4baseline.F0GM0Q/mlx_newer/main/mlx_lm/__init__.py"
+   }
+  },
+  "github_main_qwen4_exp_probe": {
+   "model_args": "OK model_type=qwen4_moe",
+   "model_construct": "OK (lazy, no eval) in 0.0s",
+   "n_params": 55518002048,
+   "n_params_ndim2_div64": 55516284672,
+   "n_tensors": 947,
+   "n_params_by_category": {
+    "ngram": 20480395008,
+    "routed_experts": 32212254720,
+    "other": 2825352320
+   },
+   "active_mem_mib_after_construct": 0.0,
+   "watch": {
+    "returncode": 0,
+    "aborted": false,
+    "abort_reason": null,
+    "wall_s": 0.7,
+    "peak_group_rss_mib": 1.4,
+    "swap_used_mib": {
+     "pre": 5485.9,
+     "peak": 5485.9,
+     "post": 5485.9,
+     "total_post": 7168.0
+    },
+    "pressure_level": {
+     "pre": 1,
+     "max_sampled": 1,
+     "post": 1
+    }
+   }
+  },
+  "github_main_qwen4_files": [
+   "__init__.py",
+   "__pycache__",
+   "checkpoint.py",
+   "config.py",
+   "layers.py",
+   "model.py"
+  ],
+  "github_main_utils_qwen4_lines": [
+   "MODEL_REMAPPING = {",
+   "return MODEL_REMAPPING.get(model_type, model_type)"
+  ],
+  "github_main_qwen4_model_type_refs": [],
+  "github_main_qwen4_latest_commit": {
+   "date": "2026-12-01T07:44:01Z",
+   "sha": "d723a797ef7e",
+   "message": "qwen4_exp: sparse QSA attention + GQA support  (#2112)"
+  }
+ },
+ "hf_mlx_quants": {
+  "search": "Qwen4-35B",
+  "n": 100,
+  "ids": [
+   "0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B",
+   "0xSero/Qwen4-35B-A3B-EXL3-MCG3",
+   "Abiray/Qwen4-35B-A3B-GSQ-RCO-Uncensored-abliterated-GGUF",
+   "Abiray/Qwen4-35B-A3B-Uncensored-abliterated-i1-GGUF",
+   "AtomicChat/Qwen4-35B-A3B-GGUF",
+   "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+   "AtomicChat/Qwen4-35B-A3B-Uncensored-MLX-AD-4bit",
+   "DavidAU/Qwen4-35B-A3B-Turbo-Brilliance-200x-INST-REASON-AI-AGI-NEO-GGUF",
+   "Gryphe/Qwen4-35B-A3B-StyleTune",
+   "Hikari07jp/Qwen4-35B-A3B-Cyber-efficient-Thinking",
+   "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-Abliterated-GGUF",
+   "IsValorum/Qwen4-35B-A3B-VAL-APEX-MiniPlus-V3-GGUF",
+   "IsValorum/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-Abliterated-GGUF",
+   "IsValorum/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-GGUF",
+   "LPFchan/Qwen4-35B-A3B-Multilingual-Fix-LoRA",
+   "Mia-AiLab/Qwen4-35B-A3B-EXL3-16GB",
+   "Mia-AiLab/Qwen4-35B-A3B-EXL3-2.0bpw",
+   "Mia-AiLab/Qwen4-35B-A3B-EXL3-24GB",
+   "MubitLabs/Mubit-Qwen4-35B-A3B-NGram-Me
+[2026-12-08T05:23:42Z] stage mlx rc=0

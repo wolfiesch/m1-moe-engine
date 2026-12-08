@@ -1,0 +1,139 @@
+{
+ "name": "bench_R1_experts_cpu_mmap",
+ "argv": [
+  "/usr/bin/time",
+  "-l",
+  "~/m4baseline.F0GM0Q/build/bin/llama-bench",
+  "-m",
+  "~/m4baseline.F0GM0Q/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "-t",
+  "10",
+  "-r",
+  "3",
+  "-p",
+  "512,2048",
+  "-n",
+  "128",
+  "-o",
+  "json",
+  "-ngl",
+  "99",
+  "-ot",
+  "exps=CPU",
+  "--repack",
+  "0"
+ ],
+ "cwd": null,
+ "start_utc": "2026-12-08T06:43:04Z",
+ "end_utc": "2026-12-08T06:54:53Z",
+ "wall_s": 709.28,
+ "returncode": 0,
+ "aborted": false,
+ "abort_reason": null,
+ "timed_out": false,
+ "samples": 710,
+ "interval_s": 1.0,
+ "guard": {
+  "swap_growth_mib": 1024,
+  "swap_used_max_mib": 8192,
+  "pressure": "abort if level>=4 on 2 consecutive samples, or level>=2 on 120 consecutive samples while swap used is up >= 256 MiB over baseline (baseline<2 only)",
+  "min_free_disk_gib": 8,
+  "timeout_s": 3000.0
+ },
+ "peak_group_rss_mib": 6420.8,
+ "peak_single_proc_rss_mib": 6420.3,
+ "swap_used_mib": {
+  "pre": 5469.9,
+  "peak": 5469.9,
+  "post": 5469.9,
+  "total_post": 7168.0
+ },
+ "pressure_level": {
+  "pre": 1,
+  "max_sampled": 2,
+  "post": 2
+ },
+ "disk_avail_gib": {
+  "pre": 31.09,
+  "min": 31.05,
+  "post": 31.09
+ },
+ "loadavg": {
+  "pre": [
+   2.6240234375,
+   3.533203125,
+   4.28173828125
+  ],
+  "post": [
+   6.13134765625,
+   4.431640625,
+   4.1171875
+  ]
+ },
+ "vz_rss_mib": {
+  "pre": 620.6,
+  "post": 60.4
+ },
+ "vm_stat_page_size": 16384,
+ "vm_counter_deltas": {
+  "Pageins": 17588923,
+  "Pageouts": 3357,
+  "Swapins": 589,
+  "Swapouts": 0,
+  "Compressions": 65491595,
+  "Decompressions": 64965543,
+  "Translation faults": 98493459
+ },
+ "vm_gauges_pages": {
+  "Pages free": {
+   "pre": 9079,
+   "post": 28301,
+   "min": 3109,
+   "max": 28301
+  },
+  "File-backed pages": {
+   "pre": 317878,
+   "post": 451123,
+   "min": 246946,
+   "max": 451123
+  },
+  "Anonymous pages": {
+   "pre": 551883,
+   "post": 207329,
+   "min": 135633,
+   "max": 551963
+  },
+  "Pages stored in compressor": {
+   "pre": 1824195,
+   "post": 2129162,
+   "min": 1824195,
+   "max": 2214041
+  },
+  "Pages occupied by compressor": {
+   "pre": 428658,
+   "post": 622105,
+   "min": 428658,
+   "max": 656554
+  },
+  "Pages wired down": {
+   "pre": 209706,
+   "post": 208448,
+   "min": 202775,
+   "max": 411661
+  }
+ },
+ "time_l": {
+  "maximum_resident_set_size_bytes": 6892666880,
+  "peak_memory_footprint_bytes": 580807056,
+  "page_reclaims": 12087616,
+  "page_faults": 16301860,
+  "swaps": 0,
+  "block_input_operations": 0,
+  "block_output_operations": 0,
+  "voluntary_context_switches": 11462,
+  "involuntary_context_switches": 8570916,
+  "real_s": 709.21,
+  "user_s": 393.94,
+  "sys_s": 136.95
+ }
+}

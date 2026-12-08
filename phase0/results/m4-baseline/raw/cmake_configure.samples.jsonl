@@ -1,0 +1,8 @@
+{"t": 0.03, "group_rss_kib": 1024, "swap_used_mib": 5485.9, "pressure_level": 1, "disk_avail_kib": 66482032, "vz_rss_kib": 298752, "load1": 6.4, "vm": {"Pages free": 4207, "File-backed pages": 307913, "Anonymous pages": 541952, "Pages stored in compressor": 1867901, "Pages occupied by compressor": 461347, "Pages wired down": 201839, "Pageins": 1229183410, "Pageouts": 18987999, "Swapins": 22615126, "Swapouts": 24140764}}
+{"t": 1.04, "group_rss_kib": 138704, "swap_used_mib": 5485.9, "pressure_level": 1, "disk_avail_kib": 66465500, "vz_rss_kib": 258848, "load1": 6.4}
+{"t": 2.03, "group_rss_kib": 18240, "swap_used_mib": 5485.9, "pressure_level": 1, "disk_avail_kib": 66465288, "vz_rss_kib": 259808, "load1": 6.4}
+{"t": 3.06, "group_rss_kib": 20256, "swap_used_mib": 5485.9, "pressure_level": 1, "disk_avail_kib": 66465164, "vz_rss_kib": 289616, "load1": 6.4}
+{"t": 4.05, "group_rss_kib": 20528, "swap_used_mib": 5485.9, "pressure_level": 1, "disk_avail_kib": 66447436, "vz_rss_kib": 290288, "load1": 6.52}
+{"t": 5.03, "group_rss_kib": 59136, "swap_used_mib": 5485.9, "pressure_level": 1, "disk_avail_kib": 66445456, "vz_rss_kib": 285632, "load1": 6.52, "vm": {"Pages free": 3999, "File-backed pages": 313268, "Anonymous pages": 545411, "Pages stored in compressor": 1835596, "Pages occupied by compressor": 451281, "Pages wired down": 202591, "Pageins": 1229202254, "Pageouts": 18988025, "Swapins": 22615138, "Swapouts": 24140764}}
+{"t": 6.04, "group_rss_kib": 21616, "swap_used_mib": 5485.9, "pressure_level": 1, "disk_avail_kib": 66428932, "vz_rss_kib": 304400, "load1": 6.52}
+{"t": 7.04, "group_rss_kib": 166688, "swap_used_mib": 5485.9, "pressure_level": 1, "disk_avail_kib": 66427968, "vz_rss_kib": 298128, "load1": 6.52}

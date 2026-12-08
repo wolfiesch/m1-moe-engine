@@ -1,0 +1,4 @@
+2026-12-08T05:12:28Z reaper start dir=~/m4baseline.F0GM0Q lease=900s hard=32400s pid=65299
+2026-12-08T07:16:12Z cleanup: cleanup requested
+2026-12-08T07:16:13Z REMOVED
+2026-12-08T07:16:13Z df: /dev/disk3s5   971319460 859651328  68398696    93% 10701331 683986960    2%   /System/Volumes/Data

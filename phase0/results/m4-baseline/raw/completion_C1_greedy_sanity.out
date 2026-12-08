@@ -1,0 +1,4 @@
+Explain in two sentences what a mixture-of-experts language model is.
+
+A mixture-of-experts (MoE) language model is an architecture that uses multiple specialized subnetworks (experts) and a gating mechanism to dynamically route each input token to only a subset of these experts. This selective activation allows the model to have a vast number of total parameters for high capacity while keeping the
+

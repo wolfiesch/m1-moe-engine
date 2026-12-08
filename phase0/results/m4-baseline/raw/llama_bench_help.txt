@@ -1,0 +1,116 @@
+ggml_metal_has_tensor: tensor API disabled for pre-M5 and pre-A19 devices
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: compiled 'fa_aux' library in 1.378 sec
+ggml_metal_library_compile_all: compiled 'fa_f8_e4m3' library in 0.873 sec
+ggml_metal_library_compile_all: compiled 'fa_f16' library in 1.878 sec
+ggml_metal_library_compile_all: compiled 'fa_f32' library in 1.009 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_0' library in 0.868 sec
+ggml_metal_library_compile_all: compiled 'fa_q4_1' library in 0.915 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_0' library in 0.860 sec
+ggml_metal_library_compile_all: compiled 'fa_q5_1' library in 1.452 sec
+ggml_metal_library_compile_all: compiled 'fa_q8_0' library in 2.539 sec
+ggml_metal_library_compile_all: compiled 'fa_tensor' library in 0.194 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f8_e4m3' library in 0.661 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f16' library in 4.342 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_f32' library in 1.629 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_0' library in 2.633 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q4_1' library in 2.645 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_0' library in 4.338 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q5_1' library in 4.338 sec
+ggml_metal_library_compile_all: compiled 'fa_vec_q8_0' library in 2.535 sec
+ggml_metal_library_compile_all: compiled 'mul_mv' library in 1.374 sec
+ggml_metal_library_compile_all: compiled 'mul_mv_mma' library in 1.625 sec
+ggml_metal_library_compile_all: compiled 'mul_mm' library in 2.759 sec
+ggml_metal_library_compile_all: compiled 'mul_mm_tensor' library in 0.219 sec
+ggml_metal_library_compile_all: compiled 'quantize' library in 1.374 sec
+ggml_metal_library_compile_all: compiled 'softmax' library in 1.302 sec
+ggml_metal_library_compile_all: compiled 'norm' library in 1.374 sec
+ggml_metal_library_compile_all: compiled 'unary' library in 1.374 sec
+ggml_metal_library_compile_all: compiled 'binbcast' library in 0.253 sec
+ggml_metal_library_compile_all: compiled 'reduce' library in 0.864 sec
+ggml_metal_library_compile_all: compiled 'tri' library in 2.624 sec
+ggml_metal_library_compile_all: compiled 'ssm' library in 1.369 sec
+ggml_metal_library_compile_all: compiled 'wkv' library in 1.443 sec
+ggml_metal_library_compile_all: compiled 'gated_delta_net' library in 1.369 sec
+ggml_metal_library_compile_all: compiled 'solve_tri' library in 1.369 sec
+ggml_metal_library_compile_all: compiled 'rope' library in 0.852 sec
+ggml_metal_library_compile_all: compiled 'conv' library in 3.041 sec
+ggml_metal_library_compile_all: compiled 'upscale' library in 1.369 sec
+ggml_metal_library_compile_all: compiled 'argsort' library in 0.323 sec
+ggml_metal_library_compile_all: compiled 'pool' library in 1.369 sec
+ggml_metal_library_compile_all: compiled 'misc' library in 1.421 sec
+ggml_metal_library_compile_all: loaded 39 libraries from embedded data in 4.342 sec (max single = 4.342 sec)
+ggml_metal_rsets_init: creating a residency set collection (keep_alive = 180 s)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M4 Pro)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple9  (1009)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 19069.67 MB
+usage: ~/m4baseline.F0GM0Q/build/bin/llama-bench [options]
+
+options:
+  -h, --help
+  --version                                   show version and build info
+  --numa <distribute|isolate|numactl>         numa mode (default: disabled)
+  -r, --repetitions <n>                       number of times to repeat each test (default: 5)
+  --prio <-1|0|1|2|3>                         process/thread priority (default: 0)
+  --delay <0...N> (seconds)                   delay between each test (default: 0)
+  -o, --output <csv|json|jsonl|md|sql>        output format printed to stdout (default: md)
+  -oe, --output-err <csv|json|jsonl|md|sql>   output format printed to stderr (default: none)
+  --list-devices                              list available devices and exit
+  -v, --verbose                               verbose output
+  --progress                                  print test progress indicators
+  --no-warmup                                 skip warmup runs before benchmarking
+  -fitt, --fit-target <MiB>                   fit model to device memory with this margin per device in MiB (default: off)
+  -fitc, --fit-ctx <n>                        minimum ctx size for --fit-target (default: 0)
+
+test parameters:
+  -m, --model <filename>                            (default: models/7B/ggml-model-q4_0.gguf)
+  -hf, -hfr, --hf-repo <user>/<model>[:quant]       Hugging Face model repository; quant is optional, case-insensitive
+                                                    default to Q4_K_M, or falls back to the first file in the repo if Q4_K_M doesn't exist.
+                                                    example: ggml-org/GLM-4.7-Flash-GGUF:Q4_K_M
+                                                    (default: unused)
+  -hff, --hf-file <file>                            Hugging Face model file. If specified, it will override the quant in --hf-repo
+                                                    (default: unused)
+  -hft, --hf-token <token>                          Hugging Face access token
+                                                    (default: value from HF_TOKEN environment variable)
+  --offline                                         Offline mode: forces use of cache, prevents network access
+                                                    (default: disabled)
+  -p, --n-prompt <n>                                (default: 512)
+  -n, --n-gen <n>                                   (default: 128)
+  -pg <pp,tg>                                       (default: )
+  -d, --n-depth <n>                                 (default: 0)
+  -b, --batch-size <n>                              (default: 2048)
+  -ub, --ubatch-size <n>                            (default: 512)
+  -ctk, --cache-type-k <t>                          (default: f16)
+  -ctv, --cache-type-v <t>                          (default: f16)
+  -t, --threads <n>                                 (default: 10)
+  -C, --cpu-mask <hex,hex>                          (default: 0x0)
+  --cpu-strict <0|1>                                (default: 0)
+  --poll <0...100>                                  (default: 50)
+  -ngl, --n-gpu-layers <n>                          (default: -1)
+  -ncmoe, --n-cpu-moe <n>                           (default: 0)
+  -sm, --split-mode <none|layer|row|tensor>         (default: layer)
+  -mg, --main-gpu <i>                               (default: 0)
+  -nkvo, --no-kv-offload <0|1>                      (default: 0)
+  -fa, --flash-attn <on|off|auto>                   (default: auto)
+  -dev, --device <dev0/dev1/...>                    (default: auto)
+  -lm, --load-mode <auto|none|mmap|mlock|mmap+mlock|dio> (default: auto)
+  -lzm, --lazy-mode <on|auto|off>                   (default: auto)
+  -embd, --embeddings <0|1>                         (default: 0)
+  -ts, --tensor-split <ts0/ts1/..>                  (default: 0)
+  -ot --override-tensor <tensor name pattern>=<buffer type>;...
+                                                    (default: disabled)
+  -nopo, --no-op-offload <0|1>                      (default: 0)
+  --no-host <0|1>                                   (default: 0)
+  --repack <0|1>                                    (default: 1)
+
+Multiple values can be given for each parameter by separating them with ','
+or by specifying the parameter multiple times. Ranges can be given as
+'first-last' or 'first-last+step' or 'first-last*mult'.

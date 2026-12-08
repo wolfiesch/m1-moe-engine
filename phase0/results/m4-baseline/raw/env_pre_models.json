@@ -1,0 +1,135 @@
+{
+ "t": "2026-12-08T05:13:42Z",
+ "host_label": "m4",
+ "sysctl": {
+  "machdep.cpu.brand_string": "Apple M4 Pro",
+  "hw.model": "Mac16,8",
+  "hw.memsize": "25769803776",
+  "hw.ncpu": "14",
+  "hw.physicalcpu": "14",
+  "hw.logicalcpu": "14",
+  "hw.perflevel0.logicalcpu": "10",
+  "hw.perflevel1.logicalcpu": "4",
+  "hw.pagesize": "16384",
+  "kern.osproductversion": "26.6.2",
+  "kern.osversion": "25G83",
+  "vm.swapusage": "total = 7168.00M  used = 5493.88M  free = 1674.12M  (encrypted)",
+  "kern.memorystatus_vm_pressure_level": "1",
+  "vm.page_pageable_internal_count": "614700",
+  "vm.page_pageable_external_count": "285785",
+  "iogpu.wired_limit_mb": "0",
+  "vm.global_user_wire_limit": "19585050869"
+ },
+ "sw_vers": "ProductName:\t\tmacOS\nProductVersion:\t\t26.6.2\nBuildVersion:\t\t25G83",
+ "uptime": "21:13  up 49 days,  5:23, 1 user, load averages: 3.07 3.24 3.56",
+ "snapshot": {
+  "t": "2026-12-08T05:13:42Z",
+  "swap": {
+   "total_mib": 7168.0,
+   "free_mib": 1674.125,
+   "used_mib": 5493.875
+  },
+  "pressure_level": 1,
+  "vm_stat": {
+   "page_size": 16384,
+   "Pages free": 4155,
+   "Pages active": 448677,
+   "Pages inactive": 452205,
+   "Pages speculative": 1256,
+   "Pages throttled": 0,
+   "Pages wired down": 201541,
+   "Pages purgeable": 6761,
+   "Translation faults": 80173830616,
+   "Pages copy-on-write": 1614373624,
+   "Pages zero filled": 21172032032,
+   "Pages reactivated": 2166733562,
+   "Pages purged": 263637949,
+   "File-backed pages": 285807,
+   "Anonymous pages": 616331,
+   "Pages stored in compressor": 1768730,
+   "Pages occupied by compressor": 409015,
+   "Decompressions": 48573131759,
+   "Compressions": 48819545650,
+   "Pageins": 1228998384,
+   "Pageouts": 18987319,
+   "Swapins": 22615054,
+   "Swapouts": 24140764
+  },
+  "loadavg": [
+   3.0673828125,
+   3.2353515625,
+   3.56298828125
+  ],
+  "disk_avail_kib": 68492012,
+  "vz_rss_kib": 911552
+ },
+ "df_data": "Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on\n/dev/disk3s5   926Gi   820Gi    65Gi    93%     11M  685M    2%   /System/Volumes/Data",
+ "memory_pressure": "Pages free: 4795 \nPages purgeable: 6763 \nPages purged: 263637951 \n\nSwap I/O:\nSwapins: 22615054 \nSwapouts: 24140764 \n\nPage Q counts:\nPages active: 448208 \nPages inactive: 452205 \nPages speculative: 1262 \nPages throttled: 0 \nPages wired down: 201563 \n\nCompressor Stats:\nPages used by compressor: 409123 \nPages decompressed: 48573133181 \nPages compressed: 48819547672 \n\nFile I/O:\nPageins: 1228998395 \nPageouts: 18987319 \n\nSystem-wide memory free percentage: 59%",
+ "pmset_therm": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded",
+ "pmset_batt": "Now drawing from 'AC Power'\n -InternalBattery-0 (id=23003235)\t77%; AC attached; not charging present: true",
+ "top_by_rss": "PID  %CPU %MEM    RSS        ELAPSED COMM\n 2276  75.3  4.9 1243632    49-05:13:20 <agent-runtime-path>\n  341  97.9 19.9 4999776 18512-21:05:56 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd\n41947   0.3  2.7 681152    49-04:32:01 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine\n 7820   0.0  1.3 326272    24-21:26:08 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome\n15072   0.0  1.1 269024    22-03:19:02 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/155.0.8059.85/Helpers/Google Chrome Helper (Aperitif Renderer).app/Contents/MacOS/Google Chrome Helper (Aperitif Renderer)\n  700   0.0  0.9 234272    53-19:01:23 /System/Library/PrivateFrameworks/UserNotificationsCore.framework/Support/usernotificationsd\n94334   0.8  0.9 230400    17-15:18:23 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine\n 2584   0.6  0.7 173952    49-05:13:01 ~/Library/Application Support/T4 Code/runtime/t4code-17.0.5-appserver-18/omp\n98688   0.0  0.7 170992    22-03:57:09 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/155.0.8059.85/Helpers/Google Chrome Helper (Aperitif Renderer).app/Contents/MacOS/Google Chrome Helper (Aperitif Renderer)\n  411   0.7  0.6 144160 18512-21:05:55 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer\n41109   0.0  0.5 116256       04:09:19 /Applications/1Password.app/Contents/MacOS/1Password\n30076   0.0  0.4 108112    07-21:03:04 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/155.0.8059.85/Helpers/Google Chrome Helper (Aperitif Renderer).app/Contents/MacOS/Google Chrome Helper (Aperitif Renderer)\n82221   1.3  0.4  89568    27-21:38:29 ~/.local/opt/alloy/alloy\n41178   0.0  0.3  87520       04:08:37 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/155.0.8059.85/Helpers/Google Chrome Helper (Aperitif Renderer).app/Contents/MacOS/Google Chrome Helper (Aperitif Renderer)\n  748   0.0  0.3  84832    53-19:01:22 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/corespotlightd",
+ "top_by_cpu": "PID  %CPU %MEM    RSS        ELAPSED COMM\n  341  97.9 19.9 4999776 18512-21:05:56 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd\n 2276  75.3  5.0 1254592    49-05:13:20 <agent-runtime-path>\n65589  15.0  0.1  26384          00:00 /opt/homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python\n 1791   3.3  0.0  10032    49-05:13:43 <agent-runtime-path>\n65584   1.6  0.0   6944          00:00 bash\n11035   1.3  0.1  17392    49-05:05:19 /opt/homebrew/lib/node_modules/bun/bin/bun.exe\n82221   1.3  0.4  89568    27-21:38:29 ~/.local/opt/alloy/alloy\n  378   1.0  0.0  10480 18512-21:05:56 /usr/libexec/opendirectoryd\n  645   1.0  0.2  43488    53-19:01:24 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN\n  404   0.9  0.0   3616 18512-21:05:56 /usr/sbin/notifyd\n10178   0.8  0.0  10928    49-05:05:51 bun",
+ "virtualization_procs": [
+  {
+   "pid": 41947,
+   "rss_kib": 681152,
+   "cmd": "com.apple.Virtualization.VirtualMachine"
+  },
+  {
+   "pid": 94334,
+   "rss_kib": 230400,
+   "cmd": "com.apple.Virtualization.VirtualMachine"
+  }
+ ],
+ "lima": [
+  {
+   "lima_home": "~/.lima",
+   "instances": [
+    {
+     "name": "ltg-lanes",
+     "status": "Stopped",
+     "vmType": "vz",
+     "arch": "aarch64",
+     "cpus": 6,
+     "memory": 10737418240,
+     "disk": 60129542144,
+     "dir": "~/.lima/ltg-lanes"
+    }
+   ],
+   "raw_ok": true
+  },
+  {
+   "lima_home": "~/exit-node/lima",
+   "instances": [
+    {
+     "name": "roy-exit",
+     "status": "Running",
+     "vmType": "vz",
+     "arch": "aarch64",
+     "cpus": 1,
+     "memory": 536870912,
+     "disk": 4294967296,
+     "dir": "~/exit-node/lima/roy-exit"
+    }
+   ],
+   "raw_ok": true
+  },
+  {
+   "lima_home": "~/wolf-lane/lima",
+   "instances": [
+    {
+     "name": "wolf-e6-arm64",
+     "status": "Running",
+     "vmType": "vz",
+     "arch": "aarch64",
+     "cpus": 6,
+     "memory": 8589934592,
+     "disk": 42949672960,
+     "dir": "~/wolf-lane/lima/wolf-e6-arm64"
+    }
+   ],
+   "raw_ok": true
+  }
+ ],
+ "docker_procs": 1
+}

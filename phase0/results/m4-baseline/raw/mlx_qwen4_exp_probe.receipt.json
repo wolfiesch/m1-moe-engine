@@ -1,0 +1,124 @@
+{
+ "name": "mlx_qwen4_exp_probe",
+ "argv": [
+  "/usr/bin/time",
+  "-l",
+  "~/.local/share/uv/tools/mlx-lm/bin/python",
+  "-c",
+  "\nimport json, sys, time\nimport mlx.core as mx\nmx.set_memory_limit(3 << 30); mx.set_cache_limit(0)\nfrom mlx.utils import tree_flatten\nfrom mlx_lm.models.qwen4_exp.config import ModelArgs\ncfg = json.load(open(sys.argv[1]))\nres = {}\ntry:\n    args = ModelArgs.from_dict(cfg)\n    res[\"model_args\"] = \"OK model_type=%s\" % args.model_type\nexcept Exception as e:\n    res[\"model_args\"] = \"%s: %s\" % (type(e).__name__, str(e)[:300]); print(json.dumps(res)); sys.exit(0)\ntry:\n    from mlx_lm.models.qwen4_exp import Model\n    t = time.time(); m = Model(args)\n    flat = tree_flatten(m.parameters())\n    n = sum(v.size for _, v in flat)\n    q = sum(v.size for _, v in flat if v.ndim >= 2 and v.shape[-1] % 64 == 0)\n    res[\"model_construct\"] = \"OK (lazy, no eval) in %.1fs\" % (time.time() - t)\n    res[\"n_params\"] = n; res[\"n_params_ndim2_div64\"] = q; res[\"n_tensors\"] = len(flat)\n    cat = {\"ngram\": 0, \"routed_experts\": 0, \"other\": 0}\n    for k, v in flat:\n        kl = k.lower()\n        cat[\"ngram\" if \"ngram\" in kl else \"routed_experts\" if (\"switch\" in kl or \"experts\" in kl) and \"shared\" not in kl else \"other\"] += v.size\n    res[\"n_params_by_category\"] = cat\n    res[\"active_mem_mib_after_construct\"] = round(mx.get_active_memory() / 2**20, 1)\nexcept Exception as e:\n    res[\"model_construct\"] = \"%s: %s\" % (type(e).__name__, str(e)[:300])\nprint(json.dumps(res))\n",
+  "~/m4baseline.F0GM0Q/raw/hf_config.json"
+ ],
+ "cwd": null,
+ "start_utc": "2026-12-08T05:23:41Z",
+ "end_utc": "2026-12-08T05:23:42Z",
+ "wall_s": 0.7,
+ "returncode": 0,
+ "aborted": false,
+ "abort_reason": null,
+ "timed_out": false,
+ "samples": 1,
+ "interval_s": 1.0,
+ "guard": {
+  "swap_growth_mib": 1024,
+  "swap_used_max_mib": 8192,
+  "pressure": "abort if level>=4 on 2 consecutive samples, or level>=2 on 5 consecutive samples when baseline<2",
+  "min_free_disk_gib": 8,
+  "timeout_s": 240.0
+ },
+ "peak_group_rss_mib": 1.4,
+ "peak_single_proc_rss_mib": 1.2,
+ "swap_used_mib": {
+  "pre": 5485.9,
+  "peak": 5485.9,
+  "post": 5485.9,
+  "total_post": 7168.0
+ },
+ "pressure_level": {
+  "pre": 1,
+  "max_sampled": 1,
+  "post": 1
+ },
+ "disk_avail_gib": {
+  "pre": 61.01,
+  "min": 61.01,
+  "post": 61.01
+ },
+ "loadavg": {
+  "pre": [
+   5.14453125,
+   5.095703125,
+   4.537109375
+  ],
+  "post": [
+   5.14453125,
+   5.095703125,
+   4.537109375
+  ]
+ },
+ "vz_rss_mib": {
+  "pre": 701.9,
+  "post": 701.6
+ },
+ "vm_stat_page_size": 16384,
+ "vm_counter_deltas": {
+  "Pageins": 693,
+  "Pageouts": 0,
+  "Swapins": 0,
+  "Swapouts": 0,
+  "Compressions": 97716,
+  "Decompressions": 93165,
+  "Translation faults": 111223
+ },
+ "vm_gauges_pages": {
+  "Pages free": {
+   "pre": 3933,
+   "post": 5558,
+   "min": 3933,
+   "max": 5558
+  },
+  "File-backed pages": {
+   "pre": 301995,
+   "post": 301669,
+   "min": 301669,
+   "max": 302064
+  },
+  "Anonymous pages": {
+   "pre": 574760,
+   "post": 569165,
+   "min": 569165,
+   "max": 574760
+  },
+  "Pages stored in compressor": {
+   "pre": 1797693,
+   "post": 1802249,
+   "min": 1797693,
+   "max": 1802249
+  },
+  "Pages occupied by compressor": {
+   "pre": 426585,
+   "post": 429875,
+   "min": 426585,
+   "max": 429875
+  },
+  "Pages wired down": {
+   "pre": 209463,
+   "post": 210487,
+   "min": 209463,
+   "max": 210487
+  }
+ },
+ "time_l": {
+  "maximum_resident_set_size_bytes": 108773376,
+  "peak_memory_footprint_bytes": 85901960,
+  "page_reclaims": 9829,
+  "page_faults": 32,
+  "swaps": 0,
+  "block_input_operations": 0,
+  "block_output_operations": 0,
+  "voluntary_context_switches": 0,
+  "involuntary_context_switches": 451,
+  "real_s": 0.68,
+  "user_s": 0.45,
+  "sys_s": 0.13
+ }
+}

@@ -1,0 +1,28 @@
+[2026-12-08T06:43:04Z] stage bench start
+[watch:bench_R1_experts_cpu_mmap] rc=0 aborted=False reason=None wall=709.3s peakRSS=6420.8MiB swap {'pre': 5469.9, 'peak': 5469.9, 'post': 5469.9, 'total_post': 7168.0}
+[watch:completion_C1_greedy_sanity] rc=0 aborted=False reason=None wall=42.0s peakRSS=6137.6MiB swap {'pre': 5469.9, 'peak': 5469.9, 'post': 5469.9, 'total_post': 7168.0}
+[watch:bench_R3_partial_gpu_experts] rc=-15 aborted=True reason=memory pressure level >= warn (2) for 120 consecutive samples with swap +774 MiB (baseline level 1, swap 5470 MiB) wall=134.0s peakRSS=5782.5MiB swap {'pre': 5469.9, 'peak': 6259.9, 'post': 6243.9, 'total_post': 7168.0}
+[watch:bench_R0_cpu_only_mmap] rc=0 aborted=False reason=None wall=799.0s peakRSS=7853.2MiB swap {'pre': 6243.9, 'peak': 6243.9, 'post': 6211.9, 'total_post': 7168.0}
+{
+ "R1_experts_cpu_mmap": {
+  "status": "completed",
+  "reason": null
+ },
+ "C1_greedy_sanity": {
+  "status": "completed",
+  "reason": null
+ },
+ "R3_partial_gpu_experts": {
+  "status": "aborted_by_guard",
+  "reason": "memory pressure level >= warn (2) for 120 consecutive samples with swap +774 MiB (baseline level 1, swap 5470 MiB)"
+ },
+ "R2_full_gpu": {
+  "status": "not_attempted",
+  "reason": "suite stopped: guard tripped in R3_partial_gpu_experts: memory pressure level >= warn (2) for 120 consecutive samples with swap +774 MiB (baseline level 1, swap 5470 MiB)"
+ },
+ "R0_cpu_only_mmap": {
+  "status": "completed",
+  "reason": null
+ }
+}
+[2026-12-08T07:13:05Z] stage bench rc=0

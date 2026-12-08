@@ -1,0 +1,116 @@
+{
+ "name": "models_sha256",
+ "argv": [
+  "python3",
+  "~/m4baseline.F0GM0Q/tools/m4tool.py",
+  "sha256",
+  "--out",
+  "~/m4baseline.F0GM0Q/raw/models_sha256.json",
+  "--expect",
+  "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf=df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
+  "--expect",
+  "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+  "~/m4baseline.F0GM0Q/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "~/m4baseline.F0GM0Q/models/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+ ],
+ "cwd": null,
+ "start_utc": "2026-12-08T06:38:45Z",
+ "end_utc": "2026-12-08T06:39:05Z",
+ "wall_s": 19.92,
+ "returncode": 0,
+ "aborted": false,
+ "abort_reason": null,
+ "timed_out": false,
+ "samples": 20,
+ "interval_s": 1.0,
+ "guard": {
+  "swap_growth_mib": 1024,
+  "swap_used_max_mib": 8192,
+  "pressure": "abort if level>=4 on 2 consecutive samples, or level>=2 on 5 consecutive samples when baseline<2",
+  "min_free_disk_gib": 8,
+  "timeout_s": 3600.0
+ },
+ "peak_group_rss_mib": 36.0,
+ "peak_single_proc_rss_mib": 36.0,
+ "swap_used_mib": {
+  "pre": 5469.9,
+  "peak": 5469.9,
+  "post": 5469.9,
+  "total_post": 7168.0
+ },
+ "pressure_level": {
+  "pre": 1,
+  "max_sampled": 1,
+  "post": 1
+ },
+ "disk_avail_gib": {
+  "pre": 31.09,
+  "min": 31.09,
+  "post": 31.09
+ },
+ "loadavg": {
+  "pre": [
+   4.44677734375,
+   4.79248046875,
+   4.8681640625
+  ],
+  "post": [
+   4.44873046875,
+   4.77197265625,
+   4.8583984375
+  ]
+ },
+ "vz_rss_mib": {
+  "pre": 700.5,
+  "post": 138.1
+ },
+ "vm_stat_page_size": 16384,
+ "vm_counter_deltas": {
+  "Pageins": 1960930,
+  "Pageouts": 439,
+  "Swapins": 4,
+  "Swapouts": 0,
+  "Compressions": 2664210,
+  "Decompressions": 2410328,
+  "Translation faults": 2631812
+ },
+ "vm_gauges_pages": {
+  "Pages free": {
+   "pre": 3894,
+   "post": 3644,
+   "min": 3644,
+   "max": 12532
+  },
+  "File-backed pages": {
+   "pre": 295365,
+   "post": 443954,
+   "min": 295365,
+   "max": 452916
+  },
+  "Anonymous pages": {
+   "pre": 580320,
+   "post": 316680,
+   "min": 270248,
+   "max": 580320
+  },
+  "Pages stored in compressor": {
+   "pre": 1819257,
+   "post": 2061730,
+   "min": 1819257,
+   "max": 2113997
+  },
+  "Pages occupied by compressor": {
+   "pre": 434522,
+   "post": 549953,
+   "min": 433968,
+   "max": 602251
+  },
+  "Pages wired down": {
+   "pre": 202736,
+   "post": 202313,
+   "min": 202313,
+   "max": 216669
+  }
+ },
+ "time_l": null
+}

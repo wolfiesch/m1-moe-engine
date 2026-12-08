@@ -1,0 +1,952 @@
+{
+ "started_utc": "2026-12-08T06:43:04Z",
+ "model": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+ "config": {
+  "model_file": "models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "threads": 10,
+  "repetitions": 3,
+  "n_prompt": [
+   512,
+   2048
+  ],
+  "n_gen": 128,
+  "cooldown_s": 30,
+  "bench_timeout_s": 3000,
+  "completion_timeout_s": 900,
+  "completion_prompt": "Explain in two sentences what a mixture-of-experts language model is.",
+  "completion_n_predict": 64,
+  "gpu_expert_budget_gib": 8.0,
+  "full_gpu_headroom_gib": 1.5,
+  "runs": [
+   {
+    "id": "R1_experts_cpu_mmap",
+    "kind": "bench",
+    "why": "primary: attention/shared/dense weights on Metal, all routed-expert tensors left on CPU as mmap'd file pages (no repack, so nothing is copied to anonymous memory)",
+    "extra": [
+     "-ngl",
+     "99",
+     "-ot",
+     "exps=CPU",
+     "--repack",
+     "0"
+    ]
+   },
+   {
+    "id": "C1_greedy_sanity",
+    "kind": "completion",
+    "why": "greedy decode sanity + llama_perf timings on the R1 placement",
+    "extra": [
+     "-ngl",
+     "99",
+     "-ot",
+     "exps=CPU",
+     "--no-repack"
+    ]
+   },
+   {
+    "id": "R3_partial_gpu_experts",
+    "kind": "bench",
+    "why": "routed experts of the last K layers on Metal, K chosen so expert bytes on GPU <= gpu_expert_budget_gib; remaining layers' experts mmap'd on CPU",
+    "extra": [
+     "-ngl",
+     "99",
+     "-ncmoe",
+     "{ncmoe}",
+     "--repack",
+     "0"
+    ],
+    "gate": "gpu_expert_layers"
+   },
+   {
+    "id": "R2_full_gpu",
+    "kind": "bench",
+    "gate": "full_gpu_fits",
+    "why": "stock full offload; attempted only if the whole GGUF fits the Metal working set",
+    "extra": [
+     "-ngl",
+     "99"
+    ]
+   },
+   {
+    "id": "R0_cpu_only_mmap",
+    "kind": "bench",
+    "always": true,
+    "why": "low-footprint fallback and comparison: nothing offloaded (-ngl 0), whole GGUF mmap'd as reclaimable file pages; runs even after a guard trip in an earlier Metal run",
+    "extra": [
+     "-ngl",
+     "0",
+     "--repack",
+     "0"
+    ]
+   }
+  ]
+ },
+ "runs": {
+  "R1_experts_cpu_mmap": {
+   "id": "R1_experts_cpu_mmap",
+   "why": "primary: attention/shared/dense weights on Metal, all routed-expert tensors left on CPU as mmap'd file pages (no repack, so nothing is copied to anonymous memory)",
+   "status": "completed",
+   "pre_state": {
+    "pressure_level": 1,
+    "swap_used_mib": 5469.88,
+    "disk_free_gib": 31.09,
+    "calm_wait_s": 0.0
+   },
+   "argv_template": [
+    "llama-bench",
+    "-m",
+    "<model>",
+    "-t",
+    "10",
+    "-r",
+    "3",
+    "-p",
+    "512,2048",
+    "-n",
+    "128",
+    "-o",
+    "json",
+    "-ngl",
+    "99",
+    "-ot",
+    "exps=CPU",
+    "--repack",
+    "0"
+   ],
+   "receipt": {
+    "name": "bench_R1_experts_cpu_mmap",
+    "argv": [
+     "/usr/bin/time",
+     "-l",
+     "~/m4baseline.F0GM0Q/build/bin/llama-bench",
+     "-m",
+     "~/m4baseline.F0GM0Q/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+     "-t",
+     "10",
+     "-r",
+     "3",
+     "-p",
+     "512,2048",
+     "-n",
+     "128",
+     "-o",
+     "json",
+     "-ngl",
+     "99",
+     "-ot",
+     "exps=CPU",
+     "--repack",
+     "0"
+    ],
+    "cwd": null,
+    "start_utc": "2026-12-08T06:43:04Z",
+    "end_utc": "2026-12-08T06:54:53Z",
+    "wall_s": 709.28,
+    "returncode": 0,
+    "aborted": false,
+    "abort_reason": null,
+    "timed_out": false,
+    "samples": 710,
+    "interval_s": 1.0,
+    "guard": {
+     "swap_growth_mib": 1024,
+     "swap_used_max_mib": 8192,
+     "pressure": "abort if level>=4 on 2 consecutive samples, or level>=2 on 120 consecutive samples while swap used is up >= 256 MiB over baseline (baseline<2 only)",
+     "min_free_disk_gib": 8,
+     "timeout_s": 3000.0
+    },
+    "peak_group_rss_mib": 6420.8,
+    "peak_single_proc_rss_mib": 6420.3,
+    "swap_used_mib": {
+     "pre": 5469.9,
+     "peak": 5469.9,
+     "post": 5469.9,
+     "total_post": 7168.0
+    },
+    "pressure_level": {
+     "pre": 1,
+     "max_sampled": 2,
+     "post": 2
+    },
+    "disk_avail_gib": {
+     "pre": 31.09,
+     "min": 31.05,
+     "post": 31.09
+    },
+    "loadavg": {
+     "pre": [
+      2.6240234375,
+      3.533203125,
+      4.28173828125
+     ],
+     "post": [
+      6.13134765625,
+      4.431640625,
+      4.1171875
+     ]
+    },
+    "vz_rss_mib": {
+     "pre": 620.6,
+     "post": 60.4
+    },
+    "vm_stat_page_size": 16384,
+    "vm_counter_deltas": {
+     "Pageins": 17588923,
+     "Pageouts": 3357,
+     "Swapins": 589,
+     "Swapouts": 0,
+     "Compressions": 65491595,
+     "Decompressions": 64965543,
+     "Translation faults": 98493459
+    },
+    "vm_gauges_pages": {
+     "Pages free": {
+      "pre": 9079,
+      "post": 28301,
+      "min": 3109,
+      "max": 28301
+     },
+     "File-backed pages": {
+      "pre": 317878,
+      "post": 451123,
+      "min": 246946,
+      "max": 451123
+     },
+     "Anonymous pages": {
+      "pre": 551883,
+      "post": 207329,
+      "min": 135633,
+      "max": 551963
+     },
+     "Pages stored in compressor": {
+      "pre": 1824195,
+      "post": 2129162,
+      "min": 1824195,
+      "max": 2214041
+     },
+     "Pages occupied by compressor": {
+      "pre": 428658,
+      "post": 622105,
+      "min": 428658,
+      "max": 656554
+     },
+     "Pages wired down": {
+      "pre": 209706,
+      "post": 208448,
+      "min": 202775,
+      "max": 411661
+     }
+    },
+    "time_l": {
+     "maximum_resident_set_size_bytes": 6892666880,
+     "peak_memory_footprint_bytes": 580807056,
+     "page_reclaims": 12087616,
+     "page_faults": 16301860,
+     "swaps": 0,
+     "block_input_operations": 0,
+     "block_output_operations": 0,
+     "voluntary_context_switches": 11462,
+     "involuntary_context_switches": 8570916,
+     "real_s": 709.21,
+     "user_s": 393.94,
+     "sys_s": 136.95
+    }
+   },
+   "therm_after": "Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded",
+   "results": [
+    {
+     "test": "pp512",
+     "avg_ts": 16.287658,
+     "stddev_ts": 0.129314,
+     "samples_ts": [
+      16.361,
+      16.1383,
+      16.3636
+     ],
+     "avg_ns": 31436172166,
+     "n_gpu_layers": 99,
+     "n_cpu_moe": 0,
+     "tensor_buft_overrides": "exps=CPU",
+     "model_size": 36228357632,
+     "model_n_params": 56376690560,
+     "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+     "backends": "MTL,BLAS",
+     "n_threads": 10,
+     "flash_attn": -1,
+     "use_mmap": null,
+     "build_commit": "aa16847",
+     "build_number": 1,
+     "cpu_info": "Accelerate, Apple M4 Pro",
+     "gpu_info": "Apple M4 Pro"
+    },
+    {
+     "test": "pp2048",
+     "avg_ts": 17.730503,
+     "stddev_ts": 0.166529,
+     "samples_ts": [
+      17.7501,
+      17.8864,
+      17.555
+     ],
+     "avg_ns": 115513962431,
+     "n_gpu_layers": 99,
+     "n_cpu_moe": 0,
+     "tensor_buft_overrides": "exps=CPU",
+     "model_size": 36228357632,
+     "model_n_params": 56376690560,
+     "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+     "backends": "MTL,BLAS",
+     "n_threads": 10,
+     "flash_attn": -1,
+     "use_mmap": null,
+     "build_commit": "aa16847",
+     "build_number": 1,
+     "cpu_info": "Accelerate, Apple M4 Pro",
+     "gpu_info": "Apple M4 Pro"
+    },
+    {
+     "test": "tg128",
+     "avg_ts": 3.702181,
+     "stddev_ts": 0.123055,
+     "samples_ts": [
+      3.60032,
+      3.83891,
+      3.66731
+     ],
+     "avg_ns": 34599377778,
+     "n_gpu_layers": 99,
+     "n_cpu_moe": 0,
+     "tensor_buft_overrides": "exps=CPU",
+     "model_size": 36228357632,
+     "model_n_params": 56376690560,
+     "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+     "backends": "MTL,BLAS",
+     "n_threads": 10,
+     "flash_attn": -1,
+     "use_mmap": null,
+     "build_commit": "aa16847",
+     "build_number": 1,
+     "cpu_info": "Accelerate, Apple M4 Pro",
+     "gpu_info": "Apple M4 Pro"
+    }
+   ]
+  },
+  "C1_greedy_sanity": {
+   "id": "C1_greedy_sanity",
+   "why": "greedy decode sanity + llama_perf timings on the R1 placement",
+   "status": "completed",
+   "pre_state": {
+    "pressure_level": 1,
+    "swap_used_mib": 5469.88,
+    "disk_free_gib": 31.09,
+    "calm_wait_s": 10.1
+   },
+   "argv_template": [
+    "llama-completion",
+    "-m",
+    "<model>",
+    "-t",
+    "10",
+    "-p",
+    "Explain in two sentences what a mixture-of-experts language model is.",
+    "-n",
+    "64",
+    "--temp",
+    "0",
+    "--seed",
+    "1",
+    "-no-cnv",
+    "--perf",
+    "-c",
+    "2048",
+    "-ngl",
+    "99",
+    "-ot",
+    "exps=CPU",
+    "--no-repack"
+   ],
+   "receipt": {
+    "name": "completion_C1_greedy_sanity",
+    "argv": [
+     "/usr/bin/time",
+     "-l",
+     "~/m4baseline.F0GM0Q/build/bin/llama-completion",
+     "-m",
+     "~/m4baseline.F0GM0Q/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+     "-t",
+     "10",
+     "-p",
+     "Explain in two sentences what a mixture-of-experts language model is.",
+     "-n",
+     "64",
+     "--temp",
+     "0",
+     "--seed",
+     "1",
+     "-no-cnv",
+     "--perf",
+     "-c",
+     "2048",
+     "-ngl",
+     "99",
+     "-ot",
+     "exps=CPU",
+     "--no-repack"
+    ],
+    "cwd": null,
+    "start_utc": "2026-12-08T06:55:34Z",
+    "end_utc": "2026-12-08T06:56:16Z",
+    "wall_s": 42.04,
+    "returncode": 0,
+    "aborted": false,
+    "abort_reason": null,
+    "timed_out": false,
+    "samples": 43,
+    "interval_s": 1.0,
+    "guard": {
+     "swap_growth_mib": 1024,
+     "swap_used_max_mib": 8192,
+     "pressure": "abort if level>=4 on 2 consecutive samples, or level>=2 on 120 consecutive samples while swap used is up >= 256 MiB over baseline (baseline<2 only)",
+     "min_free_disk_gib": 8,
+     "timeout_s": 900.0
+    },
+    "peak_group_rss_mib": 6137.6,
+    "peak_single_proc_rss_mib": 6137.1,
+    "swap_used_mib": {
+     "pre": 5469.9,
+     "peak": 5469.9,
+     "post": 5469.9,
+     "total_post": 7168.0
+    },
+    "pressure_level": {
+     "pre": 1,
+     "max_sampled": 2,
+     "post": 2
+    },
+    "disk_avail_gib": {
+     "pre": 31.09,
+     "min": 31.08,
+     "post": 31.08
+    },
+    "loadavg": {
+     "pre": [
+      4.3388671875,
+      4.18701171875,
+      4.04052734375
+     ],
+     "post": [
+      6.02294921875,
+      4.55712890625,
+      4.17724609375
+     ]
+    },
+    "vz_rss_mib": {
+     "pre": 437.7,
+     "post": 81.4
+    },
+    "vm_stat_page_size": 16384,
+    "vm_counter_deltas": {
+     "Pageins": 2451835,
+     "Pageouts": 283,
+     "Swapins": 36,
+     "Swapouts": 0,
+     "Compressions": 3610934,
+     "Decompressions": 3368739,
+     "Translation faults": 6287062
+    },
+    "vm_gauges_pages": {
+     "Pages free": {
+      "pre": 4350,
+      "post": 46169,
+      "min": 3687,
+      "max": 46169
+     },
+     "File-backed pages": {
+      "pre": 374248,
+      "post": 441996,
+      "min": 266231,
+      "max": 450949
+     },
+     "Anonymous pages": {
+      "pre": 477816,
+      "post": 251943,
+      "min": 144011,
+      "max": 477896
+     },
+     "Pages stored in compressor": {
+      "pre": 1857541,
+      "post": 2075529,
+      "min": 1857540,
+      "max": 2197386
+     },
+     "Pages occupied by compressor": {
+      "pre": 452407,
+      "post": 578232,
+      "min": 452407,
+      "max": 652373
+     },
+     "Pages wired down": {
+      "pre": 208265,
+      "post": 199073,
+      "min": 199073,
+      "max": 404949
+     }
+    },
+    "time_l": {
+     "maximum_resident_set_size_bytes": 6455934976,
+     "peak_memory_footprint_bytes": 377956440,
+     "page_reclaims": 215418,
+     "page_faults": 2379153,
+     "swaps": 0,
+     "block_input_operations": 0,
+     "block_output_operations": 0,
+     "voluntary_context_switches": 1957,
+     "involuntary_context_switches": 1246634,
+     "real_s": 42.02,
+     "user_s": 74.32,
+     "sys_s": 21.35
+    }
+   },
+   "therm_after": "Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded",
+   "output_sha256": "60ba88be3815151dbdad70237d8dc3378bb621d47f9a71bf1fa0347f1e3bff48",
+   "output_text": "Explain in two sentences what a mixture-of-experts language model is.\n\nA mixture-of-experts (MoE) language model is an architecture that uses multiple specialized subnetworks (experts) and a gating mechanism to dynamically route each input token to only a subset of these experts. This selective activation allows the model to have a vast number of total parameters for high capacity while keeping the\n\n",
+   "perf_lines": [
+    "0.41.888.714 I common_perf_print:    sampling time =      15.49 ms",
+    "0.41.888.715 I common_perf_print:        load time =   15324.44 ms",
+    "0.41.888.716 I common_perf_print: prompt eval time =    6169.51 ms /    15 tokens (  411.30 ms per token,     2.43 tokens per second)",
+    "0.41.888.718 I common_perf_print:        eval time =   20051.08 ms /    63 runs   (  318.27 ms per token,     3.14 tokens per second)",
+    "0.41.888.718 I common_perf_print:       total time =   26240.27 ms /    78 tokens"
+   ]
+  },
+  "R3_partial_gpu_experts": {
+   "id": "R3_partial_gpu_experts",
+   "why": "routed experts of the last K layers on Metal, K chosen so expert bytes on GPU <= gpu_expert_budget_gib; remaining layers' experts mmap'd on CPU",
+   "status": "aborted_by_guard",
+   "pre_state": {
+    "pressure_level": 1,
+    "swap_used_mib": 5469.88,
+    "disk_free_gib": 31.08,
+    "calm_wait_s": 10.1
+   },
+   "argv_template": [
+    "llama-bench",
+    "-m",
+    "<model>",
+    "-t",
+    "10",
+    "-r",
+    "3",
+    "-p",
+    "512,2048",
+    "-n",
+    "128",
+    "-o",
+    "json",
+    "-ngl",
+    "99",
+    "-ncmoe",
+    "36",
+    "--repack",
+    "0"
+   ],
+   "receipt": {
+    "name": "bench_R3_partial_gpu_experts",
+    "argv": [
+     "/usr/bin/time",
+     "-l",
+     "~/m4baseline.F0GM0Q/build/bin/llama-bench",
+     "-m",
+     "~/m4baseline.F0GM0Q/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+     "-t",
+     "10",
+     "-r",
+     "3",
+     "-p",
+     "512,2048",
+     "-n",
+     "128",
+     "-o",
+     "json",
+     "-ngl",
+     "99",
+     "-ncmoe",
+     "36",
+     "--repack",
+     "0"
+    ],
+    "cwd": null,
+    "start_utc": "2026-12-08T06:56:56Z",
+    "end_utc": "2026-12-08T06:59:10Z",
+    "wall_s": 134.03,
+    "returncode": -15,
+    "aborted": true,
+    "abort_reason": "memory pressure level >= warn (2) for 120 consecutive samples with swap +774 MiB (baseline level 1, swap 5470 MiB)",
+    "timed_out": false,
+    "samples": 135,
+    "interval_s": 1.0,
+    "guard": {
+     "swap_growth_mib": 1024,
+     "swap_used_max_mib": 8192,
+     "pressure": "abort if level>=4 on 2 consecutive samples, or level>=2 on 120 consecutive samples while swap used is up >= 256 MiB over baseline (baseline<2 only)",
+     "min_free_disk_gib": 8,
+     "timeout_s": 3000.0
+    },
+    "peak_group_rss_mib": 5782.5,
+    "peak_single_proc_rss_mib": 5782.0,
+    "swap_used_mib": {
+     "pre": 5469.9,
+     "peak": 6259.9,
+     "post": 6243.9,
+     "total_post": 7168.0
+    },
+    "pressure_level": {
+     "pre": 1,
+     "max_sampled": 2,
+     "post": 2
+    },
+    "disk_avail_gib": {
+     "pre": 31.08,
+     "min": 31.08,
+     "post": 31.09
+    },
+    "loadavg": {
+     "pre": [
+      4.140625,
+      4.2724609375,
+      4.0908203125
+     ],
+     "post": [
+      4.81298828125,
+      4.3291015625,
+      4.12890625
+     ]
+    },
+    "vz_rss_mib": {
+     "pre": 328.5,
+     "post": 124.2
+    },
+    "vm_stat_page_size": 16384,
+    "vm_counter_deltas": {
+     "Pageins": 4267158,
+     "Pageouts": 971,
+     "Swapins": 2850,
+     "Swapouts": 52608,
+     "Compressions": 9387248,
+     "Decompressions": 9134897,
+     "Translation faults": 16536760
+    },
+    "vm_gauges_pages": {
+     "Pages free": {
+      "pre": 11247,
+      "post": 10989,
+      "min": 3457,
+      "max": 12228
+     },
+     "File-backed pages": {
+      "pre": 361442,
+      "post": 185934,
+      "min": 151704,
+      "max": 449299
+     },
+     "Anonymous pages": {
+      "pre": 503476,
+      "post": 295659,
+      "min": 212135,
+      "max": 503555
+     },
+     "Pages stored in compressor": {
+      "pre": 1838603,
+      "post": 2019052,
+      "min": 1838603,
+      "max": 2118055
+     },
+     "Pages occupied by compressor": {
+      "pre": 441875,
+      "post": 490891,
+      "min": 441875,
+      "max": 576792
+     },
+     "Pages wired down": {
+      "pre": 199003,
+      "post": 533468,
+      "min": 199003,
+      "max": 559395
+     }
+    },
+    "time_l": {}
+   },
+   "therm_after": "Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded",
+   "reason": "memory pressure level >= warn (2) for 120 consecutive samples with swap +774 MiB (baseline level 1, swap 5470 MiB)"
+  },
+  "R2_full_gpu": {
+   "id": "R2_full_gpu",
+   "why": "stock full offload; attempted only if the whole GGUF fits the Metal working set",
+   "status": "not_attempted",
+   "reason": "suite stopped: guard tripped in R3_partial_gpu_experts: memory pressure level >= warn (2) for 120 consecutive samples with swap +774 MiB (baseline level 1, swap 5470 MiB)"
+  },
+  "R0_cpu_only_mmap": {
+   "id": "R0_cpu_only_mmap",
+   "why": "low-footprint fallback and comparison: nothing offloaded (-ngl 0), whole GGUF mmap'd as reclaimable file pages; runs even after a guard trip in an earlier Metal run",
+   "status": "completed",
+   "pre_state": {
+    "pressure_level": 1,
+    "swap_used_mib": 6243.88,
+    "disk_free_gib": 31.09,
+    "calm_wait_s": 5.1
+   },
+   "argv_template": [
+    "llama-bench",
+    "-m",
+    "<model>",
+    "-t",
+    "10",
+    "-r",
+    "3",
+    "-p",
+    "512,2048",
+    "-n",
+    "128",
+    "-o",
+    "json",
+    "-ngl",
+    "0",
+    "--repack",
+    "0"
+   ],
+   "receipt": {
+    "name": "bench_R0_cpu_only_mmap",
+    "argv": [
+     "/usr/bin/time",
+     "-l",
+     "~/m4baseline.F0GM0Q/build/bin/llama-bench",
+     "-m",
+     "~/m4baseline.F0GM0Q/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+     "-t",
+     "10",
+     "-r",
+     "3",
+     "-p",
+     "512,2048",
+     "-n",
+     "128",
+     "-o",
+     "json",
+     "-ngl",
+     "0",
+     "--repack",
+     "0"
+    ],
+    "cwd": null,
+    "start_utc": "2026-12-08T06:59:45Z",
+    "end_utc": "2026-12-08T07:13:04Z",
+    "wall_s": 799.0,
+    "returncode": 0,
+    "aborted": false,
+    "abort_reason": null,
+    "timed_out": false,
+    "samples": 799,
+    "interval_s": 1.0,
+    "guard": {
+     "swap_growth_mib": 1024,
+     "swap_used_max_mib": 8192,
+     "pressure": "abort if level>=4 on 2 consecutive samples, or level>=2 on 120 consecutive samples while swap used is up >= 256 MiB over baseline (baseline<2 only)",
+     "min_free_disk_gib": 8,
+     "timeout_s": 3000.0
+    },
+    "peak_group_rss_mib": 7853.2,
+    "peak_single_proc_rss_mib": 7852.8,
+    "swap_used_mib": {
+     "pre": 6243.9,
+     "peak": 6243.9,
+     "post": 6211.9,
+     "total_post": 7168.0
+    },
+    "pressure_level": {
+     "pre": 1,
+     "max_sampled": 1,
+     "post": 1
+    },
+    "disk_avail_gib": {
+     "pre": 31.09,
+     "min": 31.07,
+     "post": 31.07
+    },
+    "loadavg": {
+     "pre": [
+      3.6025390625,
+      4.083984375,
+      4.046875
+     ],
+     "post": [
+      7.36279296875,
+      4.5166015625,
+      4.0
+     ]
+    },
+    "vz_rss_mib": {
+     "pre": 322.5,
+     "post": 80.1
+    },
+    "vm_stat_page_size": 16384,
+    "vm_counter_deltas": {
+     "Pageins": 19514554,
+     "Pageouts": 3123,
+     "Swapins": 1269,
+     "Swapouts": 0,
+     "Compressions": 72356019,
+     "Decompressions": 71915783,
+     "Translation faults": 108024364
+    },
+    "vm_gauges_pages": {
+     "Pages free": {
+      "pre": 4299,
+      "post": 14525,
+      "min": 3276,
+      "max": 16833
+     },
+     "File-backed pages": {
+      "pre": 404059,
+      "post": 502566,
+      "min": 404059,
+      "max": 536160
+     },
+     "Anonymous pages": {
+      "pre": 523389,
+      "post": 261325,
+      "min": 170647,
+      "max": 523671
+     },
+     "Pages stored in compressor": {
+      "pre": 1786770,
+      "post": 2055343,
+      "min": 1786765,
+      "max": 2166059
+     },
+     "Pages occupied by compressor": {
+      "pre": 386683,
+      "post": 539706,
+      "min": 386683,
+      "max": 610012
+     },
+     "Pages wired down": {
+      "pre": 198670,
+      "post": 198869,
+      "min": 198670,
+      "max": 246126
+     }
+    },
+    "time_l": {
+     "maximum_resident_set_size_bytes": 8244281344,
+     "peak_memory_footprint_bytes": 841165512,
+     "page_reclaims": 13196857,
+     "page_faults": 18249486,
+     "swaps": 0,
+     "block_input_operations": 0,
+     "block_output_operations": 0,
+     "voluntary_context_switches": 39676,
+     "involuntary_context_switches": 10656506,
+     "real_s": 798.94,
+     "user_s": 727.47,
+     "sys_s": 168.32
+    }
+   },
+   "therm_after": "Note: No thermal warning level has been recorded Note: No performance warning level has been recorded Note: No CPU power status has been recorded",
+   "results": [
+    {
+     "test": "pp512",
+     "avg_ts": 14.185775,
+     "stddev_ts": 0.210904,
+     "samples_ts": [
+      14.4272,
+      14.0925,
+      14.0376
+     ],
+     "avg_ns": 36097772180,
+     "n_gpu_layers": 0,
+     "n_cpu_moe": 0,
+     "tensor_buft_overrides": "none",
+     "model_size": 36228357632,
+     "model_n_params": 56376690560,
+     "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+     "backends": "MTL,BLAS",
+     "n_threads": 10,
+     "flash_attn": -1,
+     "use_mmap": null,
+     "build_commit": "aa16847",
+     "build_number": 1,
+     "cpu_info": "Accelerate, Apple M4 Pro",
+     "gpu_info": "Apple M4 Pro"
+    },
+    {
+     "test": "pp2048",
+     "avg_ts": 14.651477,
+     "stddev_ts": 0.170001,
+     "samples_ts": [
+      14.6129,
+      14.8375,
+      14.5041
+     ],
+     "avg_ns": 139793628708,
+     "n_gpu_layers": 0,
+     "n_cpu_moe": 0,
+     "tensor_buft_overrides": "none",
+     "model_size": 36228357632,
+     "model_n_params": 56376690560,
+     "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+     "backends": "MTL,BLAS",
+     "n_threads": 10,
+     "flash_attn": -1,
+     "use_mmap": null,
+     "build_commit": "aa16847",
+     "build_number": 1,
+     "cpu_info": "Accelerate, Apple M4 Pro",
+     "gpu_info": "Apple M4 Pro"
+    },
+    {
+     "test": "tg128",
+     "avg_ts": 4.877146,
+     "stddev_ts": 0.431944,
+     "samples_ts": [
+      5.37591,
+      4.62875,
+      4.62678
+     ],
+     "avg_ns": 26376071097,
+     "n_gpu_layers": 0,
+     "n_cpu_moe": 0,
+     "tensor_buft_overrides": "none",
+     "model_size": 36228357632,
+     "model_n_params": 56376690560,
+     "model_type": "qwen4exp 35B.A3B Q4_K - Medium",
+     "backends": "MTL,BLAS",
+     "n_threads": 10,
+     "flash_attn": -1,
+     "use_mmap": null,
+     "build_commit": "aa16847",
+     "build_number": 1,
+     "cpu_info": "Accelerate, Apple M4 Pro",
+     "gpu_info": "Apple M4 Pro"
+    }
+   ]
+  }
+ },
+ "layout_summary": {
+  "architecture": "qwen4exp",
+  "block_count": 41,
+  "expert_count": 256,
+  "expert_used_count": 8,
+  "tensor_bytes_total": 36228357632,
+  "tensor_bytes_experts": 21944598528,
+  "tensor_bytes_non_expert": 14283759104
+ },
+ "r3_plan": {
+  "ncmoe": 36,
+  "expert_layers_on_gpu": 5,
+  "expert_bytes_on_gpu": 2910846976,
+  "expert_budget_gib": 2.96,
+  "metal_device_total_mib": 18186,
+  "headroom_mib": 1536.0,
+  "gpu_resident_bytes_estimate": 17194606080
+ },
+ "ended_utc": "2026-12-08T07:13:04Z"
+}

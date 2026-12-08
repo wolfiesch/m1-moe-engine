@@ -1,0 +1,21 @@
+[2026-12-08T06:39:33Z] stage bench start
+[watch:bench_R1_experts_cpu_mmap] rc=-15 aborted=True reason=memory pressure level >= warn (2) for 5 consecutive samples (baseline level 1) wall=20.0s peakRSS=5782.7MiB swap {'pre': 5469.9, 'peak': 5469.9, 'post': 5469.9, 'total_post': 7168.0}
+{
+ "R1_experts_cpu_mmap": {
+  "status": "aborted_by_guard",
+  "reason": "memory pressure level >= warn (2) for 5 consecutive samples (baseline level 1)"
+ },
+ "C1_greedy_sanity": {
+  "status": "not_attempted",
+  "reason": "suite stopped: guard tripped in R1_experts_cpu_mmap: memory pressure level >= warn (2) for 5 consecutive samples (baseline level 1)"
+ },
+ "R3_partial_gpu_experts": {
+  "status": "not_attempted",
+  "reason": "suite stopped: guard tripped in R1_experts_cpu_mmap: memory pressure level >= warn (2) for 5 consecutive samples (baseline level 1)"
+ },
+ "R2_full_gpu": {
+  "status": "not_attempted",
+  "reason": "suite stopped: guard tripped in R1_experts_cpu_mmap: memory pressure level >= warn (2) for 5 consecutive samples (baseline level 1)"
+ }
+}
+[2026-12-08T06:39:54Z] stage bench rc=0

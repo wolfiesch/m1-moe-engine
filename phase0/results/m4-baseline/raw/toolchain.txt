@@ -1,0 +1,5 @@
+Apple clang version 21.0.0 (clang-2100.3.34.2)
+/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-v27.1.266.1.Y5lFtK/Metal.xctoolchain/usr/bin/metal
+Apple metal version 32023.921 (metalfe-32023.921.6)
+cmake version 4.4.2
+26.6.2

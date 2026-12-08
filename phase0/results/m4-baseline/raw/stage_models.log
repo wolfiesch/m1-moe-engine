@@ -1,0 +1,5 @@
+[2026-12-08T05:13:42Z] stage models start
+envsnap -> ~/m4baseline.F0GM0Q/raw/env_pre_models.json
+[watch:models_rsync] rc=0 aborted=False reason=None wall=5102.5s peakRSS=21.5MiB swap {'pre': 5493.9, 'peak': 5493.9, 'post': 5469.9, 'total_post': 7168.0}
+[watch:models_sha256] rc=0 aborted=False reason=None wall=19.9s peakRSS=36.0MiB swap {'pre': 5469.9, 'peak': 5469.9, 'post': 5469.9, 'total_post': 7168.0}
+[2026-12-08T06:39:05Z] stage models rc=0

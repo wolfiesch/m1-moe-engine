@@ -1,0 +1,12 @@
+{
+ "t": "2026-12-08T07:14:40Z",
+ "models_dir_removed": true,
+ "models_dir_du_kib_before_rm": 35407360,
+ "df_before": "/dev/disk3s5   971319460 895472264  32577760    97% 10709830 325777600    3%   /System/Volumes/Data",
+ "df_after": "/dev/disk3s5   971319460 860056076  67993948    93% 10709827 679939480    2%   /System/Volumes/Data",
+ "avail_kib_before": 32577760,
+ "avail_kib_after": 67993948,
+ "avail_gib_before": 31.07,
+ "avail_gib_after": 64.84,
+ "freed_gib_observed": 33.78
+}

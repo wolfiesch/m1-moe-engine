@@ -263,6 +263,11 @@ def main() -> None:
     L += ["## Hardware measurements and assumptions", ""]
     for key, profile in profiles.items():
         L += hardware_section(profile, probes[key])
+    baseline = d / "m4-baseline" / "summary.json"
+    if baseline.is_file():
+        measured = json.loads(baseline.read_bytes())
+        L += ["## M4 Pro runtime baselines", "", *measured["report_lines"], "",
+              "[Baseline receipt and raw logs](results/m4-baseline/summary.json)", ""]
 
     L += ["## Receipts", ""]
     L += [f"- {kv.split('=', 1)[0]}: {kv.split('=', 1)[1]}" for kv in a.receipt]
@@ -279,7 +284,7 @@ def main() -> None:
     L += [""]
 
     L += ["## Caveats", "",
-          "- Every tok/s figure is a projection, not a measurement of a running engine."]
+          "- Decode and prefill model tables are projections. Any measured runtime baseline is labeled separately."]
     if probes["m1"] is not None:
         L += ["- The M1 component probe used the 8 GB M1; the 16 GB machine's SSD may differ."]
     L += ["- Sync timing covers serial probe iterations. GPU power state was not measured; a decode loop may differ.",

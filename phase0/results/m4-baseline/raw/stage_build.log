@@ -1,0 +1,5 @@
+[2026-12-08T05:16:57Z] stage build start
+[watch:src_rsync] rc=0 aborted=False reason=None wall=65.2s peakRSS=19.5MiB swap {'pre': 5485.9, 'peak': 5485.9, 'post': 5485.9, 'total_post': 7168.0}
+[watch:cmake_configure] rc=0 aborted=False reason=None wall=7.2s peakRSS=162.8MiB swap {'pre': 5485.9, 'peak': 5485.9, 'post': 5485.9, 'total_post': 7168.0}
+[watch:cmake_build] rc=0 aborted=False reason=None wall=40.4s peakRSS=1600.6MiB swap {'pre': 5485.9, 'peak': 5485.9, 'post': 5485.9, 'total_post': 7168.0}
+[2026-12-08T05:19:00Z] stage build rc=0

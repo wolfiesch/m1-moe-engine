@@ -1,0 +1,4 @@
+cb441596321047698f64303791c85e977bb5dc1012e11700e1c9cb283445c57e  llama-bench
+8c8f3bd64a6279252e245b073ed1e19f45ee5ccd0b4b2aaac420f05a7e2cf91b  llama-completion
+-rwxr-xr-x@ 1 USER  staff  33464 Dec  7 21:18 llama-bench
+-rwxr-xr-x@ 1 USER  staff  33472 Dec  7 21:18 llama-completion
