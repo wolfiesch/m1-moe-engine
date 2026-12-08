@@ -1,0 +1,124 @@
+{
+  "scenario": "Apple M4 Pro seeded one-token cached Q4 MoE with a Q8 router; one serialized full MoE command buffer and wait per timed invocation; no provisioning or I/O",
+  "dimensions": {"hidden": 2048, "intermediate": 512, "shared_intermediate": 512, "experts": 256, "top_k": 8},
+  "decision": "select-half2-for-fp32-q4-code-dot",
+  "reason": "Stable warm GPU win in both orders and on all 16 banks, exact native workspace/output parity and independent scalar projection checks on both parity banks. The 175 logical GB/s floor is a separate, unmet target.",
+  "sources": {
+    "base_commit": "8234e56cf3587789b0e1c624f2239e4863b6ae83",
+    "patch": "phase2/results/m4-moe-tune-q4-source.patch",
+    "patch_sha256": "66db6b28aac7f791dade5397cad112bce04b84c768128951ffa93d09fafbf4e7",
+    "source_aggregate_sha256": "12f54ccff2af5d252fa576934f6619df17af9dd90d608a3446c1170e22cf61a5",
+    "reconstructed": "All nine measured files matched the controller receipt after applying the archived patch to the named base."
+  },
+  "artifacts": {
+    "controller_receipt": "phase2/results/m4-moe-tune-q4.json",
+    "raw_log": "phase2/results/m4-moe-tune-q4.log",
+    "raw_log_sha256": "8b7443013b3ba658d4dbc07a613fab50bef8b729e4d0246c4c7746797e1177cb"
+  },
+  "build": {
+    "command": "bash phase2/tests/moe/run.sh tune-q4",
+    "flags": "fresh local -O3, Metal 3.0, fast math and validation off",
+    "runner_sha256": "c9b4e6f91cf1aa25f50b3a290c82de8198aefe524f3c4e55e2763455c737a714",
+    "native_metallib_sha256": "6cdf8359dcd58d9d5571d434964d7716453c7e86afd6e6414a0c4abf36ca82e6",
+    "half2_metallib_sha256": "04e5f28cc3b88e356db503170be1acc5c7b0e70e08dacb20cf4dbab3a900bc1a"
+  },
+  "sampling": {
+    "banks": 16,
+    "first_use_pairs": 16,
+    "warmup_pairs": 96,
+    "measured_warm_pairs": 96,
+    "each_order_per_bank_in_each_warm_phase": 3,
+    "command_timeout_s": 5,
+    "scenario_timeout_s": 45,
+    "controller_timeout_s": 520,
+    "cache": "No cache flush; same bank per pair, same queue and process. Thermal and low-power flags stayed zero at phase boundaries; clocks unmeasured."
+  },
+  "first_use": {
+    "gpu_us_median_by_order": {"native_first": 376.854, "half2_first": 294.979, "native_second": 377.688, "half2_second": 294.688},
+    "host_us_median_by_order": {"native_first": 947.145, "half2_first": 876.729, "native_second": 513.771, "half2_second": 423.959},
+    "limitation": "Not a cold-cache comparison: each bank's second command can reuse bank data and won host time in all 16 pairs."
+  },
+  "measured_warm": {
+    "percentiles": [50, 90, 95, 99, 100],
+    "native_gpu_us": [218.062, 402.500, 404.739, 408.211, 410.626],
+    "half2_gpu_us": [182.979, 321.854, 327.510, 332.960, 335.376],
+    "native_host_encode_submit_wait_us": [359.084, 537.292, 541.760, 555.077, 585.833],
+    "half2_host_encode_submit_wait_us": [336.1665, 463.125, 467.052, 569.168, 701.417],
+    "half2_gpu_pair_wins": 90,
+    "half2_host_pair_wins": 84,
+    "half2_gpu_pair_wins_by_order": {"native_first": 44, "half2_first": 46},
+    "half2_gpu_pair_wins_in_final_rotation": 13,
+    "banks_with_positive_gpu_median_paired_delta": 16,
+    "logical_bytes_per_invocation": 16483456,
+    "target_logical_GB_s": 175,
+    "target_gpu_us": 94.191,
+    "target_met": false,
+    "native_logical_GB_s_median_best": [75.591, 128.567],
+    "half2_logical_GB_s_median_best": [90.086, 153.812],
+    "half2_best_gpu_us": 107.166,
+    "limitations": "Host p99 and max regressed; both variants changed timing regimes during the run. Do not multiply gains across runs, treat these bytes as DRAM traffic, or infer production/model throughput from this microbenchmark."
+  },
+  "promoted_variant_correctness": {
+    "local_metallib_sha256": "2d4a8d4e7576f070ea15fe3f9b85c3cc63885ae6d6ded2c8e0f2f8c5359e7757",
+    "local_build": "Promoted default shader matched the pre-cutover candidate byte-for-byte using the same local compiler.",
+    "m4_seeded": "Two banks passed independent scalar projection checks and exact native versus half2 workspace/output parity.",
+    "m5_parent_gpu_run": {
+      "commands": ["MTL_DEBUG_LAYER=1 bash phase2/tests/moe/run.sh check", "MTL_DEBUG_LAYER=1 bash phase2/tests/moe/run.sh test", "bash phase2/tests/layer/run.sh"],
+      "seeded_banks_passed": 2,
+      "L00": "MoE split/fused/cache-miss behavior and exact K8 passed.",
+      "L00_through_L03": "Integrated packed CPU oracle relL2 range 4.94e-7–1.42e-6; every top-8 set matched."
+    }
+  },
+  "separate_submission_chain": {
+    "scenario": "Apple M4 Pro synthetic submission cadence, not data-dependent layers. Same seeded decode shape and sixteen independent banks. Each command buffer encodes forty serial, complete native MoE invocations with shared scratch barriers, the same immutable input, and distinct ranges of one output buffer; one host completion wait for the whole buffer.",
+    "command": "bash phase2/tests/moe/run.sh chain",
+    "controller_receipt": "phase2/results/m4-moe-tune-chain.json",
+    "raw_log": "phase2/results/m4-moe-tune-chain.log",
+    "raw_log_sha256": "444209113828bf9f92e1cb45a087e148f274160968ca9195f92be40e637687e7",
+    "source_patch": "phase2/results/m4-moe-tune-chain-source.patch",
+    "base_commit": "8234e56cf3587789b0e1c624f2239e4863b6ae83",
+    "source_patch_sha256": "5efe224924cf087fbce5a79d0b9bbe705866d2950726bdd87ac0ac507989475b",
+    "source_aggregate_sha256": "c83acddd41bc6adf8cb2c7e28060f08f63309eccfabada3d3387d1bc1fd09718",
+    "source_replay": "All nine measured files matched the controller receipt after applying the archive to this base.",
+    "build": {
+      "flags": "fresh local -O3, Metal 3.0, fast math and validation off",
+      "runner_sha256": "ae0b6a0f8b4292901279fcdab82602ae04612299659c937f9eeece9e1f6594f7",
+      "scalar_nibble_metallib_sha256": "6cdf8359dcd58d9d5571d434964d7716453c7e86afd6e6414a0c4abf36ca82e6",
+      "half2_metallib_sha256": "04e5f28cc3b88e356db503170be1acc5c7b0e70e08dacb20cf4dbab3a900bc1a"
+    },
+    "sampling": {
+      "warmup_pairs": 32,
+      "measured_warm_pairs": 32,
+      "invocations_per_command": 40,
+      "each_order_per_start_bank_in_each_phase": 1,
+      "command_timeout_s": 5,
+      "scenario_timeout_s": 45,
+      "controller_timeout_s": 520,
+      "cache": "Proof before warmups; no cold measure or cache flush. Thermal and low-power flags stayed zero at phase boundaries; clocks unmeasured."
+    },
+    "proof": "Untimed capture for each variant checked all forty steps against expected normalized top-k/no miss and finite nonzero output across all sixteen banks. Both variants matched the scalar-nibble bank references bitwise. Every timed output slice was poisoned before launch and compared bitwise with its bank reference after the single completion wait.",
+    "measured_warm": {
+      "percentiles": [50, 90, 95, 99, 100],
+      "scalar_nibble_gpu_us_per_invocation": [94.911, 96.320, 96.675, 96.999, 97.025],
+      "half2_gpu_us_per_invocation": [89.151, 91.592, 91.968, 92.318, 92.350],
+      "scalar_nibble_host_us_per_invocation": [100.171, 101.948, 102.385, 103.114, 103.225],
+      "half2_host_us_per_invocation": [94.599, 96.703, 97.659, 97.973, 98.020],
+      "half2_gpu_pair_wins": 32,
+      "half2_host_pair_wins": 32,
+      "half2_gpu_pair_wins_by_order": {"scalar_nibble_first": 16, "half2_first": 16},
+      "half2_host_pair_wins_by_order": {"scalar_nibble_first": 16, "half2_first": 16},
+      "half2_median_paired_gpu_savings_us_per_invocation": 5.867,
+      "half2_median_paired_host_savings_us_per_invocation": 5.760,
+      "logical_weight_bytes_per_invocation": 16483456,
+      "logical_weight_bytes_per_command": 659338240,
+      "projection_macs_per_command": 1153515520,
+      "scalar_nibble_logical_GB_s_median_best": [173.672, 177.665],
+      "half2_logical_GB_s_median_best": [184.894, 189.881],
+      "target_logical_GB_s": 175,
+      "scalar_nibble_target_hits": 6,
+      "half2_target_hits": 32,
+      "half2_target_met_in_this_chain": true
+    },
+    "interpretation": "GPU and host durations per invocation are command-buffer GPU span and host encode/submit/wait wall time divided by forty, not independent layer latencies. Logical GB/s is the fixed 659338240 bytes divided by the command-buffer GPU span in ns, not measured physical DRAM traffic. This separately scoped warm chain clears the floor for half2; it does not retroactively change the isolated invocation floor miss, imply a cross-scenario speedup, or establish real 40-layer or model throughput."
+  }
+}

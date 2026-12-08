@@ -230,7 +230,11 @@ through four gave bit-identical subsequent logits to a clean chain.
    dispatch. The [first run](phase2/results/m4-moe-full.json) measured 38.53.
    In the [counterbalanced comparison](phase2/results/m4-moe-tune-summary.json)
    the single-row control reached 146.22 and paired-down reached 157.64.
-   The 175 floor remains unmet. Neither rate measures DRAM traffic or decode.
+   In the [half2 test](phase2/results/m4-moe-tune-q4-decision.md), 40 complete
+   resident MoE invocations with one host wait reached 184.89 logical GB/s on
+   GPU time and 174.25 on host wall time. The 175 floor remains unmet for an
+   isolated invocation. These are synthetic logical weight rates; none is a
+   physical DRAM measurement or a whole-model decode result.
 2. **P1: Metal speculation.** Verify bundled MTP first, then DFlash2 with its
    own draft state and target taps. Compare identical target output, committed
    tokens per verification, wall time and resident bytes. No ANE decode rollout.
