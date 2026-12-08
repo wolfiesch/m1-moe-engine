@@ -1,0 +1,11 @@
+timestamp_utc=2026-12-08T09:54:51Z machine=Mac17,9 arch=arm64 macos=26.5.1
+build=fresh-local release=-O3 metal_standard=metal3.0 fast_math=off bench_stages=on mode=hybrid-test base_commit=3e782af1845c85107c321adcb8fc6c79bdc19ecc
+clang=21.0.0 metal=32023.883
+source_sha256=d8101867c7a2c1b79e2a87e36d5556ff9bb84c025b1fefb528b09878070b9eb9
+binary_sha256=84967cffcfec8d03b7034799ccbece8c19698eac04eb20cb633b3cc85aad3962
+metallib_sha256=e033d9b14250043ff7a9318704411382f112420c7ddf129bbb98b99b260183b5
+2026-12-08 01:54:51.261 batched-test[92335:83231874] Metal API Validation Enabled
+validateWithDevice:1530: failed assertion `Compute Pipeline Descriptor Validation
+function moe_gate_up cannot be used to build a pipeline state. Use newFunctionWithName:constantValues:... to get the specialized function
+'
+device=Apple M5 Pro timing=0 thermal_state=0 low_power=0 command_timeout_s=5 case_timeout_s=25

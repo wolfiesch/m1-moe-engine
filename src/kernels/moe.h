@@ -19,7 +19,17 @@ typedef struct {
     q4_u32 hidden, intermediate, shared_intermediate, experts;
 } moe_shape;
 
+enum { MOE_BATCH_MAX_TOKENS = 512, MOE_BATCH_TILE_TOKENS = 4 };
 enum { MOE_MAX_EXPERTS = 256, MOE_DOWN_ROWS_PER_SIMD = 2 };
+
+// Pointer-free arguments shared by the grouped dispatch planner and projections.
+typedef struct { q4_u32 expert, first, count; } moe_batch_tile;
+typedef struct { q4_u32 x, y, z; } moe_batch_grid;
+
+typedef enum {
+    MOE_SPLIT_BOUNDED_BOTTOM = 0,
+    MOE_SPLIT_RESEARCH_ACTUAL_MISSES = 1
+} moe_split_policy;
 
 /* One record per token. Masks use natural top-k rank bits, not expert IDs;
  * ids[rank] gives the original global expert ID even on a miss. */
@@ -58,6 +68,9 @@ typedef struct {
     NSUInteger high_offset, ready_offset, eligible_offset, verdicts_offset;
     q4_u32 layer, low_slots;
     const q4bp_geometry *geometry;
+    moe_split_policy policy;
+    __unsafe_unretained id<MTLBuffer> high_present;
+    NSUInteger high_present_offset;
 } moe_split_buffers;
 
 #ifdef __cplusplus
@@ -72,6 +85,17 @@ M1MoE *moe_create(id<MTLDevice> device, id<MTLLibrary> library,
 M1MoE *moe_create_split(id<MTLDevice> device, id<MTLLibrary> library,
                         const moe_resident_views *views, q4_u32 intermediate, NSError **error);
 moe_shape moe_get_shape(M1MoE *moe);
+/* Explicit grouped path. Set split only when using the bitplane cache API.
+ * For one token the existing optimized scalar encoder is used unchanged. */
+M1MoE *moe_create_batched(id<MTLDevice> device, id<MTLLibrary> library,
+                          const moe_resident_views *views, q4_u32 intermediate, BOOL split, NSError **error);
+/* Preserves every base workspace offset and adds bounded GPU routing/indirect
+ * dispatch scratch. Allocate this layout for a grouped encode of 1–512 rows. */
+BOOL moe_batched_workspace_layout(M1MoE *moe, q4_u32 tokens, moe_workspace *out);
+/* Opt-in native Q4 path: scalar routed projections and directly tiled shared
+ * projections. Uses the ordinary workspace and original scalar path at B1. */
+M1MoE *moe_create_hybrid(id<MTLDevice> device, id<MTLLibrary> library,
+                         const moe_resident_views *views, q4_u32 intermediate, NSError **error);
 BOOL moe_workspace_layout(M1MoE *moe, q4_u32 tokens, moe_workspace *out);
 BOOL moe_validate_expert(M1MoE *moe, const moe_expert_view *view, NSUInteger slab_bytes);
 
@@ -92,6 +116,8 @@ BOOL moe_encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder,
                         const moe_buffers *buffers, q4_u32 tokens);
 BOOL moe_encode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
                 id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers, q4_u32 tokens);
+BOOL moe_encode_hybrid(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                       id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers, q4_u32 tokens);
 
 /* Split experts use the q4_bitplanes sidecar layout with expert-local high
  * views (including original group64 FP16 scale/bias) and dense low slots.
@@ -117,6 +143,16 @@ BOOL moe_encode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> 
  * for exact-only operation. verdicts contains one moe_split_verdict per
  * token; the caller must keep verdicts separate from inputs/workspace/output.
  *
+ * MOE_SPLIT_RESEARCH_ACTUAL_MISSES ignores eligible and uses midpoint on
+ * all actual low misses, not advertised hits. This is research-only; no
+ * quality qualification or automatic replay is implied. Research requires
+ * high_present: a uint32 table from checked high inventory, exactly one
+ * entry per global ID at high_present_offset (1 present; other values
+ * cause exact replay for that rank). Bounded mode may also provide this
+ * guard. Without it the high-record presence precondition still applies.
+ * Invalid ready slot indices and absent/malformed high entries force
+ * replay without midpoint; unknown policy values fail before encoding.
+ *
  * A replay record clears midpoint_mask, names the missing ranks/IDs and
  * marks that token's routed/output tensors invalid (zeroed); its activated,
  * down, and shared projection scratch is undefined. Workspace missing
@@ -129,6 +165,15 @@ BOOL moe_encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, 
                               const moe_split_buffers *split, const moe_buffers *buffers, q4_u32 tokens);
 BOOL moe_encode_split(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
                       const moe_split_buffers *split, const moe_buffers *buffers, q4_u32 tokens);
+
+/* Same exact routes and readiness contracts as the scalar entrypoints.
+ * No host route synchronization. Scratch uses moe_batched_workspace_layout;
+ * activation/down/shared scratch is undefined for a replayed token. */
+BOOL moe_encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                        id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers, q4_u32 tokens);
+BOOL moe_encode_batched_split(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                              const moe_split_buffers *split, const moe_buffers *buffers, q4_u32 tokens);
+
 #ifdef M1MOE_MOE_BENCH_STAGES
 typedef enum {
     MOE_STAGE_PROJECT, MOE_STAGE_TOPK, MOE_STAGE_GATE_UP, MOE_STAGE_DOWN, MOE_STAGE_COMBINE, MOE_STAGE_COUNT
@@ -138,6 +183,14 @@ typedef enum {
 BOOL moe_encode_stage(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
                       id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers,
                       q4_u32 tokens, moe_stage stage);
+typedef enum {
+    MOE_PROJECTION_ROUTED, MOE_PROJECTION_SCALAR_SHARED, MOE_PROJECTION_TILED_SHARED, MOE_PROJECTION_GROUP_PLAN
+} moe_projection_scope;
+/* Attribution only. Router scratch must already be complete. Scope durations
+ * measure isolated dispatches and cannot be added to predict whole calls. */
+BOOL moe_encode_projection_scope(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                                 id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers,
+                                 q4_u32 tokens, moe_projection_scope scope);
 #endif
 #ifdef __cplusplus
 }

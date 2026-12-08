@@ -188,6 +188,18 @@ static inline bool present(constant moe_expert_view &expert) {
     return expert.gate_up.rows != 0 && expert.down.rows != 0;
 }
 
+static inline uint native_missing(constant moe_expert_view *experts, device const q4_router_topk &routes) {
+    uint mask = 0;
+    #pragma unroll
+    for (uint k = 0; k < Q4_ROUTER_K; ++k)
+        if (!present(experts[routes.ids[k]])) mask |= 1u << k;
+    return mask;
+}
+
+#ifdef M1MOE_MOE_BENCH_STAGES
+constant bool scalar_shared_only [[function_constant(0)]];
+#endif
+
 kernel void moe_gate_up(device const uchar *resident [[buffer(0)]],
                         device const uchar *slab [[buffer(1)]],
                         constant moe_expert_view *experts [[buffer(2)]],
@@ -200,6 +212,9 @@ kernel void moe_gate_up(device const uchar *resident [[buffer(0)]],
                         uint3 threads [[threads_per_threadgroup]],
                         uint simd [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]]) {
+    #ifdef M1MOE_MOE_BENCH_STAGES
+    if (is_function_constant_defined(scalar_shared_only) && scalar_shared_only) group.z = Q4_ROUTER_K;
+    #endif
     uint row = output_row(group.x, simd, threads.x);
     device const float *x = input + ulong(group.y) * shape.hidden;
     float2 gu;
@@ -236,6 +251,9 @@ kernel void moe_down(device const uchar *resident [[buffer(0)]],
                      uint3 threads [[threads_per_threadgroup]],
                      uint simd [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
+    #ifdef M1MOE_MOE_BENCH_STAGES
+    if (is_function_constant_defined(scalar_shared_only) && scalar_shared_only) group.z = Q4_ROUTER_K;
+    #endif
     // Two output rows reuse the activation loads and groupwise bias sums
     // without changing the FP32 reduction order for either row.
     uint row = output_row(group.x, simd, threads.x) * MOE_DOWN_ROWS_PER_SIMD;
@@ -249,13 +267,7 @@ kernel void moe_down(device const uchar *resident [[buffer(0)]],
             ulong y = ulong(group.y) * shape.hidden + row;
             shared[y] = result.x;
             shared[y + 1] = result.y;
-            if (row == 0) {
-                uint mask = 0;
-                #pragma unroll
-                for (uint k = 0; k < Q4_ROUTER_K; ++k)
-                    if (!present(experts[topk[group.y].ids[k]])) mask |= 1u << k;
-                missing[group.y] = mask;
-            }
+            if (row == 0) missing[group.y] = native_missing(experts, topk[group.y]);
         }
     } else {
         constant moe_expert_view &e = experts[topk[group.y].ids[group.z]];
@@ -304,6 +316,9 @@ kernel void moe_split_classify(device const q4_router_topk *topk [[buffer(0)]],
                                constant uint &low_slots [[buffer(6)]],
                                constant uint &layer [[buffer(7)]],
                                constant uint &has_eligibility [[buffer(8)]],
+                               device const uint *high_present [[buffer(9)]],
+                               constant uint &has_presence [[buffer(10)]],
+                               constant uint &policy [[buffer(11)]],
                                uint token [[thread_position_in_grid]]) {
     device moe_split_verdict &v = verdicts[token];
     uint missing = 0;
@@ -312,7 +327,7 @@ kernel void moe_split_classify(device const q4_router_topk *topk [[buffer(0)]],
     for (uint rank = 0; rank < Q4_ROUTER_K; ++rank) {
         uint id = topk[token].ids[rank];
         v.ids[rank] = id;
-        if (id >= experts) {
+        if (id >= experts || (has_presence && high_present[id] != 1u)) {
             missing |= 1u << rank;
             malformed = true;
             continue;
@@ -326,7 +341,11 @@ kernel void moe_split_classify(device const q4_router_topk *topk [[buffer(0)]],
         }
     }
     constexpr uint bottom = 1u << (Q4_ROUTER_K - 1);
-    uint midpoint = !malformed && missing == bottom && has_eligibility && eligible[token] == 1u ? bottom : 0u;
+    uint midpoint = 0;
+    if (!malformed) {
+        if (policy == MOE_SPLIT_RESEARCH_ACTUAL_MISSES) midpoint = missing;
+        else if (missing == bottom && has_eligibility && eligible[token] == 1u) midpoint = bottom;
+    }
     v.layer = layer;
     v.token = token;
     v.missing_mask = missing;
@@ -486,6 +505,311 @@ kernel void moe_split_down(device const uchar *resident [[buffer(0)]],
             ulong y = (ulong(group.y) * Q4_ROUTER_K + group.z) * shape.hidden + row;
             down[y] = result.x;
             down[y + 1] = result.y;
+        }
+    }
+}
+
+kernel void moe_batch_native_misses(device const q4_router_topk *topk [[buffer(0)]],
+                                    constant moe_expert_view *experts [[buffer(1)]],
+                                    device uint *missing [[buffer(2)]],
+                                    uint token [[thread_position_in_grid]]) {
+    uint mask = 0;
+    #pragma unroll
+    for (uint k = 0; k < Q4_ROUTER_K; ++k)
+        if (!present(experts[topk[token].ids[k]])) mask |= 1u << k;
+    missing[token] = mask;
+}
+
+// One SIMD per expert. Lanes inspect adjacent tokens; prefix positions
+// preserve token order and each natural top-k rank is kept in the list.
+kernel void moe_batch_lists(device const q4_router_topk *topk [[buffer(0)]],
+                            device const uint *missing [[buffer(1)]],
+                            device uint *lists [[buffer(2)]],
+                            device uint *counts [[buffer(3)]],
+                            constant uint &tokens [[buffer(4)]],
+                            uint expert [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    uint count = 0;
+    for (uint base = 0; base < tokens; base += 32) {
+        uint token = base + lane, rank = Q4_ROUTER_K;
+        if (token < tokens && !missing[token]) {
+            #pragma unroll
+            for (uint k = 0; k < Q4_ROUTER_K; ++k)
+                if (topk[token].ids[k] == expert) rank = k;
+        }
+        uint matched = rank != Q4_ROUTER_K;
+        uint index = simd_prefix_exclusive_sum(matched);
+        if (matched) lists[expert * tokens + count + index] = token * Q4_ROUTER_K + rank;
+        count += simd_sum(matched);
+    }
+    if (!lane) counts[expert] = count;
+}
+
+static inline uint batch_tiles(uint n) {
+    return (n + MOE_BATCH_TILE_TOKENS - 1) / MOE_BATCH_TILE_TOKENS;
+}
+
+// Stable compact plan. It contains one tile per contiguous group of four
+// routed rows in each expert list, and shared tiles over all token positions.
+// Total routed tiles <= floor((K * tokens + (T-1)*experts) / T).
+kernel void moe_batch_plan(device const uint *counts [[buffer(0)]],
+                           device moe_batch_tile *tiles [[buffer(1)]],
+                           device moe_batch_grid *grids [[buffer(2)]],
+                           constant uint &tokens [[buffer(3)]],
+                           constant uint &experts [[buffer(4)]],
+                           constant uint2 &row_groups [[buffer(5)]],
+                           uint expert [[thread_position_in_grid]]) {
+    uint offset = 0;
+    for (uint i = 0; i < expert; ++i) offset += batch_tiles(counts[i]);
+    uint rows = expert == experts ? tokens : counts[expert];
+    for (uint first = 0; first < rows; first += MOE_BATCH_TILE_TOKENS)
+        tiles[offset++] = {expert, first, min(uint(MOE_BATCH_TILE_TOKENS), rows - first)};
+    if (expert == experts) {
+        grids[0] = {row_groups.x, offset, 1};
+        grids[1] = {row_groups.y, offset, 1};
+    }
+}
+
+struct BatchRow {
+    device const uchar *q, *lo;
+    device const half *scale, *bias;
+    uint bits;
+};
+
+static inline BatchRow batch_row(device const uchar *base, q4_affine_view m, uint row) {
+    AffineRow a = affine_row(base, m, row);
+    return {a.codes, nullptr, a.scale, a.bias, a.bits};
+}
+
+static inline BatchRow batch_row(device const uchar *hi, device const uchar *lo,
+                                 constant q4bp_matrix &m, uint row) {
+    SplitAffineRow a = split_affine_row(hi, lo, m, row);
+    return {reinterpret_cast<device const uchar *>(a.hi), reinterpret_cast<device const uchar *>(a.lo),
+            a.scale, a.bias, Q4BP_PLANE_BITS};
+}
+
+struct Code8 { float4 x, y; };
+
+static inline Code8 batch_codes(BatchRow r, uint word) {
+    if (r.bits == 8) {
+        uint2 q = reinterpret_cast<device const uint2 *>(r.q)[word];
+        return {float4(q.x & 255u, (q.x >> 8) & 255u, (q.x >> 16) & 255u, q.x >> 24),
+                float4(q.y & 255u, (q.y >> 8) & 255u, (q.y >> 16) & 255u, q.y >> 24)};
+    }
+    uint q;
+    float midpoint = 0.0f;
+    if (r.bits == 4) {
+        q = reinterpret_cast<device const uint *>(r.q)[word];
+    } else {
+        uint hi = reinterpret_cast<device const ushort *>(r.q)[word];
+        uint lo = 0;
+        if (r.lo) lo = reinterpret_cast<device const ushort *>(r.lo)[word];
+        else midpoint = 1.5f;
+        q = q4bp_merge4(uchar(hi), uchar(lo)) | (q4bp_merge4(uchar(hi >> 8), uchar(lo >> 8)) << 16);
+    }
+    return {float4(q & 15u, (q >> 4) & 15u, (q >> 8) & 15u, (q >> 12) & 15u) + midpoint,
+            float4((q >> 16) & 15u, (q >> 20) & 15u, (q >> 24) & 15u, q >> 28) + midpoint};
+}
+
+// A SIMD owns two output rows and a tile of up to four input rows. Decode
+// each packed weight word and load its scale/bias once, then reuse across
+// the tile; each token retains the scalar kernel's per-lane FP32 reduction.
+static inline void batch_affine_dot(BatchRow a, BatchRow b, uint cols, device const float *input,
+                                    thread const ulong4 &offsets, uint valid, uint lane,
+                                    thread float4 &sum_a, thread float4 &sum_b) {
+    device const float4 *vectors = reinterpret_cast<device const float4 *>(input);
+    uint groups = cols / Q4_GROUP_SIZE, g = lane >> 3;
+    sum_a = 0.0f;
+    sum_b = 0.0f;
+    for (uint base = 0; base < groups; base += 4, g += 4) {
+        if (g >= groups) continue;
+        uint word = g * 8 + (lane & 7);
+        Code8 qa = batch_codes(a, word), qb = batch_codes(b, word);
+        float sa = a.scale[g], sb = b.scale[g], ba = a.bias[g], bb = b.bias[g];
+        #pragma unroll
+        for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
+            if (!(valid & (1u << t))) continue;
+            ulong start = offsets[t] / 4 + 2 * word;
+            float4 x = vectors[start], y = vectors[start + 1];
+            float xs = dot(x + y, float4(1.0f));
+            sum_a[t] = fma(sa, dot(qa.x, x) + dot(qa.y, y), fma(ba, xs, sum_a[t]));
+            sum_b[t] = fma(sb, dot(qb.x, x) + dot(qb.y, y), fma(bb, xs, sum_b[t]));
+        }
+    }
+    #pragma unroll
+    for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
+        if (valid & (1u << t)) {
+            sum_a[t] = simd_sum(sum_a[t]);
+            sum_b[t] = simd_sum(sum_b[t]);
+        }
+    }
+}
+
+template <bool Split, bool Down>
+static inline void batch_project(device const uchar *resident, device const uchar *high,
+                                 device const uchar *low, constant uchar *lookup,
+                                 device const uint *lists, device const moe_batch_tile *tiles,
+                                 device const uint *missing, device const float *input,
+                                 device float *out, device float *shared_out,
+                                 constant moe_resident_views &views, constant moe_shape &shape,
+                                 constant uint &tokens, constant q4bp_geometry &layout,
+                                 uint2 group, uint threads, uint simd, uint lane) {
+    moe_batch_tile tile = tiles[group.y];
+    bool shared = tile.expert == shape.experts;
+    uint row = output_row(group.x, simd, threads) * (Down ? MOE_DOWN_ROWS_PER_SIMD : 1);
+    if (row >= (Down ? shape.hidden : shared ? shape.shared_intermediate : shape.intermediate)) return;
+    uint4 token = 0, rank = 0;
+    ulong4 offsets = 0;
+    uint valid = 0;
+    #pragma unroll
+    for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
+        if (t >= tile.count) continue;
+        if (shared) {
+            token[t] = tile.first + t;
+            rank[t] = Q4_ROUTER_K;
+            if (missing[token[t]]) continue;
+        } else {
+            uint route = lists[tile.expert * tokens + tile.first + t];
+            token[t] = route / Q4_ROUTER_K;
+            rank[t] = route % Q4_ROUTER_K;
+        }
+        valid |= 1u << t;
+        offsets[t] = Down ? activated_offset(shape, token[t], rank[t]) : ulong(token[t]) * shape.hidden;
+    }
+    if (!valid) return;
+    BatchRow a, b;
+    if (shared) {
+        a = batch_row(resident, Down ? views.shared_down : views.shared_gate, row);
+        b = batch_row(resident, Down ? views.shared_down : views.shared_up, row + (Down ? 1 : 0));
+    } else if (Split) {
+        uint slot = reinterpret_cast<constant uint *>(lookup)[tile.expert];
+        // The classifier excluded replay tokens. Any remaining sentinel was
+        // admitted by the explicit policy for the corresponding routed rows.
+        device const uchar *hi = high + ulong(tile.expert) * layout.hi_stride;
+        device const uchar *lo = slot == 0xffffffffu ? nullptr : low + ulong(slot) * layout.lo_stride;
+        constant q4bp_matrix &m = Down ? layout.down : layout.gate_up;
+        uint first = Down ? row : 2 * row;
+        a = batch_row(hi, lo, m, first);
+        b = batch_row(hi, lo, m, first + 1);
+    } else {
+        constant moe_expert_view &e = reinterpret_cast<constant moe_expert_view *>(lookup)[tile.expert];
+        q4_affine_view m = Down ? e.down : e.gate_up;
+        uint first = Down ? row : 2 * row;
+        a = batch_row(high, m, first);
+        b = batch_row(high, m, first + 1);
+    }
+    uint cols = Down ? (shared ? shape.shared_intermediate : shape.intermediate) : shape.hidden;
+    float4 result_a, result_b;
+    batch_affine_dot(a, b, cols, input, offsets, valid, lane, result_a, result_b);
+    if (lane != 0) return;
+    #pragma unroll
+    for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
+        if (!(valid & (1u << t))) continue;
+        if (Down) {
+            device float *dst = shared ? shared_out + ulong(token[t]) * shape.hidden
+                                : out + (ulong(token[t]) * Q4_ROUTER_K + rank[t]) * shape.hidden;
+            dst[row] = result_a[t];
+            dst[row + 1] = result_b[t];
+        } else {
+            out[activated_offset(shape, token[t], rank[t]) + row] =
+                (result_a[t] * sigmoid(result_a[t])) * result_b[t];
+        }
+    }
+}
+
+#define BATCH_PROJECT_KERNEL(name, SPLIT, DOWN) \
+kernel void name(device const uchar *resident [[buffer(0)]], \
+                 device const uchar *high [[buffer(1)]], \
+                 device const uchar *low [[buffer(2)]], \
+                 constant uchar *lookup [[buffer(3)]], \
+                 device const uint *lists [[buffer(4)]], \
+                 device const moe_batch_tile *tiles [[buffer(5)]], \
+                 device const uint *missing [[buffer(6)]], \
+                 device const float *input [[buffer(7)]], \
+                 device float *out [[buffer(8)]], \
+                 device float *shared_out [[buffer(9)]], \
+                 constant moe_resident_views &views [[buffer(10)]], \
+                 constant moe_shape &shape [[buffer(11)]], \
+                 constant uint &tokens [[buffer(12)]], \
+                 constant q4bp_geometry &layout [[buffer(13)]], \
+                 uint3 group [[threadgroup_position_in_grid]], \
+                 uint3 threads [[threads_per_threadgroup]], \
+                 uint simd [[simdgroup_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]]) { \
+    batch_project<SPLIT, DOWN>(resident, high, low, lookup, lists, tiles, missing, input, out, shared_out, \
+                               views, shape, tokens, layout, group.xy, threads.x, simd, lane); \
+}
+BATCH_PROJECT_KERNEL(moe_batch_gate_up, false, false)
+BATCH_PROJECT_KERNEL(moe_batch_down, false, true)
+BATCH_PROJECT_KERNEL(moe_batch_split_gate_up, true, false)
+BATCH_PROJECT_KERNEL(moe_batch_split_down, true, true)
+#undef BATCH_PROJECT_KERNEL
+
+template <bool Down>
+static inline void shared_tiled(device const uchar *resident, device const float *input,
+                                device float *out, constant moe_resident_views &views,
+                                constant moe_shape &shape, uint tokens, uint2 group,
+                                uint threads, uint simd, uint lane) {
+    uint row = output_row(group.x, simd, threads) * (Down ? MOE_DOWN_ROWS_PER_SIMD : 1);
+    if (row >= (Down ? shape.hidden : shape.shared_intermediate)) return;
+    uint first = group.y * MOE_BATCH_TILE_TOKENS;
+    uint count = min(uint(MOE_BATCH_TILE_TOKENS), tokens - first);
+    ulong4 offsets;
+    #pragma unroll
+    for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t)
+        offsets[t] = Down ? activated_offset(shape, first + t, Q4_ROUTER_K) : ulong(first + t) * shape.hidden;
+    BatchRow a = batch_row(resident, Down ? views.shared_down : views.shared_gate, row);
+    BatchRow b = batch_row(resident, Down ? views.shared_down : views.shared_up, row + (Down ? 1 : 0));
+    float4 ra, rb;
+    batch_affine_dot(a, b, Down ? shape.shared_intermediate : shape.hidden, input, offsets,
+                     (1u << count) - 1u, lane, ra, rb);
+    if (lane != 0) return;
+    #pragma unroll
+    for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
+        if (t >= count) break;
+        if (Down) {
+            ulong i = ulong(first + t) * shape.hidden + row;
+            out[i] = ra[t];
+            out[i + 1] = rb[t];
+        } else {
+            out[activated_offset(shape, first + t, Q4_ROUTER_K) + row] = (ra[t] * sigmoid(ra[t])) * rb[t];
+        }
+    }
+}
+
+kernel void moe_hybrid_gate_up(device const uchar *resident [[buffer(0)]],
+                               device const float *input [[buffer(1)]],
+                               device float *activated [[buffer(2)]],
+                               constant moe_resident_views &views [[buffer(3)]],
+                               constant moe_shape &shape [[buffer(4)]],
+                               constant uint &tokens [[buffer(5)]],
+                               uint3 group [[threadgroup_position_in_grid]],
+                               uint3 threads [[threads_per_threadgroup]],
+                               uint simd [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    shared_tiled<false>(resident, input, activated, views, shape, tokens, group.xy, threads.x, simd, lane);
+}
+
+kernel void moe_hybrid_down(device const uchar *resident [[buffer(0)]],
+                            device const float *activated [[buffer(1)]],
+                            device float *shared [[buffer(2)]],
+                            constant moe_resident_views &views [[buffer(3)]],
+                            constant moe_shape &shape [[buffer(4)]],
+                            constant uint &tokens [[buffer(5)]],
+                            constant moe_expert_view *experts [[buffer(6)]],
+                            device const q4_router_topk *topk [[buffer(7)]],
+                            device uint *missing [[buffer(8)]],
+                            uint3 group [[threadgroup_position_in_grid]],
+                            uint3 threads [[threads_per_threadgroup]],
+                            uint simd [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    shared_tiled<true>(resident, activated, shared, views, shape, tokens, group.xy, threads.x, simd, lane);
+    if (group.x == 0 && simd == 0 && lane == 0) {
+        uint first = group.y * MOE_BATCH_TILE_TOKENS;
+        #pragma unroll
+        for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
+            if (first + t >= tokens) break;
+            missing[first + t] = native_missing(experts, topk[first + t]);
         }
     }
 }

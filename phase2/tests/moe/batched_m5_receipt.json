@@ -1,0 +1,66 @@
+{
+  "decision": "Keep scalar MoE as the default. Retain grouped MoE as an opt-in, correctness-validated candidate; no tested multirow workload crossed over at the GPU median.",
+  "device": "Apple M5 Pro, Mac17,9, macOS 26.5.1",
+  "shape": {"hidden": 2048, "intermediate": 512, "shared_intermediate": 512, "experts": 256, "top_k": 8, "physical_token_tile": 4, "max_logical_tokens": 512},
+  "commands": {
+    "cpu": "bash phase2/tests/moe/batched_run.sh cpu",
+    "validated_gpu": "MTL_DEBUG_LAYER=1 bash phase2/tests/moe/batched_run.sh test",
+    "matched_timing": "bash phase2/tests/moe/batched_run.sh bench"
+  },
+  "build": {
+    "revision": "dbd072e5e58201714146d48688f9d63d0132a369",
+    "source_patch": "phase2/tests/moe/batched_m5_source.patch",
+    "source_patch_sha256": "208ba37e6ab5752a773d7882bea6ad1f2f47aa1f6ad053d09c0b533499e2ae9f",
+    "aggregate_sha256": "642a5c7d6d351222975013cf125c47c343df0cb02d6f835645500d053b2f3d02",
+    "binary_sha256": "07b00ffd87af6f2aaa5467c60d8bdb9ac10bf7a06a2a25051942a84596bcc71e",
+    "metallib_sha256": "60885ba3b3d0c568c5a2d2b64dc98d3f927275e00672fc432fb56ee48b77752e",
+    "identity_check": "Replay the patch at revision and use the original L00 source/oracle fixture indexes; aggregate matched exactly. Validation and timing built separately with matching hashes. Temporary binaries not retained.",
+    "state": "Fresh local Metal 3.0 and Objective-C -O3; Metal fast math off; no skipped link or reused binary. API validation on for correctness only."
+  },
+  "artifacts": {
+    "validation_log": "phase2/tests/moe/batched_m5_test.log",
+    "validation_log_sha256": "e0da55de4da8617fcea4d18be06fa1bb857e6cd2716341df1497ab8acecd4687",
+    "benchmark_log": "phase2/tests/moe/batched_m5_bench.log",
+    "benchmark_log_sha256": "6482f2de464ae9b3d4d09f275268445a4624733781e745c4178050517bb5c03d"
+  },
+  "correctness": {
+    "cpu": "Runner covers 2048 route-list and tail cases spanning 1–512 rows and all 65536 hi/lo byte pairs. Original CPU execution is not attested by separately archived stdout in this receipt.",
+    "seeded_native_parity": "Bitwise workspace and output at 1, 4, 8, 16, 17, 256, and 512 rows for both seed route distributions.",
+    "real_native_parity": "Eight real L00 natural routes, bitwise workspace/output vs scalar Q4; packed CPU output relative L2 1.4575487e-6.",
+    "split": "Nine seeded rows across two expert groups, bitwise to the respective native or scalar split control; all-hit, bounded bottom, actual-miss research mask 0x21, missing high guard, malformed low guard, unknown mode and missing checked high inventory rejection.",
+    "research_cpu_midpoint_relative_l2": {"down": 2.696893e-7, "combined": 1.4783849e-7}
+  },
+  "sampling": {
+    "warmup_pairs": 4,
+    "measured_pairs": 8,
+    "order": "Each scalar/grouped pair uses the same resident data, input rows and one queue/process. Both orders twice in warmup and four times measured; full native path in one serialized command buffer. B1 uses the same scalar kernel on both sides.",
+    "timeout_seconds": {"command_buffer": 5, "case": 25, "outer": "45 s reported for original launch; unverified by archived benchmark log"},
+    "cache": "Warm repeated, no cache flush or cold comparison. Provisioning and I/O excluded. No concurrency with other benchmark kernels during the lease. Thermal and low-power state were nominal at boundaries; clocks not measured.",
+    "logical_GB_s": "Median of per-sample logical bytes/GPU time rates. Bytes count all Q and FP16 scale/bias projections per token, including resident and eight routed experts, times rows. Numerator identical across variants; not physical memory traffic."
+  },
+  "measured_warm_medians": {
+    "format": ["scenario", "tokens", "scalar_gpu_us", "grouped_gpu_us", "scalar_host_encode_submit_wait_us", "grouped_host_encode_submit_wait_us", "scalar_logical_GB_s", "grouped_logical_GB_s", "grouped_GPU_pair_wins", "grouped_host_pair_wins"],
+    "rows": [
+      ["real-L00-natural", 8, 379.625, 641.6665, 555.958, 820.1045, 347.364, 205.508, 0, 0],
+      ["seeded-collision", 1, 60.104, 59.875, 201.0, 203.708, 274.250, 275.298, 5, 4],
+      ["seeded-collision", 4, 168.0625, 207.604, 305.2085, 356.167, 392.317, 317.595, 0, 0],
+      ["seeded-collision", 8, 315.3335, 347.3335, 465.2915, 493.6045, 418.185, 379.668, 0, 1],
+      ["seeded-collision", 16, 606.771, 668.1875, 788.4375, 850.0205, 434.654, 394.712, 0, 1],
+      ["seeded-collision", 256, 10249.854, 11178.2915, 10434.7495, 11370.1665, 411.690, 377.536, 2, 2],
+      ["seeded-collision", 512, 19710.479, 21957.25, 19940.6665, 22209.396, 428.175, 384.362, 0, 0],
+      ["seeded-disjoint-first32", 1, 111.9165, 112.1665, 266.479, 261.146, 147.283, 146.955, 3, 5],
+      ["seeded-disjoint-first32", 4, 340.9585, 784.396, 521.8545, 958.7915, 193.378, 84.057, 0, 0],
+      ["seeded-disjoint-first32", 8, 439.0415, 790.9165, 617.1045, 1020.437, 300.354, 166.728, 0, 0],
+      ["seeded-disjoint-first32", 16, 854.7085, 1522.4375, 1054.229, 1714.896, 308.569, 173.232, 0, 0],
+      ["seeded-disjoint-first32", 256, 10049.875, 12098.958, 10246.958, 12299.854, 421.302, 348.771, 0, 0],
+      ["seeded-disjoint-first32", 512, 20551.104, 22564.5415, 21333.229, 22845.4795, 410.664, 374.019, 1, 1]
+    ]
+  },
+  "routes": {
+    "B8": [{"scenario":"real-L00-natural", "routed_rows":64, "unique_experts":46, "max_rows_per_expert":5, "routed_tiles":47, "shared_tiles":2}, {"scenario":"seeded-collision", "routed_rows":64, "unique_experts":8, "max_rows_per_expert":8, "routed_tiles":16, "shared_tiles":2}, {"scenario":"seeded-disjoint-first32", "routed_rows":64, "unique_experts":64, "max_rows_per_expert":1, "routed_tiles":64, "shared_tiles":2}],
+    "S256": {"routed_tiles":512, "shared_tiles":64, "unique_experts_collision":8, "unique_experts_disjoint_first32":256},
+    "S512": {"routed_tiles":1024, "shared_tiles":128, "unique_experts_collision":8, "unique_experts_disjoint_first32":256}
+  },
+    "B8_vs_B1_target": {"clock":"GPU only", "estimator":"B8 warm median latency / same seeded scenario and entrypoint B1 warm median latency", "target_latency_ratio": [1.5, 2.2], "grouped_seeded_collision_latency_ratio": 5.801, "grouped_seeded_disjoint_first32_latency_ratio": 7.0513, "target_met": false, "real_B1_not_sampled": true},
+  "limits": "List construction, indirect planning, shared-only and routed-only projections were not timed independently, so this does not identify causes or qualify a fast shared-only path. Prefill timings are scoped to the MoE layer only, not model prefill. No actual LRU quality, DRAM, M4, M1, cross-machine or first-use claims."
+}

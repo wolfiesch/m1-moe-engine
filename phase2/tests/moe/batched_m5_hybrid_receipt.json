@@ -1,0 +1,73 @@
+{
+  "decision": "Keep scalar as the default. Native hybrid is correctness-validated and opt-in. No B8 workload met the 1.5–2.2x B8/B1 GPU latency target. Tiling shared projections alone did not lower the isolated shared GPU median in these workloads.",
+  "device": "Apple M5 Pro, Mac17,9, macOS 26.5.1",
+  "shape": {"hidden": 2048, "intermediate": 512, "shared_intermediate": 512, "experts": 256, "top_k": 8, "physical_shared_tile": 4},
+  "control": "Scalar native Q4. Candidate retains the routed gate/up and down PSOs with eight slots and tiles only the shared expert over four token rows, without a list/indirect dispatch. B1 uses the same scalar encode in both variants. Neither changes packed weights, input, routing or combine order.",
+  "commands": {
+    "hybrid_validation": "MTL_DEBUG_LAYER=1 bash phase2/tests/moe/batched_run.sh hybrid-test",
+    "grouped_regression": "MTL_DEBUG_LAYER=1 bash phase2/tests/moe/batched_run.sh test",
+    "matched_timing": "bash phase2/tests/moe/batched_run.sh hybrid-bench",
+    "isolated_attribution": "bash phase2/tests/moe/batched_run.sh attrib"
+  },
+  "build": {
+    "revision": "3e782af1845c85107c321adcb8fc6c79bdc19ecc",
+    "source_patch": "phase2/tests/moe/batched_m5_hybrid_source.patch",
+    "source_patch_sha256": "e774db19704212e618450587b261819566f5dd93bfe8a4d9b88be0586038e06e",
+    "aggregate_sha256": "845e123e5a9128b520f01f1a820c1498b02b3827e1c72bfd0e8a93dc74f95786",
+    "binary_sha256": "f3f7ac27bec0d2fcc2031ac735fbbaadf7bf5a4ff48e053eeea796f9cb138720",
+    "metallib_sha256": "e033d9b14250043ff7a9318704411382f112420c7ddf129bbb98b99b260183b5",
+    "identity_check": "Replay the patch at revision with the original L00 indexes; aggregate matched exactly. The separately built validation, regression, benchmark and attribution logs agree on both compiled hashes; temporary binaries were not retained.",
+    "state": "Fresh local -O3 with Metal 3.0, fast math off and bench-stage entrypoints; API validation only for correctness. Metal 32023.883 and clang 21.0.0."
+  },
+  "artifacts": {
+    "hybrid_validation": {"path":"phase2/tests/moe/batched_m5_hybrid_test.log", "sha256":"f94475912d5d4ed479248961c0c828e7afecd4ff81906c96cf504c91d36f678d"},
+    "grouped_regression": {"path":"phase2/tests/moe/batched_m5_hybrid_grouped_regression.log", "sha256":"a571fec95021420b344ac369df213a19384c86e486ac19896bb3b191ed5c012d"},
+    "matched_timing": {"path":"phase2/tests/moe/batched_m5_hybrid_bench.log", "sha256":"21268293aa0be7622e9ca9efc4faf243ac9b09bab131ad9ce9ec2a19ba289583"},
+    "isolated_attribution": {"path":"phase2/tests/moe/batched_m5_hybrid_attrib.log", "sha256":"f1b2394ea02b71a08811f6b3a9147e5f3266aa049005b88eb156680c42f720d6"}
+  },
+  "correctness": {
+    "native_fp32": "Bitwise workspace/output on collision and disjoint-first32 seeds B1/B4/B8/B16/B17/S256/S512 and real natural L00 B1/B8. Real B1 shares the exact first input row with B8 and uses the same weights. Relative L2 vs packed CPU 6.6998028e-7 B1 and 1.4575487e-6 B8.",
+    "miss": "A rank-zero native miss in the sole final tile row yielded the exact scalar mask, NaNs in routed and combined output for that row, and bitwise unaffected output for the other tokens.",
+    "grouped_regression": "Grouped native and split modes remain bitwise against respective controls; mixed-rank CPU/guards pass after refactoring the planner into an attribution scope.",
+    "isolated": "Each B8 attribution case verifies separate routed and shared projection outputs against native scalar before timing."
+  },
+  "sampling": {
+    "warmup_pairs_or_sweeps": 4,
+    "measured_pairs_or_sweeps": 8,
+    "order": "Scalar/hybrid AB/BA paired, four measured samples in each order. Attribution sweeps reverse order on alternating iterations; scalar shared and tiled shared stay adjacent. Each sample is one serialized command buffer on a common queue, same resident inputs and weights within a scenario.",
+    "timeout_seconds": {"command_buffer": 5, "case": 25, "outer": "45 s reported for the combined benchmark and attribution launch; unverified by archived logs"},
+    "cache": "Warm repeated, no flushing; provisioning, pipeline creation, and I/O excluded. No other benchmark kernels during lease. Thermal/low-power boundaries nominal; no clocks measured.",
+    "byte_rate": "Each raw full-call sample reports logical packed Q and scale/bias bytes per projected token times rows / GPU time. Any summary of those rates uses the median of per-sample values, not physical memory traffic."
+  },
+  "matched_warm_medians": {
+    "format": ["scenario", "rows", "scalar_GPU_us", "hybrid_GPU_us", "scalar_host_us", "hybrid_host_us", "hybrid_GPU_wins_of_8", "hybrid_host_wins_of_8", "median_paired_hybrid_over_scalar_GPU", "median_paired_hybrid_over_scalar_host"],
+    "rows": [
+      ["real-L00-natural", 1, 60.5415, 60.7915, 220.7705, 237.5205, 4, 5, 1.0021, 0.9892],
+      ["real-L00-natural", 8, 371.1875, 392.2085, 539.6455, 544.354, 2, 3, 1.0589, 1.0209],
+      ["seeded-collision", 1, 58.854, 59.125, 218.6465, 217.8125, 2, 4, 1.0043, 1.0089],
+      ["seeded-collision", 4, 168.604, 173.7915, 335.771, 320.25, 2, 6, 1.0315, 0.9548],
+      ["seeded-collision", 8, 314.4585, 319.6875, 471.0415, 485.2085, 1, 5, 1.0154, 0.9649],
+      ["seeded-collision", 16, 608.3125, 609.354, 779.646, 784.1045, 4, 2, 1.0014, 1.0263],
+      ["seeded-collision", 256, 12676.5205, 11673.292, 12870.896, 11889.833, 5, 5, 0.9835, 0.9852],
+      ["seeded-collision", 512, 19975.271, 19886.0625, 20173.0835, 20086, 6, 6, 0.9859, 0.9855],
+      ["seeded-disjoint-first32", 1, 111.271, 110.8335, 261.4585, 259.4585, 6, 4, 0.9955, 0.978],
+      ["seeded-disjoint-first32", 4, 350.3335, 371.5, 554.521, 545.9165, 2, 5, 1.0515, 0.9888],
+      ["seeded-disjoint-first32", 8, 463.875, 508.1665, 641.688, 670.2505, 1, 3, 1.0674, 1.0489],
+      ["seeded-disjoint-first32", 16, 864.75, 919.5415, 1058.25, 1119.646, 1, 1, 1.0632, 1.0584],
+      ["seeded-disjoint-first32", 256, 9437.979, 9528.0625, 9736.0205, 9773.167, 5, 6, 0.9924, 0.9896],
+      ["seeded-disjoint-first32", 512, 20316.1455, 20278.4375, 20523.229, 20579.7085, 4, 4, 0.9696, 0.9693]
+    ]
+  },
+  "B8_over_B1_latency_ratios": {
+    "estimator": "B8 warm median latency / same scenario and entrypoint B1 warm median latency, computed separately for GPU and host; not a paired comparison across shapes.",
+    "format": ["scenario", "scalar_GPU", "hybrid_GPU", "scalar_host", "hybrid_host"],
+    "rows": [["real-L00-natural", 6.1311, 6.4517, 2.4444, 2.2918], ["seeded-collision", 5.343, 5.407, 2.1544, 2.2276], ["seeded-disjoint-first32", 4.1689, 4.585, 2.4543, 2.5833]]
+  },
+  "isolated_B8_GPU_median_us": {
+    "format": ["scenario", "unique_routed_experts_of_64", "routed_tiles_grouped", "shared_tiles", "scalar_routed_gate_up_down", "scalar_shared_gate_up_down", "tiled_shared_gate_up_down", "grouped_native_miss_list_plan", "tiled_shared_GPU_wins_of_8"],
+    "rows": [["real-L00-natural", 46, 47, 2, 572.875, 82.7295, 87.75, 31.146, 3], ["seeded-collision", 8, 16, 2, 256.9375, 41.146, 45.146, 16.1875, 0], ["seeded-disjoint-first32", 64, 64, 2, 421.0835, 42.25, 46.8125, 16.4585, 1]],
+    "limits": "Isolated commands start from already routed scratch; router/combine excluded. Scalar shared uses the shared branch of the scalar kernels specialized with the scalar_shared_only Metal constant. Do not subtract or add these timings to model the full path or treat routed-only as a latency lower bound."
+  },
+  "crossover": "No observed median GPU win at B4/B8/B16. Seeded collision S256 had 5/8 GPU and host wins (1/4 AB and 4/4 BA), with paired GPU median 1.7% lower; the larger gap between separate medians is not the paired estimate. Seeded collision S512 was the clearest observed win: 6/8 on both clocks (3/4 in each order), paired latencies about 1.4% lower. Disjoint S512 GPU medians were within 0.2%, four wins. None establishes a stable deployment crossover.",
+  "limits": "One device, one real L00 input slice, eight measured pairs/sweeps. No full-model latency, actual cache policy/quality, P99, cold, DRAM, M4 or M1 claim."
+}

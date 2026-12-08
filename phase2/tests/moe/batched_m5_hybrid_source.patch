@@ -1,0 +1,1677 @@
+diff --git a/src/kernels/moe.h b/src/kernels/moe.h
+index ac3f3336f0174aac889b4c5694157760926285e3..2dd60d6ff11441eb06e88fce2f98cc241e956772 100644
+--- a/src/kernels/moe.h
++++ b/src/kernels/moe.h
+@@ -19,8 +19,18 @@ typedef struct {
+     q4_u32 hidden, intermediate, shared_intermediate, experts;
+ } moe_shape;
+ 
++enum { MOE_BATCH_MAX_TOKENS = 512, MOE_BATCH_TILE_TOKENS = 4 };
+ enum { MOE_MAX_EXPERTS = 256, MOE_DOWN_ROWS_PER_SIMD = 2 };
+ 
++// Pointer-free arguments shared by the grouped dispatch planner and projections.
++typedef struct { q4_u32 expert, first, count; } moe_batch_tile;
++typedef struct { q4_u32 x, y, z; } moe_batch_grid;
++
++typedef enum {
++    MOE_SPLIT_BOUNDED_BOTTOM = 0,
++    MOE_SPLIT_RESEARCH_ACTUAL_MISSES = 1
++} moe_split_policy;
++
+ /* One record per token. Masks use natural top-k rank bits, not expert IDs;
+  * ids[rank] gives the original global expert ID even on a miss. */
+ typedef struct {
+@@ -58,6 +68,9 @@ typedef struct {
+     NSUInteger high_offset, ready_offset, eligible_offset, verdicts_offset;
+     q4_u32 layer, low_slots;
+     const q4bp_geometry *geometry;
++    moe_split_policy policy;
++    __unsafe_unretained id<MTLBuffer> high_present;
++    NSUInteger high_present_offset;
+ } moe_split_buffers;
+ 
+ #ifdef __cplusplus
+@@ -72,6 +85,17 @@ M1MoE *moe_create(id<MTLDevice> device, id<MTLLibrary> library,
+ M1MoE *moe_create_split(id<MTLDevice> device, id<MTLLibrary> library,
+                         const moe_resident_views *views, q4_u32 intermediate, NSError **error);
+ moe_shape moe_get_shape(M1MoE *moe);
++/* Explicit grouped path. Set split only when using the bitplane cache API.
++ * For one token the existing optimized scalar encoder is used unchanged. */
++M1MoE *moe_create_batched(id<MTLDevice> device, id<MTLLibrary> library,
++                          const moe_resident_views *views, q4_u32 intermediate, BOOL split, NSError **error);
++/* Preserves every base workspace offset and adds bounded GPU routing/indirect
++ * dispatch scratch. Allocate this layout for a grouped encode of 1–512 rows. */
++BOOL moe_batched_workspace_layout(M1MoE *moe, q4_u32 tokens, moe_workspace *out);
++/* Opt-in native Q4 path: scalar routed projections and directly tiled shared
++ * projections. Uses the ordinary workspace and original scalar path at B1. */
++M1MoE *moe_create_hybrid(id<MTLDevice> device, id<MTLLibrary> library,
++                         const moe_resident_views *views, q4_u32 intermediate, NSError **error);
+ BOOL moe_workspace_layout(M1MoE *moe, q4_u32 tokens, moe_workspace *out);
+ BOOL moe_validate_expert(M1MoE *moe, const moe_expert_view *view, NSUInteger slab_bytes);
+ 
+@@ -92,6 +116,8 @@ BOOL moe_encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder,
+                         const moe_buffers *buffers, q4_u32 tokens);
+ BOOL moe_encode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                 id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers, q4_u32 tokens);
++BOOL moe_encode_hybrid(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
++                       id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers, q4_u32 tokens);
+ 
+ /* Split experts use the q4_bitplanes sidecar layout with expert-local high
+  * views (including original group64 FP16 scale/bias) and dense low slots.
+@@ -117,6 +143,16 @@ BOOL moe_encode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer>
+  * for exact-only operation. verdicts contains one moe_split_verdict per
+  * token; the caller must keep verdicts separate from inputs/workspace/output.
+  *
++ * MOE_SPLIT_RESEARCH_ACTUAL_MISSES ignores eligible and uses midpoint on
++ * all actual low misses, not advertised hits. This is research-only; no
++ * quality qualification or automatic replay is implied. Research requires
++ * high_present: a uint32 table from checked high inventory, exactly one
++ * entry per global ID at high_present_offset (1 present; other values
++ * cause exact replay for that rank). Bounded mode may also provide this
++ * guard. Without it the high-record presence precondition still applies.
++ * Invalid ready slot indices and absent/malformed high entries force
++ * replay without midpoint; unknown policy values fail before encoding.
++ *
+  * A replay record clears midpoint_mask, names the missing ranks/IDs and
+  * marks that token's routed/output tensors invalid (zeroed); its activated,
+  * down, and shared projection scratch is undefined. Workspace missing
+@@ -129,6 +165,15 @@ BOOL moe_encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder,
+                               const moe_split_buffers *split, const moe_buffers *buffers, q4_u32 tokens);
+ BOOL moe_encode_split(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                       const moe_split_buffers *split, const moe_buffers *buffers, q4_u32 tokens);
++
++/* Same exact routes and readiness contracts as the scalar entrypoints.
++ * No host route synchronization. Scratch uses moe_batched_workspace_layout;
++ * activation/down/shared scratch is undefined for a replayed token. */
++BOOL moe_encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
++                        id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers, q4_u32 tokens);
++BOOL moe_encode_batched_split(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
++                              const moe_split_buffers *split, const moe_buffers *buffers, q4_u32 tokens);
++
+ #ifdef M1MOE_MOE_BENCH_STAGES
+ typedef enum {
+     MOE_STAGE_PROJECT, MOE_STAGE_TOPK, MOE_STAGE_GATE_UP, MOE_STAGE_DOWN, MOE_STAGE_COMBINE, MOE_STAGE_COUNT
+@@ -138,6 +183,14 @@ typedef enum {
+ BOOL moe_encode_stage(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                       id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers,
+                       q4_u32 tokens, moe_stage stage);
++typedef enum {
++    MOE_PROJECTION_ROUTED, MOE_PROJECTION_SCALAR_SHARED, MOE_PROJECTION_TILED_SHARED, MOE_PROJECTION_GROUP_PLAN
++} moe_projection_scope;
++/* Attribution only. Router scratch must already be complete. Scope durations
++ * measure isolated dispatches and cannot be added to predict whole calls. */
++BOOL moe_encode_projection_scope(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
++                                 id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers,
++                                 q4_u32 tokens, moe_projection_scope scope);
+ #endif
+ #ifdef __cplusplus
+ }
+diff --git a/src/kernels/moe.m b/src/kernels/moe.m
+index c9f829d2f14b16f343c9fac549ebc19b127afa55..7c77df69551d6e9168c102fd632aed2dca4e055c 100644
+--- a/src/kernels/moe.m
++++ b/src/kernels/moe.m
+@@ -4,6 +4,8 @@
+ _Static_assert(sizeof(moe_expert_view) == 128, "MoE expert ABI");
+ _Static_assert(sizeof(moe_shape) == 16, "MoE shape ABI");
+ _Static_assert(sizeof(moe_split_verdict) == 52, "MoE split verdict ABI");
++_Static_assert(sizeof(moe_batch_grid) == sizeof(MTLDispatchThreadgroupsIndirectArguments), "MoE indirect ABI");
++_Static_assert(sizeof(moe_batch_tile) == 12, "MoE tile ABI");
+ 
+ @interface M1MoE : NSObject {
+ @public
+@@ -12,6 +14,12 @@ @interface M1MoE : NSObject {
+     NSUInteger resident_bytes, simd_threads;
+     id<MTLComputePipelineState> router_project, router_topk, gate_up, down, combine;
+     id<MTLComputePipelineState> split_classify, split_gate_up, split_down, split_combine;
++    id<MTLComputePipelineState> batch_native_misses, batch_lists, batch_plan, batch_gate_up, batch_down;
++    id<MTLComputePipelineState> batch_split_gate_up, batch_split_down;
++    id<MTLComputePipelineState> hybrid_gate_up, hybrid_down;
++    #ifdef M1MOE_MOE_BENCH_STAGES
++    id<MTLComputePipelineState> scalar_shared_gate_up, scalar_shared_down;
++    #endif
+ }
+ @end
+ @implementation M1MoE
+@@ -42,6 +50,14 @@ static BOOL affine(q4_affine_view v, q4_u32 rows, q4_u32 cols, BOOL q4_only, q4_
+     return [NSError errorWithDomain:@"M1MoE" code:1 userInfo:@{NSLocalizedDescriptionKey: reason}];
+ }
+ 
++#ifdef M1MOE_MOE_BENCH_STAGES
++static id<MTLFunction> scalar_shared_function(id<MTLLibrary> library, NSString *name, bool shared, NSError **error) {
++    MTLFunctionConstantValues *constants = [MTLFunctionConstantValues new];
++    [constants setConstantValue:&shared type:MTLDataTypeBool withName:@"scalar_shared_only"];
++    return [library newFunctionWithName:name constantValues:constants error:error];
++}
++#endif
++
+ static id<MTLComputePipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary> library,
+                                              NSString *name, NSError **error) {
+     id<MTLFunction> fn = [library newFunctionWithName:name];
+@@ -49,6 +65,11 @@ static BOOL affine(q4_affine_view v, q4_u32 rows, q4_u32 cols, BOOL q4_only, q4_
+         if (error) *error = moe_error([@"Missing Metal function: " stringByAppendingString:name]);
+         return nil;
+     }
++    #ifdef M1MOE_MOE_BENCH_STAGES
++    if (fn.functionConstantsDictionary[@"scalar_shared_only"])
++        fn = scalar_shared_function(library, name, false, error);
++    if (!fn) return nil;
++    #endif
+     return [device newComputePipelineStateWithFunction:fn error:error];
+ }
+ 
+@@ -123,6 +144,72 @@ moe_shape moe_get_shape(M1MoE *moe) {
+     return moe->shape;
+ }
+ 
++M1MoE *moe_create_batched(id<MTLDevice> device, id<MTLLibrary> library,
++                          const moe_resident_views *views, q4_u32 intermediate, BOOL split, NSError **error) {
++    M1MoE *moe = split ? moe_create_split(device, library, views, intermediate, error)
++                      : moe_create(device, library, views, intermediate, error);
++    if (!moe) return nil;
++    #define BATCH_PIPELINE(field) \
++        do { moe->field = pipeline(device, library, @"moe_" #field, error); if (!moe->field) return nil; } while (0)
++    BATCH_PIPELINE(batch_native_misses);
++    BATCH_PIPELINE(batch_lists);
++    BATCH_PIPELINE(batch_plan);
++    BATCH_PIPELINE(batch_gate_up);
++    BATCH_PIPELINE(batch_down);
++    if (split) {
++        BATCH_PIPELINE(batch_split_gate_up);
++        BATCH_PIPELINE(batch_split_down);
++    }
++    #undef BATCH_PIPELINE
++    id<MTLComputePipelineState> projections[] = {moe->batch_gate_up, moe->batch_down,
++                                                moe->batch_split_gate_up, moe->batch_split_down};
++    for (unsigned i = 0; i < (split ? 4u : 2u); ++i) {
++        if (projections[i].threadExecutionWidth != 32 ||
++            projections[i].maxTotalThreadsPerThreadgroup < moe->simd_threads) {
++            if (error) *error = moe_error(@"Grouped MoE requires SIMD32 and Apple-family threadgroup geometry");
++            return nil;
++        }
++    }
++    if (moe->batch_lists.threadExecutionWidth != 32 || moe->batch_lists.maxTotalThreadsPerThreadgroup < 32 ||
++        moe->batch_native_misses.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
++        moe->batch_plan.maxTotalThreadsPerThreadgroup < moe->simd_threads) {
++        if (error) *error = moe_error(@"Unsupported grouped MoE routing geometry");
++        return nil;
++    }
++    return moe;
++}
++
++#ifdef M1MOE_MOE_BENCH_STAGES
++static id<MTLComputePipelineState> scalar_shared_pipeline(id<MTLDevice> device, id<MTLLibrary> library,
++                                                          NSString *name, NSError **error) {
++    id<MTLFunction> fn = scalar_shared_function(library, name, true, error);
++    return fn ? [device newComputePipelineStateWithFunction:fn error:error] : nil;
++}
++#endif
++
++M1MoE *moe_create_hybrid(id<MTLDevice> device, id<MTLLibrary> library,
++                         const moe_resident_views *views, q4_u32 intermediate, NSError **error) {
++    M1MoE *moe = moe_create(device, library, views, intermediate, error);
++    if (!moe) return nil;
++    moe->hybrid_gate_up = pipeline(device, library, @"moe_hybrid_gate_up", error);
++    if (!moe->hybrid_gate_up) return nil;
++    moe->hybrid_down = pipeline(device, library, @"moe_hybrid_down", error);
++    if (!moe->hybrid_down) return nil;
++    if (moe->hybrid_gate_up.threadExecutionWidth != 32 || moe->hybrid_down.threadExecutionWidth != 32 ||
++        moe->hybrid_gate_up.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
++        moe->hybrid_down.maxTotalThreadsPerThreadgroup < moe->simd_threads) {
++        if (error) *error = moe_error(@"Hybrid MoE requires SIMD32 and Apple-family threadgroup geometry");
++        return nil;
++    }
++    #ifdef M1MOE_MOE_BENCH_STAGES
++    moe->scalar_shared_gate_up = scalar_shared_pipeline(device, library, @"moe_gate_up", error);
++    if (!moe->scalar_shared_gate_up) return nil;
++    moe->scalar_shared_down = scalar_shared_pipeline(device, library, @"moe_down", error);
++    if (!moe->scalar_shared_down) return nil;
++    #endif
++    return moe;
++}
++
+ static BOOL append(NSUInteger *cursor, NSUInteger *offset, NSUInteger tokens, NSUInteger stride) {
+     NSUInteger bytes;
+     if (__builtin_mul_overflow(tokens, stride, &bytes) ||
+@@ -150,6 +237,24 @@ BOOL moe_workspace_layout(M1MoE *moe, q4_u32 tokens, moe_workspace *out) {
+     return YES;
+ }
+ 
++typedef struct { NSUInteger lists, counts, tiles, grids; } batch_workspace;
++
++static BOOL batch_tail(moe_shape shape, q4_u32 tokens, moe_workspace *w, batch_workspace *bw) {
++    if (tokens == 1) return YES;
++    NSUInteger experts = shape.experts, tile = MOE_BATCH_TILE_TOKENS;
++    NSUInteger max_tiles = (tokens * Q4_ROUTER_K + (tile - 1) * experts) / tile + (tokens + tile - 1) / tile;
++    return append(&w->bytes, &bw->lists, experts * tokens, sizeof(q4_u32)) &&
++           append(&w->bytes, &bw->counts, experts, sizeof(q4_u32)) &&
++           append(&w->bytes, &bw->tiles, max_tiles, sizeof(moe_batch_tile)) &&
++           append(&w->bytes, &bw->grids, 2, sizeof(moe_batch_grid));
++}
++
++BOOL moe_batched_workspace_layout(M1MoE *moe, q4_u32 tokens, moe_workspace *out) {
++    batch_workspace bw;
++    return moe && moe->batch_plan && tokens <= MOE_BATCH_MAX_TOKENS &&
++           moe_workspace_layout(moe, tokens, out) && batch_tail(moe->shape, tokens, out, &bw);
++}
++
+ BOOL moe_validate_expert(M1MoE *moe, const moe_expert_view *view, NSUInteger slab_bytes) {
+     if (!moe || !view) return NO;
+     moe_shape s = moe->shape;
+@@ -191,8 +296,14 @@ static BOOL split_matrix(q4bp_matrix m, q4_u32 rows, q4_u32 cols, q4_u64 *hi_end
+ static BOOL check_split_buffers(M1MoE *moe, const moe_split_buffers *split, q4_u32 tokens) {
+     if (!moe->split_classify || !split || !split->geometry || !split->high || !split->ready || !split->verdicts)
+         return NO;
+-    const q4bp_geometry *g = split->geometry;
+     moe_shape s = moe->shape;
++    if ((split->policy != MOE_SPLIT_BOUNDED_BOTTOM && split->policy != MOE_SPLIT_RESEARCH_ACTUAL_MISSES) ||
++        (split->policy == MOE_SPLIT_RESEARCH_ACTUAL_MISSES && !split->high_present))
++        return NO;
++    if (split->high_present && (split->high_present_offset % sizeof(q4_u32) ||
++        !contains(split->high_present.length, split->high_present_offset, s.experts * sizeof(q4_u32))))
++        return NO;
++    const q4bp_geometry *g = split->geometry;
+     q4_u64 hi_end = 0, lo_end = 0;
+     if (g->experts != s.experts || g->hidden != s.hidden || g->inter != s.intermediate ||
+         g->group != Q4BP_GROUP_SIZE || g->plane_bits != Q4BP_PLANE_BITS ||
+@@ -210,8 +321,9 @@ static BOOL check_split_buffers(M1MoE *moe, const moe_split_buffers *split, q4_u
+            contains(split->ready.length, split->ready_offset, s.experts * sizeof(q4_u32)) &&
+            split->verdicts_offset % sizeof(q4_u32) == 0 &&
+            contains(split->verdicts.length, split->verdicts_offset, (NSUInteger)tokens * sizeof(moe_split_verdict)) &&
+-           (!split->eligible || (split->eligible_offset % sizeof(q4_u32) == 0 &&
+-                                contains(split->eligible.length, split->eligible_offset, (NSUInteger)tokens * sizeof(q4_u32))));
++           (split->policy != MOE_SPLIT_BOUNDED_BOTTOM || !split->eligible ||
++            (split->eligible_offset % sizeof(q4_u32) == 0 &&
++             contains(split->eligible.length, split->eligible_offset, (NSUInteger)tokens * sizeof(q4_u32))));
+ }
+ 
+ static void rows(id<MTLComputeCommandEncoder> e, NSUInteger threads, NSUInteger n,
+@@ -262,26 +374,52 @@ static void bind_experts(id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
+ }
+ 
+ static void encode_gate_up(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_buffers *b,
+-                           q4_u32 tokens, const moe_workspace *w) {
+-    [e setComputePipelineState:moe->gate_up];
++                           q4_u32 tokens, const moe_workspace *w, NSUInteger slots,
++                           id<MTLComputePipelineState> state) {
++    [e setComputePipelineState:state];
+     [e setBuffer:b->input offset:b->input_offset atIndex:4];
+     WORK(5, activated);
+     BYTES(6, moe->views);
+     BYTES(7, moe->shape);
+-    rows(e, moe->simd_threads, MAX(moe->shape.intermediate, moe->shape.shared_intermediate),
+-         tokens, Q4_ROUTER_K + 1);
++    NSUInteger n = slots == Q4_ROUTER_K ? moe->shape.intermediate : slots == 1 ? moe->shape.shared_intermediate
++                                  : MAX(moe->shape.intermediate, moe->shape.shared_intermediate);
++    rows(e, moe->simd_threads, n, tokens, slots);
+ }
+ 
+ static void encode_down(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_buffers *b,
+-                        q4_u32 tokens, const moe_workspace *w) {
+-    [e setComputePipelineState:moe->down];
++                        q4_u32 tokens, const moe_workspace *w, NSUInteger slots,
++                        id<MTLComputePipelineState> state) {
++    [e setComputePipelineState:state];
+     WORK(4, activated);
+     WORK(5, down);
+     WORK(6, shared);
+     BYTES(7, moe->views.shared_down);
+     BYTES(8, moe->shape);
+     WORK(9, missing);
+-    rows(e, moe->simd_threads, moe->shape.hidden / MOE_DOWN_ROWS_PER_SIMD, tokens, Q4_ROUTER_K + 1);
++    rows(e, moe->simd_threads, moe->shape.hidden / MOE_DOWN_ROWS_PER_SIMD, tokens, slots);
++}
++
++static void encode_tiled_shared(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
++                                 id<MTLBuffer> experts, const moe_buffers *b, q4_u32 tokens,
++                                 const moe_workspace *w, BOOL down) {
++    [e setComputePipelineState:down ? moe->hybrid_down : moe->hybrid_gate_up];
++    BUFFER(0, resident);
++    if (down) {
++        WORK(1, activated);
++        WORK(2, shared);
++        BUFFER(6, experts);
++        WORK(7, topk);
++        WORK(8, missing);
++    } else {
++        [e setBuffer:b->input offset:b->input_offset atIndex:1];
++        WORK(2, activated);
++    }
++    BYTES(3, moe->views);
++    BYTES(4, moe->shape);
++    BYTES(5, tokens);
++    q4_u32 tiles = (tokens - 1) / MOE_BATCH_TILE_TOKENS + 1;
++    rows(e, moe->simd_threads, down ? moe->shape.hidden / MOE_DOWN_ROWS_PER_SIMD : moe->shape.shared_intermediate,
++         tiles, 1);
+ }
+ 
+ static void encode_combine(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_buffers *b,
+@@ -304,22 +442,21 @@ static void encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuf
+                            q4_u32 tokens, const moe_workspace *w) {
+     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+     bind_experts(e, resident, slab, experts, b, w);
+-    encode_gate_up(moe, e, b, tokens, w);
++    encode_gate_up(moe, e, b, tokens, w, Q4_ROUTER_K + 1, moe->gate_up);
+     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+-    encode_down(moe, e, b, tokens, w);
++    encode_down(moe, e, b, tokens, w, Q4_ROUTER_K + 1, moe->down);
+     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+     encode_combine(moe, e, b, tokens, w, moe->combine);
+ }
+ 
+-static void encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
+-                                 const moe_split_buffers *split, const moe_buffers *b,
+-                                 q4_u32 tokens, const moe_workspace *w) {
++static void encode_split_classify(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_split_buffers *split,
++                                  const moe_buffers *b, q4_u32 tokens, const moe_workspace *w) {
+     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+     [e setComputePipelineState:moe->split_classify];
+     WORK(0, topk);
+     [e setBuffer:split->ready offset:split->ready_offset atIndex:1];
+     // The readiness table supplies the unused binding in exact-only mode.
+-    q4_u32 eligible = split->eligible != nil;
++    q4_u32 eligible = split->policy == MOE_SPLIT_BOUNDED_BOTTOM && split->eligible != nil;
+     [e setBuffer:eligible ? split->eligible : split->ready
+            offset:eligible ? split->eligible_offset : split->ready_offset atIndex:2];
+     [e setBuffer:split->verdicts offset:split->verdicts_offset atIndex:3];
+@@ -328,9 +465,19 @@ static void encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<
+     BYTES(6, split->low_slots);
+     BYTES(7, split->layer);
+     BYTES(8, eligible);
++    q4_u32 presence = split->high_present != nil, policy = split->policy;
++    [e setBuffer:presence ? split->high_present : split->ready
++           offset:presence ? split->high_present_offset : split->ready_offset atIndex:9];
++    BYTES(10, presence);
++    BYTES(11, policy);
+     [e dispatchThreads:MTLSizeMake(tokens, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(moe->simd_threads, 1, 1)];
++}
+ 
++static void encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
++                                 const moe_split_buffers *split, const moe_buffers *b,
++                                 q4_u32 tokens, const moe_workspace *w) {
++    encode_split_classify(moe, e, split, b, tokens, w);
+     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+     [e setComputePipelineState:moe->split_gate_up];
+     BUFFER(0, resident);
+@@ -358,6 +505,84 @@ static void encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<
+     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+     encode_combine(moe, e, b, tokens, w, moe->split_combine);
+ }
++
++#define BATCH(arg, member) [e setBuffer:b->workspace offset:b->workspace_offset + bw->member atIndex:arg]
++static void encode_batch_plan(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> experts,
++                              const moe_split_buffers *split, const moe_buffers *b,
++                              q4_u32 tokens, const moe_workspace *w, const batch_workspace *bw) {
++    MTLSize threads = MTLSizeMake(moe->simd_threads, 1, 1);
++    if (split) {
++        encode_split_classify(moe, e, split, b, tokens, w);
++    } else {
++        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++        [e setComputePipelineState:moe->batch_native_misses];
++        WORK(0, topk);
++        BUFFER(1, experts);
++        WORK(2, missing);
++        [e dispatchThreads:MTLSizeMake(tokens, 1, 1) threadsPerThreadgroup:threads];
++    }
++
++    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++    [e setComputePipelineState:moe->batch_lists];
++    WORK(0, topk);
++    WORK(1, missing);
++    BATCH(2, lists);
++    BATCH(3, counts);
++    BYTES(4, tokens);
++    [e dispatchThreadgroups:MTLSizeMake(moe->shape.experts, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
++
++    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++    [e setComputePipelineState:moe->batch_plan];
++    BATCH(0, counts);
++    BATCH(1, tiles);
++    BATCH(2, grids);
++    BYTES(3, tokens);
++    BYTES(4, moe->shape.experts);
++    q4_u32 simds = (q4_u32)moe->simd_threads / 32;
++    q4_u32 gate_rows = MAX(moe->shape.intermediate, moe->shape.shared_intermediate);
++    q4_u32 down_rows = moe->shape.hidden / MOE_DOWN_ROWS_PER_SIMD;
++    q4_u32 row_groups[] = {(gate_rows + simds - 1) / simds, (down_rows + simds - 1) / simds};
++    BYTES(5, row_groups);
++    [e dispatchThreads:MTLSizeMake(moe->shape.experts + 1, 1, 1) threadsPerThreadgroup:threads];
++}
++
++static void encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
++                           id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_split_buffers *split,
++                           const moe_buffers *b, q4_u32 tokens, const moe_workspace *w, const batch_workspace *bw) {
++    encode_router(moe, e, resident, b, tokens, w);
++    encode_batch_plan(moe, e, experts, split, b, tokens, w, bw);
++    MTLSize threads = MTLSizeMake(moe->simd_threads, 1, 1);
++
++    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++    [e setComputePipelineState:split ? moe->batch_split_gate_up : moe->batch_gate_up];
++    BUFFER(0, resident);
++    [e setBuffer:split ? split->high : slab offset:split ? split->high_offset : 0 atIndex:1];
++    [e setBuffer:split ? (split->low ?: split->high) : slab offset:0 atIndex:2];
++    [e setBuffer:split ? split->ready : experts offset:split ? split->ready_offset : 0 atIndex:3];
++    BATCH(4, lists);
++    BATCH(5, tiles);
++    WORK(6, missing);
++    [e setBuffer:b->input offset:b->input_offset atIndex:7];
++    WORK(8, activated);
++    BYTES(10, moe->views);
++    BYTES(11, moe->shape);
++    BYTES(12, tokens);
++    if (split) BYTES(13, *split->geometry);
++    NSUInteger grids = b->workspace_offset + bw->grids;
++    [e dispatchThreadgroupsWithIndirectBuffer:b->workspace indirectBufferOffset:grids threadsPerThreadgroup:threads];
++
++    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++    [e setComputePipelineState:split ? moe->batch_split_down : moe->batch_down];
++    WORK(7, activated);
++    WORK(8, down);
++    WORK(9, shared);
++    [e dispatchThreadgroupsWithIndirectBuffer:b->workspace indirectBufferOffset:grids + sizeof(moe_batch_grid)
++                       threadsPerThreadgroup:threads];
++
++    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++    encode_combine(moe, e, b, tokens, w, split ? moe->split_combine : moe->combine);
++}
++#undef BATCH
+ #undef WORK
+ #undef BUFFER
+ #undef BYTES
+@@ -390,6 +615,29 @@ BOOL moe_encode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer>
+     return YES;
+ }
+ 
++BOOL moe_encode_hybrid(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
++                       id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b, q4_u32 tokens) {
++    moe_workspace w;
++    if (!moe || !moe->hybrid_gate_up || !check_buffers(moe, e, resident, b, tokens, &w, YES) ||
++        !check_expert_buffers(moe, slab, experts)) return NO;
++    encode_router(moe, e, resident, b, tokens, &w);
++    if (tokens == 1) {
++        encode_experts(moe, e, resident, slab, experts, b, tokens, &w);
++        return YES;
++    }
++    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++    bind_experts(e, resident, slab, experts, b, &w);
++    encode_gate_up(moe, e, b, tokens, &w, Q4_ROUTER_K, moe->gate_up);
++    encode_tiled_shared(moe, e, resident, experts, b, tokens, &w, NO);
++    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++    bind_experts(e, resident, slab, experts, b, &w);
++    encode_down(moe, e, b, tokens, &w, Q4_ROUTER_K, moe->down);
++    encode_tiled_shared(moe, e, resident, experts, b, tokens, &w, YES);
++    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++    encode_combine(moe, e, b, tokens, &w, moe->combine);
++    return YES;
++}
++
+ BOOL moe_encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                               const moe_split_buffers *split, const moe_buffers *b, q4_u32 tokens) {
+     moe_workspace w;
+@@ -409,6 +657,34 @@ BOOL moe_encode_split(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBu
+     return YES;
+ }
+ 
++BOOL moe_encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
++                        id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b, q4_u32 tokens) {
++    moe_workspace w;
++    batch_workspace bw;
++    if (!moe || !moe->batch_plan || tokens > MOE_BATCH_MAX_TOKENS) return NO;
++    if (tokens == 1) return moe_encode(moe, encoder, resident, slab, experts, b, tokens);
++    if (!check_buffers(moe, encoder, resident, b, tokens, &w, YES) ||
++        !check_expert_buffers(moe, slab, experts) ||
++        !batch_tail(moe->shape, tokens, &w, &bw) ||
++        !contains(b->workspace.length, b->workspace_offset, w.bytes)) return NO;
++    encode_batched(moe, encoder, resident, slab, experts, NULL, b, tokens, &w, &bw);
++    return YES;
++}
++
++BOOL moe_encode_batched_split(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
++                              const moe_split_buffers *split, const moe_buffers *b, q4_u32 tokens) {
++    moe_workspace w;
++    batch_workspace bw;
++    if (!moe || !moe->batch_split_gate_up || tokens > MOE_BATCH_MAX_TOKENS) return NO;
++    if (tokens == 1) return moe_encode_split(moe, encoder, resident, split, b, tokens);
++    if (!check_buffers(moe, encoder, resident, b, tokens, &w, YES) ||
++        !check_split_buffers(moe, split, tokens) ||
++        !batch_tail(moe->shape, tokens, &w, &bw) ||
++        !contains(b->workspace.length, b->workspace_offset, w.bytes)) return NO;
++    encode_batched(moe, encoder, resident, nil, nil, split, b, tokens, &w, &bw);
++    return YES;
++}
++
+ #ifdef M1MOE_MOE_BENCH_STAGES
+ BOOL moe_encode_stage(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                       id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b,
+@@ -422,12 +698,48 @@ BOOL moe_encode_stage(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBu
+     case MOE_STAGE_DOWN:
+         if (!check_expert_buffers(moe, slab, experts)) return NO;
+         bind_experts(encoder, resident, slab, experts, b, &w);
+-        if (stage == MOE_STAGE_GATE_UP) encode_gate_up(moe, encoder, b, tokens, &w);
+-        else encode_down(moe, encoder, b, tokens, &w);
++        if (stage == MOE_STAGE_GATE_UP) encode_gate_up(moe, encoder, b, tokens, &w, Q4_ROUTER_K + 1, moe->gate_up);
++        else encode_down(moe, encoder, b, tokens, &w, Q4_ROUTER_K + 1, moe->down);
+         return YES;
+     case MOE_STAGE_COMBINE: encode_combine(moe, encoder, b, tokens, &w, moe->combine); return YES;
+     case MOE_STAGE_COUNT: break;
+     }
+     return NO;
+ }
++
++BOOL moe_encode_projection_scope(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
++                                 id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b,
++                                 q4_u32 tokens, moe_projection_scope scope) {
++    moe_workspace w;
++    if (!check_buffers(moe, e, resident, b, tokens, &w, NO) ||
++        !check_expert_buffers(moe, slab, experts)) return NO;
++    switch (scope) {
++    case MOE_PROJECTION_GROUP_PLAN: {
++        batch_workspace bw;
++        if (!moe->batch_plan || tokens <= 1 || tokens > MOE_BATCH_MAX_TOKENS ||
++            !batch_tail(moe->shape, tokens, &w, &bw) ||
++            !contains(b->workspace.length, b->workspace_offset, w.bytes)) return NO;
++        encode_batch_plan(moe, e, experts, NULL, b, tokens, &w, &bw);
++        return YES;
++    }
++    case MOE_PROJECTION_TILED_SHARED:
++        if (!moe->hybrid_gate_up) return NO;
++        encode_tiled_shared(moe, e, resident, experts, b, tokens, &w, NO);
++        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++        encode_tiled_shared(moe, e, resident, experts, b, tokens, &w, YES);
++        return YES;
++    case MOE_PROJECTION_ROUTED:
++    case MOE_PROJECTION_SCALAR_SHARED: {
++        BOOL shared = scope == MOE_PROJECTION_SCALAR_SHARED;
++        if (shared && !moe->scalar_shared_gate_up) return NO;
++        bind_experts(e, resident, slab, experts, b, &w);
++        NSUInteger slots = shared ? 1 : Q4_ROUTER_K;
++        encode_gate_up(moe, e, b, tokens, &w, slots, shared ? moe->scalar_shared_gate_up : moe->gate_up);
++        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++        encode_down(moe, e, b, tokens, &w, slots, shared ? moe->scalar_shared_down : moe->down);
++        return YES;
++    }
++    }
++    return NO;
++}
+ #endif
+diff --git a/src/kernels/moe.metal b/src/kernels/moe.metal
+index 48abf24f6bb1864473b973666ce4bfd5fa005755..fd7a56d086db380987c0866afd5427ded6668bd0 100644
+--- a/src/kernels/moe.metal
++++ b/src/kernels/moe.metal
+@@ -188,6 +188,18 @@ static inline bool present(constant moe_expert_view &expert) {
+     return expert.gate_up.rows != 0 && expert.down.rows != 0;
+ }
+ 
++static inline uint native_missing(constant moe_expert_view *experts, device const q4_router_topk &routes) {
++    uint mask = 0;
++    #pragma unroll
++    for (uint k = 0; k < Q4_ROUTER_K; ++k)
++        if (!present(experts[routes.ids[k]])) mask |= 1u << k;
++    return mask;
++}
++
++#ifdef M1MOE_MOE_BENCH_STAGES
++constant bool scalar_shared_only [[function_constant(0)]];
++#endif
++
+ kernel void moe_gate_up(device const uchar *resident [[buffer(0)]],
+                         device const uchar *slab [[buffer(1)]],
+                         constant moe_expert_view *experts [[buffer(2)]],
+@@ -200,6 +212,9 @@ kernel void moe_gate_up(device const uchar *resident [[buffer(0)]],
+                         uint3 threads [[threads_per_threadgroup]],
+                         uint simd [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
++    #ifdef M1MOE_MOE_BENCH_STAGES
++    if (is_function_constant_defined(scalar_shared_only) && scalar_shared_only) group.z = Q4_ROUTER_K;
++    #endif
+     uint row = output_row(group.x, simd, threads.x);
+     device const float *x = input + ulong(group.y) * shape.hidden;
+     float2 gu;
+@@ -236,6 +251,9 @@ kernel void moe_down(device const uchar *resident [[buffer(0)]],
+                      uint3 threads [[threads_per_threadgroup]],
+                      uint simd [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
++    #ifdef M1MOE_MOE_BENCH_STAGES
++    if (is_function_constant_defined(scalar_shared_only) && scalar_shared_only) group.z = Q4_ROUTER_K;
++    #endif
+     // Two output rows reuse the activation loads and groupwise bias sums
+     // without changing the FP32 reduction order for either row.
+     uint row = output_row(group.x, simd, threads.x) * MOE_DOWN_ROWS_PER_SIMD;
+@@ -249,13 +267,7 @@ kernel void moe_down(device const uchar *resident [[buffer(0)]],
+             ulong y = ulong(group.y) * shape.hidden + row;
+             shared[y] = result.x;
+             shared[y + 1] = result.y;
+-            if (row == 0) {
+-                uint mask = 0;
+-                #pragma unroll
+-                for (uint k = 0; k < Q4_ROUTER_K; ++k)
+-                    if (!present(experts[topk[group.y].ids[k]])) mask |= 1u << k;
+-                missing[group.y] = mask;
+-            }
++            if (row == 0) missing[group.y] = native_missing(experts, topk[group.y]);
+         }
+     } else {
+         constant moe_expert_view &e = experts[topk[group.y].ids[group.z]];
+@@ -304,6 +316,9 @@ kernel void moe_split_classify(device const q4_router_topk *topk [[buffer(0)]],
+                                constant uint &low_slots [[buffer(6)]],
+                                constant uint &layer [[buffer(7)]],
+                                constant uint &has_eligibility [[buffer(8)]],
++                               device const uint *high_present [[buffer(9)]],
++                               constant uint &has_presence [[buffer(10)]],
++                               constant uint &policy [[buffer(11)]],
+                                uint token [[thread_position_in_grid]]) {
+     device moe_split_verdict &v = verdicts[token];
+     uint missing = 0;
+@@ -312,7 +327,7 @@ kernel void moe_split_classify(device const q4_router_topk *topk [[buffer(0)]],
+     for (uint rank = 0; rank < Q4_ROUTER_K; ++rank) {
+         uint id = topk[token].ids[rank];
+         v.ids[rank] = id;
+-        if (id >= experts) {
++        if (id >= experts || (has_presence && high_present[id] != 1u)) {
+             missing |= 1u << rank;
+             malformed = true;
+             continue;
+@@ -326,7 +341,11 @@ kernel void moe_split_classify(device const q4_router_topk *topk [[buffer(0)]],
+         }
+     }
+     constexpr uint bottom = 1u << (Q4_ROUTER_K - 1);
+-    uint midpoint = !malformed && missing == bottom && has_eligibility && eligible[token] == 1u ? bottom : 0u;
++    uint midpoint = 0;
++    if (!malformed) {
++        if (policy == MOE_SPLIT_RESEARCH_ACTUAL_MISSES) midpoint = missing;
++        else if (missing == bottom && has_eligibility && eligible[token] == 1u) midpoint = bottom;
++    }
+     v.layer = layer;
+     v.token = token;
+     v.missing_mask = missing;
+@@ -489,3 +508,308 @@ kernel void moe_split_down(device const uchar *resident [[buffer(0)]],
+         }
+     }
+ }
++
++kernel void moe_batch_native_misses(device const q4_router_topk *topk [[buffer(0)]],
++                                    constant moe_expert_view *experts [[buffer(1)]],
++                                    device uint *missing [[buffer(2)]],
++                                    uint token [[thread_position_in_grid]]) {
++    uint mask = 0;
++    #pragma unroll
++    for (uint k = 0; k < Q4_ROUTER_K; ++k)
++        if (!present(experts[topk[token].ids[k]])) mask |= 1u << k;
++    missing[token] = mask;
++}
++
++// One SIMD per expert. Lanes inspect adjacent tokens; prefix positions
++// preserve token order and each natural top-k rank is kept in the list.
++kernel void moe_batch_lists(device const q4_router_topk *topk [[buffer(0)]],
++                            device const uint *missing [[buffer(1)]],
++                            device uint *lists [[buffer(2)]],
++                            device uint *counts [[buffer(3)]],
++                            constant uint &tokens [[buffer(4)]],
++                            uint expert [[threadgroup_position_in_grid]],
++                            uint lane [[thread_index_in_simdgroup]]) {
++    uint count = 0;
++    for (uint base = 0; base < tokens; base += 32) {
++        uint token = base + lane, rank = Q4_ROUTER_K;
++        if (token < tokens && !missing[token]) {
++            #pragma unroll
++            for (uint k = 0; k < Q4_ROUTER_K; ++k)
++                if (topk[token].ids[k] == expert) rank = k;
++        }
++        uint matched = rank != Q4_ROUTER_K;
++        uint index = simd_prefix_exclusive_sum(matched);
++        if (matched) lists[expert * tokens + count + index] = token * Q4_ROUTER_K + rank;
++        count += simd_sum(matched);
++    }
++    if (!lane) counts[expert] = count;
++}
++
++static inline uint batch_tiles(uint n) {
++    return (n + MOE_BATCH_TILE_TOKENS - 1) / MOE_BATCH_TILE_TOKENS;
++}
++
++// Stable compact plan. It contains one tile per contiguous group of four
++// routed rows in each expert list, and shared tiles over all token positions.
++// Total routed tiles <= floor((K * tokens + (T-1)*experts) / T).
++kernel void moe_batch_plan(device const uint *counts [[buffer(0)]],
++                           device moe_batch_tile *tiles [[buffer(1)]],
++                           device moe_batch_grid *grids [[buffer(2)]],
++                           constant uint &tokens [[buffer(3)]],
++                           constant uint &experts [[buffer(4)]],
++                           constant uint2 &row_groups [[buffer(5)]],
++                           uint expert [[thread_position_in_grid]]) {
++    uint offset = 0;
++    for (uint i = 0; i < expert; ++i) offset += batch_tiles(counts[i]);
++    uint rows = expert == experts ? tokens : counts[expert];
++    for (uint first = 0; first < rows; first += MOE_BATCH_TILE_TOKENS)
++        tiles[offset++] = {expert, first, min(uint(MOE_BATCH_TILE_TOKENS), rows - first)};
++    if (expert == experts) {
++        grids[0] = {row_groups.x, offset, 1};
++        grids[1] = {row_groups.y, offset, 1};
++    }
++}
++
++struct BatchRow {
++    device const uchar *q, *lo;
++    device const half *scale, *bias;
++    uint bits;
++};
++
++static inline BatchRow batch_row(device const uchar *base, q4_affine_view m, uint row) {
++    AffineRow a = affine_row(base, m, row);
++    return {a.codes, nullptr, a.scale, a.bias, a.bits};
++}
++
++static inline BatchRow batch_row(device const uchar *hi, device const uchar *lo,
++                                 constant q4bp_matrix &m, uint row) {
++    SplitAffineRow a = split_affine_row(hi, lo, m, row);
++    return {reinterpret_cast<device const uchar *>(a.hi), reinterpret_cast<device const uchar *>(a.lo),
++            a.scale, a.bias, Q4BP_PLANE_BITS};
++}
++
++struct Code8 { float4 x, y; };
++
++static inline Code8 batch_codes(BatchRow r, uint word) {
++    if (r.bits == 8) {
++        uint2 q = reinterpret_cast<device const uint2 *>(r.q)[word];
++        return {float4(q.x & 255u, (q.x >> 8) & 255u, (q.x >> 16) & 255u, q.x >> 24),
++                float4(q.y & 255u, (q.y >> 8) & 255u, (q.y >> 16) & 255u, q.y >> 24)};
++    }
++    uint q;
++    float midpoint = 0.0f;
++    if (r.bits == 4) {
++        q = reinterpret_cast<device const uint *>(r.q)[word];
++    } else {
++        uint hi = reinterpret_cast<device const ushort *>(r.q)[word];
++        uint lo = 0;
++        if (r.lo) lo = reinterpret_cast<device const ushort *>(r.lo)[word];
++        else midpoint = 1.5f;
++        q = q4bp_merge4(uchar(hi), uchar(lo)) | (q4bp_merge4(uchar(hi >> 8), uchar(lo >> 8)) << 16);
++    }
++    return {float4(q & 15u, (q >> 4) & 15u, (q >> 8) & 15u, (q >> 12) & 15u) + midpoint,
++            float4((q >> 16) & 15u, (q >> 20) & 15u, (q >> 24) & 15u, q >> 28) + midpoint};
++}
++
++// A SIMD owns two output rows and a tile of up to four input rows. Decode
++// each packed weight word and load its scale/bias once, then reuse across
++// the tile; each token retains the scalar kernel's per-lane FP32 reduction.
++static inline void batch_affine_dot(BatchRow a, BatchRow b, uint cols, device const float *input,
++                                    thread const ulong4 &offsets, uint valid, uint lane,
++                                    thread float4 &sum_a, thread float4 &sum_b) {
++    device const float4 *vectors = reinterpret_cast<device const float4 *>(input);
++    uint groups = cols / Q4_GROUP_SIZE, g = lane >> 3;
++    sum_a = 0.0f;
++    sum_b = 0.0f;
++    for (uint base = 0; base < groups; base += 4, g += 4) {
++        if (g >= groups) continue;
++        uint word = g * 8 + (lane & 7);
++        Code8 qa = batch_codes(a, word), qb = batch_codes(b, word);
++        float sa = a.scale[g], sb = b.scale[g], ba = a.bias[g], bb = b.bias[g];
++        #pragma unroll
++        for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
++            if (!(valid & (1u << t))) continue;
++            ulong start = offsets[t] / 4 + 2 * word;
++            float4 x = vectors[start], y = vectors[start + 1];
++            float xs = dot(x + y, float4(1.0f));
++            sum_a[t] = fma(sa, dot(qa.x, x) + dot(qa.y, y), fma(ba, xs, sum_a[t]));
++            sum_b[t] = fma(sb, dot(qb.x, x) + dot(qb.y, y), fma(bb, xs, sum_b[t]));
++        }
++    }
++    #pragma unroll
++    for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
++        if (valid & (1u << t)) {
++            sum_a[t] = simd_sum(sum_a[t]);
++            sum_b[t] = simd_sum(sum_b[t]);
++        }
++    }
++}
++
++template <bool Split, bool Down>
++static inline void batch_project(device const uchar *resident, device const uchar *high,
++                                 device const uchar *low, constant uchar *lookup,
++                                 device const uint *lists, device const moe_batch_tile *tiles,
++                                 device const uint *missing, device const float *input,
++                                 device float *out, device float *shared_out,
++                                 constant moe_resident_views &views, constant moe_shape &shape,
++                                 constant uint &tokens, constant q4bp_geometry &layout,
++                                 uint2 group, uint threads, uint simd, uint lane) {
++    moe_batch_tile tile = tiles[group.y];
++    bool shared = tile.expert == shape.experts;
++    uint row = output_row(group.x, simd, threads) * (Down ? MOE_DOWN_ROWS_PER_SIMD : 1);
++    if (row >= (Down ? shape.hidden : shared ? shape.shared_intermediate : shape.intermediate)) return;
++    uint4 token = 0, rank = 0;
++    ulong4 offsets = 0;
++    uint valid = 0;
++    #pragma unroll
++    for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
++        if (t >= tile.count) continue;
++        if (shared) {
++            token[t] = tile.first + t;
++            rank[t] = Q4_ROUTER_K;
++            if (missing[token[t]]) continue;
++        } else {
++            uint route = lists[tile.expert * tokens + tile.first + t];
++            token[t] = route / Q4_ROUTER_K;
++            rank[t] = route % Q4_ROUTER_K;
++        }
++        valid |= 1u << t;
++        offsets[t] = Down ? activated_offset(shape, token[t], rank[t]) : ulong(token[t]) * shape.hidden;
++    }
++    if (!valid) return;
++    BatchRow a, b;
++    if (shared) {
++        a = batch_row(resident, Down ? views.shared_down : views.shared_gate, row);
++        b = batch_row(resident, Down ? views.shared_down : views.shared_up, row + (Down ? 1 : 0));
++    } else if (Split) {
++        uint slot = reinterpret_cast<constant uint *>(lookup)[tile.expert];
++        // The classifier excluded replay tokens. Any remaining sentinel was
++        // admitted by the explicit policy for the corresponding routed rows.
++        device const uchar *hi = high + ulong(tile.expert) * layout.hi_stride;
++        device const uchar *lo = slot == 0xffffffffu ? nullptr : low + ulong(slot) * layout.lo_stride;
++        constant q4bp_matrix &m = Down ? layout.down : layout.gate_up;
++        uint first = Down ? row : 2 * row;
++        a = batch_row(hi, lo, m, first);
++        b = batch_row(hi, lo, m, first + 1);
++    } else {
++        constant moe_expert_view &e = reinterpret_cast<constant moe_expert_view *>(lookup)[tile.expert];
++        q4_affine_view m = Down ? e.down : e.gate_up;
++        uint first = Down ? row : 2 * row;
++        a = batch_row(high, m, first);
++        b = batch_row(high, m, first + 1);
++    }
++    uint cols = Down ? (shared ? shape.shared_intermediate : shape.intermediate) : shape.hidden;
++    float4 result_a, result_b;
++    batch_affine_dot(a, b, cols, input, offsets, valid, lane, result_a, result_b);
++    if (lane != 0) return;
++    #pragma unroll
++    for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
++        if (!(valid & (1u << t))) continue;
++        if (Down) {
++            device float *dst = shared ? shared_out + ulong(token[t]) * shape.hidden
++                                : out + (ulong(token[t]) * Q4_ROUTER_K + rank[t]) * shape.hidden;
++            dst[row] = result_a[t];
++            dst[row + 1] = result_b[t];
++        } else {
++            out[activated_offset(shape, token[t], rank[t]) + row] =
++                (result_a[t] * sigmoid(result_a[t])) * result_b[t];
++        }
++    }
++}
++
++#define BATCH_PROJECT_KERNEL(name, SPLIT, DOWN) \
++kernel void name(device const uchar *resident [[buffer(0)]], \
++                 device const uchar *high [[buffer(1)]], \
++                 device const uchar *low [[buffer(2)]], \
++                 constant uchar *lookup [[buffer(3)]], \
++                 device const uint *lists [[buffer(4)]], \
++                 device const moe_batch_tile *tiles [[buffer(5)]], \
++                 device const uint *missing [[buffer(6)]], \
++                 device const float *input [[buffer(7)]], \
++                 device float *out [[buffer(8)]], \
++                 device float *shared_out [[buffer(9)]], \
++                 constant moe_resident_views &views [[buffer(10)]], \
++                 constant moe_shape &shape [[buffer(11)]], \
++                 constant uint &tokens [[buffer(12)]], \
++                 constant q4bp_geometry &layout [[buffer(13)]], \
++                 uint3 group [[threadgroup_position_in_grid]], \
++                 uint3 threads [[threads_per_threadgroup]], \
++                 uint simd [[simdgroup_index_in_threadgroup]], \
++                 uint lane [[thread_index_in_simdgroup]]) { \
++    batch_project<SPLIT, DOWN>(resident, high, low, lookup, lists, tiles, missing, input, out, shared_out, \
++                               views, shape, tokens, layout, group.xy, threads.x, simd, lane); \
++}
++BATCH_PROJECT_KERNEL(moe_batch_gate_up, false, false)
++BATCH_PROJECT_KERNEL(moe_batch_down, false, true)
++BATCH_PROJECT_KERNEL(moe_batch_split_gate_up, true, false)
++BATCH_PROJECT_KERNEL(moe_batch_split_down, true, true)
++#undef BATCH_PROJECT_KERNEL
++
++template <bool Down>
++static inline void shared_tiled(device const uchar *resident, device const float *input,
++                                device float *out, constant moe_resident_views &views,
++                                constant moe_shape &shape, uint tokens, uint2 group,
++                                uint threads, uint simd, uint lane) {
++    uint row = output_row(group.x, simd, threads) * (Down ? MOE_DOWN_ROWS_PER_SIMD : 1);
++    if (row >= (Down ? shape.hidden : shape.shared_intermediate)) return;
++    uint first = group.y * MOE_BATCH_TILE_TOKENS;
++    uint count = min(uint(MOE_BATCH_TILE_TOKENS), tokens - first);
++    ulong4 offsets;
++    #pragma unroll
++    for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t)
++        offsets[t] = Down ? activated_offset(shape, first + t, Q4_ROUTER_K) : ulong(first + t) * shape.hidden;
++    BatchRow a = batch_row(resident, Down ? views.shared_down : views.shared_gate, row);
++    BatchRow b = batch_row(resident, Down ? views.shared_down : views.shared_up, row + (Down ? 1 : 0));
++    float4 ra, rb;
++    batch_affine_dot(a, b, Down ? shape.shared_intermediate : shape.hidden, input, offsets,
++                     (1u << count) - 1u, lane, ra, rb);
++    if (lane != 0) return;
++    #pragma unroll
++    for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
++        if (t >= count) break;
++        if (Down) {
++            ulong i = ulong(first + t) * shape.hidden + row;
++            out[i] = ra[t];
++            out[i + 1] = rb[t];
++        } else {
++            out[activated_offset(shape, first + t, Q4_ROUTER_K) + row] = (ra[t] * sigmoid(ra[t])) * rb[t];
++        }
++    }
++}
++
++kernel void moe_hybrid_gate_up(device const uchar *resident [[buffer(0)]],
++                               device const float *input [[buffer(1)]],
++                               device float *activated [[buffer(2)]],
++                               constant moe_resident_views &views [[buffer(3)]],
++                               constant moe_shape &shape [[buffer(4)]],
++                               constant uint &tokens [[buffer(5)]],
++                               uint3 group [[threadgroup_position_in_grid]],
++                               uint3 threads [[threads_per_threadgroup]],
++                               uint simd [[simdgroup_index_in_threadgroup]],
++                               uint lane [[thread_index_in_simdgroup]]) {
++    shared_tiled<false>(resident, input, activated, views, shape, tokens, group.xy, threads.x, simd, lane);
++}
++
++kernel void moe_hybrid_down(device const uchar *resident [[buffer(0)]],
++                            device const float *activated [[buffer(1)]],
++                            device float *shared [[buffer(2)]],
++                            constant moe_resident_views &views [[buffer(3)]],
++                            constant moe_shape &shape [[buffer(4)]],
++                            constant uint &tokens [[buffer(5)]],
++                            constant moe_expert_view *experts [[buffer(6)]],
++                            device const q4_router_topk *topk [[buffer(7)]],
++                            device uint *missing [[buffer(8)]],
++                            uint3 group [[threadgroup_position_in_grid]],
++                            uint3 threads [[threads_per_threadgroup]],
++                            uint simd [[simdgroup_index_in_threadgroup]],
++                            uint lane [[thread_index_in_simdgroup]]) {
++    shared_tiled<true>(resident, activated, shared, views, shape, tokens, group.xy, threads.x, simd, lane);
++    if (group.x == 0 && simd == 0 && lane == 0) {
++        uint first = group.y * MOE_BATCH_TILE_TOKENS;
++        #pragma unroll
++        for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
++            if (first + t >= tokens) break;
++            missing[first + t] = native_missing(experts, topk[first + t]);
++        }
++    }
++}
+diff --git a/phase2/tests/moe/batched_test.m b/phase2/tests/moe/batched_test.m
+new file mode 100644
+index 0000000000000000000000000000000000000000..87cf5174eb6ea7a31cf8eedb65f4b86e94633f95
+--- /dev/null
++++ b/phase2/tests/moe/batched_test.m
+@@ -0,0 +1,401 @@
++#import "support.h"
++#include "../../diff/fixture.h"
++#include "batched_cpu.h"
++
++@interface BatchCase : NSObject {
++@public
++    moe_shape shape;
++    moe_resident_views views;
++    id<MTLBuffer> resident, slab, table, input;
++    q4_u64 expert_bytes;
++    const char *name;
++}
++@end
++@implementation BatchCase
++@end
++
++static fixture *open_data(const char *path) {
++    fixture *f = NULL;
++    char err[256] = {0};
++    require(fixture_open(path, &f, err, sizeof err) == FIXTURE_OK, "%s: %s", path, err);
++    return f;
++}
++
++static const void *tensor_data(const fixture *f, const char *name, q4_u32 dtype, size_t bytes) {
++    fixture_tensor_view v;
++    require(fixture_tensor(f, name, &v) == FIXTURE_OK && v.tensor.dtype == dtype &&
++            v.tensor.range.bytes == bytes, "%s: missing or wrong size/dtype", name);
++    return v.data;
++}
++
++static q4_u64 weight_bytes(q4_affine_view v) { return v.q.bytes + v.scale.bytes + v.bias.bytes; }
++
++static void load_matrix(const fixture *f, const char *key, q4_affine_view v, id<MTLBuffer> b) {
++    const char *suffix[] = {"q", "scale", "bias"};
++    q4_range range[] = {v.q, v.scale, v.bias};
++    for (unsigned i = 0; i < 3; ++i) {
++        char name[128];
++        snprintf(name, sizeof name, "%s.%s", key, suffix[i]);
++        memcpy(contents_at(b, range[i].offset), tensor_data(f, name, i ? Q4_DTYPE_F16 : Q4_DTYPE_U8, range[i].bytes),
++               range[i].bytes);
++    }
++}
++
++static uint32_t random_u32(uint32_t *seed) {
++    uint32_t v = *seed;
++    v ^= v << 13; v ^= v >> 17; v ^= v << 5;
++    return *seed = v;
++}
++
++static void fill_matrix(q4_affine_view v, id<MTLBuffer> b, uint32_t *seed) {
++    uint32_t *q = contents_at(b, v.q.offset);
++    _Float16 *scale = contents_at(b, v.scale.offset), *bias = contents_at(b, v.bias.offset);
++    for (size_t i = 0; i < v.q.bytes/sizeof(*q); ++i) q[i] = random_u32(seed);
++    for (size_t i = 0; i < v.scale.bytes/sizeof(*scale); ++i) {
++        scale[i] = (_Float16)(0.002f + (random_u32(seed) & 255u) * 0.000003f);
++        bias[i] = (_Float16)(-7.5f * (float)scale[i]);
++    }
++}
++
++static BatchCase *make_case(id<MTLDevice> device, moe_shape s, const fixture *real, const fixture *oracle,
++                            unsigned max_rows, bool overlap, const char *name) {
++    BatchCase *c = [BatchCase new];
++    c->shape = s; c->name = name;
++    NSUInteger bytes = 0;
++    c->views = resident_layout(&bytes, s);
++    c->resident = buffer(device, bytes);
++    c->input = buffer(device, (NSUInteger)max_rows * s.hidden * sizeof(float));
++    c->table = buffer(device, s.experts * sizeof(moe_expert_view));
++    moe_expert_view *entries = c->table.contents;
++    memset(entries, 0, c->table.length);
++    bool active[MOE_MAX_EXPERTS] = {false};
++    uint32_t seed = 0xde5ca771u;
++    float *x = c->input.contents;
++    const char *shared_names[] = {"gate.weight", "shared_expert.gate_proj.weight", "shared_expert.up_proj.weight",
++                                  "shared_expert.down_proj.weight", "shared_expert_gate.weight"};
++    q4_affine_view rv[] = {c->views.router, c->views.shared_gate, c->views.shared_up, c->views.shared_down,
++                           c->views.shared_router};
++    if (real) {
++        for (unsigned i = 0; i < 5; ++i) {
++            char key[128];
++            snprintf(key, sizeof key, "layers.0.mlp.%s", shared_names[i]);
++            load_matrix(real, key, rv[i], c->resident);
++        }
++        memcpy(x, tensor_data(oracle, "moe.in", Q4_DTYPE_F32, c->input.length), c->input.length);
++        const int64_t *ids = tensor_data(oracle, "moe.router.out.2", Q4_DTYPE_I64, max_rows * Q4_ROUTER_K * sizeof(int64_t));
++        for (unsigned i = 0; i < max_rows * Q4_ROUTER_K; ++i) {
++            require(ids[i] >= 0 && ids[i] < s.experts, "real L00 route outside model");
++            active[ids[i]] = true;
++        }
++    } else {
++        for (unsigned i = 1; i < 5; ++i) fill_matrix(rv[i], c->resident, &seed);
++        // Natural routing with independently known winners and nontrivial projections.
++        // Disjoint mode covers 32 distinct groups of eight expert IDs at model geometry.
++        unsigned groups = s.experts / Q4_ROUTER_K;
++        uint8_t *q = contents_at(c->resident, rv[0].q.offset);
++        _Float16 *scale = contents_at(c->resident, rv[0].scale.offset);
++        memset(q, 0, rv[0].q.bytes);
++        memset(contents_at(c->resident, rv[0].bias.offset), 0, rv[0].bias.bytes);
++        for (size_t i = 0; i < rv[0].scale.bytes / sizeof(*scale); ++i) scale[i] = 0.03125f;
++        for (unsigned id = 0; id < s.experts; ++id) {
++            q[id * s.hidden + id / Q4_ROUTER_K] = 8 + id % Q4_ROUTER_K;
++            active[id] = !overlap || id < Q4_ROUTER_K;
++        }
++        for (unsigned row = 0; row < max_rows; ++row) {
++            for (unsigned j = 0; j < s.hidden; ++j)
++                x[row * s.hidden + j] = j < groups ? 0.0f : ((int)(random_u32(&seed) & 255u) - 127) * 0.0008f;
++            x[row * s.hidden + (overlap ? 0 : row % groups)] = 1.0f;
++        }
++    }
++    bytes = 0;
++    for (unsigned id = 0; id < s.experts; ++id) if (active[id]) entries[id] = expert_layout(&bytes, s);
++    c->slab = buffer(device, bytes);
++    for (unsigned id = 0; id < s.experts; ++id) {
++        if (!active[id]) continue;
++        if (real) {
++            char key[128];
++            snprintf(key, sizeof key, "layers.0.experts.%u.gate_up", id);
++            load_matrix(real, key, entries[id].gate_up, c->slab);
++            snprintf(key, sizeof key, "layers.0.experts.%u.down", id);
++            load_matrix(real, key, entries[id].down, c->slab);
++        } else {
++            fill_matrix(entries[id].gate_up, c->slab, &seed);
++            fill_matrix(entries[id].down, c->slab, &seed);
++        }
++        c->expert_bytes = weight_bytes(entries[id].gate_up) + weight_bytes(entries[id].down);
++    }
++    return c;
++}
++
++static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
++
++typedef struct { double gpu_ns; uint64_t host_ns; } batch_time;
++typedef enum { SCALAR, GROUPED, HYBRID } native_path;
++static const char *const path_name[] = {"scalar", "grouped", "hybrid"};
++enum { WARM = 4, MEASURED = 8, REAL_ROWS = 8 };
++
++static batch_time finish_sample(id<MTLCommandBuffer> cmd, id<MTLComputeCommandEncoder> e,
++                                 const char *name, uint64_t begin, uint64_t deadline) {
++    uint64_t before = now_ns();
++    require(before < deadline, "%s exceeded bounded test deadline", name);
++    finish_before(cmd, e, MIN(5 * (uint64_t)NSEC_PER_SEC, deadline - before));
++    return (batch_time){(cmd.GPUEndTime - cmd.GPUStartTime) * 1e9, now_ns() - begin};
++}
++
++static batch_time run_native(id<MTLCommandQueue> queue, BatchCase *c, M1MoE *m, const moe_buffers *b,
++                              unsigned rows, native_path path, uint64_t deadline) {
++    uint64_t begin = now_ns();
++    id<MTLCommandBuffer> cmd = [queue commandBuffer];
++    id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
++    BOOL (*encode)(M1MoE *, id<MTLComputeCommandEncoder>, id<MTLBuffer>, id<MTLBuffer>, id<MTLBuffer>,
++                   const moe_buffers *, q4_u32) = path == HYBRID ? moe_encode_hybrid
++                                               : path == GROUPED ? moe_encode_batched : moe_encode;
++    require(encode(m, e, c->resident, c->slab, c->table, b, rows),
++            "%s rows=%u path=%s failed to encode", c->name, rows, path_name[path]);
++    return finish_sample(cmd, e, c->name, begin, deadline);
++}
++
++static unsigned tiles(unsigned count) { return (count + MOE_BATCH_TILE_TOKENS - 1) / MOE_BATCH_TILE_TOKENS; }
++
++static void verify_native(BatchCase *c, unsigned rows, const moe_workspace *w, const moe_buffers *a,
++                           const moe_buffers *b, const int64_t *known, const float *oracle, bool overlap) {
++    const uint8_t *wa = a->workspace.contents, *wb = b->workspace.contents;
++    require(!memcmp(wa, wb, w->bytes), "%s rows=%u candidate and native FP32 scratch differ", c->name, rows);
++    const float *ya = a->output.contents, *yb = b->output.contents;
++    require(!memcmp(ya, yb, (size_t)rows * c->shape.hidden * sizeof(float)), "%s rows=%u exact output differs", c->name, rows);
++    const q4_router_topk *routes = (const void *)(wa + w->topk);
++    const q4_u32 *missing = (const void *)(wa + w->missing);
++    unsigned counts[MOE_MAX_EXPERTS] = {0};
++    unsigned experts = c->shape.experts;
++    double err = 0.0, norm = 0.0;
++    for (unsigned t = 0; t < rows; ++t) {
++        require(!missing[t], "%s row %u had an unexpected native miss", c->name, t);
++        for (unsigned k = 0; k < Q4_ROUTER_K; ++k) {
++            unsigned id = routes[t].ids[k];
++            require(id < experts, "invalid natural ID");
++            if (known) {
++                bool has = false;
++                for (unsigned j = 0; j < Q4_ROUTER_K; ++j) has |= known[t*Q4_ROUTER_K+j] == id;
++                require(has, "real row %u has route outside packed oracle", t);
++            } else {
++                unsigned g = overlap ? 0 : t % (experts / Q4_ROUTER_K);
++                require(id == Q4_ROUTER_K * g + Q4_ROUTER_K - 1 - k, "%s row %u rank %u wrong natural route", c->name, t, k);
++            }
++            ++counts[id];
++        }
++        for (unsigned j = 0; j < c->shape.hidden; ++j) {
++            unsigned i = t*c->shape.hidden + j;
++            require(isfinite(yb[i]), "nonfinite exact output");
++            if (oracle) {
++                double d = (double)yb[i] - oracle[i];
++                err += d*d; norm += (double)oracle[i]*oracle[i];
++            }
++        }
++    }
++    unsigned unique = 0, routed_tiles = 0, max_rows = 0;
++    for (unsigned id = 0; id < experts; ++id) {
++        unique += counts[id] != 0;
++        routed_tiles += tiles(counts[id]);
++        max_rows = MAX(max_rows, counts[id]);
++    }
++    require(!oracle || sqrt(err/norm) < 3e-5, "real L00 output differs from packed FP32 oracle");
++    if (oracle) printf("packed_vs_native_rel_l2=%.8g\n", sqrt(err/norm));
++    printf("routing scenario=%s rows=%u routed_rows=%u unique=%u mean_rows_per_expert=%.3f max_for_expert=%u routed_tiles=%u shared_tiles=%u tile_rows=%d exact=bitwise\n",
++           c->name, rows, rows*Q4_ROUTER_K, unique, (double)rows*Q4_ROUTER_K/unique, max_rows,
++           routed_tiles, tiles(rows), MOE_BATCH_TILE_TOKENS);
++}
++
++static void run_case(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> lib,
++                     BatchCase *c, unsigned rows, native_path path, bool timing, bool overlap, const fixture *oracle) {
++    NSError *error = nil;
++    M1MoE *m = path == HYBRID ? moe_create_hybrid(device, lib, &c->views, c->shape.intermediate, &error)
++                             : moe_create_batched(device, lib, &c->views, c->shape.intermediate, NO, &error);
++    require(m != nil, "%s pipeline: %s", path_name[path], error.localizedDescription.UTF8String ?: "unknown error");
++    moe_workspace w = layout(m, rows), g = w;
++    if (path == GROUPED) {
++        require(moe_batched_workspace_layout(m, rows, &g), "grouped workspace failed");
++        require(!memcmp(&w, &g, offsetof(moe_workspace, bytes)) && g.bytes >= w.bytes &&
++                g.bytes - w.bytes <= 550000, "grouped workspace offsets/bound changed");
++        moe_workspace ignored;
++        require(!moe_batched_workspace_layout(m, MOE_BATCH_MAX_TOKENS+1, &ignored), "out-of-bounds batch accepted");
++    }
++    const size_t out_bytes = (size_t)rows*c->shape.hidden*sizeof(float);
++    __attribute__((objc_precise_lifetime)) id<MTLBuffer> ws_a = buffer(device, w.bytes), ws_b = buffer(device, g.bytes),
++        out_a = buffer(device, out_bytes), out_b = buffer(device, out_bytes);
++    moe_buffers b[] = {{c->input, ws_a, out_a, 0, 0, 0}, {c->input, ws_b, out_b, 0, 0, 0}};
++    memset(ws_a.contents, 0, ws_a.length); memset(ws_b.contents, 0, ws_b.length);
++    memset(out_a.contents, 0xff, out_a.length); memset(out_b.contents, 0xff, out_b.length);
++    const int64_t *ids = oracle ? tensor_data(oracle, "moe.router.out.2", Q4_DTYPE_I64,
++                                             REAL_ROWS*Q4_ROUTER_K*sizeof(int64_t)) : NULL;
++    const float *expected = oracle ? tensor_data(oracle, "moe.out", Q4_DTYPE_F32,
++                                                 REAL_ROWS*c->shape.hidden*sizeof(float)) : NULL;
++    uint64_t deadline = now_ns() + 25 * (uint64_t)NSEC_PER_SEC;
++    run_native(queue, c, m, &b[0], rows, SCALAR, deadline);
++    run_native(queue, c, m, &b[1], rows, path, deadline);
++    verify_native(c, rows, &w, &b[0], &b[1], ids, expected, overlap);
++    if (!timing) return;
++    uint64_t bytes = rows * (c->expert_bytes * Q4_ROUTER_K + weight_bytes(c->views.router) +
++                             weight_bytes(c->views.shared_router) + weight_bytes(c->views.shared_gate) +
++                             weight_bytes(c->views.shared_up) + weight_bytes(c->views.shared_down));
++    // Each pair consumes identical inputs; both variants reuse the same immutable
++    // weights. The numerator consistently counts logical Q/F16 planes per row.
++    for (unsigned pair = 0; pair < WARM + MEASURED; ++pair)
++        for (unsigned slot = 0; slot < 2; ++slot) {
++            @autoreleasepool {
++                unsigned variant = (pair + slot) & 1;
++                batch_time t = run_native(queue, c, m, &b[variant], rows, variant ? path : SCALAR, deadline);
++                require(t.gpu_ns > 0, "GPU timestamp unavailable");
++                printf("%s,%s,%u,%u,%s,%u,%.0f,%llu,%llu,%.6f\n", pair < WARM ? "warmup" : "measured", c->name,
++                       rows, pair, path_name[variant ? path : SCALAR], slot, t.gpu_ns, (unsigned long long)t.host_ns,
++                       (unsigned long long)bytes, bytes/t.gpu_ns);
++            }
++        }
++    verify_native(c, rows, &w, &b[0], &b[1], ids, expected, overlap);
++}
++
++static void check_hybrid_miss(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> lib, BatchCase *c) {
++    NSError *error = nil;
++    M1MoE *m = moe_create_hybrid(device, lib, &c->views, c->shape.intermediate, &error);
++    require(m != nil, "hybrid pipeline: %s", error.localizedDescription.UTF8String ?: "unknown error");
++    const unsigned rows = 5;
++    moe_workspace w = layout(m, rows);
++    size_t row_bytes = c->shape.hidden * sizeof(float);
++    __attribute__((objc_precise_lifetime)) id<MTLBuffer> ws_a = buffer(device, w.bytes), ws_b = buffer(device, w.bytes),
++        out_a = buffer(device, rows * row_bytes), out_b = buffer(device, rows * row_bytes);
++    moe_buffers b[] = {{c->input, ws_a, out_a, 0, 0, 0}, {c->input, ws_b, out_b, 0, 0, 0}};
++    memset(ws_a.contents, 0xff, w.bytes);
++    memset(ws_b.contents, 0xff, w.bytes);
++    moe_expert_view *entries = c->table.contents;
++    // In the disjoint case this is rank zero of token 4, the sole token in the tail tile.
++    const unsigned id = rows * Q4_ROUTER_K - 1;
++    moe_expert_view saved = entries[id];
++    entries[id] = (moe_expert_view){0};
++    uint64_t deadline = now_ns() + 5 * (uint64_t)NSEC_PER_SEC;
++    run_native(queue, c, m, &b[0], rows, SCALAR, deadline);
++    run_native(queue, c, m, &b[1], rows, HYBRID, deadline);
++    entries[id] = saved;
++    const q4_u32 *ma = contents_at(ws_a, w.missing), *mb = contents_at(ws_b, w.missing);
++    require(!memcmp(ma, mb, rows * sizeof(*ma)) && mb[rows-1] == 1, "incorrect hybrid missing mask");
++    require(!memcmp(out_a.contents, out_b.contents, (rows-1) * row_bytes), "hybrid miss affected another token");
++    const float *y = contents_at(out_b, (rows-1) * row_bytes), *r = contents_at(ws_b, w.routed + (rows-1) * row_bytes);
++    for (unsigned j = 0; j < c->shape.hidden; ++j)
++        require(isnan(y[j]) && isnan(r[j]), "hybrid released a partial sum on a native miss");
++    puts("hybrid_native_miss=tail-rank0 invalid_nan=exact");
++}
++
++static batch_time run_scope(id<MTLCommandQueue> queue, BatchCase *c, M1MoE *m, const moe_buffers *b,
++                             unsigned rows, moe_projection_scope scope, uint64_t deadline) {
++    uint64_t begin = now_ns();
++    id<MTLCommandBuffer> cmd = [queue commandBuffer];
++    id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
++    require(moe_encode_projection_scope(m, e, c->resident, c->slab, c->table, b, rows, scope),
++            "%s rows=%u failed to encode attribution scope %u", c->name, rows, scope);
++    return finish_sample(cmd, e, c->name, begin, deadline);
++}
++
++static void run_attribution(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> lib,
++                            BatchCase *c, unsigned rows) {
++    NSError *error = nil;
++    M1MoE *hybrid = moe_create_hybrid(device, lib, &c->views, c->shape.intermediate, &error);
++    require(hybrid != nil, "hybrid pipeline: %s", error.localizedDescription.UTF8String ?: "unknown error");
++    M1MoE *grouped = moe_create_batched(device, lib, &c->views, c->shape.intermediate, NO, &error);
++    require(grouped != nil, "grouped pipeline: %s", error.localizedDescription.UTF8String ?: "unknown error");
++    moe_workspace w = layout(hybrid, rows), bw;
++    require(moe_batched_workspace_layout(grouped, rows, &bw), "grouped attribution workspace");
++    __attribute__((objc_precise_lifetime)) id<MTLBuffer> ws = buffer(device, bw.bytes),
++        out = buffer(device, (NSUInteger)rows*c->shape.hidden*sizeof(float));
++    moe_buffers b = {c->input, ws, out, 0, 0, 0};
++    uint64_t deadline = now_ns() + 25 * (uint64_t)NSEC_PER_SEC;
++    run_native(queue, c, hybrid, &b, rows, SCALAR, deadline);
++    size_t act_bytes = sizeof(float)*(Q4_ROUTER_K*c->shape.intermediate+c->shape.shared_intermediate) * rows;
++    size_t down_bytes = sizeof(float)*c->shape.hidden*Q4_ROUTER_K*rows;
++    size_t shared_bytes = sizeof(float)*c->shape.hidden*rows;
++    uint8_t *canonical = malloc(act_bytes + down_bytes + shared_bytes);
++    require(canonical != NULL, "attribution reference scratch");
++    void *act = contents_at(ws, w.activated), *down = contents_at(ws, w.down), *shared = contents_at(ws, w.shared);
++    memcpy(canonical, act, act_bytes); memcpy(canonical + act_bytes, down, down_bytes);
++    memcpy(canonical + act_bytes + down_bytes, shared, shared_bytes);
++    for (unsigned use_tiled = 0; use_tiled < 2; ++use_tiled) {
++        memset(act, 0xff, act_bytes); memset(down, 0xff, down_bytes); memset(shared, 0xff, shared_bytes);
++        run_scope(queue, c, hybrid, &b, rows, MOE_PROJECTION_ROUTED, deadline);
++        run_scope(queue, c, hybrid, &b, rows, use_tiled ? MOE_PROJECTION_TILED_SHARED : MOE_PROJECTION_SCALAR_SHARED, deadline);
++        require(!memcmp(canonical, act, act_bytes) && !memcmp(canonical + act_bytes, down, down_bytes) &&
++                !memcmp(canonical + act_bytes + down_bytes, shared, shared_bytes), "attribution projections differ");
++    }
++    free(canonical);
++    const moe_projection_scope scopes[] = {MOE_PROJECTION_ROUTED, MOE_PROJECTION_SCALAR_SHARED,
++                                          MOE_PROJECTION_TILED_SHARED, MOE_PROJECTION_GROUP_PLAN};
++    const char *const names[] = {"scalar-routed", "scalar-shared", "tiled-shared", "grouped-miss-list-plan"};
++    for (unsigned sample = 0; sample < WARM + MEASURED; ++sample)
++        for (unsigned slot = 0; slot < 4; ++slot) {
++            @autoreleasepool {
++                unsigned i = sample & 1 ? 3 - slot : slot;
++                batch_time t = run_scope(queue, c, scopes[i] == MOE_PROJECTION_GROUP_PLAN ? grouped : hybrid,
++                                         &b, rows, scopes[i], deadline);
++                require(t.gpu_ns > 0, "GPU timestamp unavailable");
++                printf("%s,%s,%u,%u,%s,%u,%.0f,%llu\n", sample < WARM ? "warmup" : "measured",
++                       c->name, rows, sample, names[i], slot, t.gpu_ns, (unsigned long long)t.host_ns);
++            }
++        }
++}
++
++#include "batched_split.h"
++
++int main(int argc, const char *argv[]) {
++    @autoreleasepool {
++        if (argc == 2 && !strcmp(argv[1], "cpu")) { check_batch_cpu(); return 0; }
++        require(argc == 5 && (!strcmp(argv[1], "test") || !strcmp(argv[1], "bench") ||
++                !strcmp(argv[1], "hybrid-test") || !strcmp(argv[1], "hybrid-bench") || !strcmp(argv[1], "attrib")),
++                "usage: batched-test {cpu | {test|bench|hybrid-test|hybrid-bench|attrib} METALLIB SOURCE_FIXTURE PACKED_ORACLE}");
++        bool attribution = !strcmp(argv[1], "attrib");
++        native_path path = !strncmp(argv[1], "hybrid-", sizeof("hybrid-") - 1) ? HYBRID : GROUPED;
++        bool timing = !strcmp(argv[1], path == HYBRID ? "hybrid-bench" : "bench");
++        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++        id<MTLLibrary> lib = load_library(device, argv[2]);
++        id<MTLCommandQueue> queue = [device newCommandQueue];
++        require(queue != nil, "Metal command queue unavailable");
++        NSProcessInfo *p = NSProcessInfo.processInfo;
++        printf("device=%s timing=%d thermal_state=%ld low_power=%d command_timeout_s=5 case_timeout_s=25\n",
++               device.name.UTF8String, timing, (long)p.thermalState, p.lowPowerModeEnabled);
++        if (timing) {
++            puts("scope=whole synthetic or single-fixture MoE call; one command buffer, no provisioning or I/O; no cache flush/cold claim, four warmup plus eight paired AB/BA samples per shape");
++            puts("byte_rate=logical Q/FP16 metadata for each projected token row/GPU time, not physical DRAM traffic");
++            puts("phase,scenario,rows,pair,variant,slot,gpu_ns,host_ns,logical_weight_bytes,logical_GB_s");
++        } else if (attribution) {
++            puts("scope=isolated GPU projection pair or grouped native miss/list/plan; not additive and excludes router/combine");
++            puts("phase,scenario,rows,sample,scope,slot,gpu_ns,host_ns");
++        }
++        const moe_shape s = {2048, 512, 512, 256};
++        for (unsigned overlap = 0; overlap < 2; ++overlap) {
++            @autoreleasepool {
++                unsigned max_rows = attribution ? 8 : MOE_BATCH_MAX_TOKENS;
++                BatchCase *c = make_case(device, s, NULL, NULL, max_rows, overlap,
++                                          overlap ? "seeded-collision" : "seeded-disjoint-first32");
++                if (attribution) {
++                    run_attribution(device, queue, lib, c, 8);
++                    continue;
++                }
++                const unsigned rows[] = {1, 4, 8, 16, 17, 256, 512};
++                for (unsigned i = 0; i < sizeof rows/sizeof *rows; ++i) {
++                    @autoreleasepool {
++                        if (!timing || rows[i] != 17) run_case(device, queue, lib, c, rows[i], path, timing, overlap, NULL);
++                    }
++                }
++                if (!overlap && !timing && path == HYBRID) check_hybrid_miss(device, queue, lib, c);
++            }
++        }
++        fixture *source = open_data(argv[3]), *oracle = open_data(argv[4]);
++        fixture_identity f = fixture_get_identity(source), o = fixture_get_identity(oracle);
++        require(f.layer == 0 && o.layer == 0 && !memcmp(f.pack_id, o.pack_id, sizeof f.pack_id), "wrong L00 pack pair");
++        BatchCase *real = make_case(device, s, source, oracle, REAL_ROWS, false, "real-L00-natural");
++        if (attribution) run_attribution(device, queue, lib, real, REAL_ROWS);
++        else {
++            if (path == HYBRID) run_case(device, queue, lib, real, 1, path, timing, false, oracle);
++            run_case(device, queue, lib, real, REAL_ROWS, path, timing, false, oracle);
++        }
++        fixture_close(source); fixture_close(oracle);
++        if (!timing && !attribution && path == GROUPED) check_batched_split(device, queue, lib);
++        printf("status=complete thermal_state=%ld low_power=%d\n", (long)p.thermalState, p.lowPowerModeEnabled);
++    }
++    return 0;
++}
+diff --git a/phase2/tests/moe/batched_cpu.h b/phase2/tests/moe/batched_cpu.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..02ce6bcf915134d816a46b45de21190f0b8208b5
+--- /dev/null
++++ b/phase2/tests/moe/batched_cpu.h
+@@ -0,0 +1,53 @@
++#ifndef M1MOE_TEST_BATCHED_CPU_H
++#define M1MOE_TEST_BATCHED_CPU_H
++
++// CPU proof of the planner envelope and rank encoding, independent of Metal.
++static void check_batch_cpu(void) {
++    uint32_t state = 0x73b8f649u;
++    unsigned cases = 0;
++    for (unsigned n = 1; n <= MOE_BATCH_MAX_TOKENS; ++n) {
++        for (unsigned pattern = 0; pattern < 4; ++pattern) {
++            uint32_t count[MOE_MAX_EXPERTS] = {0};
++            uint32_t last[MOE_MAX_EXPERTS] = {0};
++            unsigned expected_routes = 0;
++            for (unsigned t = 0; t < n; ++t) {
++                if (pattern == 3 && t % 5 == 0) continue; // guarded tokens contribute no tile entries
++                state ^= state << 13; state ^= state >> 17; state ^= state << 5;
++                unsigned start = pattern == 0 ? 0 : pattern == 1 ? 8 * t : state;
++                for (unsigned k = 0; k < Q4_ROUTER_K; ++k) {
++                    unsigned expert = (start + k) % MOE_MAX_EXPERTS;
++                    unsigned route = t * Q4_ROUTER_K + k;
++                    require(route / Q4_ROUTER_K == t && route % Q4_ROUTER_K == k &&
++                            (!count[expert] || last[expert] / Q4_ROUTER_K < t), "CPU route collision");
++                    last[expert] = route;
++                    ++count[expert];
++                    ++expected_routes;
++                }
++            }
++            unsigned tiles = 0, visited = 0;
++            for (unsigned e = 0; e < MOE_MAX_EXPERTS; ++e) {
++                require(count[e] <= n, "per-expert list overflow");
++                for (unsigned row = 0; row < count[e]; row += MOE_BATCH_TILE_TOKENS) {
++                    unsigned tail = MIN(count[e]-row, MOE_BATCH_TILE_TOKENS);
++                    require(tail && row + tail <= count[e], "CPU tile tail overflow");
++                    visited += tail;
++                    ++tiles;
++                }
++            }
++            unsigned bound = (n * Q4_ROUTER_K + (MOE_BATCH_TILE_TOKENS - 1) * MOE_MAX_EXPERTS) / MOE_BATCH_TILE_TOKENS;
++            require(visited == expected_routes && tiles <= bound, "CPU dispatch plan exceeds the workspace bound");
++            ++cases;
++        }
++    }
++    for (unsigned hi = 0; hi < 256; ++hi)
++        for (unsigned lo = 0; lo < 256; ++lo) {
++            unsigned q = q4bp_merge4(hi, lo);
++            for (unsigned k = 0; k < 4; ++k)
++                require(((q >> (4*k)) & 15) == ((((hi >> (2*k)) & 3) << 2) | ((lo >> (2*k)) & 3)),
++                        "CPU split nibble order differs from the packed ABI");
++        }
++    printf("CPU grouped geometry proved cases=%u max_rows=%d tile_rows=%d split_byte_pairs=65536\n",
++           cases, MOE_BATCH_MAX_TOKENS, MOE_BATCH_TILE_TOKENS);
++}
++
++#endif
+diff --git a/phase2/tests/moe/batched_split.h b/phase2/tests/moe/batched_split.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..103d51c9e2358f07448b8156ae7ea3c3460163de
+--- /dev/null
++++ b/phase2/tests/moe/batched_split.h
+@@ -0,0 +1,170 @@
++#ifndef M1MOE_TEST_BATCHED_SPLIT_H
++#define M1MOE_TEST_BATCHED_SPLIT_H
++
++static q4bp_matrix make_planes(q4_affine_view m, NSUInteger *hi, NSUInteger *lo) {
++    q4_range h = reserve(hi, m.q.bytes/2, 256), s = reserve(hi, m.scale.bytes, 256);
++    q4_range b = reserve(hi, m.bias.bytes, 256), l = reserve(lo, m.q.bytes/2, 256);
++    return (q4bp_matrix){m.rows, m.cols, {h.offset,h.bytes}, {s.offset,s.bytes}, {b.offset,b.bytes}, {l.offset,l.bytes}};
++}
++
++static void pack_planes(const uint8_t *src, q4_affine_view m, uint8_t *high, uint8_t *low, q4bp_matrix p) {
++    const uint8_t *q = src + m.q.offset;
++    for (size_t j = 0; j < p.hi.bytes; ++j) {
++        unsigned h = 0, l = 0;
++        for (unsigned k = 0; k < 4; ++k) {
++            unsigned c = q4_nibble(q[2*j + k/2], k);
++            h |= (c >> 2) << (2*k); l |= (c & 3u) << (2*k);
++        }
++        high[p.hi.offset+j] = h;
++        low[p.lo.offset+j] = l;
++    }
++    memcpy(high+p.scale.offset, src+m.scale.offset, p.scale.bytes);
++    memcpy(high+p.bias.offset, src+m.bias.offset, p.bias.bytes);
++}
++
++static float cpu_split_dot(const uint8_t *base, q4_affine_view m, unsigned row, const float *x, bool mid) {
++    unsigned n = m.cols / Q4_GROUP_SIZE;
++    const uint8_t *q = base + m.q.offset + row*(m.cols/2);
++    const _Float16 *s = (const void *)(base + m.scale.offset + row*n*sizeof(*s));
++    const _Float16 *b = (const void *)(base + m.bias.offset + row*n*sizeof(*b));
++    double y = 0;
++    for (unsigned k = 0; k < m.cols; ++k) {
++        unsigned code = q4_nibble(q[k/2], k), g = k / Q4_GROUP_SIZE;
++        float value = mid ? (code & 12) + 1.5f : code;
++        y += ((float)s[g]*value + (float)b[g]) * x[k];
++    }
++    return (float)y;
++}
++
++static void cpu_split_row(BatchCase *c, const moe_workspace *w, const uint8_t *workspace, const float *out,
++                           const q4_router_topk *top, unsigned token, unsigned mask) {
++    const moe_shape s = c->shape;
++    const uint8_t *base = c->slab.contents;
++    const moe_expert_view *table = c->table.contents;
++    const float *x = (const float *)c->input.contents + token*s.hidden;
++    const float *yd = (const float *)(workspace+w->down) + token*Q4_ROUTER_K*s.hidden;
++    const float *shared = (const float *)(workspace+w->shared) + token*s.hidden;
++    const float *gates = (const void *)(workspace+w->shared_gate);
++    float expected[s.hidden];
++    memset(expected, 0, sizeof expected);
++    double err = 0.0, norm = 0.0;
++    for (unsigned k = 0; k < Q4_ROUTER_K; ++k) {
++        bool midpoint = (mask & (1u << k)) != 0;
++        moe_expert_view e = table[top->ids[k]];
++        float z[s.intermediate];
++        for (unsigned j = 0; j < s.intermediate; ++j) {
++            float gate = cpu_split_dot(base, e.gate_up, 2*j, x, midpoint), up = cpu_split_dot(base, e.gate_up, 2*j+1, x, midpoint);
++            z[j] = (gate / (1.0f + expf(-gate))) * up;
++        }
++        for (unsigned j = 0; j < s.hidden; ++j) {
++            float y = cpu_split_dot(base, e.down, j, z, midpoint);
++            double d = (double)yd[k*s.hidden+j] - y;
++            err += d*d; norm += (double)y*y;
++            expected[j] = fmaf(top->weights[k], y, expected[j]);
++        }
++    }
++    double expert_rel = sqrt(err/norm);
++    err = 0; norm = 0;
++    for (unsigned j = 0; j < s.hidden; ++j) {
++        float y = fmaf(gates[token], shared[j], expected[j]);
++        double d = (double)out[token*s.hidden+j] - y;
++        err += d*d; norm += (double)y*y;
++    }
++    double out_rel = sqrt(err/norm);
++    require(expert_rel < 4e-5 && out_rel < 4e-5, "mixed-rank midpoint differs from CPU: %.8g/%.8g", expert_rel, out_rel);
++    printf("mixed_rank_cpu mask=0x%x down_rel_l2=%.8g output_rel_l2=%.8g\n", mask, expert_rel, out_rel);
++}
++
++static void check_batched_split(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> lib) {
++    const moe_shape s = {128, 64, 64, 16};
++    enum { ROWS = 9, MULTI = (1u << 0) | (1u << 5), BOTTOM = 1u << (Q4_ROUTER_K-1) };
++    BatchCase *c = make_case(device, s, NULL, NULL, ROWS, false, "split-seeded-two-expert-groups");
++    NSError *error = nil;
++    M1MoE *m = moe_create_batched(device, lib, &c->views, s.intermediate, YES, &error);
++    require(m != nil, "split/grouped pipeline: %s", error.localizedDescription.UTF8String ?: "unknown error");
++    moe_workspace w = layout(m, ROWS), grouped;
++    require(moe_batched_workspace_layout(m, ROWS, &grouped), "split grouped layout failed");
++    size_t out_bytes = ROWS*s.hidden*sizeof(float), masks_bytes = ROWS*sizeof(q4_u32);
++    __attribute__((objc_precise_lifetime)) id<MTLBuffer> ws_a = buffer(device, w.bytes), ws_b = buffer(device, grouped.bytes),
++        out_a = buffer(device, out_bytes), out_b = buffer(device, out_bytes),
++        verdict_a = buffer(device, ROWS*sizeof(moe_split_verdict)), verdict_b = buffer(device, ROWS*sizeof(moe_split_verdict));
++    moe_buffers a = {c->input, ws_a, out_a, 0, 0, 0}, b = {c->input, ws_b, out_b, 0, 0, 0};
++    const moe_expert_view *table = c->table.contents;
++    NSUInteger hi = 0, lo = 0;
++    q4bp_geometry g = {.hidden=s.hidden, .inter=s.intermediate, .experts=s.experts,
++        .group=Q4BP_GROUP_SIZE, .plane_bits=Q4BP_PLANE_BITS};
++    g.gate_up = make_planes(table[0].gate_up, &hi, &lo);
++    g.down = make_planes(table[0].down, &hi, &lo);
++    g.hi_record_bytes = hi;
++    g.lo_blob_bytes = lo;
++    reserve(&hi, 0, Q4BP_PAGE_BYTES); reserve(&lo, 0, Q4BP_PAGE_BYTES);
++    g.hi_stride = hi; g.lo_stride = lo;
++    __attribute__((objc_precise_lifetime)) id<MTLBuffer>
++        high = buffer(device, hi*s.experts), low = buffer(device, lo*s.experts),
++        ready = buffer(device, s.experts*sizeof(q4_u32)), presence = buffer(device, s.experts*sizeof(q4_u32)),
++        eligibility = buffer(device, masks_bytes);
++    q4_u32 *r = ready.contents, *h = presence.contents, *elig = eligibility.contents;
++    memset(elig, 0, masks_bytes); elig[0] = 1;
++    for (unsigned id = 0; id < s.experts; ++id) {
++        unsigned slot = s.experts-1-id;
++        pack_planes(c->slab.contents, table[id].gate_up, contents_at(high, id*hi), contents_at(low, slot*lo), g.gate_up);
++        pack_planes(c->slab.contents, table[id].down, contents_at(high, id*hi), contents_at(low, slot*lo), g.down);
++    }
++    moe_split_buffers split = {.high=high, .low=low, .ready=ready, .eligible=eligibility,
++        .verdicts=verdict_a, .layer=61, .low_slots=s.experts, .geometry=&g, .high_present=presence};
++    enum { HIT, BOUNDED, RESEARCH, NO_HIGH, BAD_LOW, POLICY_COUNT };
++    const char *names[] = {"all-hit", "bounded-bottom", "research-mixed", "missing-high", "malformed-low"};
++    for (unsigned mode = 0; mode < POLICY_COUNT; ++mode) {
++        split.policy = mode >= RESEARCH ? MOE_SPLIT_RESEARCH_ACTUAL_MISSES : MOE_SPLIT_BOUNDED_BOTTOM;
++        for (unsigned id = 0; id < s.experts; ++id) { r[id] = s.experts-1-id; h[id] = 1; }
++        if (mode == BOUNDED) r[0] = UINT32_MAX; // first expert group's natural rank K-1
++        if (mode >= RESEARCH) { r[7] = UINT32_MAX; r[2] = UINT32_MAX; }
++        if (mode == NO_HIGH) h[6] = 0; // a missing high record even though low is ready
++        if (mode == BAD_LOW) r[6] = s.experts;
++        memset(ws_a.contents, 0xff, ws_a.length); memset(ws_b.contents, 0xff, ws_b.length);
++        memset(out_a.contents, 0xff, out_a.length); memset(out_b.contents, 0xff, out_b.length);
++        if (mode == HIT) {
++            // Native Q4 control has no verdict buffer; the grouped split run below proves both.
++            run_native(queue, c, m, &a, ROWS, false, now_ns()+5*(uint64_t)NSEC_PER_SEC);
++        } else {
++            id<MTLCommandBuffer> cmd = [queue commandBuffer];
++            id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
++            split.verdicts = verdict_a;
++            require(moe_encode_split(m, e, c->resident, &split, &a, ROWS), "scalar split scenario failed");
++            finish(cmd, e);
++        }
++        id<MTLCommandBuffer> cmd = [queue commandBuffer];
++        id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
++        split.verdicts = verdict_b;
++        require(moe_encode_batched_split(m, e, c->resident, &split, &b, ROWS), "grouped split scenario failed");
++        finish(cmd, e);
++        require(!memcmp(out_a.contents, out_b.contents, out_bytes), "grouped split vs exact/scalar split output drift: %s", names[mode]);
++        if (mode != HIT)
++            require(!memcmp(verdict_a.contents, verdict_b.contents, verdict_b.length), "split verdict drift: %s", names[mode]);
++        const moe_split_verdict *v = verdict_b.contents;
++        const q4_router_topk *routes = contents_at(ws_b, w.topk);
++        const float *out = out_b.contents;
++        for (unsigned t = 0; t < ROWS; ++t) {
++            unsigned miss = t%2 || mode == HIT ? 0 : mode == BOUNDED ? BOTTOM : MULTI;
++            if (miss && mode >= NO_HIGH) miss |= 1u<<1;
++            unsigned mid = (mode == RESEARCH || (mode == BOUNDED && t == 0)) ? miss : 0;
++            require(v[t].layer == 61 && v[t].token == t && v[t].missing_mask == miss &&
++                    v[t].midpoint_mask == mid && v[t].replay_mask == (miss & ~mid) &&
++                    !memcmp(v[t].ids, routes[t].ids, sizeof v[t].ids), "wrong outcome %s token %u", names[mode], t);
++            if (v[t].replay_mask) for (unsigned j = 0; j < s.hidden; ++j)
++                require(out[t*s.hidden+j] == 0.0f, "replay leaked partial output");
++        }
++        if (mode == RESEARCH) cpu_split_row(c, &w, ws_b.contents, out, routes, 0, MULTI);
++        printf("split_grouped_case=%s rows=%d parity=bitwise\n", names[mode], ROWS);
++    }
++    id<MTLCommandBuffer> cmd = [queue commandBuffer];
++    id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
++    split.policy = (moe_split_policy)99;
++    require(!moe_encode_batched_split(m, e, c->resident, &split, &b, ROWS), "unknown split policy was accepted");
++    split.policy = MOE_SPLIT_RESEARCH_ACTUAL_MISSES;
++    split.high_present = nil;
++    require(!moe_encode_batched_split(m, e, c->resident, &split, &b, ROWS), "research accepted without checked high map");
++    [e endEncoding];
++}
++
++#endif
+diff --git a/phase2/tests/moe/batched_run.sh b/phase2/tests/moe/batched_run.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..b5689cc6284b025389a6fbe6ab65ea5899debdf2
+--- /dev/null
++++ b/phase2/tests/moe/batched_run.sh
+@@ -0,0 +1,34 @@
++#!/usr/bin/env bash
++set -euo pipefail
++root=$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)
++cd -- "$root"
++mode=${1:-test}
++if [[ $# -gt 1 || ! "$mode" =~ ^(cpu|build|test|bench|hybrid-test|hybrid-bench|attrib)$ ]]; then
++    printf 'usage: %s [cpu | build | test | bench | hybrid-test | hybrid-bench | attrib]\n' "$0" >&2
++    exit 2
++fi
++if [[ ( "$mode" == *bench || "$mode" == attrib ) &&
++      ( "${MTL_DEBUG_LAYER:-0}" != 0 || "${MTL_SHADER_VALIDATION:-0}" != 0 ) ]]; then
++    printf 'Benchmark requires Metal validation disabled\n' >&2
++    exit 2
++fi
++build=$(mktemp -d /tmp/m1moe-batched.XXXXXX)
++trap 'rm -f -- "$build/"{moe.air,moe.metallib,batched-test}; rmdir -- "$build"' EXIT
++xcrun -sdk macosx clang -std=c11 -O3 -DM1MOE_MOE_BENCH_STAGES -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal \
++    src/kernels/moe.m phase2/tests/moe/batched_test.m phase2/diff/fixture.c src/packfmt/internal.c -o "$build/batched-test"
++if [[ "$mode" == cpu ]]; then
++    "$build/batched-test" cpu
++    exit 0
++fi
++xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -DM1MOE_MOE_BENCH_STAGES -Wall -Werror -c src/kernels/moe.metal -o "$build/moe.air"
++xcrun -sdk macosx metallib "$build/moe.air" -o "$build/moe.metallib"
++if [[ "$mode" == build ]]; then exit 0; fi
++printf 'timestamp_utc=%s machine=%s arch=%s macos=%s\n' "$(date -u +%FT%TZ)" "$(sysctl -n hw.model)" "$(uname -m)" "$(sw_vers -productVersion)"
++printf 'build=fresh-local release=-O3 metal_standard=metal3.0 fast_math=off bench_stages=on mode=%s base_commit=%s\n' "$mode" "$(git rev-parse HEAD)"
++printf 'clang=%s metal=%s\n' "$(xcrun -sdk macosx clang -dumpversion)" "$(xcrun -sdk macosx metal --version | awk '/^Apple metal version / {print $4}')"
++printf 'source_sha256=%s\n' "$(shasum -a 256 include/{q4_contract,q4_bitplanes}.h src/kernels/moe.{h,m,metal} \
++    phase2/tests/moe/{support.h,batched_test.m,batched_cpu.h,batched_split.h,batched_run.sh} \
++    phase2/diff/fixture.{h,c} src/packfmt/internal.{h,c} phase2/{fixtures,oracle/results}/L00/index.json | shasum -a 256 | cut -d' ' -f1)"
++printf 'binary_sha256=%s\n' "$(shasum -a 256 "$build/batched-test" | cut -d' ' -f1)"
++printf 'metallib_sha256=%s\n' "$(shasum -a 256 "$build/moe.metallib" | cut -d' ' -f1)"
++"$build/batched-test" "$mode" "$build/moe.metallib" phase2/fixtures/L00 phase2/oracle/results/L00

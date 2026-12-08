@@ -1,0 +1,28 @@
+timestamp_utc=2026-12-08T09:55:29Z machine=Mac17,9 arch=arm64 macos=26.5.1
+build=fresh-local release=-O3 metal_standard=metal3.0 fast_math=off bench_stages=on mode=hybrid-test base_commit=3e782af1845c85107c321adcb8fc6c79bdc19ecc
+clang=21.0.0 metal=32023.883
+source_sha256=845e123e5a9128b520f01f1a820c1498b02b3827e1c72bfd0e8a93dc74f95786
+binary_sha256=f3f7ac27bec0d2fcc2031ac735fbbaadf7bf5a4ff48e053eeea796f9cb138720
+metallib_sha256=e033d9b14250043ff7a9318704411382f112420c7ddf129bbb98b99b260183b5
+2026-12-08 01:55:29.454 batched-test[92804:83237341] Metal API Validation Enabled
+device=Apple M5 Pro timing=0 thermal_state=0 low_power=0 command_timeout_s=5 case_timeout_s=25
+routing scenario=seeded-disjoint-first32 rows=1 routed_rows=8 unique=8 mean_rows_per_expert=1.000 max_for_expert=1 routed_tiles=8 shared_tiles=1 tile_rows=4 exact=bitwise
+routing scenario=seeded-disjoint-first32 rows=4 routed_rows=32 unique=32 mean_rows_per_expert=1.000 max_for_expert=1 routed_tiles=32 shared_tiles=1 tile_rows=4 exact=bitwise
+routing scenario=seeded-disjoint-first32 rows=8 routed_rows=64 unique=64 mean_rows_per_expert=1.000 max_for_expert=1 routed_tiles=64 shared_tiles=2 tile_rows=4 exact=bitwise
+routing scenario=seeded-disjoint-first32 rows=16 routed_rows=128 unique=128 mean_rows_per_expert=1.000 max_for_expert=1 routed_tiles=128 shared_tiles=4 tile_rows=4 exact=bitwise
+routing scenario=seeded-disjoint-first32 rows=17 routed_rows=136 unique=136 mean_rows_per_expert=1.000 max_for_expert=1 routed_tiles=136 shared_tiles=5 tile_rows=4 exact=bitwise
+routing scenario=seeded-disjoint-first32 rows=256 routed_rows=2048 unique=256 mean_rows_per_expert=8.000 max_for_expert=8 routed_tiles=512 shared_tiles=64 tile_rows=4 exact=bitwise
+routing scenario=seeded-disjoint-first32 rows=512 routed_rows=4096 unique=256 mean_rows_per_expert=16.000 max_for_expert=16 routed_tiles=1024 shared_tiles=128 tile_rows=4 exact=bitwise
+hybrid_native_miss=tail-rank0 invalid_nan=exact
+routing scenario=seeded-collision rows=1 routed_rows=8 unique=8 mean_rows_per_expert=1.000 max_for_expert=1 routed_tiles=8 shared_tiles=1 tile_rows=4 exact=bitwise
+routing scenario=seeded-collision rows=4 routed_rows=32 unique=8 mean_rows_per_expert=4.000 max_for_expert=4 routed_tiles=8 shared_tiles=1 tile_rows=4 exact=bitwise
+routing scenario=seeded-collision rows=8 routed_rows=64 unique=8 mean_rows_per_expert=8.000 max_for_expert=8 routed_tiles=16 shared_tiles=2 tile_rows=4 exact=bitwise
+routing scenario=seeded-collision rows=16 routed_rows=128 unique=8 mean_rows_per_expert=16.000 max_for_expert=16 routed_tiles=32 shared_tiles=4 tile_rows=4 exact=bitwise
+routing scenario=seeded-collision rows=17 routed_rows=136 unique=8 mean_rows_per_expert=17.000 max_for_expert=17 routed_tiles=40 shared_tiles=5 tile_rows=4 exact=bitwise
+routing scenario=seeded-collision rows=256 routed_rows=2048 unique=8 mean_rows_per_expert=256.000 max_for_expert=256 routed_tiles=512 shared_tiles=64 tile_rows=4 exact=bitwise
+routing scenario=seeded-collision rows=512 routed_rows=4096 unique=8 mean_rows_per_expert=512.000 max_for_expert=512 routed_tiles=1024 shared_tiles=128 tile_rows=4 exact=bitwise
+packed_vs_native_rel_l2=6.6998028e-07
+routing scenario=real-L00-natural rows=1 routed_rows=8 unique=8 mean_rows_per_expert=1.000 max_for_expert=1 routed_tiles=8 shared_tiles=1 tile_rows=4 exact=bitwise
+packed_vs_native_rel_l2=1.4575487e-06
+routing scenario=real-L00-natural rows=8 routed_rows=64 unique=46 mean_rows_per_expert=1.391 max_for_expert=5 routed_tiles=47 shared_tiles=2 tile_rows=4 exact=bitwise
+status=complete thermal_state=0 low_power=0
