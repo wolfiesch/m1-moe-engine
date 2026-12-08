@@ -1,0 +1,127 @@
+{
+ "gate": "tool-quality-gate/1",
+ "rule": "no cell that passes on base may fail on the candidate",
+ "no_regression": true,
+ "regressions": [],
+ "improvements": [],
+ "base_summary": {
+  "nothink": {
+   "cells": 4,
+   "pass": 3,
+   "truncated": 0,
+   "syntactic_failures": 1,
+   "semantic_failures": 0,
+   "status_counts": {
+    "pass": 3,
+    "invalid_json": 1
+   },
+   "all_pass": false
+  },
+  "think": {
+   "cells": 4,
+   "pass": 3,
+   "truncated": 0,
+   "syntactic_failures": 1,
+   "semantic_failures": 0,
+   "status_counts": {
+    "pass": 3,
+    "invalid_json": 1
+   },
+   "all_pass": false
+  },
+  "all_cells_pass": false
+ },
+ "candidate_summary": {
+  "nothink": {
+   "cells": 4,
+   "pass": 3,
+   "truncated": 0,
+   "syntactic_failures": 1,
+   "semantic_failures": 0,
+   "status_counts": {
+    "pass": 3,
+    "invalid_json": 1
+   },
+   "all_pass": false
+  },
+  "think": {
+   "cells": 4,
+   "pass": 3,
+   "truncated": 1,
+   "syntactic_failures": 0,
+   "semantic_failures": 0,
+   "status_counts": {
+    "pass": 3,
+    "truncated": 1
+   },
+   "all_pass": false
+  },
+  "all_cells_pass": false
+ },
+ "cells": [
+  {
+   "mode": "think",
+   "case": "tool_weather",
+   "base": "pass",
+   "candidate": "pass",
+   "first_divergence": 0,
+   "identical_effective_generation": false
+  },
+  {
+   "mode": "think",
+   "case": "tool_event",
+   "base": "pass",
+   "candidate": "pass",
+   "first_divergence": 9,
+   "identical_effective_generation": false
+  },
+  {
+   "mode": "think",
+   "case": "tool_roundtrip",
+   "base": "pass",
+   "candidate": "pass",
+   "first_divergence": null,
+   "identical_effective_generation": true
+  },
+  {
+   "mode": "think",
+   "case": "tool_json_extract",
+   "base": "invalid_json",
+   "candidate": "truncated",
+   "first_divergence": 19,
+   "identical_effective_generation": false
+  },
+  {
+   "mode": "nothink",
+   "case": "tool_weather",
+   "base": "pass",
+   "candidate": "pass",
+   "first_divergence": null,
+   "identical_effective_generation": true
+  },
+  {
+   "mode": "nothink",
+   "case": "tool_event",
+   "base": "pass",
+   "candidate": "pass",
+   "first_divergence": null,
+   "identical_effective_generation": true
+  },
+  {
+   "mode": "nothink",
+   "case": "tool_roundtrip",
+   "base": "pass",
+   "candidate": "pass",
+   "first_divergence": null,
+   "identical_effective_generation": true
+  },
+  {
+   "mode": "nothink",
+   "case": "tool_json_extract",
+   "base": "invalid_json",
+   "candidate": "invalid_json",
+   "first_divergence": null,
+   "identical_effective_generation": true
+  }
+ ]
+}
