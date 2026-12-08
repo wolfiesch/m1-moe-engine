@@ -1,37 +1,34 @@
-# m1-moe-engine: Qwen4-35B-A3B on M1 and M4 Pro
+# Qwen4-35B-A3B expert streaming on 24 GB M4 Pro
 
-Evaluate a C/Objective-C + Metal engine for **Qwen4-35B-A3B and its 20B n-gram
-table** on M1 (8 GB and 16 GB) and M4 Pro (24 GB). Keep hot experts in RAM
-and read missing experts from SSD.
+Build a single-user text engine for Qwen4-35B-A3B and its 20B n-gram table.
+Target `m4` first: Mac16,8, Apple9 GPU family, Metal 4, 20 GPU cores,
+273 GB/s nominal DRAM bandwidth. The [M4 probe](phase0/probe/results/m4-probe.md)
+measured 6.51 GB/s reading expert-sized blocks at QD16. Secondary targets
+are the 16 GB and 8 GB M1, using the same model and a smaller `--mem-budget`.
 
 ## Status and targets
 
-| Item | State |
-|---|---|
-| ⏳ Plan | This document, 2026-12-07 |
-| 🔄 Phase 0 feasibility receipts | [120-document trace, simulation, and four-target projections](phase0/RESULTS.md) complete. The 16 GB M1 clears the modeled 12 tok/s gate. llama.cpp and oMLX baselines remain unrun. |
-| Hardware | Direct probe hosts: 8 GB M1 and 24 GB M4 Pro (`Mac16,8`). The 16 GB M1 projection uses the 8 GB M1 probe. |
-| ⚠️ Disk | Workstation 15 GB free, `m1-worker` 8.9 GB free (observed 2026-12-07). The packed model needs about 31 GB |
+| Target | Engine budget | Cached experts | Projected decode, tok/s |
+|---|---:|---:|---:|
+| M4 Pro 24 GB, clean | 16 GB | 7,602 | 82.8 |
+| M4 Pro 24 GB, shared with Lima | 12 GB | 5,341 | 63.9 |
+| M1 16 GB | 10 GB | 4,211 | 17.6 |
+| M1 8 GB | 4.5 GB | 1,103 | 7.8 |
 
-| Metric (16 GB M1) | Best known today | Target | Stretch |
-|---|---|---|---|
-| Runs at all | No: smallest Mac build (oMLX oQ3e, Engram on SSD) keeps 18.1 GB in memory; "24 GB not realistic" [1] | Yes, full model, K=8 | Also on 8 GB M1 |
-| Decode, short context | Qwen3.5-35B-A3B (prior generation) on 16 GB **M4**: 6.6 tok/s with experts pruned to K=4 [2] | 12 tok/s at K=8 | 20 tok/s |
-| Prefill, long prompt | 8.6 tok/s (same engine) [2] | 150 tok/s | 400 tok/s (ANE assist) |
-| Engine memory | 18.1 GB [1] | ≤ 10 GB, budget flag | ≤ 4.5 GB on 8 GB M1 |
-| Quality | n/a | Top-1 match and KL vs reference no worse than llama.cpp UD-Q4_K_XL; 100% valid JSON on tool-call suite | Same at 3-bit cold experts |
+The [Phase 0 report](phase0/RESULTS.md) uses K=8, η=0.7 and mean measured
+read costs on self-generated tokens in the held-out replay. These are budget
+projections, not running-engine numbers or measurements of Lima contention.
+The 16 GB M1 projection uses the 8 GB machine's SSD and GPU probe.
 
-Phase 0 combines hardware-specific component measurements with a common routing
-trace. On M4 Pro, compare a 16 GB engine budget (clean) with 12 GB (shared
-with Lima). These are memory-budget scenarios; neither measures VM contention
-or end-to-end engine throughput.
+Keep the quality gate: compare top-1 and KL to the reference using llama.cpp
+UD-Q4_K_XL as a baseline, and require valid JSON on the tool-call suite.
 
 ## Why this is possible
 
 Qwen4-35B-A3B [3]: 40 layers laid out as 10 × (3 Gated DeltaNet + 1 Qwen Sparse
 Attention), each followed by MoE with 256 experts, 8 routed + 1 shared,
-expert width 512, hidden 2048, four hyper-connected 2048-wide residual streams
-(8192 total, mixer rank 256), a one-layer MTP head, and a 20B n-gram table
+expert width 512, hidden 2048, DSV4-style hyper-connections (`hc_count=4`,
+four 2048-wide residual streams, mixer rank 256), a one-layer MTP head, and a 20B n-gram table
 (`per_layer_token_embd`, 128 × 160,003,584). Gather the PLE rows once at input
 for fusion at layer 2 [4].
 
@@ -41,14 +38,13 @@ for fusion at layer 2 [4].
 | Attention, DeltaNet, shared expert, router | ~1.4B | ~0.8 GB | all | RAM |
 | lm_head | 0.51B | 0.29 GB | all | RAM |
 | Token embedding | 0.51B | mmap | 1 row | mmap |
-| Engram table | 20.5B | 11.5 GB (IQ4_NL) | a few rows, ~KB | SSD only |
+| Engram table | 20.5B | 11.52 GB in reference GGUF (IQ4_NL); native v1 uses page-packed affine Q4 | 16 indexed rows | SSD only |
 | MTP block (excluded from Phase 0 decode) | 0.859B | 0.594 GB in the two measured GGUF shards | if enabled | Optional |
 
-Three facts make 16 GB work:
+Three properties motivate SSD streaming:
 
-1. **Experts are the bulk, and only 8 of 256 run per layer.** Routing is
-   skewed, so a cache holding ~37% of experts should serve most lookups.
-   Flash-MoE saw a 71% hit rate caching only 17% of a 209 GB model [5].
+1. **Sparse, clustered expert access.** Only 8 of 256 experts run per layer.
+   Global LRU at 74% cache serves 99.2% of self-token lookups in the replay.
 2. **The Engram table needs no RAM.** Its addresses depend only on token IDs,
    so its rows can be fetched from SSD as soon as a token exists, long before
    layer 2 needs them [6].
@@ -56,45 +52,24 @@ Three facts make 16 GB work:
    ~32 MB DeltaNet state; the 10 sparse-attention layers hold 20 KB/token of
    KV (fp16) and read at most 2,048 selected tokens.
 
-### RAM budget (16 GB M1)
+### Memory and throughput model
 
-| Use | Size |
-|---|---|
-| macOS + light apps | ~6 GB (left alone) |
-| Resident non-expert weights | ~1.1 GB |
-| KV 32K ctx + indexer keys + DeltaNet state | ~0.8 GB |
-| Scratch, command buffers | ~0.3 GB |
-| **Expert cache** | **~6.5 GB = ~37% of experts** |
-| MTP block (only if Phase 6 proves it pays) | Excluded here; budget separately for the chosen packing |
+Subtract 1.448 GB of modeled resident weights, 0.8 GB of state and 0.3 GB
+of scratch from the engine budget. At 1,769,472 bytes per expert, the clean
+M4 budget has room for 7,602 of 10,240 experts. Exclude MTP from v1.
+Check these reservations against actual packed sizes and RSS in Phase 3.
 
-### Decode speed model
+On the clean M4, the on-demand model spends 10.5 ms/token on compute and
+1.5 ms on I/O. Ideal pre-gating raises 82.8 to 88.2 tok/s: only +5.4 even
+before prediction errors. Defer pre-gating beyond v1. Keep exact router K=8:
+`min_weight=0.05` moved average K from 8.00 to 7.94 on all held-out tokens
+(7.96 on self tokens). Drop adaptive K.
 
-`tok/s ≈ 1 / (t_compute + t_io)`
-
-- `t_compute` = 1.66 GB resident bytes per token ÷ (0.7 × 68.25 GB/s) ≈ **35 ms**
-- `t_io` = misses × 1.77 MB ÷ SSD rate. 2.8 GB/s assumed until measured.
-- Serial, no overlap: Flash-MoE found SSD DMA and GPU work contend on the
-  shared memory controller [5]. Phase 0 re-measures that on M1.
-
-| Expert hit rate | Misses/token | I/O | Total | tok/s |
-|---|---|---|---|---|
-| 90% | 32 | 20 ms | 55 ms | 18 |
-| 80% | 64 | 40 ms | 75 ms | 13 |
-| 70% | 96 | 61 ms | 95 ms | 10 |
-| 50% | 160 | 101 ms | 136 ms | 7 |
-
-**The whole project hinges on hit rate at a ~37% cache.** Phase 0 measures it
-from real routing traces before engine code is written.
-
-### Prefill speed model
-
-Chunks of ≥256 tokens touch essentially every expert in each layer, so
-prefill runs layer-major. Each layer streams its uncached experts once per
-chunk in sequential order (~11.6 GB ≈ 4.1 s per chunk), then GEMMs the whole
-chunk. Compute is ~7.6 GFLOP/token against ~1.3 TFLOPS effective fp16, about
-5.8 ms/token. A 4,096-token chunk comes to ~146 tok/s serial and ~170 tok/s
-with overlap. Short prompts stay I/O-bound: a cold 500-token prompt takes
-~3–5 s to first token.
+Prefill is layer-major: stream the union of selected experts once per chunk.
+At 2,048 tokens the M4 model projects **316–394 tok/s**, from zero to 3,600
+already-resident experts; 1,500 gives 345 tok/s. These are prefill reuse
+scenarios, not a pinned decode cache or a measured 394+ lower bound. Measure
+short-prompt TTFT and long-prompt prefill separately.
 
 ## Architecture
 
@@ -122,11 +97,11 @@ flowchart LR
 | Choice | Decision | Evidence or reason |
 |---|---|---|
 | Language | C + Objective-C + Metal; Python only in the offline converter | Flash-MoE's ~7K-line `infer.m` [5]; no framework dispatch overhead |
-| Specialization | Every shape (2048, 512, 256, 128, 16/2 heads) is a Metal function constant; kernels tuned for Apple7 (M1): 32-wide SIMD, 32 KB threadgroup memory, `simdgroup_matrix` for GEMM | "One model, one chip" |
-| Number formats | fp16 activations, fp32 accumulators and DeltaNet state; no bf16 (not native on M1) | Apple7 GPU family |
+| Specialization | Tune the Metal kernels for Apple9 on M4 Pro first; keep the Apple7 path for M1 | Compare outputs on both families |
+| Number formats | fp16 activations, fp32 accumulators and DeltaNet state; BF16 offline reference | Share the engine formats with Apple7 |
 | Expert weights | One contiguous, 16 KB-aligned blob per expert (gate+up interleaved, then down), 4-bit affine, group 64 | One `pread` per expert, fused gate+up matvec |
 | Expert reads | `pread` with `F_NOCACHE` straight into page-aligned slab slots wrapped by `newBufferWithBytesNoCopy` | Avoids storing each expert twice (page cache plus our buffer), which a 16 GB machine cannot afford |
-| Cache | Engine-owned slab with an explicit byte budget; policy chosen in Phase 0 by simulation | Flash-MoE's "trust the OS page cache" won at 48 GB [5] but caused memory-compressor thrash at 16 GB [2]. Both get benchmarked |
+| Cache | Plain global LRU in an explicitly budgeted slab | Higher held-out hit rate than static, decayed LFU and both static+LRU splits at every swept capacity (512 through 8,192 slots) |
 | Hit path | GPU reads an expert→slot table and runs hits without a CPU round trip; misses go to a request list the CPU serves, gated by `MTLSharedEvent` | Removes most of the 40 CPU syncs per token |
 | Engram | Hash on CPU when the token is sampled, rows prefetched by a dedicated I/O thread, fused at layer 2 | Deterministic addressing [6] |
 | DeltaNet | GPU kernel fusing conv1d + gates + delta-rule update (decode); chunkwise parallel form (prefill) | Flash-MoE used CPU BLAS [5]; on M1 the GPU avoids a sync |
@@ -141,10 +116,8 @@ to the experiment backlog; it does not quietly lower the target.
 
 ### Phase 0: feasibility receipts (no engine code)
 
-1. **M1 hardware probe** (`m1-worker`): F_NOCACHE `pread` of 1.77 MB at queue
-   depth 1/2/4/8/16, 4 KB random reads (Engram), achievable 4-bit matvec
-   bandwidth (sets the 0.7 factor), command-buffer round-trip latency, and
-   GPU slowdown while SSD DMA runs (the contention claim).
+1. **Component probes**: expert and 4 KiB reads, fixed-cohort misses, effective
+   Q4 matvec bandwidth, sync and concurrent I/O on both M4 Pro and M1.
 2. **Routing traces** (pc-worker, 32 GB, 1.7 TB disk): llama.cpp
    (Qwen4 support, PR #33626 [7]) at UD-Q4_K_XL with an eval callback for
    per-layer top-8 experts and weights. Save selected router inputs and router
@@ -154,23 +127,41 @@ to the experiment backlog; it does not quietly lower the target.
 3. **Cache simulator**: replay traces and plot hit rate against cache size for
    LRU, aged LFU, static-hot + LRU, per-layer quotas, and Belady (the upper
    bound). Feed the result into the speed model.
-4. **Baselines**: llama.cpp and oMLX on the workstation (kernel reference) and
-   on `m1-worker` (records where they fail).
+4. **Baselines**: run Metal llama.cpp on `m4`; check the oMLX / mlx-lm
+   architecture and quant fit before staging additional weights. Record
+   prefill and decode separately, RSS, swap deltas, pressure and Lima state.
 
-**Gate:** the model predicts ≥12 tok/s at the 16 GB budget using measured
-numbers. Otherwise, rank the fallback levers (adaptive K, 3-bit cold experts,
-pre-gated prefetch) by simulated gain before Phase 1.
+**Projection gate passed:** M1 16 GB exceeds 12 tok/s; M4 Pro exceeds 20
+tok/s at both budgets. Real engine fit, throughput and quality are separate gates.
 
 ### Phase 1: converter, reference, quantization
 
-- Converter runs on pc-worker: reads HF safetensors and emits
-  `resident.bin` + manifest, 40 per-layer expert files, and the Engram table
-  in row layout.
-- Golden activations: per-layer hidden states and logits for 20 fixed prompts
-  from HF transformers in bf16, streaming layers on CPU (pc-worker), with
-  llama.cpp Q8_0 cross-checking a subset.
-- Quantization search: per-tensor-class bit widths for the resident weights
-  (4/5/6/8), measured by KL against the bf16 reference.
+[Worker launch receipt](phase1/results/launch-20261207.json) ·
+[Packed format](phase1/pack/FORMAT.md) ·
+[Frozen prompt identities](phase1/reference/prompts_v1.lock.json).
+The [33-shard source](phase1/results/source-e45bb952.json) produced
+[42 native files](phase1/results/packed-manifest.json.gz), **31,618,842,624
+bytes (29.45 GiB)**. [Verification passed](phase1/results/pack-verification.json):
+full file-section CRC coverage and source-decode checks on 120 experts,
+all verbatim resident tensors, sampled quantized matrices and 2,048 Engram rows.
+The bit plan remains provisional until the KL study and joint evaluation.
+
+- Read the pinned `Qwen/Qwen4-35B-A3B` BF16 checkpoint, revision
+  `e45bb9529f2e6c3f4c2c91984926a3e1619f296d`. Keep the 33 shards on T5
+  until both consumers finish. Validate each file against its pinned hash.
+- Pack `resident.bin`, 40 layer files of 256 individually 16 KiB-aligned
+  experts, and a row-addressable Engram file. Use 4-bit affine groups of 64,
+  interleaved gate/up rows and contiguous down rows for each expert. Record
+  offsets, types, scales, source identities and exclusions in the manifest.
+  Verify packed bytes against independently decoded source slices.
+- Capture per-layer BF16 reference activations and logits for the 20 fixed
+  prompts, loading only the active layer and required Engram rows. Keep the
+  prompt IDs, token IDs and evaluation positions with each capture. A Q8_0
+  cross-check is separate from the BF16 golden oracle.
+- Evaluate 4/5/6/8-bit resident tensor classes against full-vocabulary BF16
+  output probabilities. Compare the same positions and record KL and size
+  for each candidate. An independent class sweep does not validate a joint
+  mixed-precision plan; evaluate the selected combination before release.
 
 **Gate:** packed files round-trip; every quant choice has a recorded KL.
 
@@ -185,17 +176,16 @@ lm_head, sampler. C BPE tokenizer and chat template.
 **Gate:** greedy decoding matches the reference for 256 tokens on all 20
 prompts; KL is within the Phase 1 budget; the tool-call suite parses.
 
-### Phase 3: streaming on M1
+### Phase 3: streaming on M4 Pro, with M1 compatibility
 
-Expert store, slab cache, pread pool, Engram on SSD, `--mem-budget` flag,
-dynamic shrink when macOS reports memory pressure. Runs on `m1-worker` at a
-4.5 GB budget (the 8 GB case); the 16 GB case runs there too with the
-budget emulated, cross-checked by the simulator.
+Expert store, global LRU slab, pread pool and Engram on SSD. Run `--mem-budget`
+at 16 GB and 12 GB on `m4`; shrink under macOS pressure. Test the 4.5 GB
+budget on `m1-worker`. The 10 GB M1 budget needs a 16 GB host for real fit.
 
 **Gate:** output bit-identical to Phase 2 (streaming must not change the
 math); measured tok/s and hit rate within 15% of the Phase 0 model.
 
-### Phase 4: M1 kernel and pipeline tuning
+### Phase 4: M4 Pro kernel and pipeline tuning
 
 Fused gate+up matvec with FMA dequant (`fma(q, s·x, b·x)`, +12% in [5]),
 fused down + weighted combine + residual + norm, one command encoder per
@@ -220,19 +210,20 @@ Each one ships only if it improves tok/s and stays inside the KL budget.
 
 | Lever | Expected effect | Risk |
 |---|---|---|
-| Pre-gated prefetch (route layer l+1 from layer l's residual) | Hides misses | Flash-MoE's early routing lost 38%; retest with confidence-gated top-2 only |
-| Adaptive K (drop routed experts under a weight threshold) | −20–30% expert bytes [INFERENCE] | Quality; measure KL per threshold |
 | 3-bit cold experts, 4-bit hot | ~25% more experts fit | Quality; never 2-bit |
 | MTP self-speculation (verify 2–3 tokens per pass) | Amortizes resident reads | Extra weights reduce cache capacity; Flash-MoE broke even [5]; may win at high hit rates |
-| Static hot set pinned from corpus traces | Better warm start | Workload drift |
 
 **Gate:** 20 tok/s stretch, or a documented ceiling explaining what blocks it.
 
 ### Phase 7: moonshots
 
 - **8 GB M1**: full model at a 4.5 GB budget, ≥5 tok/s.
-- **ANE-assisted prefill**: dense projections and the shared expert on the
-  Neural Engine via CoreML (Anemll route [8]), experts on the GPU; aim 400 tok/s.
+- **ANE-assisted prefill**: prefer the native macOS [maderix/ANE](https://github.com/maderix/ANE)
+  route: `_ANEClient` / `_ANEInMemoryModelDescriptor`, MIL programs and
+  zero-copy `IOSurface` buffers. Offload dense projections and the shared
+  expert; keep routed experts on Metal. Test parity, transfer cost and OS
+  compatibility before claiming 400 tok/s. Keep CoreML as a fallback;
+  Asahi Linux is not the deployment target.
 - **1M context on 16 GB**: KV blocks on SSD, indexer keys (fp8, ~1.3 GB at 1M)
   in RAM; sparse attention reads only the 2,048 selected tokens' KV per layer.
 - **OpenAI-compatible server** with tool calling, usable as an omp model route.
@@ -251,22 +242,20 @@ throttle, so sustained 5-minute runs are recorded separately.
 
 | Risk | Effect | Response |
 |---|---|---|
-| 🔴 Routing too uniform; hit rate < 70% at 37% cache | Decode < 10 tok/s | Phase 0 finds out first; then adaptive K + 3-bit cold experts |
+| Routing changes outside the replay | Lower hit rate and slower decode | Measure unseen cold and warm conversations at both M4 budgets |
 | 🟡 SSD and GPU contention worse on M1 | No overlap; serial pipeline | Already modeled as serial |
 | 🟡 Architecture details missing from the model card (Engram hashing, hyper-connections, indexer) | Wrong output | HF modeling code is the spec; llama.cpp PR [7] is the second opinion; golden activations catch drift |
 | 🟡 macOS memory compressor fights the cache | Stalls | Explicit budget, `F_NOCACHE`, shrink on pressure |
-| 🟡 Tuning on M5 does not transfer | Wasted work | All tuning runs on the M1; the M5 is only for correctness |
+| Kernel tuning does not transfer | Missed throughput targets | Tune on M4 Pro and measure the Apple7 path separately |
 | 🟢 SSD wear | None: the engine only reads, never swaps | n/a |
 
 ## Prerequisites
 
-1. 👉 A 16 GB M1 for final numbers (or confirm the 8 GB `m1-worker` plus an
-   emulated budget is enough).
-2. ⚠️ Disk: ~31 GB packed model on each machine that runs it. Workstation has
-   15 GB free and `m1-worker` 8.9 GB free. Options: free space, or a
-   Thunderbolt NVMe enclosure on the M1 (needs its own speed measurement).
-   Downloads (~70 GB bf16 + 41 GB Engram bf16) and conversion stay on pc-worker.
-3. Private Git repo for this directory once Phase 0 code exists.
+1. Baselines and engine runs on M4 must leave shared processes, including Lima, intact.
+2. Keep temporary BF16 shards on the mounted T5, never in the root HF cache.
+   Maintain at least 50 GB free on `/` and 30 GB on `/mnt/t5-scratch`.
+   Remove the run-owned source after conversion, reference capture and quant search.
+3. Measure secondary 16 GB M1 fit on actual hardware before claiming it.
 
 ## Sources
 

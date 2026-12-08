@@ -1,0 +1,141 @@
+{
+  "verifier": "m1moe-pack verify.py",
+  "format_version": 1,
+  "ok": true,
+  "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+  "source": "T5/source",
+  "out": "packed",
+  "options": {
+    "checksums": "crc",
+    "experts_per_layer": "3",
+    "rows_per_tensor": "24",
+    "engram_rows": 2048,
+    "seed": 1234
+  },
+  "checks": [
+    {
+      "name": "manifest",
+      "status": "pass",
+      "detail": "m1moe-pack v1, pack_id 8efc6d133ee4afebcfb5b526ab2cf6c7"
+    },
+    {
+      "name": "source identity",
+      "status": "pass",
+      "detail": "33 shards, pack_id reproduced"
+    },
+    {
+      "name": "files and headers",
+      "status": "pass",
+      "detail": "42 files, sizes+header crc+pack_id agree"
+    },
+    {
+      "name": "partition coverage",
+      "status": "pass",
+      "detail": "1466 source tensors: resident=894, expert=80, engram=128, omit:vision=333, omit:mtp=31"
+    },
+    {
+      "name": "geometry vs config",
+      "status": "pass",
+      "detail": "experts 256x40 layers, blob 1769472 B, stride 1769472 B (108 pages)"
+    },
+    {
+      "name": "resident layout",
+      "status": "pass",
+      "detail": "894 tensors, planes aligned and disjoint"
+    },
+    {
+      "name": "engram layout",
+      "status": "pass",
+      "detail": "160003584 rows / 128 shards / 72 B rows"
+    },
+    {
+      "name": "checksums (crc)",
+      "status": "pass",
+      "detail": "169 units in 69s: per-expert/tensor/section crc32"
+    },
+    {
+      "name": "experts decode vs source",
+      "status": "pass",
+      "detail": "120 expert blobs decoded; gate/up interleave, padding and Q4 bounds hold"
+    },
+    {
+      "name": "resident decode vs source",
+      "status": "pass",
+      "detail": "248 verbatim tensors byte-exact, 646 affine tensors sampled"
+    },
+    {
+      "name": "engram rows decode vs source",
+      "status": "pass",
+      "detail": "2048 rows (shard edges, head edges, padding boundary, random) decoded; page padding zero"
+    }
+  ],
+  "quantization": {
+    "engram.q4": {
+      "elements": 262144,
+      "rel_rmse": 0.08970298055609818,
+      "worst_err_over_scale": 0.5
+    },
+    "experts.down": {
+      "elements": 125829120,
+      "rel_rmse": 0.09220520925404199,
+      "worst_err_over_scale": 0.5
+    },
+    "experts.gate_up": {
+      "elements": 251658240,
+      "rel_rmse": 0.09376845635424895,
+      "worst_err_over_scale": 0.5
+    },
+    "resident.attn_proj.q4": {
+      "elements": 2457600,
+      "rel_rmse": 0.11518234541441941,
+      "worst_err_over_scale": 0.5
+    },
+    "resident.deltanet_ab.q8": {
+      "elements": 2949120,
+      "rel_rmse": 0.007558151625417393,
+      "worst_err_over_scale": 0.5
+    },
+    "resident.deltanet_proj.q4": {
+      "elements": 5898240,
+      "rel_rmse": 0.10439664203542871,
+      "worst_err_over_scale": 0.5
+    },
+    "resident.embedding.q4": {
+      "elements": 49152,
+      "rel_rmse": 0.09156802351958765,
+      "worst_err_over_scale": 0.5
+    },
+    "resident.engram_fusion.q8": {
+      "elements": 98304,
+      "rel_rmse": 0.005286336856202941,
+      "worst_err_over_scale": 0.5
+    },
+    "resident.hyper_connections.q8": {
+      "elements": 19044352,
+      "rel_rmse": 0.0060561199243647675,
+      "worst_err_over_scale": 0.5
+    },
+    "resident.indexer.q8": {
+      "elements": 491520,
+      "rel_rmse": 0.006691349594585442,
+      "worst_err_over_scale": 0.5
+    },
+    "resident.lm_head.q4": {
+      "elements": 49152,
+      "rel_rmse": 0.09373174352351776,
+      "worst_err_over_scale": 0.5
+    },
+    "resident.router.q8": {
+      "elements": 1966080,
+      "rel_rmse": 0.00621668989792409,
+      "worst_err_over_scale": 0.5
+    },
+    "resident.shared_expert.q4": {
+      "elements": 4505600,
+      "rel_rmse": 0.10911974809717699,
+      "worst_err_over_scale": 0.5
+    }
+  },
+  "plan_provisional": true,
+  "elapsed_s": 183.3
+}
