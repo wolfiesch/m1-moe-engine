@@ -1,0 +1,321 @@
+{
+  "format": "m1moe-batched-affine-receipt-v1",
+  "build_started_utc": "2026-12-08T09:40:07.272569+00:00",
+  "build_reuse": false,
+  "build_mode": "local optimized clang -O2 / Metal -O3 precise math",
+  "build_flags": {
+    "metal": [
+      "xcrun",
+      "-sdk",
+      "macosx",
+      "metal",
+      "-std=metal3.0",
+      "-O3",
+      "-fno-fast-math",
+      "-Wall",
+      "-Wextra",
+      "-Werror"
+    ],
+    "link": [
+      "xcrun",
+      "-sdk",
+      "macosx",
+      "metallib"
+    ],
+    "clang": [
+      "xcrun",
+      "-sdk",
+      "macosx",
+      "clang",
+      "-std=c11",
+      "-O2",
+      "-fobjc-arc",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-framework",
+      "Foundation",
+      "-framework",
+      "Metal"
+    ]
+  },
+  "git_head_before_build": "dbd072e5e58201714146d48688f9d63d0132a369",
+  "source": {
+    "files": {
+      "src/kernels/affine.m": "5717f2a71055b1a9ddca71994b3ee5299c7e3958b30710576918de9a2f09a50d",
+      "phase2/diff/fixture.c": "5c9aefb3cd22a921de536df6182938aaa252e4a914ac6ef12e6ffc1ee27f12e1",
+      "src/packfmt/internal.c": "069762152875d22e26b621bf7cab9cae99f0388b16634502efb75fc0cf9fe68c",
+      "phase2/tests/batched_affine/check.m": "337e89c052533fc5aee82bc7a891e1228432826a786f9fadb9b09f58f3d930f1",
+      "include/q4_contract.h": "9e66e23e2778aa8cea78628bdb6eee023e0e452c6cf1ee6a0d17126163326cd6",
+      "src/kernels/affine.h": "c7da17e78cb4426be9064ed5e1c0456cee958082c6ebf5f097121b5732573fe0",
+      "src/kernels/affine.metal": "4a372139ea14b772b1a02a39c643c5dea390871f1e1fef4991e2ed5884a9b05e",
+      "phase2/diff/fixture.h": "9609b02aa5e5bc88639c4b461738ba7e90522a6de2f3b3cb3b0b55f2c42d30a4",
+      "src/packfmt/internal.h": "4c75ed2437532b4fad79c305212c6f815b11d36523792d6f5ff6419b6e2fd4f7",
+      "phase2/tests/batched_affine/run.py": "1c9773d5a0cc1959a71f2e12ff3756945dff32a2f4b4e02bb9099edf54e5bff3"
+    },
+    "sha256": "27f76a0955cfe743f0e63bb3ca86754624a7f59c40f7dda34ac0deb1ef8968b6"
+  },
+  "fixtures": {
+    "phase2/fixtures/L00": {
+      "index": {
+        "sha256": "419a93e3ddddd438976e39d1fcde688684ff652f69df138f8b7b844b73869fc1",
+        "bytes": 247466,
+        "mtime_ns": 1796715879091417565
+      },
+      "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+      "payload": {
+        "file": "payload.bin",
+        "bytes": 119271424,
+        "sha256": "e034f13f904233e421e07cabc73c854aac797a8c7fbe11e8a87fee5ea11ec700",
+        "alignment": 256
+      }
+    },
+    "phase2/oracle/results/L00": {
+      "index": {
+        "sha256": "1a7ab0e2bd4a2af824c7187f4193d902c7e35bf902321e5d1d223ad98acbf015",
+        "bytes": 10062,
+        "mtime_ns": 1796715913691185116
+      },
+      "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+      "payload": {
+        "file": "payload.bin",
+        "bytes": 3488896,
+        "sha256": "6592420983d7a32c593d36bc0d075caa1e9904feb870365558b6aa803e7b33b3"
+      }
+    },
+    "phase2/fixtures/L03": {
+      "index": {
+        "sha256": "f956aaaffcf86abf5a15aedc46a6d45be67639d0cf60841581054cd03c4840f3",
+        "bytes": 217303,
+        "mtime_ns": 1796715880478503768
+      },
+      "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+      "payload": {
+        "file": "payload.bin",
+        "bytes": 104427008,
+        "sha256": "cbcd1a4d641f83bf678c4b59ba6e609571b48dc18c8f5ef334fb36226dc0d54b",
+        "alignment": 256
+      }
+    },
+    "phase2/oracle/results/L03": {
+      "index": {
+        "sha256": "6755b9e0d306b98a336bdc29fef01bf7f4d47fa70f552b034d15e508556c4d5b",
+        "bytes": 10590,
+        "mtime_ns": 1796715915596131055
+      },
+      "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+      "payload": {
+        "file": "payload.bin",
+        "bytes": 3486976,
+        "sha256": "f8bebe2340e7ed5dba7dfad024ad4e4c2ba70eb50ce398cbcacf47779276dd0a"
+      }
+    }
+  },
+  "host": {
+    "machine_model": "Mac17,9",
+    "arch": "arm64",
+    "macOS": "26.5.1",
+    "os_build": "25F80",
+    "toolchain": "Apple metal version 32023.883 (metalfe-32023.883)\nTarget: air64-apple-darwin25.5.0\nThread model: posix\nInstalledDir: /private/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-v17.6.109.0.IthUNb/Metal.xctoolchain/usr/metal/current/bin"
+  },
+  "scenario": "one isolated projection command buffer per timed dispatch; same immutable resident L00 Q4 Delta QKV or L03 Q8 index QK matrix; FP32 IO and repeated real eight-row activations for T>8",
+  "scope": "GPU command-buffer interval only; not model throughput or startup latency",
+  "baseline": "same binary and metallib, forced q4_affine_encode GEMV for all widths",
+  "candidate": "q4_affine_encode_batched; unchanged GEMV at B1, grouped FP32 kernel at B>=4",
+  "cache_state": "resident buffers with correctness checks before timing; alternating path order between pairs; no OS/GPU purge or cold-cache claim",
+  "warmup_pairs": 2,
+  "measured_pairs": 5,
+  "additional_shape_first_pair": 1,
+  "per_dispatch_timeout_seconds": 10,
+  "overall_workload_timeout_seconds": 65,
+  "raw": "gpu.tsv",
+  "log": "run.log",
+  "built": {
+    "affine.air": {
+      "sha256": "208a2f2e20b4846763ac91e87812f1aa635f8c004af1e856692a38fcd172d38b",
+      "bytes": 8016,
+      "mtime_ns": 1796722807428646772
+    },
+    "affine.metallib": {
+      "sha256": "6ac24c08dfb78b2cce4abc23e67f00098613e5e0bb5744666834a505f012e38c",
+      "bytes": 12307,
+      "mtime_ns": 1796722807572317683
+    },
+    "affine-check": {
+      "sha256": "b61a3f24cec6ed7d64f67f7efb91cb787c3ac58661c405636feed9f115ea2b74",
+      "bytes": 75376,
+      "mtime_ns": 1796722808180929868
+    }
+  },
+  "run_started_utc": "2026-12-08T09:40:08.220292+00:00",
+  "raw_identity": {
+    "sha256": "572d6bc26ab2de24562a7e975fb18bff7c5fb6a6cb4851a1e42413946b91d040",
+    "bytes": 21554,
+    "mtime_ns": 1796722810590484062
+  },
+  "log_identity": {
+    "sha256": "72d51edadee3325f74f0c141552498bb7995c13d0ea743049ed2468a29630229",
+    "bytes": 290,
+    "mtime_ns": 1796722810592143235
+  },
+  "summary": [
+    {
+      "case": "L00-delta-qkv-Q4",
+      "tokens": 1,
+      "gemv": {
+        "first_gpu_seconds": 0.0008135,
+        "median_gpu_seconds": 0.000554833
+      },
+      "batched": {
+        "first_gpu_seconds": 0.000800375,
+        "median_gpu_seconds": 0.000554542
+      },
+      "warm_gemv_over_batched": 1.000524757367341
+    },
+    {
+      "case": "L00-delta-qkv-Q4",
+      "tokens": 4,
+      "gemv": {
+        "first_gpu_seconds": 0.001181458,
+        "median_gpu_seconds": 0.00117475
+      },
+      "batched": {
+        "first_gpu_seconds": 0.0006845,
+        "median_gpu_seconds": 0.000683917
+      },
+      "warm_gemv_over_batched": 1.7176791920657037
+    },
+    {
+      "case": "L00-delta-qkv-Q4",
+      "tokens": 8,
+      "gemv": {
+        "first_gpu_seconds": 0.001477542,
+        "median_gpu_seconds": 0.001290917
+      },
+      "batched": {
+        "first_gpu_seconds": 0.00045775,
+        "median_gpu_seconds": 0.000458208
+      },
+      "warm_gemv_over_batched": 2.8173165898456594
+    },
+    {
+      "case": "L00-delta-qkv-Q4",
+      "tokens": 16,
+      "gemv": {
+        "first_gpu_seconds": 0.002620583,
+        "median_gpu_seconds": 0.002620875
+      },
+      "batched": {
+        "first_gpu_seconds": 0.0009215,
+        "median_gpu_seconds": 0.000921333
+      },
+      "warm_gemv_over_batched": 2.844655515432531
+    },
+    {
+      "case": "L00-delta-qkv-Q4",
+      "tokens": 256,
+      "gemv": {
+        "first_gpu_seconds": 0.042455083,
+        "median_gpu_seconds": 0.042472875
+      },
+      "batched": {
+        "first_gpu_seconds": 0.014568542,
+        "median_gpu_seconds": 0.01457275
+      },
+      "warm_gemv_over_batched": 2.9145408382083
+    },
+    {
+      "case": "L00-delta-qkv-Q4",
+      "tokens": 512,
+      "gemv": {
+        "first_gpu_seconds": 0.08531125,
+        "median_gpu_seconds": 0.0853625
+      },
+      "batched": {
+        "first_gpu_seconds": 0.029132958,
+        "median_gpu_seconds": 0.029239625
+      },
+      "warm_gemv_over_batched": 2.9194115861609027
+    },
+    {
+      "case": "L03-index-qk-Q8",
+      "tokens": 1,
+      "gemv": {
+        "first_gpu_seconds": 4.0583e-05,
+        "median_gpu_seconds": 3.4042e-05
+      },
+      "batched": {
+        "first_gpu_seconds": 3.4125e-05,
+        "median_gpu_seconds": 3.4083e-05
+      },
+      "warm_gemv_over_batched": 0.9987970542499193
+    },
+    {
+      "case": "L03-index-qk-Q8",
+      "tokens": 4,
+      "gemv": {
+        "first_gpu_seconds": 7.6833e-05,
+        "median_gpu_seconds": 5.95e-05
+      },
+      "batched": {
+        "first_gpu_seconds": 4.1875e-05,
+        "median_gpu_seconds": 4.1333e-05
+      },
+      "warm_gemv_over_batched": 1.4395277381269205
+    },
+    {
+      "case": "L03-index-qk-Q8",
+      "tokens": 8,
+      "gemv": {
+        "first_gpu_seconds": 9.6125e-05,
+        "median_gpu_seconds": 9.3417e-05
+      },
+      "batched": {
+        "first_gpu_seconds": 4.6417e-05,
+        "median_gpu_seconds": 4.6417e-05
+      },
+      "warm_gemv_over_batched": 2.0125600534287007
+    },
+    {
+      "case": "L03-index-qk-Q8",
+      "tokens": 16,
+      "gemv": {
+        "first_gpu_seconds": 0.000183708,
+        "median_gpu_seconds": 0.000181708
+      },
+      "batched": {
+        "first_gpu_seconds": 7.7292e-05,
+        "median_gpu_seconds": 7.7375e-05
+      },
+      "warm_gemv_over_batched": 2.3484071082390954
+    },
+    {
+      "case": "L03-index-qk-Q8",
+      "tokens": 256,
+      "gemv": {
+        "first_gpu_seconds": 0.002879375,
+        "median_gpu_seconds": 0.002873
+      },
+      "batched": {
+        "first_gpu_seconds": 0.001097792,
+        "median_gpu_seconds": 0.001097375
+      },
+      "warm_gemv_over_batched": 2.6180658389338194
+    },
+    {
+      "case": "L03-index-qk-Q8",
+      "tokens": 512,
+      "gemv": {
+        "first_gpu_seconds": 0.005910542,
+        "median_gpu_seconds": 0.005893625
+      },
+      "batched": {
+        "first_gpu_seconds": 0.00218,
+        "median_gpu_seconds": 0.002181833
+      },
+      "warm_gemv_over_batched": 2.7012264458370554
+    }
+  ],
+  "status": "completed",
+  "finished_utc": "2026-12-08T09:40:10.632623+00:00"
+}

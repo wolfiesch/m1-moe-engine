@@ -8,7 +8,7 @@
 
 @implementation Q4HCMetal {
 @package
-    id<MTLComputePipelineState> affine;
+    id<MTLComputePipelineState> affine, affineBatch;
 #define DECLARE(name) id<MTLComputePipelineState> name;
     HC_PIPELINES(DECLARE)
 #undef DECLARE
@@ -18,6 +18,8 @@
     if (!(self = [super init])) return nil;
     affine = q4_affine_pipeline(device, library, error);
     if (!affine) return nil;
+    affineBatch = q4_affine_batch_pipeline(device, library, error);
+    if (!affineBatch) return nil;
 #define LOAD(name) do { \
     id<MTLFunction> f = [library newFunctionWithName:@#name]; \
     if (!f) { \
@@ -82,19 +84,19 @@ static void threads(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState
     [enc dispatchThreads:MTLSizeMake(x,y,1) threadsPerThreadgroup:MTLSizeMake(p.threadExecutionWidth,1,1)];
 }
 
-static void project(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_weight w,
+static BOOL project(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_weight w,
                     hc_slice x, hc_slice y, q4_u32 rows, q4_u32 tokens) {
     const q4_affine_view v = w.layout.affine;
     if (v.bits == 4 || v.bits == 8) {
-        q4_affine_encode(enc, gpu->affine, w.buffer, v, x.buffer, x.offset, y.buffer, y.offset,
-                         tokens, Q4_DTYPE_F32, Q4_DTYPE_F32);
-        return;
+        return q4_affine_encode_batched(enc, gpu->affine, gpu->affineBatch, w.buffer, v,
+                                        x.buffer, x.offset, y.buffer, y.offset, tokens, Q4_DTYPE_F32, Q4_DTYPE_F32);
     }
     [enc setComputePipelineState:gpu->hc_other_projection];
     bind(enc, (hc_slice){w.buffer,0}, 0);
     ARG(w.layout,1);
     bind(enc,x,2); bind(enc,y,3);
     groups(enc,gpu->hc_other_projection,rows,tokens);
+    return YES;
 }
 
 static NSUInteger floats(NSUInteger items) { return items*sizeof(float); }
@@ -135,11 +137,11 @@ BOOL hc_encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile til
     bind(enc,hidden,0); bind(enc,(hc_slice){w->norm.buffer,0},1); ARG(w->norm.layout.raw,2);
     bind(enc,norm,3); ARG(tile,4);
     groups(enc,gpu->hc_norm,Q4_HC_STREAMS,tile.tokens);
-    project(gpu,enc,w->down,norm,lo,w->rank,tile.tokens);
+    if (!project(gpu,enc,w->down,norm,lo,w->rank,tile.tokens)) return NO;
     [enc setComputePipelineState:gpu->hc_rank_silu]; bind(enc,lo,0);
     threads(enc,gpu->hc_rank_silu,(NSUInteger)tile.tokens*w->rank,1);
-    project(gpu,enc,w->up,lo,gate,width,tile.tokens);
-    if (has_inject) project(gpu,enc,w->inject,norm,injection,Q4_HC_STREAMS,tile.tokens);
+    if (!project(gpu,enc,w->up,lo,gate,width,tile.tokens) ||
+        (has_inject && !project(gpu,enc,w->inject,norm,injection,Q4_HC_STREAMS,tile.tokens))) return NO;
     [enc setComputePipelineState:gpu->hc_mix_out];
     bind(enc,norm,0); bind(enc,gate,1); bind(enc,mixed,2); bind(enc,has_inject ? injection : mixed,3);
     ARG(tile,4); ARG(has_inject,5);
@@ -203,8 +205,8 @@ hc_slice hc_encode_ple(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile
     bind(enc,(hc_slice){w->rows.buffer,0},0); ARG(w->rows.layout,1);
     bind(enc,has_indices ? io.indices : hidden,2); bind(enc,embedding,3); ARG(p,4);
     threads(enc,gpu->hc_ple_gather,embed,tile.tokens);
-    project(gpu,enc,w->key,embedding,key,width,tile.tokens);
-    project(gpu,enc,w->value,embedding,value,tile.hidden,tile.tokens);
+    if (!project(gpu,enc,w->key,embedding,key,width,tile.tokens) ||
+        !project(gpu,enc,w->value,embedding,value,tile.hidden,tile.tokens)) return invalid;
     [enc setComputePipelineState:gpu->hc_ple_gate];
     bind(enc,key,0); bind(enc,hidden,1);
     bind(enc,(hc_slice){w->norm_key.buffer,0},2); ARG(w->norm_key.layout.raw,3);

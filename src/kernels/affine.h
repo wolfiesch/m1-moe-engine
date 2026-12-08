@@ -1,7 +1,12 @@
 #ifndef M1MOE_AFFINE_H
 #define M1MOE_AFFINE_H
-#import <Metal/Metal.h>
 #include "../../include/q4_contract.h"
+
+enum { Q4_AFFINE_BATCH_ROWS = 4, Q4_AFFINE_BATCH_TOKENS = 8 };
+
+#ifndef __METAL_VERSION__
+#import <Metal/Metal.h>
+
 
 #ifdef __cplusplus
 extern "C" {
@@ -15,7 +20,23 @@ BOOL q4_affine_encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineSta
                       id<MTLBuffer> weights, q4_affine_view v,
                       id<MTLBuffer> input, NSUInteger inputOffset, id<MTLBuffer> output, NSUInteger outputOffset,
                       uint32_t tokens, uint32_t inputDtype, uint32_t outputDtype);
+
+/* Set the mode for subsequent encodes on this calling thread (initially YES).
+ * Returns the previous mode for scoped restoration. NO forces the old GEMV
+ * without changing any PSOs, command buffers, or other threads. */
+BOOL q4_affine_set_batch_enabled(BOOL enabled);
+
+/* As above, but groups four or more token rows in a tiled FP32 projection.
+ * Up to three tokens use the unchanged GEMV baseline. No scratch, padding,
+ * or format conversion is required from the caller. */
+id<MTLComputePipelineState> q4_affine_batch_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, NSError **error);
+BOOL q4_affine_encode_batched(id<MTLComputeCommandEncoder> enc,
+                              id<MTLComputePipelineState> baseline, id<MTLComputePipelineState> batch,
+                              id<MTLBuffer> weights, q4_affine_view v,
+                              id<MTLBuffer> input, NSUInteger inputOffset, id<MTLBuffer> output, NSUInteger outputOffset,
+                              uint32_t tokens, uint32_t inputDtype, uint32_t outputDtype);
 #ifdef __cplusplus
 }
+#endif
 #endif
 #endif

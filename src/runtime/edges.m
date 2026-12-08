@@ -204,7 +204,7 @@ static int prefetch(const packfmt *pack, id<MTLDevice> device, Q4EdgePLE *p, Q4E
     id<MTLDevice> _device;
     id<MTLBuffer> _resident;
     Q4HCMetal *_hc;
-    id<MTLComputePipelineState> _embed, _select, _affine, _argmaxPartial, _argmaxFinish;
+    id<MTLComputePipelineState> _embed, _select, _affine, _affineBatch, _argmaxPartial, _argmaxFinish;
     hc_weight _embedding, _head;
     hc_mix_weights _mixer;
     NSDictionary<NSNumber *,Q4EdgePLE *> *_ple;
@@ -240,6 +240,7 @@ static int prefetch(const packfmt *pack, id<MTLDevice> device, Q4EdgePLE *p, Q4E
     }
     if (!(_hc = [[Q4HCMetal alloc] initWithDevice:device library:library error:error]) ||
         !(_affine = q4_affine_pipeline(device,library,error)) ||
+        !(_affineBatch = q4_affine_batch_pipeline(device,library,error)) ||
         !(_embed = pipeline(device,library,@"edges_embed_tile",error)) ||
         !(_select = pipeline(device,library,@"edges_select",error)) ||
         !(_argmaxPartial = pipeline(device,library,@"edges_argmax_partial",error)) ||
@@ -453,8 +454,8 @@ static int prefetch(const packfmt *pack, id<MTLDevice> device, Q4EdgePLE *p, Q4E
 
 - (BOOL)encodeLogits:(id<MTLComputeCommandEncoder>)enc mixed:(hc_slice)mixed
                output:(id<MTLBuffer>)output count:(uint32_t)count error:(NSError **)error {
-    return q4_affine_encode(enc,_affine,_resident,_head.layout.affine,mixed.buffer,mixed.offset,output,0,
-                            count,Q4_DTYPE_F32,Q4_DTYPE_F32) ||
+    return q4_affine_encode_batched(enc,_affine,_affineBatch,_resident,_head.layout.affine,
+                                   mixed.buffer,mixed.offset,output,0,count,Q4_DTYPE_F32,Q4_DTYPE_F32) ||
            failure(error,PACKFMT_INVALID,@"Cannot encode native LM head");
 }
 

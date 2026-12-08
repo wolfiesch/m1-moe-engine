@@ -1,0 +1,385 @@
+case	tokens	rows	cols	bits	phase	pair	pair_order	path	gpu_seconds
+L00-delta-qkv-Q4	1	8192	2048	4	first	0	0	gemv	
+L00-delta-qkv-Q4	1	8192	2048	4	first	0	0	gemv	0.000813500
+L00-delta-qkv-Q4	1	8192	2048	4	first	0	1	batched	
+L00-delta-qkv-Q4	1	8192	2048	4	first	0	1	batched	0.000800375
+L00-delta-qkv-Q4	1	8192	2048	4	warmup	1	0	batched	
+L00-delta-qkv-Q4	1	8192	2048	4	warmup	1	0	batched	0.000797083
+L00-delta-qkv-Q4	1	8192	2048	4	warmup	1	1	gemv	
+L00-delta-qkv-Q4	1	8192	2048	4	warmup	1	1	gemv	0.000795667
+L00-delta-qkv-Q4	1	8192	2048	4	warmup	2	0	gemv	
+L00-delta-qkv-Q4	1	8192	2048	4	warmup	2	0	gemv	0.000592000
+L00-delta-qkv-Q4	1	8192	2048	4	warmup	2	1	batched	
+L00-delta-qkv-Q4	1	8192	2048	4	warmup	2	1	batched	0.000634667
+L00-delta-qkv-Q4	1	8192	2048	4	measured	3	0	batched	
+L00-delta-qkv-Q4	1	8192	2048	4	measured	3	0	batched	0.000796417
+L00-delta-qkv-Q4	1	8192	2048	4	measured	3	1	gemv	
+L00-delta-qkv-Q4	1	8192	2048	4	measured	3	1	gemv	0.000795625
+L00-delta-qkv-Q4	1	8192	2048	4	measured	4	0	gemv	
+L00-delta-qkv-Q4	1	8192	2048	4	measured	4	0	gemv	0.000818250
+L00-delta-qkv-Q4	1	8192	2048	4	measured	4	1	batched	
+L00-delta-qkv-Q4	1	8192	2048	4	measured	4	1	batched	0.000699625
+L00-delta-qkv-Q4	1	8192	2048	4	measured	5	0	batched	
+L00-delta-qkv-Q4	1	8192	2048	4	measured	5	0	batched	0.000553958
+L00-delta-qkv-Q4	1	8192	2048	4	measured	5	1	gemv	
+L00-delta-qkv-Q4	1	8192	2048	4	measured	5	1	gemv	0.000554833
+L00-delta-qkv-Q4	1	8192	2048	4	measured	6	0	gemv	
+L00-delta-qkv-Q4	1	8192	2048	4	measured	6	0	gemv	0.000553208
+L00-delta-qkv-Q4	1	8192	2048	4	measured	6	1	batched	
+L00-delta-qkv-Q4	1	8192	2048	4	measured	6	1	batched	0.000552917
+L00-delta-qkv-Q4	1	8192	2048	4	measured	7	0	batched	
+L00-delta-qkv-Q4	1	8192	2048	4	measured	7	0	batched	0.000554542
+L00-delta-qkv-Q4	1	8192	2048	4	measured	7	1	gemv	
+L00-delta-qkv-Q4	1	8192	2048	4	measured	7	1	gemv	0.000337542
+L03-index-qk-Q8	1	640	2048	8	first	0	0	gemv	
+L03-index-qk-Q8	1	640	2048	8	first	0	0	gemv	0.000040583
+L03-index-qk-Q8	1	640	2048	8	first	0	1	batched	
+L03-index-qk-Q8	1	640	2048	8	first	0	1	batched	0.000034125
+L03-index-qk-Q8	1	640	2048	8	warmup	1	0	batched	
+L03-index-qk-Q8	1	640	2048	8	warmup	1	0	batched	0.000034042
+L03-index-qk-Q8	1	640	2048	8	warmup	1	1	gemv	
+L03-index-qk-Q8	1	640	2048	8	warmup	1	1	gemv	0.000034042
+L03-index-qk-Q8	1	640	2048	8	warmup	2	0	gemv	
+L03-index-qk-Q8	1	640	2048	8	warmup	2	0	gemv	0.000033875
+L03-index-qk-Q8	1	640	2048	8	warmup	2	1	batched	
+L03-index-qk-Q8	1	640	2048	8	warmup	2	1	batched	0.000034167
+L03-index-qk-Q8	1	640	2048	8	measured	3	0	batched	
+L03-index-qk-Q8	1	640	2048	8	measured	3	0	batched	0.000034083
+L03-index-qk-Q8	1	640	2048	8	measured	3	1	gemv	
+L03-index-qk-Q8	1	640	2048	8	measured	3	1	gemv	0.000034083
+L03-index-qk-Q8	1	640	2048	8	measured	4	0	gemv	
+L03-index-qk-Q8	1	640	2048	8	measured	4	0	gemv	0.000034042
+L03-index-qk-Q8	1	640	2048	8	measured	4	1	batched	
+L03-index-qk-Q8	1	640	2048	8	measured	4	1	batched	0.000033875
+L03-index-qk-Q8	1	640	2048	8	measured	5	0	batched	
+L03-index-qk-Q8	1	640	2048	8	measured	5	0	batched	0.000034083
+L03-index-qk-Q8	1	640	2048	8	measured	5	1	gemv	
+L03-index-qk-Q8	1	640	2048	8	measured	5	1	gemv	0.000034125
+L03-index-qk-Q8	1	640	2048	8	measured	6	0	gemv	
+L03-index-qk-Q8	1	640	2048	8	measured	6	0	gemv	0.000034000
+L03-index-qk-Q8	1	640	2048	8	measured	6	1	batched	
+L03-index-qk-Q8	1	640	2048	8	measured	6	1	batched	0.000050125
+L03-index-qk-Q8	1	640	2048	8	measured	7	0	batched	
+L03-index-qk-Q8	1	640	2048	8	measured	7	0	batched	0.000034083
+L03-index-qk-Q8	1	640	2048	8	measured	7	1	gemv	
+L03-index-qk-Q8	1	640	2048	8	measured	7	1	gemv	0.000033917
+L00-delta-qkv-Q4	4	8192	2048	4	first	0	0	gemv	
+L00-delta-qkv-Q4	4	8192	2048	4	first	0	0	gemv	0.001181458
+L00-delta-qkv-Q4	4	8192	2048	4	first	0	1	batched	
+L00-delta-qkv-Q4	4	8192	2048	4	first	0	1	batched	0.000684500
+L00-delta-qkv-Q4	4	8192	2048	4	warmup	1	0	batched	
+L00-delta-qkv-Q4	4	8192	2048	4	warmup	1	0	batched	0.000684875
+L00-delta-qkv-Q4	4	8192	2048	4	warmup	1	1	gemv	
+L00-delta-qkv-Q4	4	8192	2048	4	warmup	1	1	gemv	0.001175750
+L00-delta-qkv-Q4	4	8192	2048	4	warmup	2	0	gemv	
+L00-delta-qkv-Q4	4	8192	2048	4	warmup	2	0	gemv	0.001257625
+L00-delta-qkv-Q4	4	8192	2048	4	warmup	2	1	batched	
+L00-delta-qkv-Q4	4	8192	2048	4	warmup	2	1	batched	0.000683833
+L00-delta-qkv-Q4	4	8192	2048	4	measured	3	0	batched	
+L00-delta-qkv-Q4	4	8192	2048	4	measured	3	0	batched	0.000684333
+L00-delta-qkv-Q4	4	8192	2048	4	measured	3	1	gemv	
+L00-delta-qkv-Q4	4	8192	2048	4	measured	3	1	gemv	0.001175250
+L00-delta-qkv-Q4	4	8192	2048	4	measured	4	0	gemv	
+L00-delta-qkv-Q4	4	8192	2048	4	measured	4	0	gemv	0.001175875
+L00-delta-qkv-Q4	4	8192	2048	4	measured	4	1	batched	
+L00-delta-qkv-Q4	4	8192	2048	4	measured	4	1	batched	0.000683917
+L00-delta-qkv-Q4	4	8192	2048	4	measured	5	0	batched	
+L00-delta-qkv-Q4	4	8192	2048	4	measured	5	0	batched	0.000684000
+L00-delta-qkv-Q4	4	8192	2048	4	measured	5	1	gemv	
+L00-delta-qkv-Q4	4	8192	2048	4	measured	5	1	gemv	0.001174750
+L00-delta-qkv-Q4	4	8192	2048	4	measured	6	0	gemv	
+L00-delta-qkv-Q4	4	8192	2048	4	measured	6	0	gemv	0.001050583
+L00-delta-qkv-Q4	4	8192	2048	4	measured	6	1	batched	
+L00-delta-qkv-Q4	4	8192	2048	4	measured	6	1	batched	0.000559875
+L00-delta-qkv-Q4	4	8192	2048	4	measured	7	0	batched	
+L00-delta-qkv-Q4	4	8192	2048	4	measured	7	0	batched	0.000560125
+L00-delta-qkv-Q4	4	8192	2048	4	measured	7	1	gemv	
+L00-delta-qkv-Q4	4	8192	2048	4	measured	7	1	gemv	0.000963458
+L03-index-qk-Q8	4	640	2048	8	first	0	0	gemv	
+L03-index-qk-Q8	4	640	2048	8	first	0	0	gemv	0.000076833
+L03-index-qk-Q8	4	640	2048	8	first	0	1	batched	
+L03-index-qk-Q8	4	640	2048	8	first	0	1	batched	0.000041875
+L03-index-qk-Q8	4	640	2048	8	warmup	1	0	batched	
+L03-index-qk-Q8	4	640	2048	8	warmup	1	0	batched	0.000041625
+L03-index-qk-Q8	4	640	2048	8	warmup	1	1	gemv	
+L03-index-qk-Q8	4	640	2048	8	warmup	1	1	gemv	0.000059625
+L03-index-qk-Q8	4	640	2048	8	warmup	2	0	gemv	
+L03-index-qk-Q8	4	640	2048	8	warmup	2	0	gemv	0.000059417
+L03-index-qk-Q8	4	640	2048	8	warmup	2	1	batched	
+L03-index-qk-Q8	4	640	2048	8	warmup	2	1	batched	0.000041500
+L03-index-qk-Q8	4	640	2048	8	measured	3	0	batched	
+L03-index-qk-Q8	4	640	2048	8	measured	3	0	batched	0.000041208
+L03-index-qk-Q8	4	640	2048	8	measured	3	1	gemv	
+L03-index-qk-Q8	4	640	2048	8	measured	3	1	gemv	0.000059500
+L03-index-qk-Q8	4	640	2048	8	measured	4	0	gemv	
+L03-index-qk-Q8	4	640	2048	8	measured	4	0	gemv	0.000059250
+L03-index-qk-Q8	4	640	2048	8	measured	4	1	batched	
+L03-index-qk-Q8	4	640	2048	8	measured	4	1	batched	0.000041750
+L03-index-qk-Q8	4	640	2048	8	measured	5	0	batched	
+L03-index-qk-Q8	4	640	2048	8	measured	5	0	batched	0.000041167
+L03-index-qk-Q8	4	640	2048	8	measured	5	1	gemv	
+L03-index-qk-Q8	4	640	2048	8	measured	5	1	gemv	0.000059833
+L03-index-qk-Q8	4	640	2048	8	measured	6	0	gemv	
+L03-index-qk-Q8	4	640	2048	8	measured	6	0	gemv	0.000059208
+L03-index-qk-Q8	4	640	2048	8	measured	6	1	batched	
+L03-index-qk-Q8	4	640	2048	8	measured	6	1	batched	0.000041542
+L03-index-qk-Q8	4	640	2048	8	measured	7	0	batched	
+L03-index-qk-Q8	4	640	2048	8	measured	7	0	batched	0.000041333
+L03-index-qk-Q8	4	640	2048	8	measured	7	1	gemv	
+L03-index-qk-Q8	4	640	2048	8	measured	7	1	gemv	0.000059792
+L00-delta-qkv-Q4	8	8192	2048	4	first	0	0	gemv	
+L00-delta-qkv-Q4	8	8192	2048	4	first	0	0	gemv	0.001477542
+L00-delta-qkv-Q4	8	8192	2048	4	first	0	1	batched	
+L00-delta-qkv-Q4	8	8192	2048	4	first	0	1	batched	0.000457750
+L00-delta-qkv-Q4	8	8192	2048	4	warmup	1	0	batched	
+L00-delta-qkv-Q4	8	8192	2048	4	warmup	1	0	batched	0.000458500
+L00-delta-qkv-Q4	8	8192	2048	4	warmup	1	1	gemv	
+L00-delta-qkv-Q4	8	8192	2048	4	warmup	1	1	gemv	0.001302958
+L00-delta-qkv-Q4	8	8192	2048	4	warmup	2	0	gemv	
+L00-delta-qkv-Q4	8	8192	2048	4	warmup	2	0	gemv	0.001290875
+L00-delta-qkv-Q4	8	8192	2048	4	warmup	2	1	batched	
+L00-delta-qkv-Q4	8	8192	2048	4	warmup	2	1	batched	0.000458583
+L00-delta-qkv-Q4	8	8192	2048	4	measured	3	0	batched	
+L00-delta-qkv-Q4	8	8192	2048	4	measured	3	0	batched	0.000457250
+L00-delta-qkv-Q4	8	8192	2048	4	measured	3	1	gemv	
+L00-delta-qkv-Q4	8	8192	2048	4	measured	3	1	gemv	0.001291583
+L00-delta-qkv-Q4	8	8192	2048	4	measured	4	0	gemv	
+L00-delta-qkv-Q4	8	8192	2048	4	measured	4	0	gemv	0.001290750
+L00-delta-qkv-Q4	8	8192	2048	4	measured	4	1	batched	
+L00-delta-qkv-Q4	8	8192	2048	4	measured	4	1	batched	0.000458208
+L00-delta-qkv-Q4	8	8192	2048	4	measured	5	0	batched	
+L00-delta-qkv-Q4	8	8192	2048	4	measured	5	0	batched	0.000458875
+L00-delta-qkv-Q4	8	8192	2048	4	measured	5	1	gemv	
+L00-delta-qkv-Q4	8	8192	2048	4	measured	5	1	gemv	0.001290917
+L00-delta-qkv-Q4	8	8192	2048	4	measured	6	0	gemv	
+L00-delta-qkv-Q4	8	8192	2048	4	measured	6	0	gemv	0.001290792
+L00-delta-qkv-Q4	8	8192	2048	4	measured	6	1	batched	
+L00-delta-qkv-Q4	8	8192	2048	4	measured	6	1	batched	0.000458625
+L00-delta-qkv-Q4	8	8192	2048	4	measured	7	0	batched	
+L00-delta-qkv-Q4	8	8192	2048	4	measured	7	0	batched	0.000457458
+L00-delta-qkv-Q4	8	8192	2048	4	measured	7	1	gemv	
+L00-delta-qkv-Q4	8	8192	2048	4	measured	7	1	gemv	0.001291000
+L03-index-qk-Q8	8	640	2048	8	first	0	0	gemv	
+L03-index-qk-Q8	8	640	2048	8	first	0	0	gemv	0.000096125
+L03-index-qk-Q8	8	640	2048	8	first	0	1	batched	
+L03-index-qk-Q8	8	640	2048	8	first	0	1	batched	0.000046417
+L03-index-qk-Q8	8	640	2048	8	warmup	1	0	batched	
+L03-index-qk-Q8	8	640	2048	8	warmup	1	0	batched	0.000046875
+L03-index-qk-Q8	8	640	2048	8	warmup	1	1	gemv	
+L03-index-qk-Q8	8	640	2048	8	warmup	1	1	gemv	0.000093750
+L03-index-qk-Q8	8	640	2048	8	warmup	2	0	gemv	
+L03-index-qk-Q8	8	640	2048	8	warmup	2	0	gemv	0.000093625
+L03-index-qk-Q8	8	640	2048	8	warmup	2	1	batched	
+L03-index-qk-Q8	8	640	2048	8	warmup	2	1	batched	0.000046458
+L03-index-qk-Q8	8	640	2048	8	measured	3	0	batched	
+L03-index-qk-Q8	8	640	2048	8	measured	3	0	batched	0.000045833
+L03-index-qk-Q8	8	640	2048	8	measured	3	1	gemv	
+L03-index-qk-Q8	8	640	2048	8	measured	3	1	gemv	0.000093333
+L03-index-qk-Q8	8	640	2048	8	measured	4	0	gemv	
+L03-index-qk-Q8	8	640	2048	8	measured	4	0	gemv	0.000093708
+L03-index-qk-Q8	8	640	2048	8	measured	4	1	batched	
+L03-index-qk-Q8	8	640	2048	8	measured	4	1	batched	0.000046417
+L03-index-qk-Q8	8	640	2048	8	measured	5	0	batched	
+L03-index-qk-Q8	8	640	2048	8	measured	5	0	batched	0.000046750
+L03-index-qk-Q8	8	640	2048	8	measured	5	1	gemv	
+L03-index-qk-Q8	8	640	2048	8	measured	5	1	gemv	0.000093625
+L03-index-qk-Q8	8	640	2048	8	measured	6	0	gemv	
+L03-index-qk-Q8	8	640	2048	8	measured	6	0	gemv	0.000093417
+L03-index-qk-Q8	8	640	2048	8	measured	6	1	batched	
+L03-index-qk-Q8	8	640	2048	8	measured	6	1	batched	0.000045667
+L03-index-qk-Q8	8	640	2048	8	measured	7	0	batched	
+L03-index-qk-Q8	8	640	2048	8	measured	7	0	batched	0.000046625
+L03-index-qk-Q8	8	640	2048	8	measured	7	1	gemv	
+L03-index-qk-Q8	8	640	2048	8	measured	7	1	gemv	0.000093375
+L00-delta-qkv-Q4	16	8192	2048	4	first	0	0	gemv	
+L00-delta-qkv-Q4	16	8192	2048	4	first	0	0	gemv	0.002620583
+L00-delta-qkv-Q4	16	8192	2048	4	first	0	1	batched	
+L00-delta-qkv-Q4	16	8192	2048	4	first	0	1	batched	0.000921500
+L00-delta-qkv-Q4	16	8192	2048	4	warmup	1	0	batched	
+L00-delta-qkv-Q4	16	8192	2048	4	warmup	1	0	batched	0.000921250
+L00-delta-qkv-Q4	16	8192	2048	4	warmup	1	1	gemv	
+L00-delta-qkv-Q4	16	8192	2048	4	warmup	1	1	gemv	0.002621125
+L00-delta-qkv-Q4	16	8192	2048	4	warmup	2	0	gemv	
+L00-delta-qkv-Q4	16	8192	2048	4	warmup	2	0	gemv	0.002621750
+L00-delta-qkv-Q4	16	8192	2048	4	warmup	2	1	batched	
+L00-delta-qkv-Q4	16	8192	2048	4	warmup	2	1	batched	0.000922167
+L00-delta-qkv-Q4	16	8192	2048	4	measured	3	0	batched	
+L00-delta-qkv-Q4	16	8192	2048	4	measured	3	0	batched	0.000919875
+L00-delta-qkv-Q4	16	8192	2048	4	measured	3	1	gemv	
+L00-delta-qkv-Q4	16	8192	2048	4	measured	3	1	gemv	0.002620292
+L00-delta-qkv-Q4	16	8192	2048	4	measured	4	0	gemv	
+L00-delta-qkv-Q4	16	8192	2048	4	measured	4	0	gemv	0.002633375
+L00-delta-qkv-Q4	16	8192	2048	4	measured	4	1	batched	
+L00-delta-qkv-Q4	16	8192	2048	4	measured	4	1	batched	0.000921333
+L00-delta-qkv-Q4	16	8192	2048	4	measured	5	0	batched	
+L00-delta-qkv-Q4	16	8192	2048	4	measured	5	0	batched	0.000922625
+L00-delta-qkv-Q4	16	8192	2048	4	measured	5	1	gemv	
+L00-delta-qkv-Q4	16	8192	2048	4	measured	5	1	gemv	0.002621000
+L00-delta-qkv-Q4	16	8192	2048	4	measured	6	0	gemv	
+L00-delta-qkv-Q4	16	8192	2048	4	measured	6	0	gemv	0.002619417
+L00-delta-qkv-Q4	16	8192	2048	4	measured	6	1	batched	
+L00-delta-qkv-Q4	16	8192	2048	4	measured	6	1	batched	0.000922708
+L00-delta-qkv-Q4	16	8192	2048	4	measured	7	0	batched	
+L00-delta-qkv-Q4	16	8192	2048	4	measured	7	0	batched	0.000920958
+L00-delta-qkv-Q4	16	8192	2048	4	measured	7	1	gemv	
+L00-delta-qkv-Q4	16	8192	2048	4	measured	7	1	gemv	0.002620875
+L03-index-qk-Q8	16	640	2048	8	first	0	0	gemv	
+L03-index-qk-Q8	16	640	2048	8	first	0	0	gemv	0.000183708
+L03-index-qk-Q8	16	640	2048	8	first	0	1	batched	
+L03-index-qk-Q8	16	640	2048	8	first	0	1	batched	0.000077292
+L03-index-qk-Q8	16	640	2048	8	warmup	1	0	batched	
+L03-index-qk-Q8	16	640	2048	8	warmup	1	0	batched	0.000076833
+L03-index-qk-Q8	16	640	2048	8	warmup	1	1	gemv	
+L03-index-qk-Q8	16	640	2048	8	warmup	1	1	gemv	0.000182625
+L03-index-qk-Q8	16	640	2048	8	warmup	2	0	gemv	
+L03-index-qk-Q8	16	640	2048	8	warmup	2	0	gemv	0.000182208
+L03-index-qk-Q8	16	640	2048	8	warmup	2	1	batched	
+L03-index-qk-Q8	16	640	2048	8	warmup	2	1	batched	0.000077250
+L03-index-qk-Q8	16	640	2048	8	measured	3	0	batched	
+L03-index-qk-Q8	16	640	2048	8	measured	3	0	batched	0.000077375
+L03-index-qk-Q8	16	640	2048	8	measured	3	1	gemv	
+L03-index-qk-Q8	16	640	2048	8	measured	3	1	gemv	0.000181625
+L03-index-qk-Q8	16	640	2048	8	measured	4	0	gemv	
+L03-index-qk-Q8	16	640	2048	8	measured	4	0	gemv	0.000181583
+L03-index-qk-Q8	16	640	2048	8	measured	4	1	batched	
+L03-index-qk-Q8	16	640	2048	8	measured	4	1	batched	0.000077083
+L03-index-qk-Q8	16	640	2048	8	measured	5	0	batched	
+L03-index-qk-Q8	16	640	2048	8	measured	5	0	batched	0.000077667
+L03-index-qk-Q8	16	640	2048	8	measured	5	1	gemv	
+L03-index-qk-Q8	16	640	2048	8	measured	5	1	gemv	0.000182250
+L03-index-qk-Q8	16	640	2048	8	measured	6	0	gemv	
+L03-index-qk-Q8	16	640	2048	8	measured	6	0	gemv	0.000181875
+L03-index-qk-Q8	16	640	2048	8	measured	6	1	batched	
+L03-index-qk-Q8	16	640	2048	8	measured	6	1	batched	0.000077292
+L03-index-qk-Q8	16	640	2048	8	measured	7	0	batched	
+L03-index-qk-Q8	16	640	2048	8	measured	7	0	batched	0.000077375
+L03-index-qk-Q8	16	640	2048	8	measured	7	1	gemv	
+L03-index-qk-Q8	16	640	2048	8	measured	7	1	gemv	0.000181708
+L00-delta-qkv-Q4	256	8192	2048	4	first	0	0	gemv	
+L00-delta-qkv-Q4	256	8192	2048	4	first	0	0	gemv	0.042455083
+L00-delta-qkv-Q4	256	8192	2048	4	first	0	1	batched	
+L00-delta-qkv-Q4	256	8192	2048	4	first	0	1	batched	0.014568542
+L00-delta-qkv-Q4	256	8192	2048	4	warmup	1	0	batched	
+L00-delta-qkv-Q4	256	8192	2048	4	warmup	1	0	batched	0.014572375
+L00-delta-qkv-Q4	256	8192	2048	4	warmup	1	1	gemv	
+L00-delta-qkv-Q4	256	8192	2048	4	warmup	1	1	gemv	0.042431000
+L00-delta-qkv-Q4	256	8192	2048	4	warmup	2	0	gemv	
+L00-delta-qkv-Q4	256	8192	2048	4	warmup	2	0	gemv	0.042467250
+L00-delta-qkv-Q4	256	8192	2048	4	warmup	2	1	batched	
+L00-delta-qkv-Q4	256	8192	2048	4	warmup	2	1	batched	0.014677458
+L00-delta-qkv-Q4	256	8192	2048	4	measured	3	0	batched	
+L00-delta-qkv-Q4	256	8192	2048	4	measured	3	0	batched	0.014565625
+L00-delta-qkv-Q4	256	8192	2048	4	measured	3	1	gemv	
+L00-delta-qkv-Q4	256	8192	2048	4	measured	3	1	gemv	0.042468208
+L00-delta-qkv-Q4	256	8192	2048	4	measured	4	0	gemv	
+L00-delta-qkv-Q4	256	8192	2048	4	measured	4	0	gemv	0.042472875
+L00-delta-qkv-Q4	256	8192	2048	4	measured	4	1	batched	
+L00-delta-qkv-Q4	256	8192	2048	4	measured	4	1	batched	0.014572750
+L00-delta-qkv-Q4	256	8192	2048	4	measured	5	0	batched	
+L00-delta-qkv-Q4	256	8192	2048	4	measured	5	0	batched	0.014603000
+L00-delta-qkv-Q4	256	8192	2048	4	measured	5	1	gemv	
+L00-delta-qkv-Q4	256	8192	2048	4	measured	5	1	gemv	0.042446375
+L00-delta-qkv-Q4	256	8192	2048	4	measured	6	0	gemv	
+L00-delta-qkv-Q4	256	8192	2048	4	measured	6	0	gemv	0.042539250
+L00-delta-qkv-Q4	256	8192	2048	4	measured	6	1	batched	
+L00-delta-qkv-Q4	256	8192	2048	4	measured	6	1	batched	0.014566750
+L00-delta-qkv-Q4	256	8192	2048	4	measured	7	0	batched	
+L00-delta-qkv-Q4	256	8192	2048	4	measured	7	0	batched	0.014660125
+L00-delta-qkv-Q4	256	8192	2048	4	measured	7	1	gemv	
+L00-delta-qkv-Q4	256	8192	2048	4	measured	7	1	gemv	0.042473292
+L03-index-qk-Q8	256	640	2048	8	first	0	0	gemv	
+L03-index-qk-Q8	256	640	2048	8	first	0	0	gemv	0.002879375
+L03-index-qk-Q8	256	640	2048	8	first	0	1	batched	
+L03-index-qk-Q8	256	640	2048	8	first	0	1	batched	0.001097792
+L03-index-qk-Q8	256	640	2048	8	warmup	1	0	batched	
+L03-index-qk-Q8	256	640	2048	8	warmup	1	0	batched	0.001155250
+L03-index-qk-Q8	256	640	2048	8	warmup	1	1	gemv	
+L03-index-qk-Q8	256	640	2048	8	warmup	1	1	gemv	0.002883375
+L03-index-qk-Q8	256	640	2048	8	warmup	2	0	gemv	
+L03-index-qk-Q8	256	640	2048	8	warmup	2	0	gemv	0.002872750
+L03-index-qk-Q8	256	640	2048	8	warmup	2	1	batched	
+L03-index-qk-Q8	256	640	2048	8	warmup	2	1	batched	0.001106750
+L03-index-qk-Q8	256	640	2048	8	measured	3	0	batched	
+L03-index-qk-Q8	256	640	2048	8	measured	3	0	batched	0.001097042
+L03-index-qk-Q8	256	640	2048	8	measured	3	1	gemv	
+L03-index-qk-Q8	256	640	2048	8	measured	3	1	gemv	0.002873000
+L03-index-qk-Q8	256	640	2048	8	measured	4	0	gemv	
+L03-index-qk-Q8	256	640	2048	8	measured	4	0	gemv	0.002873000
+L03-index-qk-Q8	256	640	2048	8	measured	4	1	batched	
+L03-index-qk-Q8	256	640	2048	8	measured	4	1	batched	0.001097125
+L03-index-qk-Q8	256	640	2048	8	measured	5	0	batched	
+L03-index-qk-Q8	256	640	2048	8	measured	5	0	batched	0.001097875
+L03-index-qk-Q8	256	640	2048	8	measured	5	1	gemv	
+L03-index-qk-Q8	256	640	2048	8	measured	5	1	gemv	0.002872417
+L03-index-qk-Q8	256	640	2048	8	measured	6	0	gemv	
+L03-index-qk-Q8	256	640	2048	8	measured	6	0	gemv	0.002872458
+L03-index-qk-Q8	256	640	2048	8	measured	6	1	batched	
+L03-index-qk-Q8	256	640	2048	8	measured	6	1	batched	0.001097375
+L03-index-qk-Q8	256	640	2048	8	measured	7	0	batched	
+L03-index-qk-Q8	256	640	2048	8	measured	7	0	batched	0.001098458
+L03-index-qk-Q8	256	640	2048	8	measured	7	1	gemv	
+L03-index-qk-Q8	256	640	2048	8	measured	7	1	gemv	0.002873000
+L00-delta-qkv-Q4	512	8192	2048	4	first	0	0	gemv	
+L00-delta-qkv-Q4	512	8192	2048	4	first	0	0	gemv	0.085311250
+L00-delta-qkv-Q4	512	8192	2048	4	first	0	1	batched	
+L00-delta-qkv-Q4	512	8192	2048	4	first	0	1	batched	0.029132958
+L00-delta-qkv-Q4	512	8192	2048	4	warmup	1	0	batched	
+L00-delta-qkv-Q4	512	8192	2048	4	warmup	1	0	batched	0.029134458
+L00-delta-qkv-Q4	512	8192	2048	4	warmup	1	1	gemv	
+L00-delta-qkv-Q4	512	8192	2048	4	warmup	1	1	gemv	0.085336208
+L00-delta-qkv-Q4	512	8192	2048	4	warmup	2	0	gemv	
+L00-delta-qkv-Q4	512	8192	2048	4	warmup	2	0	gemv	0.085316792
+L00-delta-qkv-Q4	512	8192	2048	4	warmup	2	1	batched	
+L00-delta-qkv-Q4	512	8192	2048	4	warmup	2	1	batched	0.029237500
+L00-delta-qkv-Q4	512	8192	2048	4	measured	3	0	batched	
+L00-delta-qkv-Q4	512	8192	2048	4	measured	3	0	batched	0.029122292
+L00-delta-qkv-Q4	512	8192	2048	4	measured	3	1	gemv	
+L00-delta-qkv-Q4	512	8192	2048	4	measured	3	1	gemv	0.085551875
+L00-delta-qkv-Q4	512	8192	2048	4	measured	4	0	gemv	
+L00-delta-qkv-Q4	512	8192	2048	4	measured	4	0	gemv	0.085365792
+L00-delta-qkv-Q4	512	8192	2048	4	measured	4	1	batched	
+L00-delta-qkv-Q4	512	8192	2048	4	measured	4	1	batched	0.029292625
+L00-delta-qkv-Q4	512	8192	2048	4	measured	5	0	batched	
+L00-delta-qkv-Q4	512	8192	2048	4	measured	5	0	batched	0.029239625
+L00-delta-qkv-Q4	512	8192	2048	4	measured	5	1	gemv	
+L00-delta-qkv-Q4	512	8192	2048	4	measured	5	1	gemv	0.085362500
+L00-delta-qkv-Q4	512	8192	2048	4	measured	6	0	gemv	
+L00-delta-qkv-Q4	512	8192	2048	4	measured	6	0	gemv	0.085324583
+L00-delta-qkv-Q4	512	8192	2048	4	measured	6	1	batched	
+L00-delta-qkv-Q4	512	8192	2048	4	measured	6	1	batched	0.029135708
+L00-delta-qkv-Q4	512	8192	2048	4	measured	7	0	batched	
+L00-delta-qkv-Q4	512	8192	2048	4	measured	7	0	batched	0.029260250
+L00-delta-qkv-Q4	512	8192	2048	4	measured	7	1	gemv	
+L00-delta-qkv-Q4	512	8192	2048	4	measured	7	1	gemv	0.085304500
+L03-index-qk-Q8	512	640	2048	8	first	0	0	gemv	
+L03-index-qk-Q8	512	640	2048	8	first	0	0	gemv	0.005910542
+L03-index-qk-Q8	512	640	2048	8	first	0	1	batched	
+L03-index-qk-Q8	512	640	2048	8	first	0	1	batched	0.002180000
+L03-index-qk-Q8	512	640	2048	8	warmup	1	0	batched	
+L03-index-qk-Q8	512	640	2048	8	warmup	1	0	batched	0.002177750
+L03-index-qk-Q8	512	640	2048	8	warmup	1	1	gemv	
+L03-index-qk-Q8	512	640	2048	8	warmup	1	1	gemv	0.005936125
+L03-index-qk-Q8	512	640	2048	8	warmup	2	0	gemv	
+L03-index-qk-Q8	512	640	2048	8	warmup	2	0	gemv	0.006102083
+L03-index-qk-Q8	512	640	2048	8	warmup	2	1	batched	
+L03-index-qk-Q8	512	640	2048	8	warmup	2	1	batched	0.002256875
+L03-index-qk-Q8	512	640	2048	8	measured	3	0	batched	
+L03-index-qk-Q8	512	640	2048	8	measured	3	0	batched	0.002181833
+L03-index-qk-Q8	512	640	2048	8	measured	3	1	gemv	
+L03-index-qk-Q8	512	640	2048	8	measured	3	1	gemv	0.005893625
+L03-index-qk-Q8	512	640	2048	8	measured	4	0	gemv	
+L03-index-qk-Q8	512	640	2048	8	measured	4	0	gemv	0.005760167
+L03-index-qk-Q8	512	640	2048	8	measured	4	1	batched	
+L03-index-qk-Q8	512	640	2048	8	measured	4	1	batched	0.002188833
+L03-index-qk-Q8	512	640	2048	8	measured	5	0	batched	
+L03-index-qk-Q8	512	640	2048	8	measured	5	0	batched	0.002239875
+L03-index-qk-Q8	512	640	2048	8	measured	5	1	gemv	
+L03-index-qk-Q8	512	640	2048	8	measured	5	1	gemv	0.005773375
+L03-index-qk-Q8	512	640	2048	8	measured	6	0	gemv	
+L03-index-qk-Q8	512	640	2048	8	measured	6	0	gemv	0.005898375
+L03-index-qk-Q8	512	640	2048	8	measured	6	1	batched	
+L03-index-qk-Q8	512	640	2048	8	measured	6	1	batched	0.002181292
+L03-index-qk-Q8	512	640	2048	8	measured	7	0	batched	
+L03-index-qk-Q8	512	640	2048	8	measured	7	0	batched	0.002178833
+L03-index-qk-Q8	512	640	2048	8	measured	7	1	gemv	
+L03-index-qk-Q8	512	640	2048	8	measured	7	1	gemv	0.006146417

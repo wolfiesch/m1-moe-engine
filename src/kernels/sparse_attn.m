@@ -6,7 +6,7 @@
 @public
     id<MTLDevice> device;
     id<MTLBuffer> weights, frequencies;
-    id<MTLComputePipelineState> project, norm, pool, save_tail, score, topk, attend, indices;
+    id<MTLComputePipelineState> project, batch_project, norm, pool, save_tail, score, topk, attend, indices;
     q4_sparse_attn_config config;
     q4_sparse_attn_weights views;
     q4_affine_view index_q, index_k;
@@ -127,6 +127,8 @@ Q4SparseAttention *q4_sparse_attn_create(id<MTLDevice> device, id<MTLLibrary> li
     }
     a->project = q4_affine_pipeline(device, lib, error);
     if (!a->project) return nil;
+    a->batch_project = q4_affine_batch_pipeline(device, lib, error);
+    if (!a->batch_project) return nil;
     if (!(a->norm = make_pipeline(device, lib, @"qsa_norm_rope", YES, error)) ||
         !(a->pool = make_pipeline(device, lib, @"qsa_pool", YES, error)) ||
         !(a->save_tail = make_pipeline(device, lib, @"qsa_save_tail", NO, error)) ||
@@ -259,8 +261,8 @@ static void encode_norm(id<MTLComputeCommandEncoder> e, Q4SparseAttention *a,
 static BOOL encode_project(id<MTLComputeCommandEncoder> e, Q4SparseAttention *a, q4_affine_view w,
                            id<MTLBuffer> in, NSUInteger in_offset, id<MTLBuffer> out, NSUInteger out_offset,
                            q4_u32 tokens) {
-    return q4_affine_encode(e, a->project, a->weights, w, in, in_offset, out, out_offset,
-                            tokens, Q4_DTYPE_F32, Q4_DTYPE_F32);
+    return q4_affine_encode_batched(e, a->project, a->batch_project, a->weights, w, in, in_offset, out, out_offset,
+                                    tokens, Q4_DTYPE_F32, Q4_DTYPE_F32);
 }
 
 static BOOL region(id<MTLBuffer> b, id<MTLDevice> device, NSUInteger off, q4_u64 words) {

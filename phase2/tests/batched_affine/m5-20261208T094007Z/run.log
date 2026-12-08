@@ -1,0 +1,3 @@
+Metal: Apple M5 Pro; warmup pairs=2 measured pairs=5 deadline=10s per dispatch
+Q4/Q8 odd rows, 64-column remainder, token tails and mixed F16/F32 offsets match bitwise with guards intact.
+Real packed L00/L03 matrices match bitwise; every L00 top-8 router set matches the packed CPU oracle.
