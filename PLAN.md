@@ -30,6 +30,38 @@ Full offload, MLX inference and Splash were not measured.
 Keep the quality gate: compare top-1 and KL to the reference using llama.cpp
 UD-Q4_K_XL as a baseline, and require valid JSON on the tool-call suite.
 
+### Systems-paper proof order
+
+1. **Speed and quality unlock.** Preserve the [MTP](phase2/results/mtp-m5-smoke.md)
+   and [DFlash2](phase2/results/dflash2-m5-smoke.md) live M5 witnesses. Measure
+   the full target, including Engram I/O, routing, dense projections, state,
+   and the vocabulary head. Resident decode already submits one command buffer
+   and waits once per tile; the 3.57 ms chained MoE result excludes the rest of
+   the model. Record submit, GPU, CPU join, and replay time separately. Compare
+   grouped Q4 projections at B=4/8/16 and whole prefill at S=256/512 with the
+   same routes and outputs. The pinned DFlash2 block contains one anchor and
+   seven proposals; a single-block verify has at most eight inputs. B=16 is a
+   distinct target benchmark. Test the **joint** frontier-informed pack against
+   BF16, the existing pack, and an independent CPU decode; an isolated class
+   frontier does not select or validate a whole-model plan.
+2. **M4 Pro, 24 GB, 16 GB engine budget.** Measure llama.cpp, exact Q4 LRU,
+   asynchronous split-plane, split-plane plus DFlash2, and Splash under the
+   same prompt IDs, template, stops, generation limits and memory conditions.
+   Record peak footprint and swap deltas, TTFT, prefill rate, decode tok/s,
+   p99 inter-token gaps, actual reads, replay counts, and KL. For speculative
+   bursts also retain time between visible bursts; never spread one completion
+   timestamp evenly across its accepted tokens. Separate cold and warm cases.
+   Only describe the I/O tail as eliminated if the end-to-end measurements
+   support that conclusion at acceptable quality.
+3. **M1, 16 GB.** Verify installed memory and competitor support on the
+   measurement machine. Sweep compact high-plane metadata before proposing a
+   default. Group 128 plus one-byte scales **and biases** costs about 8.56 GB
+   for expert high planes alone; adding the current 1.79 GB resident file
+   exceeds the 10 GB engine budget even before any low planes, KV or scratch.
+   Revisit baked ANE prefill only after the batched Metal baseline is frozen:
+   require numerical parity and compare the complete overlapped path, preserving
+   the existing L00 numerical failures and all unsuccessful shapes.
+
 ## Why this is possible
 
 Qwen4-35B-A3B [3]: 40 layers laid out as 10 × (3 Gated DeltaNet + 1 Qwen Sparse
