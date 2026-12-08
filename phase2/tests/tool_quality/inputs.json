@@ -1,0 +1,349 @@
+{
+ "schema": "tool-quality-inputs/1",
+ "gate": "tool-quality-gate/1",
+ "cap": 256,
+ "eos_ids": [
+  248046,
+  248044
+ ],
+ "control_ids": {
+  "im_start": 248045,
+  "im_end": 248046,
+  "endoftext": 248044,
+  "think_open": 248068,
+  "think_close": 248069,
+  "tool_call_open": 248058,
+  "tool_call_close": 248059,
+  "tool_response_open": 248066,
+  "tool_response_close": 248067
+ },
+ "generator": "phase2/tests/runtime/generate.m: `generate PACK 256 < ids.json`, fixed-count greedy; ids after the first EOS are ignored",
+ "modes": {
+  "think": "renderer defaults: generation prefix ends with <think>",
+  "nothink": "--thinking 0: generation prefix ends with <think></think>"
+ },
+ "cases_file": {
+  "path": "phase2/tests/tool_quality/cases.json",
+  "sha256": "ae347148039e31ba1a84167c401764a99fb727d10745e5265c0d88990ba7994d"
+ },
+ "cells": [
+  {
+   "mode": "think",
+   "case": "tool_weather",
+   "kind": "tool_call",
+   "command": "m1moe chat --messages phase2/tests/tool_quality/messages/tool_weather.json --tools phase2/tests/tool_quality/tools.json --gen-prompt --format json",
+   "messages_file": {
+    "path": "phase2/tests/tool_quality/messages/tool_weather.json",
+    "sha256": "e40d95220508d9b687d3eb70aa4820dc943c922cf7c1a11610287814717caaac"
+   },
+   "tools_file": {
+    "path": "phase2/tests/tool_quality/tools.json",
+    "sha256": "ff14719af239db09b2331bba98d085bc2b0e5956379039f86998a7d3981c8e8a"
+   },
+   "ids_file": {
+    "path": "phase2/tests/tool_quality/inputs/think/tool_weather.ids.json",
+    "sha256": "7a49f8795e0765a685476a30f6a4519afe3fdef53b568b25363550be1bf916dc"
+   },
+   "n_tokens": 424,
+   "body_prefill_ids": [
+    248068
+   ],
+   "rendered_text": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"create_calendar_event\", \"description\": \"Create a calendar event.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"title\": {\"type\": \"string\"}, \"start\": {\"type\": \"string\", \"description\": \"ISO 8601 start time\"}, \"end\": {\"type\": \"string\", \"description\": \"ISO 8601 end time\"}, \"attendees\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"title\", \"start\", \"end\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search_flights\", \"description\": \"Search flights between two airports.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"origin\": {\"type\": \"string\"}, \"destination\": {\"type\": \"string\"}, \"date\": {\"type\": \"string\"}, \"passengers\": {\"type\": \"integer\"}}, \"required\": [\"origin\", \"destination\", \"date\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWhat's the weather like in Lisbon right now? Use celsius.<|im_end|>\n<|im_start|>assistant\n<think>",
+   "structure": {
+    "roles": [
+     "system",
+     "user",
+     "assistant"
+    ],
+    "system_ids": 401,
+    "user_ids": 19,
+    "assistant_ids": 4,
+    "authored_assistant_turns_rendered": 0,
+    "tool_results_rendered": 0
+   },
+   "reference": {
+    "python_encoder_equal": true,
+    "phase1_golden_prefix_equal": true,
+    "note": "python_encoder_equal (required): ids and text equal the pinned Python encoder. phase1_golden_prefix_equal (informational): the prompt is a prefix of the Phase 1 teacher-forced rendering of the full authored conversation."
+   }
+  },
+  {
+   "mode": "think",
+   "case": "tool_event",
+   "kind": "tool_call",
+   "command": "m1moe chat --messages phase2/tests/tool_quality/messages/tool_event.json --tools phase2/tests/tool_quality/tools.json --gen-prompt --format json",
+   "messages_file": {
+    "path": "phase2/tests/tool_quality/messages/tool_event.json",
+    "sha256": "5322e3f42a195d9a7cbc9ad2cd74675b88d3b1b19e8fb835a81255958d86c8df"
+   },
+   "tools_file": {
+    "path": "phase2/tests/tool_quality/tools.json",
+    "sha256": "ff14719af239db09b2331bba98d085bc2b0e5956379039f86998a7d3981c8e8a"
+   },
+   "ids_file": {
+    "path": "phase2/tests/tool_quality/inputs/think/tool_event.ids.json",
+    "sha256": "fe71d44cc6525bd1e680ba3864027e5fa61a81cfc3cd32bfc2e974bff28e2e62"
+   },
+   "n_tokens": 454,
+   "body_prefill_ids": [
+    248068
+   ],
+   "rendered_text": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"create_calendar_event\", \"description\": \"Create a calendar event.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"title\": {\"type\": \"string\"}, \"start\": {\"type\": \"string\", \"description\": \"ISO 8601 start time\"}, \"end\": {\"type\": \"string\", \"description\": \"ISO 8601 end time\"}, \"attendees\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"title\", \"start\", \"end\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search_flights\", \"description\": \"Search flights between two airports.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"origin\": {\"type\": \"string\"}, \"destination\": {\"type\": \"string\"}, \"date\": {\"type\": \"string\"}, \"passengers\": {\"type\": \"integer\"}}, \"required\": [\"origin\", \"destination\", \"date\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nBook a meeting called 'Q3 planning' on 2026-04-02 from 14:00 to 15:30 with ana@example.com and raj@example.com.<|im_end|>\n<|im_start|>assistant\n<think>",
+   "structure": {
+    "roles": [
+     "system",
+     "user",
+     "assistant"
+    ],
+    "system_ids": 401,
+    "user_ids": 49,
+    "assistant_ids": 4,
+    "authored_assistant_turns_rendered": 0,
+    "tool_results_rendered": 0
+   },
+   "reference": {
+    "python_encoder_equal": true,
+    "phase1_golden_prefix_equal": true,
+    "note": "python_encoder_equal (required): ids and text equal the pinned Python encoder. phase1_golden_prefix_equal (informational): the prompt is a prefix of the Phase 1 teacher-forced rendering of the full authored conversation."
+   }
+  },
+  {
+   "mode": "think",
+   "case": "tool_roundtrip",
+   "kind": "tool_call",
+   "command": "m1moe chat --messages phase2/tests/tool_quality/messages/tool_roundtrip.json --tools phase2/tests/tool_quality/tools.json --gen-prompt --format json",
+   "messages_file": {
+    "path": "phase2/tests/tool_quality/messages/tool_roundtrip.json",
+    "sha256": "37f0d8b6bf0b6f41c08298388f6d30a7b2352e03e2f62144b9dff9471362b57c"
+   },
+   "tools_file": {
+    "path": "phase2/tests/tool_quality/tools.json",
+    "sha256": "ff14719af239db09b2331bba98d085bc2b0e5956379039f86998a7d3981c8e8a"
+   },
+   "ids_file": {
+    "path": "phase2/tests/tool_quality/inputs/think/tool_roundtrip.ids.json",
+    "sha256": "45c11c9d289e02cecbe5039536aaef06f92ecffd7ab0ff0114d509dbc0354790"
+   },
+   "n_tokens": 437,
+   "body_prefill_ids": [
+    248068
+   ],
+   "rendered_text": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"create_calendar_event\", \"description\": \"Create a calendar event.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"title\": {\"type\": \"string\"}, \"start\": {\"type\": \"string\", \"description\": \"ISO 8601 start time\"}, \"end\": {\"type\": \"string\", \"description\": \"ISO 8601 end time\"}, \"attendees\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"title\", \"start\", \"end\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search_flights\", \"description\": \"Search flights between two airports.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"origin\": {\"type\": \"string\"}, \"destination\": {\"type\": \"string\"}, \"date\": {\"type\": \"string\"}, \"passengers\": {\"type\": \"integer\"}}, \"required\": [\"origin\", \"destination\", \"date\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nFind me one-way flights from SFO to JFK on 2026-05-10 for 2 passengers.<|im_end|>\n<|im_start|>assistant\n<think>",
+   "structure": {
+    "roles": [
+     "system",
+     "user",
+     "assistant"
+    ],
+    "system_ids": 401,
+    "user_ids": 32,
+    "assistant_ids": 4,
+    "authored_assistant_turns_rendered": 0,
+    "tool_results_rendered": 0
+   },
+   "reference": {
+    "python_encoder_equal": true,
+    "phase1_golden_prefix_equal": true,
+    "note": "python_encoder_equal (required): ids and text equal the pinned Python encoder. phase1_golden_prefix_equal (informational): the prompt is a prefix of the Phase 1 teacher-forced rendering of the full authored conversation."
+   }
+  },
+  {
+   "mode": "think",
+   "case": "tool_json_extract",
+   "kind": "strict_json",
+   "command": "m1moe chat --messages phase2/tests/tool_quality/messages/tool_json_extract.json --gen-prompt --format json",
+   "messages_file": {
+    "path": "phase2/tests/tool_quality/messages/tool_json_extract.json",
+    "sha256": "b46a6d0b172b61da72489c33bf751121dc0e937d02f567ae9ee3f40b8520f97e"
+   },
+   "tools_file": null,
+   "ids_file": {
+    "path": "phase2/tests/tool_quality/inputs/think/tool_json_extract.ids.json",
+    "sha256": "23477ba1e95bd223c0f65d11d2a6869692f00e95f6f677ed45bf863742e68664"
+   },
+   "n_tokens": 102,
+   "body_prefill_ids": [
+    248068
+   ],
+   "rendered_text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nExtract the invoice fields as strict JSON with keys vendor, invoice_number, date and total_eur.\n\n\"Invoice INV-2291 from Nordlicht GmbH, issued on 12 February 2026. Services rendered: 3 workshops at EUR 410.00 each plus EUR 58.50 travel. Payable within 14 days.\"<|im_end|>\n<|im_start|>assistant\n<think>",
+   "structure": {
+    "roles": [
+     "system",
+     "user",
+     "assistant"
+    ],
+    "system_ids": 13,
+    "user_ids": 85,
+    "assistant_ids": 4,
+    "authored_assistant_turns_rendered": 0,
+    "tool_results_rendered": 0
+   },
+   "reference": {
+    "python_encoder_equal": true,
+    "phase1_golden_prefix_equal": true,
+    "note": "python_encoder_equal (required): ids and text equal the pinned Python encoder. phase1_golden_prefix_equal (informational): the prompt is a prefix of the Phase 1 teacher-forced rendering of the full authored conversation."
+   }
+  },
+  {
+   "mode": "nothink",
+   "case": "tool_weather",
+   "kind": "tool_call",
+   "command": "m1moe chat --messages phase2/tests/tool_quality/messages/tool_weather.json --tools phase2/tests/tool_quality/tools.json --gen-prompt --format json --thinking 0",
+   "messages_file": {
+    "path": "phase2/tests/tool_quality/messages/tool_weather.json",
+    "sha256": "e40d95220508d9b687d3eb70aa4820dc943c922cf7c1a11610287814717caaac"
+   },
+   "tools_file": {
+    "path": "phase2/tests/tool_quality/tools.json",
+    "sha256": "ff14719af239db09b2331bba98d085bc2b0e5956379039f86998a7d3981c8e8a"
+   },
+   "ids_file": {
+    "path": "phase2/tests/tool_quality/inputs/nothink/tool_weather.ids.json",
+    "sha256": "d33ab2bf0442cb1320b7e89d283bb5a0f8eb4d99930852c206c942e04ac350c9"
+   },
+   "n_tokens": 425,
+   "body_prefill_ids": [
+    248068,
+    248069
+   ],
+   "rendered_text": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"create_calendar_event\", \"description\": \"Create a calendar event.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"title\": {\"type\": \"string\"}, \"start\": {\"type\": \"string\", \"description\": \"ISO 8601 start time\"}, \"end\": {\"type\": \"string\", \"description\": \"ISO 8601 end time\"}, \"attendees\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"title\", \"start\", \"end\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search_flights\", \"description\": \"Search flights between two airports.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"origin\": {\"type\": \"string\"}, \"destination\": {\"type\": \"string\"}, \"date\": {\"type\": \"string\"}, \"passengers\": {\"type\": \"integer\"}}, \"required\": [\"origin\", \"destination\", \"date\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWhat's the weather like in Lisbon right now? Use celsius.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "structure": {
+    "roles": [
+     "system",
+     "user",
+     "assistant"
+    ],
+    "system_ids": 401,
+    "user_ids": 19,
+    "assistant_ids": 5,
+    "authored_assistant_turns_rendered": 0,
+    "tool_results_rendered": 0
+   },
+   "reference": {
+    "python_encoder_equal": true,
+    "phase1_golden_prefix_equal": false,
+    "note": "python_encoder_equal (required): ids and text equal the pinned Python encoder. phase1_golden_prefix_equal (informational): the prompt is a prefix of the Phase 1 teacher-forced rendering of the full authored conversation."
+   }
+  },
+  {
+   "mode": "nothink",
+   "case": "tool_event",
+   "kind": "tool_call",
+   "command": "m1moe chat --messages phase2/tests/tool_quality/messages/tool_event.json --tools phase2/tests/tool_quality/tools.json --gen-prompt --format json --thinking 0",
+   "messages_file": {
+    "path": "phase2/tests/tool_quality/messages/tool_event.json",
+    "sha256": "5322e3f42a195d9a7cbc9ad2cd74675b88d3b1b19e8fb835a81255958d86c8df"
+   },
+   "tools_file": {
+    "path": "phase2/tests/tool_quality/tools.json",
+    "sha256": "ff14719af239db09b2331bba98d085bc2b0e5956379039f86998a7d3981c8e8a"
+   },
+   "ids_file": {
+    "path": "phase2/tests/tool_quality/inputs/nothink/tool_event.ids.json",
+    "sha256": "046df6b911841d61713a35241068430d11396aab940449d9d50b29232f597e12"
+   },
+   "n_tokens": 455,
+   "body_prefill_ids": [
+    248068,
+    248069
+   ],
+   "rendered_text": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"create_calendar_event\", \"description\": \"Create a calendar event.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"title\": {\"type\": \"string\"}, \"start\": {\"type\": \"string\", \"description\": \"ISO 8601 start time\"}, \"end\": {\"type\": \"string\", \"description\": \"ISO 8601 end time\"}, \"attendees\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"title\", \"start\", \"end\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search_flights\", \"description\": \"Search flights between two airports.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"origin\": {\"type\": \"string\"}, \"destination\": {\"type\": \"string\"}, \"date\": {\"type\": \"string\"}, \"passengers\": {\"type\": \"integer\"}}, \"required\": [\"origin\", \"destination\", \"date\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nBook a meeting called 'Q3 planning' on 2026-04-02 from 14:00 to 15:30 with ana@example.com and raj@example.com.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "structure": {
+    "roles": [
+     "system",
+     "user",
+     "assistant"
+    ],
+    "system_ids": 401,
+    "user_ids": 49,
+    "assistant_ids": 5,
+    "authored_assistant_turns_rendered": 0,
+    "tool_results_rendered": 0
+   },
+   "reference": {
+    "python_encoder_equal": true,
+    "phase1_golden_prefix_equal": false,
+    "note": "python_encoder_equal (required): ids and text equal the pinned Python encoder. phase1_golden_prefix_equal (informational): the prompt is a prefix of the Phase 1 teacher-forced rendering of the full authored conversation."
+   }
+  },
+  {
+   "mode": "nothink",
+   "case": "tool_roundtrip",
+   "kind": "tool_call",
+   "command": "m1moe chat --messages phase2/tests/tool_quality/messages/tool_roundtrip.json --tools phase2/tests/tool_quality/tools.json --gen-prompt --format json --thinking 0",
+   "messages_file": {
+    "path": "phase2/tests/tool_quality/messages/tool_roundtrip.json",
+    "sha256": "37f0d8b6bf0b6f41c08298388f6d30a7b2352e03e2f62144b9dff9471362b57c"
+   },
+   "tools_file": {
+    "path": "phase2/tests/tool_quality/tools.json",
+    "sha256": "ff14719af239db09b2331bba98d085bc2b0e5956379039f86998a7d3981c8e8a"
+   },
+   "ids_file": {
+    "path": "phase2/tests/tool_quality/inputs/nothink/tool_roundtrip.ids.json",
+    "sha256": "87b9647065d894f77e25044fb05aba4e6c011d9434582c61f4d152edaf6c772b"
+   },
+   "n_tokens": 438,
+   "body_prefill_ids": [
+    248068,
+    248069
+   ],
+   "rendered_text": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"create_calendar_event\", \"description\": \"Create a calendar event.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"title\": {\"type\": \"string\"}, \"start\": {\"type\": \"string\", \"description\": \"ISO 8601 start time\"}, \"end\": {\"type\": \"string\", \"description\": \"ISO 8601 end time\"}, \"attendees\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}}, \"required\": [\"title\", \"start\", \"end\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"search_flights\", \"description\": \"Search flights between two airports.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"origin\": {\"type\": \"string\"}, \"destination\": {\"type\": \"string\"}, \"date\": {\"type\": \"string\"}, \"passengers\": {\"type\": \"integer\"}}, \"required\": [\"origin\", \"destination\", \"date\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nFind me one-way flights from SFO to JFK on 2026-05-10 for 2 passengers.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "structure": {
+    "roles": [
+     "system",
+     "user",
+     "assistant"
+    ],
+    "system_ids": 401,
+    "user_ids": 32,
+    "assistant_ids": 5,
+    "authored_assistant_turns_rendered": 0,
+    "tool_results_rendered": 0
+   },
+   "reference": {
+    "python_encoder_equal": true,
+    "phase1_golden_prefix_equal": false,
+    "note": "python_encoder_equal (required): ids and text equal the pinned Python encoder. phase1_golden_prefix_equal (informational): the prompt is a prefix of the Phase 1 teacher-forced rendering of the full authored conversation."
+   }
+  },
+  {
+   "mode": "nothink",
+   "case": "tool_json_extract",
+   "kind": "strict_json",
+   "command": "m1moe chat --messages phase2/tests/tool_quality/messages/tool_json_extract.json --gen-prompt --format json --thinking 0",
+   "messages_file": {
+    "path": "phase2/tests/tool_quality/messages/tool_json_extract.json",
+    "sha256": "b46a6d0b172b61da72489c33bf751121dc0e937d02f567ae9ee3f40b8520f97e"
+   },
+   "tools_file": null,
+   "ids_file": {
+    "path": "phase2/tests/tool_quality/inputs/nothink/tool_json_extract.ids.json",
+    "sha256": "55471e930c3f32004e7183dd117af250c3008ca14372212a1e2520d5f48d36a6"
+   },
+   "n_tokens": 103,
+   "body_prefill_ids": [
+    248068,
+    248069
+   ],
+   "rendered_text": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nExtract the invoice fields as strict JSON with keys vendor, invoice_number, date and total_eur.\n\n\"Invoice INV-2291 from Nordlicht GmbH, issued on 12 February 2026. Services rendered: 3 workshops at EUR 410.00 each plus EUR 58.50 travel. Payable within 14 days.\"<|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "structure": {
+    "roles": [
+     "system",
+     "user",
+     "assistant"
+    ],
+    "system_ids": 13,
+    "user_ids": 85,
+    "assistant_ids": 5,
+    "authored_assistant_turns_rendered": 0,
+    "tool_results_rendered": 0
+   },
+   "reference": {
+    "python_encoder_equal": true,
+    "phase1_golden_prefix_equal": false,
+    "note": "python_encoder_equal (required): ids and text equal the pinned Python encoder. phase1_golden_prefix_equal (informational): the prompt is a prefix of the Phase 1 teacher-forced rendering of the full authored conversation."
+   }
+  }
+ ]
+}

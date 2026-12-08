@@ -1,0 +1,200 @@
+{
+ "schema": "tool-quality-cases/1",
+ "source": "phase1/reference/prompts.py build_specs(); first user request only, expectation from the first authored assistant turn",
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "get_weather",
+    "description": "Get the current weather for a city.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string",
+       "description": "City name"
+      },
+      "unit": {
+       "type": "string",
+       "enum": [
+        "celsius",
+        "fahrenheit"
+       ]
+      }
+     },
+     "required": [
+      "city"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "create_calendar_event",
+    "description": "Create a calendar event.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "title": {
+       "type": "string"
+      },
+      "start": {
+       "type": "string",
+       "description": "ISO 8601 start time"
+      },
+      "end": {
+       "type": "string",
+       "description": "ISO 8601 end time"
+      },
+      "attendees": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       }
+      }
+     },
+     "required": [
+      "title",
+      "start",
+      "end"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "search_flights",
+    "description": "Search flights between two airports.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "origin": {
+       "type": "string"
+      },
+      "destination": {
+       "type": "string"
+      },
+      "date": {
+       "type": "string"
+      },
+      "passengers": {
+       "type": "integer"
+      }
+     },
+     "required": [
+      "origin",
+      "destination",
+      "date"
+     ]
+    }
+   }
+  }
+ ],
+ "cases": [
+  {
+   "name": "tool_weather",
+   "kind": "tool_call",
+   "search_in_phase1": true,
+   "tools_offered": true,
+   "user_message": {
+    "role": "user",
+    "content": "What's the weather like in Lisbon right now? Use celsius."
+   },
+   "expected": {
+    "function": "get_weather",
+    "arguments": {
+     "city": "Lisbon",
+     "unit": "celsius"
+    }
+   },
+   "excluded_authored_turns": {
+    "roles": [
+     "assistant"
+    ],
+    "sha256": "8764e7eaf0042ae0405b656d9a9d57cd94bdf03a195998f410c67090e367c9c0"
+   }
+  },
+  {
+   "name": "tool_event",
+   "kind": "tool_call",
+   "search_in_phase1": false,
+   "tools_offered": true,
+   "user_message": {
+    "role": "user",
+    "content": "Book a meeting called 'Q3 planning' on 2026-04-02 from 14:00 to 15:30 with ana@example.com and raj@example.com."
+   },
+   "expected": {
+    "function": "create_calendar_event",
+    "arguments": {
+     "title": "Q3 planning",
+     "start": "2026-04-02T14:00:00",
+     "end": "2026-04-02T15:30:00",
+     "attendees": [
+      "ana@example.com",
+      "raj@example.com"
+     ]
+    }
+   },
+   "excluded_authored_turns": {
+    "roles": [
+     "assistant"
+    ],
+    "sha256": "5613a25d17fb82f77935e5297217a3df9c9c82fa172c125f83037bfeaef61cac"
+   }
+  },
+  {
+   "name": "tool_roundtrip",
+   "kind": "tool_call",
+   "search_in_phase1": true,
+   "tools_offered": true,
+   "user_message": {
+    "role": "user",
+    "content": "Find me one-way flights from SFO to JFK on 2026-05-10 for 2 passengers."
+   },
+   "expected": {
+    "function": "search_flights",
+    "arguments": {
+     "origin": "SFO",
+     "destination": "JFK",
+     "date": "2026-05-10",
+     "passengers": 2
+    }
+   },
+   "excluded_authored_turns": {
+    "roles": [
+     "assistant",
+     "tool",
+     "assistant"
+    ],
+    "sha256": "084b6cd443de29916e6c994a33f8eae79925b6606b67925050df33f8c9793e7d"
+   }
+  },
+  {
+   "name": "tool_json_extract",
+   "kind": "strict_json",
+   "search_in_phase1": false,
+   "tools_offered": false,
+   "user_message": {
+    "role": "user",
+    "content": "Extract the invoice fields as strict JSON with keys vendor, invoice_number, date and total_eur.\n\n\"Invoice INV-2291 from Nordlicht GmbH, issued on 12 February 2026. Services rendered: 3 workshops at EUR 410.00 each plus EUR 58.50 travel. Payable within 14 days.\""
+   },
+   "expected": {
+    "format": "one JSON object, no other text",
+    "fields": {
+     "vendor": "Nordlicht GmbH",
+     "invoice_number": "INV-2291",
+     "date": "2026-02-12",
+     "total_eur": 1288.5
+    }
+   },
+   "excluded_authored_turns": {
+    "roles": [
+     "assistant"
+    ],
+    "sha256": "0bbb4c657ad229807c8e100031f186e3012d546d6521ca51c2118e8b8e8ac97c"
+   }
+  }
+ ]
+}

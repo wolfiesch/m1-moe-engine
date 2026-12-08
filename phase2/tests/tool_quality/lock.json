@@ -1,0 +1,153 @@
+{
+ "schema": "tool-quality-lock/1",
+ "gate": "tool-quality-gate/1",
+ "inputs": [
+  {
+   "path": "phase2/tests/tool_quality/inputs.json",
+   "sha256": "15b6f88e1b7a563abd28320b7ceeee873f8672fb1795324c361dba84c7d87396"
+  },
+  {
+   "path": "phase2/tests/tool_quality/inputs/nothink/tool_event.ids.json",
+   "sha256": "046df6b911841d61713a35241068430d11396aab940449d9d50b29232f597e12"
+  },
+  {
+   "path": "phase2/tests/tool_quality/inputs/nothink/tool_json_extract.ids.json",
+   "sha256": "55471e930c3f32004e7183dd117af250c3008ca14372212a1e2520d5f48d36a6"
+  },
+  {
+   "path": "phase2/tests/tool_quality/inputs/nothink/tool_roundtrip.ids.json",
+   "sha256": "87b9647065d894f77e25044fb05aba4e6c011d9434582c61f4d152edaf6c772b"
+  },
+  {
+   "path": "phase2/tests/tool_quality/inputs/nothink/tool_weather.ids.json",
+   "sha256": "d33ab2bf0442cb1320b7e89d283bb5a0f8eb4d99930852c206c942e04ac350c9"
+  },
+  {
+   "path": "phase2/tests/tool_quality/inputs/think/tool_event.ids.json",
+   "sha256": "fe71d44cc6525bd1e680ba3864027e5fa61a81cfc3cd32bfc2e974bff28e2e62"
+  },
+  {
+   "path": "phase2/tests/tool_quality/inputs/think/tool_json_extract.ids.json",
+   "sha256": "23477ba1e95bd223c0f65d11d2a6869692f00e95f6f677ed45bf863742e68664"
+  },
+  {
+   "path": "phase2/tests/tool_quality/inputs/think/tool_roundtrip.ids.json",
+   "sha256": "45c11c9d289e02cecbe5039536aaef06f92ecffd7ab0ff0114d509dbc0354790"
+  },
+  {
+   "path": "phase2/tests/tool_quality/inputs/think/tool_weather.ids.json",
+   "sha256": "7a49f8795e0765a685476a30f6a4519afe3fdef53b568b25363550be1bf916dc"
+  },
+  {
+   "path": "phase2/tests/tool_quality/messages/tool_event.json",
+   "sha256": "5322e3f42a195d9a7cbc9ad2cd74675b88d3b1b19e8fb835a81255958d86c8df"
+  },
+  {
+   "path": "phase2/tests/tool_quality/messages/tool_json_extract.json",
+   "sha256": "b46a6d0b172b61da72489c33bf751121dc0e937d02f567ae9ee3f40b8520f97e"
+  },
+  {
+   "path": "phase2/tests/tool_quality/messages/tool_roundtrip.json",
+   "sha256": "37f0d8b6bf0b6f41c08298388f6d30a7b2352e03e2f62144b9dff9471362b57c"
+  },
+  {
+   "path": "phase2/tests/tool_quality/messages/tool_weather.json",
+   "sha256": "e40d95220508d9b687d3eb70aa4820dc943c922cf7c1a11610287814717caaac"
+  },
+  {
+   "path": "phase2/tests/tool_quality/tools.json",
+   "sha256": "ff14719af239db09b2331bba98d085bc2b0e5956379039f86998a7d3981c8e8a"
+  },
+  {
+   "path": "phase2/tests/tool_quality/cases.json",
+   "sha256": "ae347148039e31ba1a84167c401764a99fb727d10745e5265c0d88990ba7994d"
+  }
+ ],
+ "scripts": [
+  {
+   "path": "phase2/tests/tool_quality/derive_cases.py",
+   "sha256": "60e0960f3ada54f24f5d1704608be5f6c39da8804aaa3a1426d8337838cbe306"
+  },
+  {
+   "path": "phase2/tests/tool_quality/make_inputs.py",
+   "sha256": "6f3e509b7abda045cfe726b67a4bacc51d6dbce5d8d22f283aae56416c7519dc"
+  },
+  {
+   "path": "phase2/tests/tool_quality/gate.py",
+   "sha256": "086c711c36a558d1aaaf00a4ebb365ac3bf0a61437c8a5edb2e00c713a7d6c6e"
+  },
+  {
+   "path": "phase2/tests/tool_quality/run_gate.py",
+   "sha256": "46a604ac5867149eb56895d41c47fc8a1fe405fb387b2a8cc14f25064ea57289"
+  }
+ ],
+ "sources": [
+  {
+   "path": "phase1/reference/prompts.py",
+   "sha256": "76477c6b53c49111b17419a764e2563e87ec3448201ed81acaab78878d277beb"
+  },
+  {
+   "path": "phase2/fixtures/common/tokenizer/tiktoken.model",
+   "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+  },
+  {
+   "path": "phase2/fixtures/common/tokenizer/tokenizer_config.json",
+   "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+  },
+  {
+   "path": "phase2/fixtures/common/tokenizer/encoding_qwen4.py",
+   "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7"
+  },
+  {
+   "path": "phase2/fixtures/common/generation_config.json",
+   "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+  }
+ ],
+ "build_sources": [
+  {
+   "path": "phase2/tests/runtime/generate.m",
+   "sha256": "37cba9771698eaa0b6cdd8e3c45edf89b6765534b3da23983381bf8a57f11555"
+  },
+  {
+   "path": "phase2/tests/runtime/fresh_build.py",
+   "sha256": "ffaf5b34289d73c12af4a921eb9693d587fc03a851878ef513401d9bb9ff51ba"
+  },
+  {
+   "path": "src/main.c",
+   "sha256": "1f479bbb4bc14ac3327d666ac2689ee2c427148cd21a32620499e643decfe8e4"
+  },
+  {
+   "path": "src/tok/chat.c",
+   "sha256": "e74aed074f7cfd3f3d7837f80965336f572aa419c7b28f721226b90d03e585d6"
+  },
+  {
+   "path": "src/tok/chat.h",
+   "sha256": "a6d83480997ff746b3d29f1d1b9086c632d0fad96a9fa54cd76995daec4ee146"
+  },
+  {
+   "path": "src/tok/bpe.c",
+   "sha256": "4c1439d11076144c621814866fbe4cbf7a78695e1c3180ae6a97f04a4508dca6"
+  },
+  {
+   "path": "src/tok/bpe.h",
+   "sha256": "31d8e6176a357629e0813e1761cc012af8ecea47603527c274a02f9c3a866d64"
+  },
+  {
+   "path": "src/tok/json.c",
+   "sha256": "23b56a74ef92795f231228c7c60766a9b061b1beeea8bca214b69d0a2d9e6a64"
+  },
+  {
+   "path": "src/tok/util.c",
+   "sha256": "95f97d064c74fa5ca2294994ccea305dbf3d52c52796b21671b8debb89f667bc"
+  },
+  {
+   "path": "src/tok/utf8.c",
+   "sha256": "8911c3966a7ddf4ab8424abffd3abfdb2b611e48c4f13f69f47f006fb978e2d0"
+  },
+  {
+   "path": "src/tok/ucd.c",
+   "sha256": "7caad629389ee583e4a0d3d422629ee6a9b828eaf2d5016bfa43bb97e2b29f93"
+  }
+ ],
+ "note": "inputs, scripts and sources must match exactly (gate.verify_lock). build_sources (renderer and generator code) drift is reported only: the decisive checks are re-rendering every cell with the run's own m1moe and comparing ids, and the fresh-build receipt of the run's own generate binary"
+}

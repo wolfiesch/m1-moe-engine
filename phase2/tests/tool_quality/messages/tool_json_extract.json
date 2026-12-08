@@ -1,0 +1,1 @@
+[{"role":"user","content":"Extract the invoice fields as strict JSON with keys vendor, invoice_number, date and total_eur.\n\n\"Invoice INV-2291 from Nordlicht GmbH, issued on 12 February 2026. Services rendered: 3 workshops at EUR 410.00 each plus EUR 58.50 travel. Payable within 14 days.\""}]
