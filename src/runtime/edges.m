@@ -83,7 +83,7 @@ static NSData *read_int64(const packfmt *pack, const char *name, NSUInteger coun
     hc_ple_weights weights;
     engram_hash_spec hash;
     NSData *mult, *sizes, *offsets;
-    id<MTLBuffer> history, nextHistory;
+    id<MTLBuffer> history, nextHistory, prefixHistory;
     BOOL hasHistory;
 }
 @end
@@ -92,7 +92,7 @@ static NSData *read_int64(const packfmt *pack, const char *name, NSUInteger coun
 
 @interface Q4EdgeTilePLE : NSObject {
 @package
-    id<MTLBuffer> rows, indices;
+    id<MTLBuffer> rows, indices, evictedHistory;
     hc_weight_layout layout;
     NSData *orderedIDs;
     uint32_t unique;
@@ -110,7 +110,9 @@ static NSData *read_int64(const packfmt *pack, const char *name, NSUInteger coun
     dispatch_group_t io;
     int ioStatus;
     uint32_t failedLayer;
-    BOOL ready, ingressEncoded, deferred, scheduled;
+    BOOL ready, ingressEncoded, deferred, scheduled, prefixPrepared;
+    uint32_t prefixKeep;
+    id<MTLCommandBuffer> prefixCommand;
 }
 @end
 
@@ -351,6 +353,27 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
     return chunk;
 }
 
+- (BOOL)preparePrefixCommitForChunk:(Q4EdgeChunk *)chunk error:(NSError **)error {
+    if (!chunk || chunk != _active || chunk.tokenCount < 2 || chunk->prefixPrepared ||
+        chunk->ingressEncoded || chunk->scheduled)
+        return failure(error,PACKFMT_INVALID,@"Expected an unencoded verification tile of width greater than one");
+    for (Q4EdgeTilePLE *d in chunk->ple.objectEnumerator) if (d->encoded)
+        return failure(error,PACKFMT_INVALID,@"Prefix preparation must precede every PLE encoder");
+    const NSUInteger rowBytes = (NSUInteger)_hiddenSize*Q4_HC_STREAMS*sizeof(float);
+    for (NSNumber *layer in _ple) {
+        const uint32_t capacity = _ple[layer]->historyCount;
+        if (!capacity || chunk.tokenCount <= capacity) continue;
+        // Preserve only normalized rows that will not already be in nextHistory.
+        Q4EdgeTilePLE *d = chunk->ple[layer];
+        if (!d->evictedHistory)
+            d->evictedHistory = [_device newBufferWithLength:(chunk.tokenCount-capacity)*rowBytes
+                                                    options:MTLResourceStorageModePrivate];
+        if (!d->evictedHistory) return failure(error,PACKFMT_NOMEM,@"Cannot retain evicted PLE rows");
+    }
+    chunk->prefixPrepared = YES;
+    return YES;
+}
+
 - (BOOL)encodeIngress:(id<MTLComputeCommandEncoder>)enc chunk:(Q4EdgeChunk *)chunk
                 output:(hc_slice)output error:(NSError **)error {
     if (!chunk || chunk != _active || chunk->ingressEncoded)
@@ -416,7 +439,8 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
     hc_ple_weights weights = p->weights;
     weights.rows = (hc_weight){d->rows,d->layout};
     const hc_ple_io io = {.indices={d->indices,0}, .valid={chunk->mask,0}, .hidden_out=output,
-        .history={p->history,0}, .previous=p->hasHistory ? p->historyCount : 0, .next_history={p->nextHistory,0}};
+        .history={p->history,0}, .previous=p->hasHistory ? p->historyCount : 0, .next_history={p->nextHistory,0},
+        .evicted_history={chunk->prefixPrepared ? d->evictedHistory : nil,0}};
     const hc_tile tile = {chunk.tokenCount,_hiddenSize,_rmsEpsilon};
     if (!hc_encode_ple(_hc,enc,tile,&weights,hidden,io,workspace).buffer)
         return failure(error,PACKFMT_INVALID,@"Invalid PLE tensor, workspace or slice");
@@ -424,19 +448,65 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
     return YES;
 }
 
-- (BOOL)finishChunk:(Q4EdgeChunk *)chunk success:(BOOL)success error:(NSError **)error {
-    if (!chunk || chunk != _active) return failure(error,PACKFMT_INVALID,@"Not the active tile");
-    if (!success) {
-        if (chunk->io) dispatch_group_wait(chunk->io,DISPATCH_TIME_FOREVER);
-        _active = nil;
-        return YES;
-    }
+- (BOOL)canCommitChunk:(Q4EdgeChunk *)chunk error:(NSError **)error {
     if (!chunk->ingressEncoded || (_ple.count && !chunk->ready))
         return failure(error,PACKFMT_INVALID,@"Cannot commit an incomplete ingress/PLE tile");
     for (Q4EdgeTilePLE *d in chunk->ple.objectEnumerator) if (!d->encoded)
         return failure(error,PACKFMT_INVALID,@"Cannot commit without encoding every PLE layer");
+    return YES;
+}
+
+- (BOOL)encodePrefixHistory:(Q4EdgeChunk *)chunk keep:(uint32_t)keep
+                    command:(id<MTLCommandBuffer>)cb error:(NSError **)error {
+    if (!chunk || chunk != _active || !chunk->prefixPrepared || !keep || keep >= chunk.tokenCount ||
+        chunk->prefixCommand || !cb || cb.status > MTLCommandBufferStatusEnqueued)
+        return failure(error,PACKFMT_INVALID,@"Expected one strict partial selection on an unsubmitted resolve command");
+    if (![self canCommitChunk:chunk error:error]) return NO;
+    for (Q4EdgePLE *p in _ple.objectEnumerator) {
+        if (!p->historyCount || p->prefixHistory) continue;
+        p->prefixHistory = [_device newBufferWithLength:p->nextHistory.length options:MTLResourceStorageModePrivate];
+        if (!p->prefixHistory) return failure(error,PACKFMT_NOMEM,@"Cannot allocate selected PLE history");
+    }
+    id<MTLBlitCommandEncoder> blit = nil;
+    const NSUInteger rowBytes = (NSUInteger)_hiddenSize*Q4_HC_STREAMS*sizeof(float);
+    for (NSNumber *layer in _ple) {
+        Q4EdgePLE *p = _ple[layer];
+        const uint32_t capacity = p->historyCount;
+        if (!capacity) continue;
+        if (!blit) blit = cb.blitCommandEncoder;
+        if (!blit) return failure(error,PACKFMT_INVALID,@"Cannot encode the selected PLE history");
+        // The selected tail is the old suffix (or zeros), then accepted
+        // normalized rows drawn from the evicted rows and the full new tail.
+        const uint32_t newRows = MIN(keep,capacity), oldRows = capacity-newRows;
+        const uint32_t first = keep-newRows, retained = MIN(chunk.tokenCount,capacity);
+        const uint32_t evicted = chunk.tokenCount-retained, earlyEnd = MIN(keep,evicted);
+        const uint32_t early = earlyEnd > first ? earlyEnd-first : 0;
+        if (oldRows) {
+            if (p->hasHistory)
+                [blit copyFromBuffer:p->history sourceOffset:(capacity-oldRows)*rowBytes toBuffer:p->prefixHistory
+                    destinationOffset:0 size:oldRows*rowBytes];
+            else [blit fillBuffer:p->prefixHistory range:NSMakeRange(0,oldRows*rowBytes) value:0];
+        }
+        if (early) {
+            Q4EdgeTilePLE *d = chunk->ple[layer];
+            [blit copyFromBuffer:d->evictedHistory sourceOffset:first*rowBytes toBuffer:p->prefixHistory
+                destinationOffset:oldRows*rowBytes size:early*rowBytes];
+        }
+        if (newRows > early) {
+            const uint32_t late = capacity-retained+(first+early-evicted);
+            [blit copyFromBuffer:p->nextHistory sourceOffset:late*rowBytes toBuffer:p->prefixHistory
+                destinationOffset:(oldRows+early)*rowBytes size:(newRows-early)*rowBytes];
+        }
+    }
+    [blit endEncoding];
+    chunk->prefixKeep = keep;
+    chunk->prefixCommand = cb;
+    return YES;
+}
+
+- (BOOL)commitChunk:(Q4EdgeChunk *)chunk keep:(uint32_t)keep {
     if (_tailCapacity) {
-        const uint32_t added = MIN(_tailCapacity,chunk.tokenCount);
+        const uint32_t added = MIN(_tailCapacity,keep);
         const NSUInteger retained = MIN((NSUInteger)_tailCapacity-added,_tail.length/sizeof(int64_t));
         NSMutableData *tail = [NSMutableData dataWithLength:(retained+added)*sizeof(int64_t)];
         int64_t *dst = tail.mutableBytes;
@@ -445,19 +515,46 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
         const uint32_t *ids = chunk->ids.contents;
         const uint8_t *mask = chunk->mask.contents;
         for (uint32_t i = 0; i < added; ++i) {
-            const uint32_t t = chunk.tokenCount-added+i;
+            const uint32_t t = keep-added+i;
             dst[retained+i] = mask && !mask[t] ? _eos : ids[t];
         }
         _tail = tail;
     }
     for (Q4EdgePLE *p in _ple.objectEnumerator) {
         id<MTLBuffer> old = p->history;
-        p->history = p->nextHistory;
-        p->nextHistory = old;
+        if (keep == chunk.tokenCount) {
+            p->history = p->nextHistory;
+            p->nextHistory = old;
+        } else {
+            p->history = p->prefixHistory;
+            p->prefixHistory = old;
+        }
         p->hasHistory = p->historyCount != 0;
     }
+    chunk->prefixCommand = nil;
     _active = nil;
     return YES;
+}
+
+- (BOOL)finishChunk:(Q4EdgeChunk *)chunk success:(BOOL)success error:(NSError **)error {
+    if (!chunk || chunk != _active) return failure(error,PACKFMT_INVALID,@"Not the active tile");
+    if (!success) {
+        if (chunk->io) dispatch_group_wait(chunk->io,DISPATCH_TIME_FOREVER);
+        chunk->prefixCommand = nil;
+        _active = nil;
+        return YES;
+    }
+    if (chunk->prefixCommand)
+        return failure(error,PACKFMT_INVALID,@"A selected prefix cannot be committed as a full tile");
+    if (![self canCommitChunk:chunk error:error]) return NO;
+    return [self commitChunk:chunk keep:chunk.tokenCount];
+}
+
+- (BOOL)finishChunk:(Q4EdgeChunk *)chunk keepingPrefix:(uint32_t)keep error:(NSError **)error {
+    if (!chunk || chunk != _active || !keep || keep >= chunk.tokenCount || keep != chunk->prefixKeep ||
+        !chunk->prefixCommand || chunk->prefixCommand.status != MTLCommandBufferStatusCompleted)
+        return failure(error,PACKFMT_INVALID,@"Expected a completed resolve command for the selected prefix");
+    return [self commitChunk:chunk keep:keep];
 }
 
 - (BOOL)resetSequence {

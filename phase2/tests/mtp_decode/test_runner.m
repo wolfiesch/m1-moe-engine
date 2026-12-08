@@ -43,6 +43,7 @@ static NSError *err_of(NSString *m) { return [NSError errorWithDomain:@"fake" co
     id<MTLBuffer> _buf; uint32_t _cap, _cursor, _tile, _pendN, _pendIds[8]; uint64_t _h, _pendHash[8];
 }
 @property int failVerifyAt, failResolveAt, failAppendAt;
+@property(nonatomic) BOOL lastResolveReplayed;
 @property uint32_t verifyCalls, resolveCalls, replayCalls, appendCalls;
 - (instancetype)initWithDevice:(id<MTLDevice>)d;
 @end
@@ -80,8 +81,10 @@ static NSError *err_of(NSString *m) { return [NSError errorWithDomain:@"fake" co
     _resolveCalls++;
     if ((int)(_resolveCalls - 1) == _failResolveAt) { _cap = 0; _pendN = 0; if (e) *e = err_of(@"injected resolve failure"); return NO; }
     _pendN = 0;
+    _lastResolveReplayed = keep && keep<n;
     if (keep == n) { _h = _pendHash[n - 1]; _cursor += n; return YES; }   /* the verify tile stays the last tile */
-    _replayCalls++; [self poison];
+    if (_lastResolveReplayed) ++_replayCalls;
+    [self poison];
     if (!keep) { fill_row(self.rows, 0, _cursor - 1, _h); _tile = 1; return YES; }
     for (uint32_t i = 0; i < keep; ++i) { _h = mix(_h, _pendIds[i]); fill_row(self.rows, i, _cursor + i, _h); }
     _cursor += keep; _tile = keep; return YES;

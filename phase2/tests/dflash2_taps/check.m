@@ -121,20 +121,16 @@ static void check_transactions(id<MTLDevice> device, id<MTLCommandQueue> queue) 
     check_tile(&s,device,queue,YES,6,3,1,a);
     CHECK(write_tile(&s,device,queue,YES,9,5,101) == b);
     tap_resolve(&s,2);
-    check_tile(&s,device,queue,YES,6,3,1,a);
-    /* Decoder partial-keep replay takes the ordinary append path: only its
-     * output, not the corresponding tentative bytes, becomes committed. */
-    CHECK(write_tile(&s,device,queue,NO,9,2,151) == a);
-    check_tile(&s,device,queue,YES,9,2,151,a);
-    CHECK(write_tile(&s,device,queue,YES,11,5,201) == b);
+    check_tile(&s,device,queue,YES,9,2,101,b);
+    CHECK(write_tile(&s,device,queue,YES,11,5,201) == a);
     tap_resolve(&s,5);
-    check_tile(&s,device,queue,YES,11,5,201,b);
-    CHECK(tap_prepare(&s,device,YES,Limit,Width) == a);
+    check_tile(&s,device,queue,YES,11,5,201,a);
+    CHECK(tap_prepare(&s,device,YES,Limit,Width) == b);
     tap_clear(&s);
     CHECK(!tap_snapshot(&s,Limit,Width,&out));
     tap_enable(&s,NO);
     CHECK(!tap_prepare(&s,device,YES,Limit,Width) && !s.buffers[0] && !s.buffers[1]);
-    puts("Tap store: disabled, tentative, keep-zero, replayed partial, keep-all and reset use the correct GPU banks");
+    puts("Tap store: disabled, tentative, keep-zero, retained prefix, keep-all and reset use the correct GPU banks");
 }
 
 int main(int argc, char **argv) {

@@ -29,6 +29,10 @@ typedef struct {
     __unsafe_unretained id<MTLBuffer> delta_state, delta_work, ple_work;
     __unsafe_unretained Q4SparseAttentionCache *sparse_cache;
     hc_ple_io ple_io;
+    /* Delta layers only: optional state slots after rows 0..T-2, tight
+     * stateBytes stride, on the same command buffer as the forward pass. */
+    __unsafe_unretained id<MTLBuffer> delta_prefix_states;
+    NSUInteger delta_prefix_offset;
 } q4_layer_frame;
 
 /* Encodes one contiguous tile after its predecessor, with natural K=8 routing.

@@ -15,6 +15,8 @@ typedef struct {
 
 NS_ASSUME_NONNULL_BEGIN
 
+enum { Q4_DELTANET_PREFIX_MAX_TOKENS = 8 };
+
 typedef struct { __unsafe_unretained id<MTLBuffer> buffer; q4_affine_view view; } q4_deltanet_matrix;
 typedef struct { __unsafe_unretained id<MTLBuffer> buffer; q4_tensor_view view; } q4_deltanet_raw;
 
@@ -65,6 +67,19 @@ typedef NS_ENUM(NSUInteger, Q4DeltaNetStage) {
          input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
         output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
          state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)workspace
+        tokens:(q4_u32)tokens;
+
+/* Optional device-only snapshots for 1..Q4_DELTANET_PREFIX_MAX_TOKENS rows.
+ * Slot i contains the complete state AFTER row i, for i=0..tokens-2, at
+ * prefixOffset + i * stateBytes. The final state stays in state. For T=1
+ * no slots are written. Use separate storage and a 4-byte aligned offset.
+ * A nil buffer with offset 0 selects the ordinary path at any valid width. */
+- (BOOL)encode:(id<MTLComputeCommandEncoder>)encoder
+       weights:(const q4_deltanet_weights *)weights
+         input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
+        output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
+         state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)workspace
+  prefixStates:(nullable id<MTLBuffer>)prefixStates prefixOffset:(NSUInteger)prefixOffset
         tokens:(q4_u32)tokens;
 @end
 

@@ -7,15 +7,14 @@ static float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 
 // modeling_qwen4_moe.py causal_conv1d_{fn,update}: BF16 taps in
 // [channel, 1, width] order, raw projected QKV in the persistent history.
-kernel void deltanet_conv(device const float *qkv [[buffer(0)]],
-                           device const q4_bf16_bits *weights [[buffer(1)]],
-                           device float *history [[buffer(2)]],
-                           device float *convolved [[buffer(3)]],
-                           constant q4_deltanet_shape &s [[buffer(4)]],
-                           constant uint &tokens [[buffer(5)]],
-                           uint c [[thread_position_in_grid]]) {
+template <bool Capture>
+static void conv_rows(device const float *qkv, device const q4_bf16_bits *weights,
+                      device float *history, device float *convolved, constant q4_deltanet_shape &s,
+                      uint tokens, uint c, device float *prefix_history) {
     const uint channels = 2 * s.key_heads * s.key_dim + s.value_heads * s.value_dim;
     const uint past = s.conv_width - 1;
+    const ulong history_elems = ulong(past) * channels;
+    const ulong state_elems = ulong(s.key_dim) * s.value_heads * s.value_dim + history_elems;
     const device q4_bf16_bits *w = weights + ulong(c) * s.conv_width;
     for (uint t = 0; t < tokens; ++t) {
         float acc = 0;
@@ -25,6 +24,16 @@ kernel void deltanet_conv(device const float *qkv [[buffer(0)]],
             acc = fma(x, bf16(w[i]), acc);
         }
         convolved[ulong(t) * channels + c] = acc * sigmoid(acc);
+        if (Capture && t + 1 < tokens) {
+            // Window immediately AFTER this row. Read from the original
+            // history and QKV, before any in-place history overwrite.
+            device float *window = prefix_history + ulong(t) * state_elems;
+            for (uint i = 0; i < past; ++i) {
+                const ulong row = ulong(t) + 1 + i;
+                window[ulong(i) * channels + c] =
+                    row < past ? history[row * channels + c] : qkv[(row - past) * channels + c];
+            }
+        }
     }
     // Advance oldest to newest. If this call had fewer than `past` tokens,
     // source slots still in history are strictly ahead of their destinations.
@@ -32,6 +41,27 @@ kernel void deltanet_conv(device const float *qkv [[buffer(0)]],
         const ulong row = ulong(tokens) + i;
         history[ulong(i) * channels + c] = row < past ? history[row * channels + c] : qkv[(row - past) * channels + c];
     }
+}
+
+kernel void deltanet_conv(device const float *qkv [[buffer(0)]],
+                          device const q4_bf16_bits *weights [[buffer(1)]],
+                          device float *history [[buffer(2)]],
+                          device float *convolved [[buffer(3)]],
+                          constant q4_deltanet_shape &s [[buffer(4)]],
+                          constant uint &tokens [[buffer(5)]],
+                          uint c [[thread_position_in_grid]]) {
+    conv_rows<false>(qkv, weights, history, convolved, s, tokens, c, nullptr);
+}
+
+kernel void deltanet_conv_prefix(device const float *qkv [[buffer(0)]],
+                                 device const q4_bf16_bits *weights [[buffer(1)]],
+                                 device float *history [[buffer(2)]],
+                                 device float *convolved [[buffer(3)]],
+                                 constant q4_deltanet_shape &s [[buffer(4)]],
+                                 constant uint &tokens [[buffer(5)]],
+                                 device float *prefix_history [[buffer(6)]],
+                                 uint c [[thread_position_in_grid]]) {
+    conv_rows<true>(qkv, weights, history, convolved, s, tokens, c, prefix_history);
 }
 
 kernel void deltanet_gates(device const float *beta_logits [[buffer(0)]],
@@ -72,19 +102,18 @@ kernel void deltanet_qk_l2(device float *convolved [[buffer(0)]],
 // torch_recurrent_gated_delta_rule: one GPU thread owns a value column.
 // Neighboring lanes touch neighboring state columns; the token scan is causal
 // and runs entirely on the device for both prefill and single-token decode.
-kernel void deltanet_update(device const float *qkv [[buffer(0)]],
-                            device const float *gates [[buffer(1)]],
-                            device float *state [[buffer(2)]],
-                            device float *core [[buffer(3)]],
-                            constant q4_deltanet_shape &s [[buffer(4)]],
-                            constant uint &tokens [[buffer(5)]],
-                            uint2 pos [[thread_position_in_grid]]) {
+template <bool Capture>
+static void update_rows(device const float *qkv, device const float *gates, device float *state,
+                        device float *core, constant q4_deltanet_shape &s, uint tokens, uint2 pos,
+                        device float *prefix) {
     const uint v = pos.x, head = pos.y;
     const uint key_head = head / (s.value_heads / s.key_heads);
     const uint key_width = s.key_heads * s.key_dim, value_width = s.value_heads * s.value_dim;
     const uint channels = 2 * key_width + value_width;
     const uint col = head * s.value_dim + v;
-    device float *column = state + ulong(head) * s.key_dim * s.value_dim + v;
+    const ulong base_column = ulong(head) * s.key_dim * s.value_dim + v;
+    device float *column = state + base_column;
+    const ulong state_elems = ulong(s.key_dim) * value_width + ulong(s.conv_width - 1) * channels;
     for (uint t = 0; t < tokens; ++t) {
         const device float *row = qkv + ulong(t) * channels;
         const device float *q = row + key_head * s.key_dim;
@@ -98,14 +127,37 @@ kernel void deltanet_update(device const float *qkv [[buffer(0)]],
         }
         const float delta = (row[2 * key_width + col] - kv) * beta;
         float y = 0;
+        device float *snapshot = Capture && t + 1 < tokens ? prefix + ulong(t) * state_elems + base_column : nullptr;
         for (uint i = 0; i < s.key_dim; ++i) {
             const ulong at = ulong(i) * s.value_dim;
             const float next = fma(k[i], delta, column[at] * decay);
             y = fma(next, q[i], y);
             column[at] = next;
+            if (snapshot) snapshot[at] = next;
         }
         core[ulong(t) * value_width + col] = y;
     }
+}
+
+kernel void deltanet_update(device const float *qkv [[buffer(0)]],
+                             device const float *gates [[buffer(1)]],
+                             device float *state [[buffer(2)]],
+                             device float *core [[buffer(3)]],
+                             constant q4_deltanet_shape &s [[buffer(4)]],
+                             constant uint &tokens [[buffer(5)]],
+                             uint2 pos [[thread_position_in_grid]]) {
+    update_rows<false>(qkv, gates, state, core, s, tokens, pos, nullptr);
+}
+
+kernel void deltanet_update_prefix(device const float *qkv [[buffer(0)]],
+                                    device const float *gates [[buffer(1)]],
+                                    device float *state [[buffer(2)]],
+                                    device float *core [[buffer(3)]],
+                                    constant q4_deltanet_shape &s [[buffer(4)]],
+                                    constant uint &tokens [[buffer(5)]],
+                                    device float *prefix [[buffer(6)]],
+                                    uint2 pos [[thread_position_in_grid]]) {
+    update_rows<true>(qkv, gates, state, core, s, tokens, pos, prefix);
 }
 
 // Qwen4's RMSNormGated uses weight directly, then sigmoid(z), not SiLU(z)

@@ -36,6 +36,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable Q4EdgeChunk *)beginChunkWithTokenIDs:(const uint32_t *)ids count:(uint32_t)count
                                      validMask:(const uint8_t * _Nullable)mask
                                   deferredRows:(BOOL)deferred error:(NSError **)error;
+/* Opt in for a verification tile of width > 1 before encoding ingress/PLE. */
+- (BOOL)preparePrefixCommitForChunk:(Q4EdgeChunk *)chunk error:(NSError **)error;
 /* Register once after encoding. On success the row buffers are CPU-published;
  * on failure discard the unsubmitted command and abandon the chunk. The
  * serial runner must keep the chunk active until this callback completes. */
@@ -58,6 +60,14 @@ NS_ASSUME_NONNULL_BEGIN
 /* After all encoded GPU work has settled. Pass NO to abandon (including after
  * prefetch/encode failure); previous token and convolution history survives. */
 - (BOOL)finishChunk:(Q4EdgeChunk *)chunk success:(BOOL)success error:(NSError **)error;
+/* After the forward settles, encode the selected convolution tail on the
+ * caller's unsubmitted resolve command (with no encoder open). Strict
+ * partial keeps only. Neither this nor completing the command commits CPU
+ * state: finish keeping the same prefix after successful GPU completion,
+ * or abandon with finishChunk:success:NO:error: after work settles. */
+- (BOOL)encodePrefixHistory:(Q4EdgeChunk *)chunk keep:(uint32_t)keep
+                    command:(id<MTLCommandBuffer>)cb error:(NSError **)error;
+- (BOOL)finishChunk:(Q4EdgeChunk *)chunk keepingPrefix:(uint32_t)keep error:(NSError **)error;
 - (BOOL)resetSequence;
 /* The native token-embedding / LM-head matrices this object bound and validated at init
  * (group-64 Q4/Q8 [vocab,hidden], planes inside `buffer`). Read-only borrow of the resident

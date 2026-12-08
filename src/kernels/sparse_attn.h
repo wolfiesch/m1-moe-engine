@@ -82,6 +82,16 @@ BOOL q4_sparse_attn_speculation_rollback(Q4SparseAttentionCache *cache, id<MTLCo
                                          NSError **error);
 BOOL q4_sparse_attn_speculation_commit(Q4SparseAttentionCache *cache, NSError **error);
 
+/* Prefix selection requires one append of exactly width on the begin
+ * command's ordered queue. Both commands must retain references and complete
+ * before restore. Restore keeps 0 < keep < width appends without replay:
+ * only rolling index-tail rows are copied, and KV/pool suffixes become
+ * invisible until overwritten. Zero/full acceptance use rollback/commit. */
+BOOL q4_sparse_attn_speculation_begin_prefix(Q4SparseAttentionCache *cache, id<MTLCommandBuffer> command,
+                                             q4_u32 width, NSError **error);
+BOOL q4_sparse_attn_speculation_restore_prefix(Q4SparseAttentionCache *cache, id<MTLCommandBuffer> command,
+                                               q4_u32 keep, NSError **error);
+
 #ifdef __cplusplus
 }
 #endif

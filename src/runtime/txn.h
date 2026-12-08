@@ -21,6 +21,30 @@ enum { Q4_NATIVE_TRANSACTION_MAX = Q4_SPARSE_ATTN_SPECULATION_MAX };
 - (BOOL)begin:(id<MTLCommandBuffer>)command tokens:(uint32_t)width capacity:(uint32_t)capacity
         error:(NSError * _Nullable * _Nullable)error;
 
+/* Opt in to materializing each intermediate DeltaNet state for one whole
+ * speculative tile. Width one still has no intermediate state. Bind each
+ * prepared layer frame before encoding it; unneeded frames are unchanged. */
+- (BOOL)begin:(id<MTLCommandBuffer>)command tokens:(uint32_t)width capacity:(uint32_t)capacity
+        prefixSnapshots:(BOOL)prefixSnapshots error:(NSError * _Nullable * _Nullable)error;
+- (void)bindPrefixFrame:(q4_layer_frame *)frame layer:(uint32_t)layer;
+
+/* Attest the terminal command after all producer commands have completed on
+ * the original retained queue. Required for partial prefix selection, not
+ * ordinary commit or rollback. */
+- (BOOL)sealPrefixAfterCommand:(id<MTLCommandBuffer>)command error:(NSError * _Nullable * _Nullable)error;
+/* Encode partial acceptance, without replay. On failure after encoding
+ * begins, discard the command buffer and reset the invalidated sequence. */
+- (BOOL)restorePrefix:(uint32_t)keep command:(id<MTLCommandBuffer>)command
+                error:(NSError * _Nullable * _Nullable)error;
+
+/* Retained intermediate buffer capacity only, not the ordinary rollback
+ * snapshot or existing sparse-attention scratch. */
+- (NSUInteger)prefixCheckpointBytes;
+
+/* Sizing from immutable layer geometry; callable before any sequence reset.
+ * Returns zero for width one or unsupported geometry/width. */
++ (NSUInteger)prefixCapacityBytesForLayers:(Q4NativeLayers *)layers tokens:(uint32_t)width;
+
 /* Drain and check ALL speculative GPU work before either resolution. A
  * rollback encodes state restoration on the original queue; replay can be
  * encoded after it in the same command buffer. Commit encodes no GPU work. */

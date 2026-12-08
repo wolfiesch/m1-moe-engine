@@ -38,9 +38,10 @@ typedef struct {
     BOOL batchedAffine;             /* independent multi-row candidate, applies at B>=4 */
     BOOL deferredEngram;            /* overlap row I/O with encoding; exact recovery stays synchronous */
     BOOL b1Affine;                  /* independent, default off; one-row native FP32 affine only */
+    BOOL prefixCommit;              /* keep verified Delta/PLE prefix state instead of running the prefix again */
     uint32_t tileLimit;              /* 0: resident/research 32, split exact 8 */
     uint64_t splitMemoryBudgetBytes; /* includes resident/high/low/cache metadata */
-    uint64_t splitStateReserveBytes; /* explicit budget charge for runtime state/scratch */
+    uint64_t splitStateReserveBytes; /* base state/scratch charge; opt-in prefix arena is charged separately */
 } q4_decoder_options;
 
 typedef struct {
@@ -48,6 +49,7 @@ typedef struct {
     uint64_t command_buffers, gpu_host_waits, gpu_timestamped_buffers;
     uint64_t deferred_buffers, deferred_submit_delay_ns; /* after encode until rows ready for submit */
     uint64_t b1_affine_dispatches, b1_affine_head_range_dispatches;
+    uint64_t prefix_restore_buffers, prefix_replay_tiles;
     uint64_t tiles, tile_rows[Q4_DECODER_MAX_TILE+1], fast_split_tiles, split_replays, rollback_buffers;
     uint64_t exact_recovery_buffers, exact_pread_calls, exact_pread_bytes;
     uint64_t split_rank_routes[Q4_ROUTER_K], split_rank_misses[Q4_ROUTER_K], split_rank_midpoints[Q4_ROUTER_K];
@@ -58,6 +60,7 @@ typedef struct {
 typedef struct {
     uint64_t metal_allocated_bytes, process_phys_footprint_bytes;
     uint64_t split_high_bytes, split_low_bytes, split_cache_charged_bytes, split_low_slots;
+    uint64_t prefix_checkpoint_bytes;
     BOOL process_phys_footprint_available;
 } q4_decoder_memory;
 
@@ -106,6 +109,7 @@ typedef struct {
  * not emitted tokens; zero restores the state before the anchor. */
 - (BOOL)verifyInputs:(const uint32_t *)ids count:(uint32_t)count argmax:(uint32_t *)rows error:(NSError **)error;
 - (BOOL)resolveKeeping:(uint32_t)keep error:(NSError **)error;
+@property(nonatomic, readonly) BOOL lastResolveReplayed; /* last successful resolve ran a nonempty prefix forward */
 /* Last completed tile, before head mixing, [lastTileCount,4,H]. Borrowed
  * until the next append/verify/reset. After a zero-keep only the prior
  * final row is retained. Use the same queue for cooperating draft work. */
@@ -120,7 +124,7 @@ typedef struct {
 /* Last captured tile, on this decoder's queue. Borrowed only until the next
  * append, verify, resolve, reset or capture toggle. Long appends expose only
  * their final internal tile. Pending verify is tentative (committed == NO).
- * Keep-all commits it, partial keep publishes replayed rows, keep-zero
+ * Keep-all commits it, partial keep publishes exactly the retained rows, keep-zero
  * restores the previous committed tap tile (or no taps). */
 - (BOOL)getDFlash2TargetTaps:(q4_dflash2_target_taps *)out;
 @end

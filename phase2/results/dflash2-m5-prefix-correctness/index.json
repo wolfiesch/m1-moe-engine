@@ -1,0 +1,22 @@
+{
+ "schema": "dflash2-prefix-correctness/1",
+ "mode": "MTL_DEBUG_LAYER=1; single correctness run, not a throughput estimate",
+ "timeout_seconds": 180,
+ "original_private_sha256": {
+  "chat-eos.json": "6bcae8c27a2b2c1bfffc4ee76665fa8253f9a440890c858c0b354152b9a74c2f",
+  "build.json": "fb9fce3eec11af8a35ffaaa717760c4d0482d21d12baf04c5a58a586703df0be"
+ },
+ "portable_sha256": {
+  "chat-eos.json": "f08004957595d2575c1d47f4619494828e801584e59d9de953c9c2b6b69e7734",
+  "build.json": "2e0033e09eb2504b97984c872952bd6302450b7c4dccbc4c216f294d59e97bd8"
+ },
+ "prior_control": {
+  "path": "phase2/results/dflash2-m5-dense-deferred/chat-eos.json",
+  "sha256": "c55bceeb05c8f2a86ec615942955898a0d6c6c2419ab6603e4bff87c2dddb456"
+ },
+ "exact_round_traces": true,
+ "exact_through_eos_ids": 24,
+ "prefix_checkpoint_bytes": 461045760,
+ "replay_forward_passes": 0,
+ "partial_restore_buffers": 4
+}

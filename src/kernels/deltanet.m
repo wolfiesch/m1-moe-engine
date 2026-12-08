@@ -4,7 +4,7 @@
 
 // The first slots are the public trace stages; the rest are internal scratch.
 enum { Convolved = Q4DeltaNetAfterNorm + 1, Gates, ScratchCount };
-enum { ConvKernel, GateKernel, QKKernel, UpdateKernel, NormKernel, KernelCount };
+enum { ConvKernel, GateKernel, QKKernel, UpdateKernel, NormKernel, ConvPrefixKernel, UpdatePrefixKernel, KernelCount };
 
 static void bad_shape(NSError **error) {
     if (error) *error = [NSError errorWithDomain:@"m1moe.deltanet" code:1
@@ -90,7 +90,8 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     if (!_projector) return nil;
     _batchProjector = q4_affine_batch_pipeline(device, library, error);
     if (!_batchProjector) return nil;
-    NSString *names[KernelCount] = {@"deltanet_conv", @"deltanet_gates", @"deltanet_qk_l2", @"deltanet_update", @"deltanet_norm"};
+    NSString *names[KernelCount] = {@"deltanet_conv", @"deltanet_gates", @"deltanet_qk_l2", @"deltanet_update",
+        @"deltanet_norm", @"deltanet_conv_prefix", @"deltanet_update_prefix"};
     for (unsigned i = 0; i < KernelCount; ++i) {
         id<MTLFunction> f = [library newFunctionWithName:names[i]];
         if (!f) {
@@ -138,6 +139,15 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
          input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
         output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
          state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)scratch tokens:(q4_u32)tokens {
+    return [self encode:e weights:w input:input inputOffset:inputOffset output:output outputOffset:outputOffset
+                  state:state workspace:scratch prefixStates:nil prefixOffset:0 tokens:tokens];
+}
+
+- (BOOL)encode:(id<MTLComputeCommandEncoder>)e weights:(const q4_deltanet_weights *)w
+         input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
+        output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
+         state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)scratch
+  prefixStates:(id<MTLBuffer>)prefixStates prefixOffset:(NSUInteger)prefixOffset tokens:(q4_u32)tokens {
     q4_range r[ScratchCount];
     const NSUInteger scratchBytes = [self layoutForTokens:tokens ranges:r];
     const q4_deltanet_shape s = _shape;
@@ -154,6 +164,13 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
         !dense_bf16(w->conv, _device, 3, (uint32_t[]){_channels, 1, s.conv_width}) ||
         !dense_bf16(w->a_log, _device, 1, &s.value_heads) || !dense_bf16(w->dt_bias, _device, 1, &s.value_heads) ||
         !dense_bf16(w->norm, _device, 1, &s.value_dim)) return NO;
+    if (prefixStates) {
+        if (tokens > Q4_DELTANET_PREFIX_MAX_TOKENS || prefixStates.device != _device ||
+            prefixStates == state || prefixStates == scratch || prefixStates == input || prefixStates == output ||
+            (prefixOffset & 3) || prefixOffset > prefixStates.length ||
+            tokens - 1 > (prefixStates.length - prefixOffset) / _stateBytes) return NO;
+    } else if (prefixOffset) return NO;
+    const BOOL capture = prefixStates && tokens > 1;
 
     if (!project(e, _projector, _batchProjector, w->qkv, input, inputOffset, scratch, r[Q4DeltaNetQKV].offset, tokens) ||
         !project(e, _projector, _batchProjector, w->z, input, inputOffset, scratch, r[Q4DeltaNetZ].offset, tokens) ||
@@ -161,7 +178,9 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
         !project(e, _projector, _batchProjector, w->alpha, input, inputOffset, scratch, r[Q4DeltaNetAlphaLogits].offset, tokens)) return NO;
     barrier(e);
 
-    [e setComputePipelineState:_kernels[ConvKernel]];
+    const BOOL captureHistory = capture && s.conv_width > 1;
+    id<MTLComputePipelineState> conv = _kernels[captureHistory ? ConvPrefixKernel : ConvKernel];
+    [e setComputePipelineState:conv];
     [e setBuffer:scratch offset:r[Q4DeltaNetQKV].offset atIndex:0];
     [e setBuffer:w->conv.buffer offset:w->conv.view.range.offset atIndex:1];
     // Width 1 has no history; the kernel won't dereference the binding.
@@ -169,7 +188,8 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     [e setBuffer:scratch offset:r[Convolved].offset atIndex:3];
     [e setBytes:&s length:sizeof(s) atIndex:4];
     [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
-    grid(e, _kernels[ConvKernel], _channels, 1);
+    if (captureHistory) [e setBuffer:prefixStates offset:prefixOffset + _recurrentBytes atIndex:6];
+    grid(e, conv, _channels, 1);
 
     [e setComputePipelineState:_kernels[GateKernel]];
     [e setBuffer:scratch offset:r[Q4DeltaNetBetaLogits].offset atIndex:0];
@@ -187,14 +207,16 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     rows(e, _kernels[QKKernel], 2 * s.key_heads, tokens);
     barrier(e);
 
-    [e setComputePipelineState:_kernels[UpdateKernel]];
+    id<MTLComputePipelineState> update = _kernels[capture ? UpdatePrefixKernel : UpdateKernel];
+    [e setComputePipelineState:update];
     [e setBuffer:scratch offset:r[Convolved].offset atIndex:0];
     [e setBuffer:scratch offset:r[Gates].offset atIndex:1];
     [e setBuffer:state offset:0 atIndex:2];
     [e setBuffer:scratch offset:r[Q4DeltaNetBeforeNorm].offset atIndex:3];
     [e setBytes:&s length:sizeof(s) atIndex:4];
     [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
-    grid(e, _kernels[UpdateKernel], s.value_dim, s.value_heads);
+    if (capture) [e setBuffer:prefixStates offset:prefixOffset atIndex:6];
+    grid(e, update, s.value_dim, s.value_heads);
     barrier(e);
 
     [e setComputePipelineState:_kernels[NormKernel]];

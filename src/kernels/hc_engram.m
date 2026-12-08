@@ -171,6 +171,15 @@ NSUInteger hc_ple_workspace_bytes(hc_tile tile, const hc_ple_weights *w) {
         aligned(floats(size)) + aligned(floats((NSUInteger)Q4_HC_STREAMS*tile.tokens));
 }
 
+static void ple_state(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_slice normalized,
+                      hc_slice history, hc_slice destination, q4_u32 width, q4_u32 previous,
+                      q4_u32 tokens, q4_u32 count) {
+    const q4_u32 args[] = {width, previous, tokens, count};
+    [enc setComputePipelineState:gpu->hc_ple_state];
+    bind(enc,normalized,0); bind(enc,history,1); bind(enc,destination,2); ARG(args,3);
+    threads(enc,gpu->hc_ple_state,width,count);
+}
+
 hc_slice hc_encode_ple(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
                        const hc_ple_weights *w, hc_slice hidden, hc_ple_io io, hc_slice workspace) {
     if (!w) return hidden;
@@ -180,12 +189,15 @@ hc_slice hc_encode_ple(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile
     const q4_u32 width = tile.hidden*Q4_HC_STREAMS, embed = w->heads*w->row_width;
     const q4_u32 limit = (w->kernel-1)*w->dilation;
     const q4_u32 has_indices = io.indices.buffer != nil, has_mask = io.valid.buffer != nil;
+    const q4_u32 evicted = tile.tokens > limit ? tile.tokens-limit : 0;
     const q4_u64 table_rows = w->rows.layout.affine.bits ? w->rows.layout.affine.rows : w->rows.layout.raw.shape[0];
     const NSUInteger wide = (NSUInteger)tile.tokens*width, requests = (NSUInteger)tile.tokens*w->heads;
     if (!table_rows || table_rows > UINT32_MAX || (!has_indices && table_rows < requests) ||
         (has_indices && !fits(io.indices,requests*sizeof(q4_u32),4)) || (has_mask && !fits(io.valid,tile.tokens,1)) ||
         io.previous > limit || (io.previous && !fits(io.history,floats((NSUInteger)io.previous*width),4)) ||
         (io.next_history.buffer && !fits(io.next_history,floats((NSUInteger)limit*width),4)) ||
+        (io.evicted_history.buffer && (!limit || !evicted ||
+            !fits(io.evicted_history,floats((NSUInteger)evicted*width),4))) ||
         (io.embedding.buffer && !fits(io.embedding,floats((NSUInteger)tile.tokens*embed),4)) ||
         (io.delta.buffer && !fits(io.delta,floats(wide),4)) || !fits(hidden,floats(wide),4) ||
         !fits(io.hidden_out,floats(wide),4) || !matrix_is(w->rows,(q4_u32)table_rows,w->row_width) ||
@@ -222,11 +234,10 @@ hc_slice hc_encode_ple(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile
     bind(enc,(hc_slice){w->conv.buffer,0},5); ARG(w->conv.layout.raw,6); bind(enc,mask,7); bind(enc,io.hidden_out,8);
     bind(enc,io.delta.buffer ? io.delta : io.hidden_out,9); ARG(p,10);
     threads(enc,gpu->hc_ple_fuse,width,tile.tokens);
-    if (limit && io.next_history.buffer) {
-        [enc setComputePipelineState:gpu->hc_ple_state];
-        bind(enc,normalized,0); bind(enc,history,1); bind(enc,io.next_history,2); ARG(p,3); ARG(tile.tokens,4);
-        threads(enc,gpu->hc_ple_state,width,limit);
-    }
+    if (limit && io.next_history.buffer)
+        ple_state(gpu,enc,normalized,history,io.next_history,width,io.previous,tile.tokens,limit);
+    if (io.evicted_history.buffer)
+        ple_state(gpu,enc,normalized,history,io.evicted_history,width,0,evicted,evicted);
     return io.hidden_out;
 }
 #undef ARG

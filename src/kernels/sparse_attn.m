@@ -24,6 +24,7 @@
     q4_u32 speculation_start, speculation_end;
     NSUInteger snapshot_bytes;
     id<MTLBuffer> tail_snapshot;
+    id<MTLCommandBuffer> prefix_begin, prefix_write;
 }
 @end
 @implementation Q4SparseAttentionCache
@@ -219,6 +220,61 @@ BOOL q4_sparse_attn_speculation_begin(Q4SparseAttentionCache *s, id<MTLCommandBu
     return YES;
 }
 
+static void end_speculation(Q4SparseAttentionCache *s) {
+    s->speculation_end = 0;
+    s->prefix_begin = nil;
+    s->prefix_write = nil;
+}
+
+static BOOL retained_encoding(id<MTLCommandBuffer> command) {
+    return command.retainedReferences && command.status == MTLCommandBufferStatusNotEnqueued;
+}
+
+BOOL q4_sparse_attn_speculation_begin_prefix(Q4SparseAttentionCache *s, id<MTLCommandBuffer> command,
+                                             q4_u32 width, NSError **error) {
+    if (!s || width < 2 || width > s->max_batch || !retained_encoding(command))
+        return qsa_error(error, @"Sparse prefix checkpoints require a retained command and a whole tile");
+    if (!q4_sparse_attn_speculation_begin(s, command, width, error)) return NO;
+    s->prefix_begin = command;
+    return YES;
+}
+
+BOOL q4_sparse_attn_speculation_restore_prefix(Q4SparseAttentionCache *s, id<MTLCommandBuffer> command,
+                                               q4_u32 keep, NSError **error) {
+    if (!s || !s->prefix_begin || !s->prefix_write || !keep ||
+        keep >= s->speculation_end - s->speculation_start || s->next_token != s->speculation_end)
+        return qsa_error(error, @"No complete sparse tile for this speculative prefix");
+    if (!retained_encoding(command) || command.commandQueue != s->prefix_begin.commandQueue ||
+        s->prefix_begin.status != MTLCommandBufferStatusCompleted ||
+        s->prefix_write.status != MTLCommandBufferStatusCompleted)
+        return qsa_error(error, @"Sparse prefix restore requires completed writes on the original Metal queue");
+
+    const q4_sparse_attn_config c = s->owner->config;
+    const q4_u32 end = s->speculation_start + keep;
+    const q4_u32 tail_first = end - end % c.compress_ratio;
+    if (end != tail_first) {
+        const q4_u32 new_first = MAX(tail_first, s->speculation_start);
+        const NSUInteger row_bytes = (NSUInteger)c.index_dim * sizeof(q4_f32);
+        const NSUInteger old_bytes = new_first > tail_first ? s->snapshot_bytes : 0;
+        // The old partial pool's surviving rows remain in place. Restore
+        // only overwritten old rows and the raw accepted suffix of this tile.
+        id<MTLBlitCommandEncoder> blit = command.blitCommandEncoder;
+        if (!blit) return qsa_error(error, @"Could not encode sparse prefix tail restoration");
+        blit.label = @"Restore sparse prefix index tail";
+        if (old_bytes)
+            [blit copyFromBuffer:s->tail_snapshot sourceOffset:0 toBuffer:s->tail destinationOffset:0 size:old_bytes];
+        [blit copyFromBuffer:s->raw sourceOffset:(new_first - s->speculation_start) * row_bytes
+                    toBuffer:s->tail destinationOffset:(new_first - tail_first) * row_bytes
+                         size:(end - new_first) * row_bytes];
+        [blit endEncoding];
+    }
+    // All complete pools and selected K/V rows for this prefix are already
+    // valid; rejected append-only entries are unreachable at the new cursor.
+    s->next_token = end;
+    end_speculation(s);
+    return YES;
+}
+
 BOOL q4_sparse_attn_speculation_rollback(Q4SparseAttentionCache *s, id<MTLCommandBuffer> command,
                                          NSError **error) {
     if (!s || !s->speculation_end || !command || command.device != s->owner->device)
@@ -227,13 +283,13 @@ BOOL q4_sparse_attn_speculation_rollback(Q4SparseAttentionCache *s, id<MTLComman
     /* Earlier K/V and completed pools were never touched. The append-only
      * suffix is now invisible and is overwritten before replay can use it. */
     s->next_token = s->speculation_start;
-    s->speculation_end = 0;
+    end_speculation(s);
     return YES;
 }
 
 BOOL q4_sparse_attn_speculation_commit(Q4SparseAttentionCache *s, NSError **error) {
     if (!s || !s->speculation_end) return qsa_error(error, @"No active sparse-attention speculation to commit");
-    s->speculation_end = 0;
+    end_speculation(s);
     return YES;
 }
 
@@ -291,6 +347,10 @@ BOOL q4_sparse_attn_encode(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<M
     const BOOL restart = first == 0 && s->next_token != 0;
     if (!restart && s->speculation_end && end > s->speculation_end)
         return qsa_error(error, @"Sparse-attention append exceeds the active speculation limit");
+    if (!restart && s->prefix_begin &&
+        (first != s->speculation_start || end != s->speculation_end || !retained_encoding(command) ||
+         command.commandQueue != s->prefix_begin.commandQueue))
+        return qsa_error(error, @"Sparse prefix checkpoints require one whole tile on the original retained queue");
     const q4_u32 blocks = end / c.compress_ratio;
     const q4_u32 start_blocks = first / c.compress_ratio;
     const q4_u32 tail_start = MAX(first, end - end % c.compress_ratio);
@@ -380,6 +440,7 @@ BOOL q4_sparse_attn_encode(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<M
     [e endEncoding];
     if (!projected) return qsa_error(error, @"Could not encode sparse-attention output projection");
     s->next_token = end;
-    if (restart) s->speculation_end = 0;
+    if (restart) end_speculation(s);
+    else if (s->prefix_begin) s->prefix_write = command;
     return YES;
 }

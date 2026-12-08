@@ -98,17 +98,121 @@ static id<MTLBuffer> buffer(id<MTLDevice> device, NSUInteger length) {
     return b;
 }
 
-static void run(Q4DeltaNet *layer, id<MTLCommandQueue> queue, const q4_deltanet_weights *weights,
-                id<MTLBuffer> input, NSUInteger in_offset, id<MTLBuffer> output, NSUInteger out_offset,
-                id<MTLBuffer> state, id<MTLBuffer> scratch, uint32_t tokens) {
+static void run_capture(Q4DeltaNet *layer, id<MTLCommandQueue> queue, const q4_deltanet_weights *weights,
+                        id<MTLBuffer> input, NSUInteger in_offset, id<MTLBuffer> output, NSUInteger out_offset,
+                        id<MTLBuffer> state, id<MTLBuffer> scratch, uint32_t tokens,
+                        id<MTLBuffer> prefix, NSUInteger prefix_offset) {
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-    require([layer encode:enc weights:weights input:input inputOffset:in_offset output:output outputOffset:out_offset
-                     state:state workspace:scratch tokens:tokens], "could not encode DeltaNet (%u tokens)", tokens);
+    const BOOL ok = prefix
+        ? [layer encode:enc weights:weights input:input inputOffset:in_offset output:output outputOffset:out_offset
+                   state:state workspace:scratch prefixStates:prefix prefixOffset:prefix_offset tokens:tokens]
+        : [layer encode:enc weights:weights input:input inputOffset:in_offset output:output outputOffset:out_offset
+                   state:state workspace:scratch tokens:tokens];
+    require(ok, "could not encode DeltaNet (%u tokens)", tokens);
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
     require(cb.status == MTLCommandBufferStatusCompleted, "DeltaNet command failed: %s", cb.error.localizedDescription.UTF8String);
+}
+
+static void run(Q4DeltaNet *layer, id<MTLCommandQueue> queue, const q4_deltanet_weights *weights,
+                id<MTLBuffer> input, NSUInteger in_offset, id<MTLBuffer> output, NSUInteger out_offset,
+                id<MTLBuffer> state, id<MTLBuffer> scratch, uint32_t tokens) {
+    run_capture(layer, queue, weights, input, in_offset, output, out_offset, state, scratch, tokens, nil, 0);
+}
+
+static void checkpoint_cases(Q4DeltaNet *layer, id<MTLCommandQueue> queue, const q4_deltanet_weights *w,
+                             id<MTLBuffer> input, id<MTLBuffer> scratch, NSUInteger row_bytes) {
+    enum { Rows = Q4_DELTANET_PREFIX_MAX_TOKENS, Offset = 12, Guard = 16 };
+    const NSUInteger state_bytes = layer.stateBytes;
+    const NSUInteger arena_bytes = Offset + (Rows - 1) * state_bytes + Guard;
+    id<MTLBuffer> live = buffer(queue.device, state_bytes);
+    id<MTLBuffer> arena = buffer(queue.device, arena_bytes);
+    id<MTLBuffer> output = buffer(queue.device, Rows * row_bytes);
+    id<MTLBuffer> expected_output = buffer(queue.device, output.length);
+    NSMutableData *states = [NSMutableData dataWithLength:Rows * state_bytes];
+    memset(live.contents, 0, state_bytes);
+    // An already advanced chunk is shorter than the convolution lookback.
+    // Each captured window must combine surviving history with fresh QKV
+    // until there are enough new rows to replace it completely.
+    run(layer, queue, w, input, 0, output, 0, live, scratch, 2);
+    NSData *initial = [NSData dataWithBytes:live.contents length:state_bytes];
+    for (unsigned row = 0; row < Rows; ++row) {
+        run(layer, queue, w, input, row * row_bytes, expected_output, row * row_bytes, live, scratch, 1);
+        memcpy((uint8_t *)states.mutableBytes + row * state_bytes, live.contents, state_bytes);
+    }
+    const uint8_t *expected = states.bytes;
+    uint8_t *slots = arena.contents;
+    for (unsigned tokens = 1; tokens <= Rows; ++tokens) {
+        memcpy(live.contents, initial.bytes, state_bytes);
+        memset(slots, 0xa7, arena_bytes);
+        memset(output.contents, 0x5c, output.length);
+        run_capture(layer, queue, w, input, 0, output, 0, live, scratch, tokens, arena, Offset);
+        require(!memcmp(output.contents, expected_output.contents, tokens * row_bytes),
+                "T=%u checkpoint capture changed the forward output", tokens);
+        require(!memcmp(live.contents, expected + (tokens - 1) * state_bytes, state_bytes),
+                "T=%u checkpoint capture changed the final state", tokens);
+        for (unsigned keep = 1; keep < tokens; ++keep)
+            require(!memcmp(slots + Offset + (keep - 1) * state_bytes,
+                            expected + (keep - 1) * state_bytes, state_bytes),
+                    "T=%u keep=%u checkpoint differs from sequential prefix", tokens, keep);
+        for (NSUInteger i = 0; i < Offset; ++i)
+            require(slots[i] == 0xa7, "T=%u checkpoint wrote before arena offset", tokens);
+        for (NSUInteger i = Offset + (tokens - 1) * state_bytes; i < arena_bytes; ++i)
+            require(slots[i] == 0xa7, "T=%u checkpoint wrote an unrequested slot", tokens);
+    }
+
+    // Two ordered odd chunks in the *same* command buffer use disjoint
+    // slices of the checkpoint arena while reusing live state and scratch.
+    enum { First = 3 };
+    memcpy(live.contents, initial.bytes, state_bytes);
+    memset(slots, 0xa7, arena_bytes);
+    id<MTLCommandBuffer> chunks = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [chunks computeCommandEncoder];
+    require([layer encode:encoder weights:w input:input inputOffset:0 output:output outputOffset:0
+                    state:live workspace:scratch prefixStates:arena prefixOffset:Offset tokens:First] &&
+            [layer encode:encoder weights:w input:input inputOffset:First * row_bytes
+                   output:output outputOffset:First * row_bytes state:live workspace:scratch
+             prefixStates:arena prefixOffset:Offset + First * state_bytes tokens:Rows - First],
+            "could not capture both ordered odd chunks");
+    [encoder endEncoding];
+    [chunks commit];
+    [chunks waitUntilCompleted];
+    require(chunks.status == MTLCommandBufferStatusCompleted, "DeltaNet ordered checkpoint command failed");
+    require(!memcmp(output.contents, expected_output.contents, Rows * row_bytes) &&
+            !memcmp(live.contents, expected + (Rows - 1) * state_bytes, state_bytes),
+            "ordered checkpoint chunks changed output or final state");
+    for (unsigned i = 0; i < Rows - 1; ++i) {
+        const uint8_t *slot = slots + Offset + i * state_bytes;
+        if (i == First - 1) {
+            for (NSUInteger j = 0; j < state_bytes; ++j)
+                require(slot[j] == 0xa7, "first chunk wrote a checkpoint for its final row");
+        } else require(!memcmp(slot, expected + i * state_bytes, state_bytes),
+                       "ordered chunks produced a wrong checkpoint at row %u", i);
+    }
+
+    // A B1 caller can pass an empty slice: no GPU slot is bound or written.
+    memcpy(live.contents, initial.bytes, state_bytes);
+    run_capture(layer, queue, w, input, 0, output, 0, live, scratch, 1, arena, arena_bytes);
+    require(!memcmp(live.contents, expected, state_bytes), "B1 with empty checkpoint span changed live state");
+
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    require(![layer encode:enc weights:w input:input inputOffset:0 output:output outputOffset:0
+                     state:live workspace:scratch prefixStates:arena prefixOffset:Offset + 2 tokens:2],
+            "misaligned DeltaNet checkpoint span accepted");
+    require(![layer encode:enc weights:w input:input inputOffset:0 output:output outputOffset:0
+                     state:live workspace:scratch prefixStates:arena prefixOffset:arena_bytes - state_bytes + 4 tokens:2],
+            "undersized DeltaNet checkpoint span accepted");
+    require(![layer encode:enc weights:w input:input inputOffset:0 output:output outputOffset:0
+                     state:live workspace:scratch prefixStates:nil prefixOffset:Offset tokens:2],
+            "offset without DeltaNet checkpoint buffer accepted");
+    require(![layer encode:enc weights:w input:input inputOffset:0 output:output outputOffset:0
+                     state:live workspace:scratch prefixStates:live prefixOffset:0 tokens:2],
+            "DeltaNet accepted overwriting live state with intermediate checkpoints");
+    [enc endEncoding];
+    puts("DeltaNet prefix checkpoints: T=1..8, every nonfinal keep, outputs and complete states bitwise, guards intact");
 }
 
 int main(int argc, const char *argv[]) {
@@ -217,6 +321,7 @@ int main(int argc, const char *argv[]) {
         check_close("T=1 x 8 final state", step_state.contents, full_state.contents, state_elements + history_elements, 2e-6, 2e-6);
         check_close("2+3+3 in-place output", chunked.contents, whole.contents, T * H, 2e-6, 2e-6);
         check_close("2+3+3 final state", chunk_state.contents, full_state.contents, state_elements + history_elements, 2e-6, 2e-6);
+        checkpoint_cases(layer, queue, &w, input, scratch, row_bytes);
         fixture_close(oracle);
         puts("DeltaNet L00 checks passed");
     }

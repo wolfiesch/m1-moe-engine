@@ -23,7 +23,8 @@ static id<MTLComputeCommandEncoder> encode_attention(id<MTLCommandBuffer> comman
     const q4_layer_frame *f, hc_tile tile, q4_u32 first_token, hc_slice input, hc_slice attention_read,
     q4_layer_gpu_range range, NSError **error) {
     if (!command || !m || !f || !m->hc || !m->moe || !!m->delta == !!m->sparse ||
-        (m->delta && !m->delta_weights) || !input.buffer) {
+        (m->delta && !m->delta_weights) ||
+        (!m->delta && (f->delta_prefix_states || f->delta_prefix_offset)) || !input.buffer) {
         invalid(@"Incomplete decoder bindings", error);
         return nil;
     }
@@ -52,6 +53,8 @@ static id<MTLComputeCommandEncoder> encode_attention(id<MTLCommandBuffer> comman
                  outputOffset:0
                         state:f->delta_state
                     workspace:f->delta_work
+                 prefixStates:f->delta_prefix_states
+                 prefixOffset:f->delta_prefix_offset
                        tokens:tile.tokens])
             bad = @"DeltaNet";
     } else if (!bad) {

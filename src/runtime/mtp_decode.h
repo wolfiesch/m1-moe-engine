@@ -37,6 +37,7 @@ enum {
         greedy:(nullable uint32_t *)lastID error:(NSError **)error;
 - (BOOL)verifyInputs:(const uint32_t *)ids count:(uint32_t)count argmax:(uint32_t *)rows error:(NSError **)error;
 - (BOOL)resolveKeeping:(uint32_t)keep error:(NSError **)error;
+@property(nonatomic, readonly) BOOL lastResolveReplayed;
 @property(nonatomic, readonly) hc_slice lastTileHidden;
 @property(nonatomic, readonly) uint32_t lastTileCount;
 @end
@@ -61,7 +62,7 @@ typedef struct {
     uint64_t no_draft_rounds;        /* verify passes with no draft (final-token tail, or the draft proposed nothing): rounds == sum(matched_hist) + no_draft_rounds */
     uint64_t target_prefill_passes;  /* decoder appends issued for the prompt (32-token tiles) */
     uint64_t target_decode_passes;   /* single-token appends (plain) or verify passes (speculative) */
-    uint64_t target_replay_rounds;   /* rounds whose resolve rolled the target back (partial keep) */
+    uint64_t target_replay_rounds;   /* resolves which executed an accepted-prefix forward pass */
     uint64_t draft_tiles, draft_tile_rows, draft_chain_steps, draft_truncations;
     double prefill_s, decode_s;      /* wall clock of prompt prefill and of the generation loop */
     double target_verify_s, target_resolve_s, draft_tile_s, draft_chain_s, draft_truncate_s; /* inside decode_s */

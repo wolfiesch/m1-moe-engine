@@ -1,8 +1,13 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+build_only=0
+if [ "${1:-}" = "--build-only" ]; then
+    build_only=1
+    shift
+fi
 if [ "$#" -ne 0 ] && [ "$#" -ne 2 ]; then
-    printf 'Usage: %s [L00-fixture-dir L00-packed-oracle-dir]\n' "$0" >&2
+    printf 'Usage: %s [--build-only] [L00-fixture-dir L00-packed-oracle-dir]\n' "$0" >&2
     exit 2
 fi
 weights=${1:-$root/phase2/fixtures/L00}
@@ -23,4 +28,5 @@ xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc \
     -framework Foundation -framework Metal -o "$build/test-deltanet" \
     "$root/phase2/tests/deltanet/test.m" "$src/deltanet.m" "$src/affine.m" \
     "$root/phase2/diff/fixture.c" "$root/src/packfmt/internal.c"
+if [ "$build_only" -eq 1 ]; then exit 0; fi
 "$build/test-deltanet" "$build/deltanet.metallib" "$weights" "$oracle"

@@ -79,16 +79,15 @@ static void tap_record(tap_store *s, BOOL verifying, uint32_t first, uint32_t co
     s->count[bank] = count;
 }
 
-/* A partial or zero keep always discards the tentative bank. Partial replay
- * subsequently records into the committed bank just like a normal append. */
+/* Publish only accepted rows. Rejected suffix bytes remain unobservable. */
 static void tap_resolve(tap_store *s, uint32_t keep) {
     if (!s->count[TapTentative]) return;
-    if (keep == s->count[TapTentative]) {
+    if (keep) {
         id<MTLBuffer> previous = s->buffers[TapCommitted];
         s->buffers[TapCommitted] = s->buffers[TapTentative];
         s->buffers[TapTentative] = previous;
         s->first[TapCommitted] = s->first[TapTentative];
-        s->count[TapCommitted] = s->count[TapTentative];
+        s->count[TapCommitted] = keep;
     }
     s->count[TapTentative] = 0;
 }
@@ -174,9 +173,16 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     _edges = [[Q4NativeEdges alloc] initWithPack:_pack device:device library:lib resident:_layers.residentBuffer textConfig:cfg error:error];
     if (!_edges) return nil;
     if (split) {
+        const uint32_t verifyWidth = MIN(_configuredTileLimit, Q4_NATIVE_TRANSACTION_MAX);
+        const uint64_t prefixBytes = options.prefixCommit ?
+            [Q4NativeTransaction prefixCapacityBytesForLayers:_layers tokens:verifyWidth] : 0;
+        if ((options.prefixCommit && verifyWidth > 1 && !prefixBytes) ||
+            prefixBytes > UINT64_MAX - options.splitStateReserveBytes) {
+            reject(error,@"Invalid split prefix checkpoint memory requirement"); return nil;
+        }
         const q4_bitcache_options cacheOptions = {.slab = {
             .mem_budget_bytes = options.splitMemoryBudgetBytes, .resident_bytes = _layers.residentBuffer.length,
-            .state_bytes = options.splitStateReserveBytes,
+            .state_bytes = options.splitStateReserveBytes + prefixBytes,
         }, .commands = 8};
         int status = q4_bitcache_open(path.fileSystemRepresentation,splitPath.fileSystemRepresentation,device,&cacheOptions,&_cache);
         if (status) { cache_error(error,@"Opening complete split cache",status); return nil; }
@@ -266,6 +272,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     *out = (q4_decoder_memory){
         .metal_allocated_bytes = _device.currentAllocatedSize,
         .process_phys_footprint_bytes = valid ? info.phys_footprint : 0,
+        .prefix_checkpoint_bytes = _txn.prefixCheckpointBytes,
         .process_phys_footprint_available = valid,
         .split_high_bytes = _cacheSize.hi_bytes,
         .split_low_bytes = _cacheSize.low.slab_bytes, .split_low_slots = _cacheSize.low.slots,
@@ -402,12 +409,13 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     return !status || cache_error(error,@"Low-plane worker failed",status);
 }
 - (BOOL)beginTile:(Q4EdgeChunk *)chunk command:(id<MTLCommandBuffer>)cb transaction:(BOOL)transaction
-       checkpoint:(BOOL)checkpoint deferred:(BOOL)deferred timing:(step_encode_timing *)timing error:(NSError **)error {
+       checkpoint:(BOOL)checkpoint deferred:(BOOL)deferred prefix:(BOOL)prefix timing:(step_encode_timing *)timing error:(NSError **)error {
     if (!cb) return reject(error,@"Could not create tile command buffer");
+    if (prefix && ![_edges preparePrefixCommitForChunk:chunk error:error]) return NO;
     if (transaction) {
         if (!_txn) _txn = [[Q4NativeTransaction alloc] initWithLayers:_layers device:_device];
         if (!_txn) return reject(error,@"Could not allocate target transaction");
-        if (![_txn begin:cb tokens:chunk.tokenCount capacity:_capacity error:error]) return NO;
+        if (![_txn begin:cb tokens:chunk.tokenCount capacity:_capacity prefixSnapshots:prefix error:error]) return NO;
     }
     if (checkpoint) {
         const NSUInteger rowBytes = (NSUInteger)_edges.hiddenSize*4*sizeof(float);
@@ -567,14 +575,16 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             const int status = q4_bitcache_encode_wait(cb,snapshot);
             if (status) return cache_error(error,@"Binding split readiness",status);
         }
+        const BOOL prefix = verify && _options.prefixCommit && chunk.tokenCount>1;
         if (![self beginTile:chunk command:cb transaction:transaction checkpoint:verify && !recovery
-                    deferred:_options.deferredEngram && !recovery timing:&timing error:error]) return NO;
+                    deferred:_options.deferredEngram && !recovery prefix:prefix timing:&timing error:error]) return NO;
         unsigned tapSlot = 0, cur = 0;
         for (unsigned layer=0; layer<_layerCount; ++layer) {
             q4_layer_model model;
             q4_layer_frame frame = {0};
             if (![self prepareLayer:layer chunk:chunk command:cb model:&model frame:&frame residual:&cur
                               timing:&timing error:error]) return NO;
+            if (prefix) [_txn bindPrefixFrame:&frame layer:layer];
             hc_slice read = {0};
             if (taps && tapSlot<Q4_DFLASH2_TAP_COUNT && layer==tap_layers[tapSlot])
                 read = (hc_slice){taps,tapSlot++*tap_stride(_tileLimit,tile.hidden)};
@@ -616,6 +626,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         const BOOL ok = recovery ? [self finishRecoveryCommand:cb snapshot:snapshot timing:timing error:error] :
                                      [self finishCommand:cb snapshot:snapshot deferred:_options.deferredEngram ? chunk : nil
                                                   timing:timing error:error];
+        if (ok && prefix && ![_txn sealPrefixAfterCommand:cb error:error]) return NO;
         return ok && (!_cache || [self inspectSplit:recovery ? NULL : snapshot tokens:tile.tokens
                                            recovery:recovery guarded:guarded error:error]);
     } @finally {
@@ -685,7 +696,8 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         } else if (_cache && _profileEnabled) ++_profile.fast_split_tiles;
         if (targets) {
             memcpy(targets,result.decisions.contents,n*sizeof(*targets));
-            memcpy(_ids,ids,n*sizeof(*ids)); _pending = chunk;
+            if (!_options.prefixCommit) memcpy(_ids,ids,n*sizeof(*ids));
+            _pending = chunk;
         } else {
             if (transaction && ![_txn commit:error]) return NO;
             if (![_edges finishChunk:chunk success:YES error:error]) return NO;
@@ -738,6 +750,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     uint32_t n = _pending.tokenCount;
     if (!n || !_capacity || keep>n) return reject(error,@"No such pending target prefix");
     Q4EdgeChunk *chunk = _pending; _pending = nil;
+    _lastResolveReplayed = NO;
     if (![self cacheHealthy:error]) {
         [_edges finishChunk:chunk success:NO error:NULL];
         [_txn invalidate]; _capacity = 0; return NO;
@@ -751,13 +764,39 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         [self prefetchCommittedRoutes];
         return YES;
     }
+    if (_options.prefixCommit && keep) {
+        step_encode_timing timing = [self beginEncodeTiming];
+        id<MTLCommandBuffer> cb = [_queue commandBuffer];
+        const uint64_t before = _profile.command_buffers;
+        BOOL ok = [_txn restorePrefix:keep command:cb error:error] &&
+            [_edges encodePrefixHistory:chunk keep:keep command:cb error:error] &&
+            [self finishCommand:cb snapshot:NULL deferred:nil timing:timing error:error];
+        _profile.prefix_restore_buffers += _profile.command_buffers-before;
+        if (ok) ok = [_edges finishChunk:chunk keepingPrefix:keep error:error];
+        if (!ok) {
+            [_edges finishChunk:chunk success:NO error:NULL];
+            [_txn invalidate]; _capacity = 0; return NO;
+        }
+        _lastTileCount = keep;
+        tap_resolve(&_taps,keep);
+        _cursor += keep;
+        if (_trace.verdicts) {
+            _trace.tokenCount = keep; _trace.committed = YES;
+            [self prefetchCommittedRoutes];
+        }
+        return YES;
+    }
     const BOOL ok = [self rollbackTile:error];
     if (![_edges finishChunk:chunk success:NO error:ok ? error : NULL] || !ok) { _capacity = 0; return NO; }
     _lastBuffer = _priorRow; _lastTileCount = 1;
-    tap_resolve(&_taps,keep);
+    tap_resolve(&_taps,0);
     _trace.verdicts = NULL; _trace.committed = NO;
     [self enqueueCausalPrediction];
-    return !keep || [self appendTiles:_ids count:keep logits:NULL greedy:NULL error:error];
+    if (!keep) return YES;
+    if (![self appendTiles:_ids count:keep logits:NULL greedy:NULL error:error]) return NO;
+    _lastResolveReplayed = YES;
+    if (_profileEnabled) ++_profile.prefix_replay_tiles; /* keep < verified width <= physical tile limit */
+    return YES;
 }
 - (BOOL)resolveKeeping:(uint32_t)keep error:(NSError **)error {
     const uint64_t begin = [self profileClock];

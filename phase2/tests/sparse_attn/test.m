@@ -410,6 +410,50 @@ static void check_speculation(id<MTLCommandQueue> queue, Q4SparseAttention *a, Q
     puts("Sparse speculation: rollback/replay and all-accepted commit match clean GPU outputs and indices bitwise.");
 }
 
+static void check_selected_prefixes(id<MTLCommandQueue> queue, Q4SparseAttention *a, Q4SparseAttentionCache *cache,
+                                    id<MTLBuffer> input, id<MTLBuffer> output, id<MTLBuffer> indices,
+                                    const float x[T][H]) {
+    const q4_u32 width = Q4_SPARSE_ATTN_SPECULATION_MAX;
+    const char *out_data = (const char *)output.contents + 32;
+    const char *ix_data = (const char *)indices.contents + 64;
+    float clean[T][H], draft[T][H];
+    int32_t clean_picks[T][W];
+    memcpy(clean, out_data, sizeof clean);
+    memcpy(clean_picks, ix_data, sizeof clean_picks);
+    id<MTLBuffer> draft_input = input_buffer(queue.device, &x[0][0], T * H);
+    for (q4_u32 start = 16; start < 16 + G; ++start) for (q4_u32 keep = 1; keep < width; ++keep) {
+        memcpy(draft, x, sizeof draft);
+        for (q4_u32 t = start + keep; t < start + width; ++t)
+            for (unsigned j = 0; j < H; ++j) draft[t][j] = -1.75f * x[t][j] + (float)(j % 3) - 1;
+        memcpy((char *)draft_input.contents + 16, draft, sizeof draft);
+
+        NSError *error = nil;
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        append_chunk(cmd, a, cache, H, W, input, output, indices, 0, start);
+        need(q4_sparse_attn_speculation_begin_prefix(cache, cmd, width, &error), @"Could not start sparse prefix checkpoints");
+        // Also exercise split-exact-style production on a later command.
+        if (keep == 1) {
+            complete(cmd);
+            cmd = [queue commandBuffer];
+            need(!q4_sparse_attn_encode(a, cache, cmd, start, keep, draft_input, 16, output, 32, nil, 0, &error),
+                 @"Prefix checkpoint accepted a tile smaller than its reserved width");
+        }
+        append_chunk(cmd, a, cache, H, W, draft_input, output, indices, start, width);
+        id<MTLCommandBuffer> restore = [queue commandBuffer];
+        need(!q4_sparse_attn_speculation_restore_prefix(cache, restore, keep, &error),
+             @"Sparse prefix selected unfinished GPU writes");
+        complete(cmd);
+
+        need(q4_sparse_attn_speculation_restore_prefix(cache, restore, keep, &error), @"Could not restore selected sparse prefix");
+        // Do not replay the accepted rows. Future pools must use their cache.
+        append_chunk(restore, a, cache, H, W, input, output, indices, start + keep, T - start - keep);
+        complete(restore);
+        need(memcmp(out_data, clean, sizeof clean) == 0 && memcmp(ix_data, clean_picks, sizeof clean_picks) == 0,
+             [NSString stringWithFormat:@"Sparse prefix restore differs from clean GPU sequence at start %u keep %u", start, keep]);
+    }
+    puts("Sparse prefix selection: all four starting alignments and seven partial keeps match the clean GPU sequence bitwise.");
+}
+
 static void check_sparse(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     const id<MTLDevice> device = queue.device;
     const q4_sparse_attn_config c = {H, QH, KV, D, IH, ID, R, G, B, 1e-6f, 1e7f};
@@ -463,6 +507,7 @@ static void check_sparse(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     }
     puts("Over-budget sparse path: exact causal block picks, tie order, budget padding and tail.");
     check_speculation(queue, a, cache, in, out, ix, x);
+    check_selected_prefixes(queue, a, cache, in, out, ix, x);
 }
 
 int main(int argc, char **argv) {

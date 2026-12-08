@@ -52,6 +52,7 @@ typedef struct {
     hc_slice embedding;   /* optional output [tokens,heads*row_width] in head order */
     hc_slice delta;       /* optional output [tokens,4,H], before adding residual */
     hc_slice next_history; /* optional output [(kernel - 1) * dilation,4,H], not in-place */
+    hc_slice evicted_history; /* optional first T - history capacity normalized rows when 0 < capacity < T */
 } hc_ple_io;
 
 @interface Q4HCMetal : NSObject

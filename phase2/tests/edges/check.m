@@ -94,8 +94,9 @@ static void fail_prefetch(Q4NativeEdges *edges, packfmt *pack, uint32_t token) {
     close(saved);
 }
 
-static id<MTLBuffer> real_tile(Q4NativeEdges *edges, const uint32_t *ids, const uint8_t *mask, size_t count,
-                             const float *embedding, id<MTLBuffer> layerIn, NSUInteger start, BOOL keep, BOOL deferred) {
+static id<MTLBuffer> prefix_tile(Q4NativeEdges *edges, const uint32_t *ids, const uint8_t *mask, size_t count,
+                               const float *embedding, id<MTLBuffer> layerIn, NSUInteger start,
+                               BOOL keep, BOOL deferred, uint32_t prefix) {
     NSError *error = nil;
     const size_t hidden = edges.hiddenSize, width = hidden*Q4_HC_STREAMS;
     const size_t bytes = count*width*sizeof(float);
@@ -103,6 +104,7 @@ static id<MTLBuffer> real_tile(Q4NativeEdges *edges, const uint32_t *ids, const 
     if (!tile) NSLog(@"Tile: %@",error);
     REQUIRE(tile);
     REQUIRE(![edges resetSequence]);
+    if (prefix) REQUIRE([edges preparePrefixCommitForChunk:tile error:&error]);
     id<MTLBuffer> ingress = shared(bytes), fused = shared(bytes);
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -138,11 +140,78 @@ static id<MTLBuffer> real_tile(Q4NativeEdges *edges, const uint32_t *ids, const 
     } else {
         [pleCB commit]; complete(cb); complete(pleCB);
     }
-    REQUIRE([edges finishChunk:tile success:keep error:&error]);
+    if (prefix && prefix < count) {
+        id<MTLCommandBuffer> resolve = [queue commandBuffer];
+        REQUIRE([edges encodePrefixHistory:tile keep:prefix command:resolve error:&error]);
+        REQUIRE(![edges finishChunk:tile keepingPrefix:prefix error:NULL]);
+        REQUIRE(![edges finishChunk:tile success:YES error:NULL]);
+        [resolve commit]; complete(resolve);
+        if (keep) {
+            REQUIRE(![edges finishChunk:tile keepingPrefix:prefix+1 error:NULL]);
+            REQUIRE([edges finishChunk:tile keepingPrefix:prefix error:&error]);
+        } else REQUIRE([edges finishChunk:tile success:NO error:&error]);
+    } else REQUIRE([edges finishChunk:tile success:keep error:&error]);
     const float *actual = ingress.contents;
     if (embedding) for (size_t i = 0; i < count; ++i) for (size_t c = 0; c < Q4_HC_STREAMS; ++c)
         REQUIRE(!memcmp(actual+i*width+c*hidden,embedding+(start+i)*hidden,hidden*sizeof(float)));
     return fused;
+}
+
+static id<MTLBuffer> real_tile(Q4NativeEdges *edges, const uint32_t *ids, const uint8_t *mask, size_t count,
+                             const float *embedding, id<MTLBuffer> layerIn, NSUInteger start, BOOL keep, BOOL deferred) {
+    return prefix_tile(edges,ids,mask,count,embedding,layerIn,start,keep,deferred,0);
+}
+
+static void compare_rows(id<MTLBuffer> actual, id<MTLBuffer> sequential, NSUInteger first,
+                         NSUInteger count, NSUInteger rowBytes) {
+    REQUIRE(!memcmp(actual.contents,(const char *)sequential.contents+first*rowBytes,count*rowBytes));
+}
+
+static void partial_tiles(Q4NativeEdges *edges, const uint32_t *ids, const uint8_t *mask, id<MTLBuffer> hidden) {
+    const NSUInteger rowBytes = (NSUInteger)edges.hiddenSize*Q4_HC_STREAMS*sizeof(float), rows = hidden.length/rowBytes;
+    id<MTLBuffer> sequential = shared(hidden.length);
+    REQUIRE([edges resetSequence]);
+    for (NSUInteger i = 0; i < rows; ++i) @autoreleasepool {
+        id<MTLBuffer> one = real_tile(edges,ids+i,mask+i,1,NULL,hidden,i,YES,i%2);
+        memcpy((char *)sequential.contents+i*rowBytes,one.contents,rowBytes);
+    }
+
+    // Every strict partial keep of every DFlash2 width, then a tile wider
+    // than the nine-row PLE history to exercise retention of evicted inputs.
+    const uint32_t widths[] = {2,3,4,5,6,7,8,12};
+    for (unsigned w = 0; w < sizeof widths/sizeof *widths; ++w) {
+        const uint32_t width = widths[w];
+        for (uint32_t keep = 1; keep < width; ++keep) @autoreleasepool {
+            const NSUInteger start = width == 12 ? 6 : keep%3 == 0 ? 6 : keep%3 == 1 ? 15 : 0;
+            const BOOL deferred = (width+keep)%2;
+            REQUIRE([edges resetSequence]);
+            if (start) real_tile(edges,ids,mask,start,NULL,hidden,0,YES,!deferred);
+            id<MTLBuffer> candidate = prefix_tile(edges,ids+start,mask+start,width,NULL,hidden,start,YES,deferred,keep);
+            compare_rows(candidate,sequential,start,keep,rowBytes);
+            const NSUInteger next = start+keep;
+            id<MTLBuffer> follow = real_tile(edges,ids+next,mask+next,4,NULL,hidden,next,YES,!deferred);
+            compare_rows(follow,sequential,next,4,rowBytes);
+        }
+    }
+
+    REQUIRE([edges resetSequence]);
+    const uint32_t consecutive[][2] = {{8,3}, {8,7}, {6,4}};
+    NSUInteger start = 6;
+    real_tile(edges,ids,mask,start,NULL,hidden,0,YES,YES);
+    for (unsigned i = 0; i < sizeof consecutive/sizeof *consecutive; ++i) {
+        const uint32_t width = consecutive[i][0], keep = consecutive[i][1];
+        id<MTLBuffer> candidate = prefix_tile(edges,ids+start,mask+start,width,NULL,hidden,start,YES,i%2,keep);
+        compare_rows(candidate,sequential,start,keep,rowBytes);
+        start += keep;
+    }
+    // The prepared full/zero paths and abandoning a completed selection
+    // must leave the same next rows as the corresponding clean history.
+    prefix_tile(edges,ids+start,mask+start,4,NULL,hidden,start,NO,YES,2);
+    prefix_tile(edges,ids+start,mask+start,4,NULL,hidden,start,NO,NO,4);
+    id<MTLBuffer> full = prefix_tile(edges,ids+start,mask+start,3,NULL,hidden,start,YES,YES,3);
+    compare_rows(full,sequential,start,3,rowBytes);
+    start += 3;
+    compare_rows(real_tile(edges,ids+start,mask+start,3,NULL,hidden,start,YES,NO),sequential,start,3,rowBytes);
 }
 
 static void draft_embedding(Q4NativeEdges *edges, const uint32_t *ids, const float *embedding) {
@@ -225,8 +294,10 @@ static void real_edges(const char *path) {
         REQUIRE(!memcmp(piece.contents,(const float *)longFull.contents+start*width,piece.length));
         start += spans[i];
     }
+    partial_tiles(edges,extended,mask,extendedHidden);
     REQUIRE(![edges beginChunkWithTokenIDs:(uint32_t[]){edges.vocabSize} count:1 validMask:NULL error:&error]);
     printf("L00 native embedding exact on all streams; L01 async prefetch/fusion vs packed maxabs %.9g; chunk/retry and EOS/pad boundaries exact\n",max);
+    puts("PLE partial commits match sequential rows for every keep at widths 2–8 and 12; consecutive, masked/EOS, and abandon paths match");
     fixture_close(l0); fixture_close(l1);
     edges = nil;
     packfmt_close(pack);

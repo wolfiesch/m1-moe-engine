@@ -141,7 +141,7 @@ static int cb_propose(void *ctx, int32_t pending, uint32_t maxK, int32_t *out, u
     BOOL ok = [_target resolveKeeping:MIN(keep, consumed) error:&err];
     _stats->target_resolve_s += now_s() - t0;
     if (!ok) { _cbError = where(err, [NSString stringWithFormat:@"target resolve keep %u of %u", keep, consumed]); return 1; }
-    if (keep < consumed) _stats->target_replay_rounds++;
+    if (_target.lastResolveReplayed) _stats->target_replay_rounds++;
     return 0;
 }
 - (int)beginDraft { _anchorEnd = _draft.length; return 0; }

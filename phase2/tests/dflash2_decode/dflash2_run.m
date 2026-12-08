@@ -116,6 +116,8 @@ static double median(NSArray<NSNumber *> *v) {
  * a rejected proposal the latency of an emitted token. */
 static id target_profile(Q4Decoder *decoder, BOOL enabled) {
     if (!enabled) return NSNull.null;
+    q4_decoder_memory memory;
+    if (![decoder getMemoryFootprint:&memory]) return NSNull.null;
     q4_decoder_profile p;
     if (![decoder getStepProfile:&p]) return NSNull.null;
     NSMutableDictionary *hist = [NSMutableDictionary dictionary];
@@ -123,6 +125,8 @@ static id target_profile(Q4Decoder *decoder, BOOL enabled) {
         if (p.tile_rows[n]) hist[@(n).stringValue] = @(p.tile_rows[n]);
     return @{@"tile_rows":hist, @"command_buffers":@(p.command_buffers),
              @"gpu_completion_host_waits":@(p.gpu_host_waits), @"rollback_buffers":@(p.rollback_buffers),
+             @"prefix_restore_buffers":@(p.prefix_restore_buffers), @"prefix_replay_tiles":@(p.prefix_replay_tiles),
+             @"prefix_checkpoint_bytes":@(memory.prefix_checkpoint_bytes),
              @"deferred_forward_buffers":@(p.deferred_buffers), @"cpu_ple_join_ns":@(p.ple_join_ns),
              @"encoded_to_rows_ready_ns":@(p.deferred_submit_delay_ns)};
 }
@@ -133,7 +137,7 @@ static BOOL write_json(NSDictionary *root, NSString *path) {
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--profile-target]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--prefix-commit] [--profile-target]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
@@ -143,6 +147,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         if (!strcmp(a, "--trace")) trace = YES;
         else if (!strcmp(a, "--target-dense")) targetOptions.batchedAffine = YES;
         else if (!strcmp(a, "--target-deferred")) targetOptions.deferredEngram = YES;
+        else if (!strcmp(a, "--prefix-commit")) targetOptions.prefixCommit = YES;
+        else if (!strcmp(a, "--target-b1-affine")) targetOptions.b1Affine = YES;
         else if (!strcmp(a, "--profile-target")) profileTarget = YES;
         else if (!strcmp(a, "--prompts") && more) promptsArg = [NSString stringWithUTF8String:argv[++i]];
         else if (!strcmp(a, "--prompt-file") && more) promptFile = [NSString stringWithUTF8String:argv[++i]];
@@ -214,6 +220,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                        @"physical_memory_bytes": @(NSProcessInfo.processInfo.physicalMemory), @"metal_device": device.name},
         @"options": @{@"prompts": names, @"prompt_file": promptFile ? [NSString stringWithFormat:@"%@ (sha256 %@)", promptFile, promptFileSha] : @"prompt_tokens.json next to the executable", @"k": ks, @"max_new": @(maxNew), @"repeats": @(repeats), @"eos": eosArg ?: @"none (fixed-count)", @"trace": @(trace)},
         @"target_options":@{@"batched_affine":@(targetOptions.batchedAffine), @"deferred_engram":@(targetOptions.deferredEngram),
+                            @"prefix_commit":@(targetOptions.prefixCommit), @"b1_affine":@(targetOptions.b1Affine),
                             @"step_profile":@(profileTarget), @"expert_mode":@"resident"},
         @"load_s": @{@"trunk": @(decS), @"dflash2": @(dfS)}, @"memory": memory,
         @"clock": @"CLOCK_UPTIME_RAW wall per generation; plain = single-token appends on the same decoder (tap capture off); DFlash2 shares the decoder queue/embedding/lm_head and reads committed target taps",

@@ -178,14 +178,14 @@ kernel void hc_ple_fuse(device const float *hidden [[buffer(0)]], device const f
 }
 
 kernel void hc_ple_state(device const float *normalized [[buffer(0)]], device const float *history [[buffer(1)]],
-                         device float *next [[buffer(2)]], constant hc_ple_params &p [[buffer(3)]],
-                         constant uint &tokens [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
-    const ulong h = (p.taps-1)*p.dilation;
-    const ulong end = ulong(p.previous)+tokens+i.y;
+                         device float *next [[buffer(2)]], constant uint4 &p [[buffer(3)]],
+                         uint2 i [[thread_position_in_grid]]) {
+    const uint width = p.x, previous = p.y, tokens = p.z, count = p.w;
+    const ulong end = ulong(previous)+tokens+i.y;
     float v = 0.0f;
-    if (end >= h) {
-        const ulong source = end-h;
-        v = source < p.previous ? history[source*p.width+i.x] : normalized[(source-p.previous)*p.width+i.x];
+    if (end >= count) {
+        const ulong source = end-count;
+        v = source < previous ? history[source*width+i.x] : normalized[(source-previous)*width+i.x];
     }
-    next[ulong(i.y)*p.width+i.x] = v;
+    next[ulong(i.y)*width+i.x] = v;
 }

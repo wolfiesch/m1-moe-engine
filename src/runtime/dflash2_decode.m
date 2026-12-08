@@ -146,15 +146,14 @@ static int cb_propose(void *ctx, int32_t pending, uint32_t maxK, int32_t *out, u
 
 #pragma mark - ledger component
 
-/* The target rolls back to the accepted prefix of the round's inputs; the decoder publishes the matching committed
- * taps (keep-all: the verify tile; partial keep: the replayed rows). */
+/* Publish exactly the retained taps before allowing the drafter to consume them. */
 - (int)resolveTarget:(uint32_t)consumed keep:(uint32_t)keep {
     if (!consumed) return 0;
     NSError *err = nil; double t0 = now_s();
     BOOL ok = [_target resolveKeeping:MIN(keep, consumed) error:&err];
     _stats->target_resolve_s += now_s() - t0;
     if (!ok) { _cbError = where(err, [NSString stringWithFormat:@"target resolve keep %u of %u", keep, consumed]); return 1; }
-    if (keep < consumed) _stats->target_replay_rounds++;
+    if (_target.lastResolveReplayed) _stats->target_replay_rounds++;
     _committed += MIN(keep, consumed);
     return 0;
 }

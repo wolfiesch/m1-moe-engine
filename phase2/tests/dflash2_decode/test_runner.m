@@ -55,6 +55,7 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
 /* 0 none; 1 committed flag drops after the first resolve; 2 keep-all never publishes the verify tile; 3 taps vanish after the first resolve */
 @property int tapBug;
 @property BOOL captureEnabled;
+@property(nonatomic) BOOL lastResolveReplayed;
 @property uint32_t verifyCalls, resolveCalls, replayCalls, appendCalls, toggleCalls, capturedTiles;
 - (instancetype)initWithDevice:(id<MTLDevice>)d;
 @end
@@ -107,12 +108,14 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
     _resolveCalls++; [self poison];
     if ((int)(_resolveCalls - 1) == _failResolveAt) { _cap = 0; _pendN = 0; if (e) *e = err_of(@"injected resolve failure"); return NO; }
     _pendN = 0;
+    _lastResolveReplayed = keep && keep<n;
     if (keep == n) {
         _h = _pendHash[n - 1];
         if (_tent.count && _tapBug != 2) _comm = _tent;
         _tent.count = 0; _cursor += n; return YES;
     }
-    _replayCalls++; _tent.count = 0;
+    if (_lastResolveReplayed) ++_replayCalls;
+    _tent.count = 0;
     if (!keep) { _tile = 1; return YES; }   /* previous committed tile stays published */
     Bank b = {.first = _cursor, .count = keep};
     for (uint32_t i = 0; i < keep; ++i) { _h = mix(_h, _pendIds[i]); b.hash[i] = _h; }
