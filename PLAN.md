@@ -217,7 +217,11 @@ The [native 40-layer runner](phase2/results/m5-native-40layer.json) generated
 greedily from real token IDs and compared one full-vocabulary logit row for
 each of 20 locked prompts. All rows were finite; 17 greedy IDs matched BF16.
 Mean forward KL was 0.3974 nats, worst 2.7622 (`tool_json_extract`). This is
-total error versus BF16, not an arithmetic-only error or a parity pass.
+total error versus BF16. On the [same 20 rows against independent packed-Q4
+CPU logits](phase2/results/m5-native-vs-cpu-q4.json), all greedy IDs matched;
+mean KL(CPU‖Metal) was 9.91e-9 nats and worst was 1.96e-7 (`long_ledger`).
+The three BF16 greedy mismatches were already present in the CPU Q4 run.
+This isolates the observed greedy differences, not whole-sequence parity.
 For width-four target verification, every accepted-prefix length from zero
 through four gave bit-identical subsequent logits to a clean chain.
 
