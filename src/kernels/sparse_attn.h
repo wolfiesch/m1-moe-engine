@@ -51,8 +51,8 @@ Q4SparseAttentionCache *q4_sparse_attn_cache_create(Q4SparseAttention *attn, q4_
  * [tokens, hidden] at byte offsets. first_token=0 restarts the sequence;
  * otherwise it must equal the end of the previous successful encode.
  * Serialize host calls and submit in order on one queue per cache. No
- * rollback or interleaved sequences. Restart at zero after discarding
- * a command buffer or a GPU failure. No commit, wait, or readback here.
+ * interleaved sequences. Restart at zero after discarding a command
+ * buffer or a GPU failure. No commit, wait, or readback here.
  * Positions are the unpadded, zero-based text ranks (same T/H/W coordinate).
  * Optional indices are [tokens, token_budget + compress_ratio - 1] int32;
  * selected blocks are score-descending with lower block ID winning ties,
@@ -63,6 +63,24 @@ BOOL q4_sparse_attn_encode(Q4SparseAttention *attn, Q4SparseAttentionCache *cach
                            id<MTLBuffer> input, NSUInteger input_offset,
                            id<MTLBuffer> output, NSUInteger output_offset,
                            id<MTLBuffer> indices, NSUInteger indices_offset, NSError **error);
+
+enum { Q4_SPARSE_ATTN_SPECULATION_MAX = 8 };
+
+/* Begin one speculative branch at the current prefix, reserving max_tokens
+ * appends (possibly across several encode calls). Encode the snapshot before
+ * the appends, on the same ordered queue. The caller drains the speculative
+ * GPU work before resolving the branch:
+ *   - commit accepts every appended token and enqueues no work;
+ *   - rollback enqueues restoration and rewinds the cursor. Replay any
+ *     accepted prefix after that encoder, at the original cursor.
+ * Neither operation synchronizes. A new sequence (first_token=0 after a
+ * nonempty append) abandons pending speculation. As with ordinary appends,
+ * a failed/discarded command requires restarting rather than replay. */
+BOOL q4_sparse_attn_speculation_begin(Q4SparseAttentionCache *cache, id<MTLCommandBuffer> command,
+                                      q4_u32 max_tokens, NSError **error);
+BOOL q4_sparse_attn_speculation_rollback(Q4SparseAttentionCache *cache, id<MTLCommandBuffer> command,
+                                         NSError **error);
+BOOL q4_sparse_attn_speculation_commit(Q4SparseAttentionCache *cache, NSError **error);
 
 #ifdef __cplusplus
 }

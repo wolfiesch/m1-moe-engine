@@ -21,6 +21,9 @@
     q4_u32 capacity, max_batch, next_token;
     id<MTLBuffer> k, v, pooled, tail;
     id<MTLBuffer> q_gate, raw, index_q, scores, selected, gated;
+    q4_u32 speculation_start, speculation_end;
+    NSUInteger snapshot_bytes;
+    id<MTLBuffer> tail_snapshot;
 }
 @end
 @implementation Q4SparseAttentionCache
@@ -176,6 +179,62 @@ Q4SparseAttentionCache *q4_sparse_attn_cache_create(Q4SparseAttention *a, q4_u32
     return s;
 }
 
+static BOOL copy_tail(id<MTLCommandBuffer> command, id<MTLBuffer> from, id<MTLBuffer> to,
+                      NSUInteger bytes, NSError **error) {
+    id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+    if (!blit) return qsa_error(error, @"Could not encode speculative index-tail copy");
+    blit.label = @"Sparse attention index-tail copy";
+    [blit copyFromBuffer:from sourceOffset:0 toBuffer:to destinationOffset:0 size:bytes];
+    [blit endEncoding];
+    return YES;
+}
+
+BOOL q4_sparse_attn_speculation_begin(Q4SparseAttentionCache *s, id<MTLCommandBuffer> command,
+                                      q4_u32 max_tokens, NSError **error) {
+    if (!s || s->speculation_end || !command || command.device != s->owner->device ||
+        !max_tokens || max_tokens > Q4_SPARSE_ATTN_SPECULATION_MAX || max_tokens > s->capacity - s->next_token)
+        return qsa_error(error, @"Invalid sparse-attention speculation bounds or state");
+
+    const q4_sparse_attn_config c = s->owner->config;
+    const q4_u32 live = s->next_token % c.compress_ratio;
+    const q4_u32 until_wrap = c.compress_ratio - live;
+    /* The old partial rows are at the start of the rolling tail. They
+     * can only be overwritten by a write strictly after crossing the
+     * block boundary. An exact completion alone does not write the tail. */
+    const q4_u32 overwritten = max_tokens > until_wrap ? MIN(live, max_tokens - until_wrap) : 0;
+    const q4_u64 words = (q4_u64)overwritten * c.index_dim;
+    const NSUInteger bytes = (NSUInteger)words * sizeof(q4_f32);
+    if (bytes) {
+        if (s->tail_snapshot.length < bytes) {
+            s->tail_snapshot = allocate(s->owner->device, words);
+            if (!s->tail_snapshot) return qsa_error(error, @"Could not allocate speculative index-tail snapshot");
+        }
+        if (!copy_tail(command, s->tail, s->tail_snapshot, bytes, error)) return NO;
+    }
+    s->snapshot_bytes = bytes;
+    s->speculation_start = s->next_token;
+    s->speculation_end = s->next_token + max_tokens;
+    return YES;
+}
+
+BOOL q4_sparse_attn_speculation_rollback(Q4SparseAttentionCache *s, id<MTLCommandBuffer> command,
+                                         NSError **error) {
+    if (!s || !s->speculation_end || !command || command.device != s->owner->device)
+        return qsa_error(error, @"No active sparse-attention speculation to roll back");
+    if (s->snapshot_bytes && !copy_tail(command, s->tail_snapshot, s->tail, s->snapshot_bytes, error)) return NO;
+    /* Earlier K/V and completed pools were never touched. The append-only
+     * suffix is now invisible and is overwritten before replay can use it. */
+    s->next_token = s->speculation_start;
+    s->speculation_end = 0;
+    return YES;
+}
+
+BOOL q4_sparse_attn_speculation_commit(Q4SparseAttentionCache *s, NSError **error) {
+    if (!s || !s->speculation_end) return qsa_error(error, @"No active sparse-attention speculation to commit");
+    s->speculation_end = 0;
+    return YES;
+}
+
 static void simd_grid(id<MTLComputeCommandEncoder> e, NSUInteger x, NSUInteger y) {
     [e dispatchThreadgroups:MTLSizeMake(x, y, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
@@ -227,6 +286,9 @@ BOOL q4_sparse_attn_encode(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<M
         return qsa_error(error, @"Invalid sparse-attention input, output or indices buffer");
 
     const q4_u32 end = first + tokens;
+    const BOOL restart = first == 0 && s->next_token != 0;
+    if (!restart && s->speculation_end && end > s->speculation_end)
+        return qsa_error(error, @"Sparse-attention append exceeds the active speculation limit");
     const q4_u32 blocks = end / c.compress_ratio;
     const q4_u32 start_blocks = first / c.compress_ratio;
     const q4_u32 tail_start = MAX(first, end - end % c.compress_ratio);
@@ -316,5 +378,6 @@ BOOL q4_sparse_attn_encode(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<M
     [e endEncoding];
     if (!projected) return qsa_error(error, @"Could not encode sparse-attention output projection");
     s->next_token = end;
+    if (restart) s->speculation_end = 0;
     return YES;
 }

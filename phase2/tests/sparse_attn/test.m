@@ -92,6 +92,23 @@ static void compare(const float *actual, const float *expected, size_t n, const 
          [NSString stringWithFormat:@"%s above GPU mismatch budget", name]);
 }
 
+static void append_chunk(id<MTLCommandBuffer> cmd, Q4SparseAttention *a, Q4SparseAttentionCache *cache,
+                         q4_u32 hidden, q4_u32 index_width, id<MTLBuffer> input, id<MTLBuffer> output,
+                         id<MTLBuffer> indices, q4_u32 first, q4_u32 tokens) {
+    NSError *error = nil;
+    const NSUInteger act_offset = (NSUInteger)first * hidden * sizeof(float);
+    const NSUInteger index_offset = (NSUInteger)first * index_width * sizeof(q4_u32);
+    const BOOL ok = q4_sparse_attn_encode(a, cache, cmd, first, tokens, input, 16 + act_offset,
+                                         output, 32 + act_offset, indices, 64 + index_offset, &error);
+    need(ok, error.localizedDescription ?: @"Could not encode GPU attention");
+}
+
+static void complete(id<MTLCommandBuffer> cmd) {
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    need(cmd.status == MTLCommandBufferStatusCompleted, cmd.error.localizedDescription ?: @"GPU command failed");
+}
+
 static void run_chunks(id<MTLCommandQueue> queue, Q4SparseAttention *a, Q4SparseAttentionCache *cache,
                        q4_u32 hidden, q4_u32 index_width, id<MTLBuffer> input, id<MTLBuffer> output,
                        id<MTLBuffer> indices, const q4_u32 *chunks, size_t nc, BOOL separate) {
@@ -99,16 +116,9 @@ static void run_chunks(id<MTLCommandQueue> queue, Q4SparseAttention *a, Q4Sparse
     q4_u32 first = 0;
     for (size_t i = 0; i < nc; ++i) {
         if (!cmd) cmd = [queue commandBuffer];
-        NSError *error = nil;
-        const NSUInteger act_offset = (NSUInteger)first * hidden * sizeof(float);
-        const NSUInteger index_offset = (NSUInteger)first * index_width * sizeof(q4_u32);
-        const BOOL ok = q4_sparse_attn_encode(a, cache, cmd, first, chunks[i], input, 16 + act_offset,
-                                             output, 32 + act_offset, indices, 64 + index_offset, &error);
-        need(ok, error.localizedDescription ?: @"Could not encode GPU attention");
+        append_chunk(cmd, a, cache, hidden, index_width, input, output, indices, first, chunks[i]);
         if (separate || i + 1 == nc) {
-            [cmd commit];
-            [cmd waitUntilCompleted];
-            need(cmd.status == MTLCommandBufferStatusCompleted, cmd.error.localizedDescription ?: @"GPU command failed");
+            complete(cmd);
             cmd = nil;
         }
         first += chunks[i];
@@ -344,6 +354,62 @@ static void synthetic_ref(const float x[T][H], float y[T][H], int32_t picks[T][W
          @"Synthetic selection must differ from fixed prefix and recency and cover an exact tie");
 }
 
+static void check_speculation(id<MTLCommandQueue> queue, Q4SparseAttention *a, Q4SparseAttentionCache *cache,
+                              id<MTLBuffer> input, id<MTLBuffer> output, id<MTLBuffer> indices,
+                              const float x[T][H]) {
+    const q4_u32 start = 19, width = 7, accepted = 1;
+    const char *out_data = (const char *)output.contents + 32;
+    const char *ix_data = (const char *)indices.contents + 64;
+    float clean[T][H], draft[T][H];
+    int32_t clean_picks[T][W];
+    memcpy(clean, out_data, sizeof clean);
+    memcpy(clean_picks, ix_data, sizeof clean_picks);
+    memcpy(draft, x, sizeof draft);
+    for (q4_u32 t = start + accepted; t < start + width; ++t)
+        for (unsigned j = 0; j < H; ++j) draft[t][j] = -1.75f * x[t][j] + (float)(j % 3) - 1.0f;
+    id<MTLBuffer> draft_input = input_buffer(queue.device, &draft[0][0], T * H);
+
+    run_chunks(queue, a, cache, H, W, input, output, indices, &start, 1, YES);
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    NSError *error = nil;
+    need(!q4_sparse_attn_speculation_begin(cache, cmd, Q4_SPARSE_ATTN_SPECULATION_MAX + 1, &error),
+         @"Sparse attention must reject an unbounded speculative reservation");
+    need(q4_sparse_attn_speculation_begin(cache, cmd, width, &error), @"Could not snapshot sparse attention");
+    need(!q4_sparse_attn_speculation_begin(cache, cmd, 1, &error), @"Nested sparse attention speculation was accepted");
+    // A three-token old tail is overwritten in several writes, including an
+    // intermediate block that is later completed, not just in the final tail.
+    append_chunk(cmd, a, cache, H, W, draft_input, output, indices, start, 2);
+    append_chunk(cmd, a, cache, H, W, draft_input, output, indices, start + 2, 2);
+    append_chunk(cmd, a, cache, H, W, draft_input, output, indices, start + 4, 3);
+    need(!q4_sparse_attn_encode(a, cache, cmd, start + width, 1, input, 16, output, 32, nil, 0, &error),
+         @"Sparse attention appended beyond the speculative reservation");
+    complete(cmd);
+    need(memcmp(out_data + (start + accepted) * sizeof clean[0], clean[start + accepted],
+                (width - accepted) * sizeof clean[0]) != 0, @"Draft suffix must differ from the clean sequence");
+
+    cmd = [queue commandBuffer];
+    need(q4_sparse_attn_speculation_rollback(cache, cmd, &error), @"Could not rewind sparse attention");
+    append_chunk(cmd, a, cache, H, W, input, output, indices, start, accepted);
+    append_chunk(cmd, a, cache, H, W, input, output, indices, start + accepted, T - start - accepted);
+    complete(cmd);
+    need(memcmp(out_data, clean, sizeof clean) == 0 && memcmp(ix_data, clean_picks, sizeof clean_picks) == 0,
+         @"Sparse rollback/replay changed clean GPU attention outputs or selected indices");
+
+    run_chunks(queue, a, cache, H, W, input, output, indices, &start, 1, YES);
+    cmd = [queue commandBuffer];
+    need(q4_sparse_attn_speculation_begin(cache, cmd, width, &error), @"Could not reserve the all-accepted branch");
+    append_chunk(cmd, a, cache, H, W, input, output, indices, start, 2);
+    append_chunk(cmd, a, cache, H, W, input, output, indices, start + 2, 4);
+    complete(cmd);
+    need(q4_sparse_attn_speculation_commit(cache, &error), @"Could not commit sparse attention");
+    cmd = [queue commandBuffer];
+    append_chunk(cmd, a, cache, H, W, input, output, indices, start + 6, T - start - 6);
+    complete(cmd);
+    need(memcmp(out_data, clean, sizeof clean) == 0 && memcmp(ix_data, clean_picks, sizeof clean_picks) == 0,
+         @"Sparse commit changed clean GPU attention outputs or selected indices");
+    puts("Sparse speculation: rollback/replay and all-accepted commit match clean GPU outputs and indices bitwise.");
+}
+
 static void check_sparse(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     const id<MTLDevice> device = queue.device;
     const q4_sparse_attn_config c = {H, QH, KV, D, IH, ID, R, G, B, 1e-6f, 1e7f};
@@ -396,6 +462,7 @@ static void check_sparse(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
         compare(observed, &want[0][0], T * H, labels[pass], (diff_metrics){2e-5, 1e-5, 2e-3});
     }
     puts("Over-budget sparse path: exact causal block picks, tie order, budget padding and tail.");
+    check_speculation(queue, a, cache, in, out, ix, x);
 }
 
 int main(int argc, char **argv) {
