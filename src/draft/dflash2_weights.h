@@ -1,6 +1,6 @@
 #ifndef M1MOE_DRAFT_DFLASH2_WEIGHTS_H
 #define M1MOE_DRAFT_DFLASH2_WEIGHTS_H
-/* Validated, read-only provider of the pinned DFlash2 draft checkpoint (raw BF16, no repack).
+/* Validated, read-only provider of the pinned DFlash2 draft checkpoint or its compact pack.
  *
  * Source: RadixArk/Qwen4-35B-A3B-Dflash2 @ 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8
  *   model.safetensors, 790326352 bytes, sha256 50dd263e...3dc9d (Apache-2.0).
@@ -13,12 +13,16 @@
  * fields) with a message. It never converts, copies or touches tensor pages. Pass
  * DFLASH2_OPEN_VERIFY_SHA256 to also hash the whole file against the pin.
  *
+ * dflash2_weights_open_packed() maps only weights.bin; no source BF16 mapping is needed.
+ * Dense GEMV weights use native group64 affine Q4/Q8; other tensors remain BF16.
+ *
  * Plain C header (Objective-C Metal helper is guarded by __OBJC__). Every view below is valid
  * until dflash2_weights_close(). Matrices are row-major [rows, cols] = [out_features, in_features]
  * exactly as in the checkpoint (y = W x). BF16 vectors/matrices are consumed as uint16 bit patterns.
  */
 #include <stddef.h>
 #include <stdint.h>
+#include "../../include/q4_contract.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,15 +65,16 @@ enum {
 /* Zero-based target layers whose output stream feeds the 5 context features, in concat order. */
 extern const int32_t DFLASH2_TARGET_LAYER_IDS[DFLASH2_NUM_TAPS]; /* {19, 23, 27, 31, 35} */
 
-/* One BF16 tensor. rank 1: shape[0]; rank 2: [rows, cols]; rank 3: [2, 2, 2048] (base_kernel). */
+/* One tensor. rank 1: shape[0]; rank 2: [rows, cols]; rank 3: [2, 2, 2048] (base_kernel). */
 typedef struct {
     const char *name;         /* checkpoint name, e.g. "layers.2.mlp.gate_proj.weight" */
     uint32_t rank;
     uint64_t shape[3];
     uint64_t elements;
-    uint64_t file_offset;     /* absolute byte offset in model.safetensors; multiple of 16 */
-    uint64_t nbytes;          /* elements * 2 */
-    const uint16_t *bf16;     /* mmap view of the raw BF16 bits */
+    uint64_t file_offset;     /* absolute raw BF16 offset, or affine.q.offset */
+    uint64_t nbytes;          /* physical BF16 bytes, or q.bytes + scale.bytes + bias.bytes */
+    const uint16_t *bf16;     /* mmap view of raw BF16 bits; NULL for affine */
+    q4_affine_view affine;    /* bits==0 for BF16; otherwise absolute ranges in w.file */
 } dflash2_tensor;
 
 typedef struct {
@@ -103,8 +108,9 @@ typedef struct {
 typedef struct {
     dflash2_model_weights model;       /* typed views of all 81 tensors */
     const uint8_t *file;               /* mapping base (page aligned), file_bytes long */
-    uint64_t file_bytes;               /* 790326352 */
+    uint64_t file_bytes;               /* logical length of the raw or packed file */
     size_t map_bytes;                  /* file_bytes rounded up to the page size (for NoCopy) */
+    char payload_sha256[65];           /* full mapped file digest; empty on unverified raw opens */
     void *impl;                        /* private */
 } dflash2_weights;
 
@@ -114,6 +120,10 @@ enum { DFLASH2_OPEN_VERIFY_SHA256 = 1 };
  * err (out is then zeroed). */
 int dflash2_weights_open(const char *dir, unsigned flags, dflash2_weights *out, char *err,
                          size_t err_len);
+/* packed_dir holds weights.bin. Validates geometry, the source pin and the file integrity digest
+ * unconditionally. bits must be 4 or 8 and match the artifact. Same error semantics as raw open. */
+int dflash2_weights_open_packed(const char *packed_dir, unsigned bits, dflash2_weights *out,
+                                char *err, size_t err_len);
 void dflash2_weights_close(dflash2_weights *w);
 
 /* Look a tensor up by checkpoint name; NULL if absent. */
@@ -127,9 +137,9 @@ const dflash2_tensor *dflash2_weights_at(const dflash2_weights *w, int index);
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>
-/* One shared no-copy buffer over the whole mapping (read-only data; do not write it). A tensor
- * is the buffer at offset t->file_offset. Returns nil if Metal refuses the mapping. Keep `w`
- * open for the lifetime of the buffer. */
+/* One shared no-copy buffer over the whole mapping (read-only data; do not write it).
+ * BF16 uses t->file_offset; affine uses t->affine with this same base buffer. Returns nil if
+ * Metal refuses the mapping. Keep `w` open for the lifetime of the buffer. */
 id<MTLBuffer> dflash2_weights_newBuffer(const dflash2_weights *w, id<MTLDevice> device);
 #endif
 

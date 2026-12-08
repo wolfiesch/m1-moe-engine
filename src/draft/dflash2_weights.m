@@ -1,7 +1,6 @@
 #ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
 #endif
-#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -12,7 +11,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "dflash2_weights.h"
+#include "dflash2_pack_format.h"
 
 const int32_t DFLASH2_TARGET_LAYER_IDS[DFLASH2_NUM_TAPS] = {19, 23, 27, 31, 35};
 
@@ -58,7 +57,7 @@ static const entry TABLE[] = {
 #define TABLE_N ((int)(sizeof TABLE / sizeof TABLE[0]))
 
 typedef struct {
-    char names[DFLASH2_TENSOR_COUNT][96]; /* backs dflash2_tensor.name */
+    char names[DFLASH2_TENSOR_COUNT][DF2P_NAME_BYTES]; /* backs dflash2_tensor.name */
     int n_names;
     const dflash2_tensor *sorted[DFLASH2_TENSOR_COUNT];
 } impl_t;
@@ -87,6 +86,31 @@ static int num_eq(id v, double want) {
     do {                                                \
         if (!(cond)) return fail(err, en, __VA_ARGS__); \
     } while (0)
+
+static int init_schema(dflash2_model_weights *m, impl_t *im, char *err, size_t en) {
+    for (int layer = -1; layer < DFLASH2_LAYERS; layer++) {
+        for (int t = 0; t < TABLE_N; t++) {
+            const entry *e = &TABLE[t];
+            if ((layer < 0) == (e->layer != 0)) continue;
+            REQ(im->n_names < DFLASH2_TENSOR_COUNT, "tensor table overflow");
+            char *name = im->names[im->n_names];
+            size_t cap = sizeof im->names[0];
+            int len = e->layer ? snprintf(name, cap, "layers.%d.%s", layer, e->suffix)
+                               : snprintf(name, cap, "%s", e->suffix);
+            REQ(len > 0 && (size_t)len < cap, "tensor name overflow");
+            dflash2_tensor *dst = slot(m, e, layer < 0 ? 0 : layer);
+            dst->name = name;
+            dst->rank = e->rank;
+            memcpy(dst->shape, e->shape, sizeof dst->shape);
+            dst->elements = 1;
+            for (uint32_t i = 0; i < e->rank; i++) dst->elements *= e->shape[i];
+            im->sorted[im->n_names++] = dst;
+        }
+    }
+    REQ(im->n_names == DFLASH2_TENSOR_COUNT, "table covers %d tensors, expected %d", im->n_names,
+        DFLASH2_TENSOR_COUNT);
+    return 0;
+}
 
 static int check_config(NSString *dir, char *err, size_t en) {
     NSData *raw = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"config.json"]];
@@ -139,8 +163,7 @@ static int check_config(NSString *dir, char *err, size_t en) {
     return 0;
 }
 
-static int check_header(const uint8_t *map, uint64_t file_bytes, dflash2_weights *out, impl_t *im,
-                        char *err, size_t en) {
+static int check_header(const uint8_t *map, uint64_t file_bytes, impl_t *im, char *err, size_t en) {
     uint64_t hn;
     memcpy(&hn, map, 8); /* little-endian host */
     REQ(hn == DFLASH2_HEADER_BYTES, "safetensors header length %llu != %d", (unsigned long long)hn,
@@ -150,57 +173,35 @@ static int check_header(const uint8_t *map, uint64_t file_bytes, dflash2_weights
     NSDictionary *h = [NSJSONSerialization JSONObjectWithData:hd options:0 error:&je];
     REQ([h isKindOfClass:[NSDictionary class]], "safetensors header is not JSON");
     uint64_t data_bytes = file_bytes - DFLASH2_DATA_OFFSET;
-    int seen = 0;
-    dflash2_model_weights *m = &out->model;
-    for (int layer = -1; layer < DFLASH2_LAYERS; layer++) {
-        for (int t = 0; t < TABLE_N; t++) {
-            const entry *e = &TABLE[t];
-            if ((layer < 0) == (e->layer != 0)) continue;
-            char name[160];
-            if (e->layer) snprintf(name, sizeof name, "layers.%d.%s", layer, e->suffix);
-            else snprintf(name, sizeof name, "%s", e->suffix);
-            NSDictionary *info = h[@(name)];
-            REQ([info isKindOfClass:[NSDictionary class]], "tensor missing: %s", name);
-            REQ([info[@"dtype"] isEqual:@"BF16"], "%s: dtype %s != BF16", name,
-                [[info[@"dtype"] description] UTF8String]);
-            NSArray *shape = info[@"shape"];
-            REQ([shape isKindOfClass:[NSArray class]] && shape.count == e->rank, "%s: rank", name);
-            uint64_t elements = 1;
-            for (uint32_t i = 0; i < e->rank; i++) {
-                REQ(num_eq(shape[i], (double)e->shape[i]), "%s: shape[%u] != %llu", name, i,
-                    (unsigned long long)e->shape[i]);
-                elements *= e->shape[i];
-            }
-            NSArray *off = info[@"data_offsets"];
-            REQ([off isKindOfClass:[NSArray class]] && off.count == 2, "%s: data_offsets", name);
-            uint64_t b = [off[0] unsignedLongLongValue], en2 = [off[1] unsignedLongLongValue];
-            REQ(en2 >= b && en2 <= data_bytes && en2 - b == elements * 2, "%s: data_offsets size", name);
-            REQ(((DFLASH2_DATA_OFFSET + b) & 15) == 0, "%s: offset not 16-byte aligned", name);
-            dflash2_tensor *dst = slot(m, e, layer < 0 ? 0 : layer);
-            REQ(im->n_names < DFLASH2_TENSOR_COUNT && strlen(name) < sizeof im->names[0], "name table overflow");
-            memcpy(im->names[im->n_names], name, strlen(name) + 1);
-            dst->name = im->names[im->n_names++];
-            dst->rank = e->rank;
-            memcpy(dst->shape, e->shape, sizeof dst->shape);
-            dst->elements = elements;
-            dst->file_offset = DFLASH2_DATA_OFFSET + b;
-            dst->nbytes = elements * 2;
-            dst->bf16 = (const uint16_t *)(map + dst->file_offset);
-            seen++;
-        }
+    for (int t = 0; t < im->n_names; t++) {
+        dflash2_tensor *dst = (dflash2_tensor *)im->sorted[t];
+        const char *name = dst->name;
+        NSDictionary *info = h[@(name)];
+        REQ([info isKindOfClass:[NSDictionary class]], "tensor missing: %s", name);
+        REQ([info[@"dtype"] isEqual:@"BF16"], "%s: dtype %s != BF16", name,
+            [[info[@"dtype"] description] UTF8String]);
+        NSArray *shape = info[@"shape"];
+        REQ([shape isKindOfClass:[NSArray class]] && shape.count == dst->rank, "%s: rank", name);
+        for (uint32_t i = 0; i < dst->rank; i++)
+            REQ(num_eq(shape[i], (double)dst->shape[i]), "%s: shape[%u] != %llu", name, i,
+                (unsigned long long)dst->shape[i]);
+        NSArray *off = info[@"data_offsets"];
+        REQ([off isKindOfClass:[NSArray class]] && off.count == 2 &&
+            [off[0] isKindOfClass:[NSNumber class]] && [off[1] isKindOfClass:[NSNumber class]],
+            "%s: data_offsets", name);
+        uint64_t b = [off[0] unsignedLongLongValue], en2 = [off[1] unsignedLongLongValue];
+        REQ(en2 >= b && en2 <= data_bytes && en2 - b == dst->elements * 2 &&
+            num_eq(off[0], (double)b) && num_eq(off[1], (double)en2), "%s: data_offsets size", name);
+        REQ(((DFLASH2_DATA_OFFSET + b) & 15) == 0, "%s: offset not 16-byte aligned", name);
+        dst->file_offset = DFLASH2_DATA_OFFSET + b;
+        dst->nbytes = dst->elements * 2;
+        dst->bf16 = (const uint16_t *)(map + dst->file_offset);
     }
-    REQ(seen == DFLASH2_TENSOR_COUNT, "table covers %d tensors, expected %d", seen, DFLASH2_TENSOR_COUNT);
     NSUInteger keys = h.count - (h[@"__metadata__"] ? 1 : 0);
     REQ(keys == DFLASH2_TENSOR_COUNT, "header lists %lu tensors, expected %d", (unsigned long)keys,
         DFLASH2_TENSOR_COUNT);
     /* gap-free, non-overlapping, covering the whole data section */
-    int n = 0;
-    for (int layer = -1; layer < DFLASH2_LAYERS; layer++)
-        for (int t = 0; t < TABLE_N; t++) {
-            const entry *e = &TABLE[t];
-            if ((layer < 0) == (e->layer != 0)) continue;
-            im->sorted[n++] = slot(m, e, layer < 0 ? 0 : layer);
-        }
+    const int n = im->n_names;
     for (int i = 1; i < n; i++) /* insertion sort by file offset */
         for (int j = i; j > 0 && im->sorted[j]->file_offset < im->sorted[j - 1]->file_offset; j--) {
             const dflash2_tensor *x = im->sorted[j];
@@ -218,19 +219,102 @@ static int check_header(const uint8_t *map, uint64_t file_bytes, dflash2_weights
     return 0;
 }
 
-static int verify_sha256(const uint8_t *map, uint64_t bytes, char *err, size_t en) {
+static int verify_source_sha256(dflash2_weights *w, char *err, size_t en) {
     CC_SHA256_CTX ctx;
     CC_SHA256_Init(&ctx);
-    for (uint64_t off = 0; off < bytes;) {
-        uint64_t n = bytes - off < (64u << 20) ? bytes - off : (64u << 20);
-        CC_SHA256_Update(&ctx, map + off, (CC_LONG)n);
-        off += n;
+    df2p_hash_update(&ctx, w->file, w->file_bytes);
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    df2p_digest_hex(digest, w->payload_sha256);
+    REQ(strcmp(w->payload_sha256, DFLASH2_SOURCE_SHA256) == 0,
+        "sha256 %s != pinned %s", w->payload_sha256, DFLASH2_SOURCE_SHA256);
+    return 0;
+}
+
+static int check_packed(dflash2_weights *w, impl_t *im, unsigned bits, char *err, size_t en) {
+    const df2p_header *h = (const df2p_header *)w->file;
+    df2p_header want = df2p_make_header(bits, w->file_bytes);
+    REQ(memcmp(h->magic, want.magic, sizeof h->magic) == 0 && h->version == want.version,
+        "packed weights magic/version");
+    REQ(h->bits == bits, "packed width %u != requested %u", h->bits, bits);
+    REQ(memcmp(h->source_sha256, want.source_sha256, sizeof h->source_sha256) == 0,
+        "packed source sha256 != pinned checkpoint");
+    REQ(memcmp(h, &want, sizeof want) == 0, "packed header geometry");
+    for (size_t i = DF2P_TABLE_END; i < DF2P_PAYLOAD; i++)
+        REQ(w->file[i] == 0, "packed catalog padding");
+
+    const df2p_record *table = (const df2p_record *)(h + 1);
+    const uint64_t payload_end = w->file_bytes - DF2P_FOOTER;
+    uint64_t cursor = DF2P_PAYLOAD;
+    qsort(im->sorted, im->n_names, sizeof im->sorted[0], df2p_name_cmp);
+    for (int i = 0; i < im->n_names; i++) {
+        dflash2_tensor *t = (dflash2_tensor *)im->sorted[i];
+        df2p_record r = df2p_layout(t, bits, &cursor);
+        const df2p_record *got = &table[i];
+        REQ(memcmp(got->name, r.name, sizeof r.name) == 0, "packed tensor identity: expected %s", t->name);
+        REQ(got->rank == r.rank && memcmp(got->shape, r.shape, sizeof r.shape) == 0,
+            "%s: packed shape", t->name);
+        REQ(got->bits == r.bits && (!r.bits || t->shape[1] % Q4_GROUP_SIZE == 0),
+            "%s: packed tensor width", t->name);
+        REQ(cursor <= payload_end && memcmp(got, &r, sizeof r) == 0,
+            "%s: packed row/plane ranges", t->name);
+        t->file_offset = r.q.offset;
+        t->nbytes = r.q.bytes + r.scale.bytes + r.bias.bytes;
+        if (r.bits) {
+            t->affine = (q4_affine_view){(uint32_t)t->shape[0], (uint32_t)t->shape[1],
+                                         r.bits, Q4_GROUP_SIZE, r.q, r.scale, r.bias};
+        } else {
+            t->bf16 = (const uint16_t *)(w->file + t->file_offset);
+        }
     }
-    uint8_t d[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_Final(d, &ctx);
-    char hex[65];
-    for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", d[i]);
-    REQ(strcmp(hex, DFLASH2_SOURCE_SHA256) == 0, "sha256 %s != pinned %s", hex, DFLASH2_SOURCE_SHA256);
+    REQ(cursor == payload_end, "packed payload length");
+
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    df2p_hash_update(&ctx, w->file, payload_end);
+    CC_SHA256_CTX prefix = ctx;
+    uint8_t digest[DF2P_FOOTER];
+    CC_SHA256_Final(digest, &prefix);
+    REQ(memcmp(digest, w->file + payload_end, sizeof digest) == 0, "packed payload sha256 mismatch");
+    df2p_hash_update(&ctx, w->file + payload_end, DF2P_FOOTER);
+    CC_SHA256_Final(digest, &ctx);
+    df2p_digest_hex(digest, w->payload_sha256);
+    return 0;
+}
+
+static int map_weights(const char *dir, const char *file, uint64_t min, uint64_t max,
+                       dflash2_weights *out, char *err, size_t en) {
+    char path[4096];
+    int len = snprintf(path, sizeof path, "%s/%s", dir, file);
+    REQ(len > 0 && (size_t)len < sizeof path, "weights path too long");
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    REQ(fd >= 0, "%s: cannot open", path);
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return fail(err, en, "%s: not a regular file", path);
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size < min || (uint64_t)st.st_size > max) {
+        close(fd);
+        if (min == max)
+            return fail(err, en, "%s: %lld bytes, pinned file is %llu", path, (long long)st.st_size,
+                        (unsigned long long)min);
+        return fail(err, en, "%s: packed file length out of bounds", path);
+    }
+    size_t page = (size_t)getpagesize();
+    size_t map_bytes = ((size_t)st.st_size + page - 1) / page * page;
+    void *map = mmap(NULL, map_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    REQ(map != MAP_FAILED, "%s: mmap failed", path);
+    impl_t *im = calloc(1, sizeof *im);
+    if (!im) {
+        munmap(map, map_bytes);
+        return fail(err, en, "out of memory");
+    }
+    out->file = map;
+    out->file_bytes = (uint64_t)st.st_size;
+    out->map_bytes = map_bytes;
+    out->impl = im;
     return 0;
 }
 
@@ -238,45 +322,30 @@ int dflash2_weights_open(const char *dir, unsigned flags, dflash2_weights *out, 
     if (!out) return fail(err, en, "out is NULL");
     memset(out, 0, sizeof *out);
     if (!dir) return fail(err, en, "dir is NULL");
-    int rc = -1;
+    if (map_weights(dir, "model.safetensors", DFLASH2_FILE_BYTES, DFLASH2_FILE_BYTES, out, err, en))
+        return -1;
+    int rc;
     @autoreleasepool {
-        NSString *d = @(dir);
-        char path[4096];
-        snprintf(path, sizeof path, "%s/model.safetensors", dir);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return fail(err, en, "%s: cannot open", path);
-        struct stat st;
-        if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
-            close(fd);
-            return fail(err, en, "%s: not a regular file", path);
-        }
-        if ((uint64_t)st.st_size != DFLASH2_FILE_BYTES) {
-            close(fd);
-            return fail(err, en, "%s: %lld bytes, pinned file is %d", path, (long long)st.st_size,
-                        DFLASH2_FILE_BYTES);
-        }
-        size_t page = (size_t)getpagesize();
-        size_t map_bytes = ((size_t)st.st_size + page - 1) / page * page;
-        void *map = mmap(NULL, map_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
-        close(fd);
-        if (map == MAP_FAILED) return fail(err, en, "%s: mmap failed", path);
-        impl_t *im = (impl_t *)calloc(1, sizeof *im);
-        if (!im) {
-            munmap(map, map_bytes);
-            return fail(err, en, "out of memory");
-        }
-        out->file = (const uint8_t *)map;
-        out->file_bytes = (uint64_t)st.st_size;
-        out->map_bytes = map_bytes;
-        out->impl = im;
-        rc = check_config(d, err, en);
-        if (!rc) rc = check_header(out->file, out->file_bytes, out, im, err, en);
-        if (!rc && (flags & DFLASH2_OPEN_VERIFY_SHA256)) rc = verify_sha256(out->file, out->file_bytes, err, en);
-        if (rc) {
-            dflash2_weights_close(out);
-            memset(out, 0, sizeof *out);
-        }
+        rc = check_config(@(dir), err, en);
+        if (!rc) rc = init_schema(&out->model, out->impl, err, en);
+        if (!rc) rc = check_header(out->file, out->file_bytes, out->impl, err, en);
+        if (!rc && (flags & DFLASH2_OPEN_VERIFY_SHA256)) rc = verify_source_sha256(out, err, en);
     }
+    if (rc) dflash2_weights_close(out);
+    return rc;
+}
+
+int dflash2_weights_open_packed(const char *packed_dir, unsigned bits, dflash2_weights *out,
+                                char *err, size_t en) {
+    REQ(out, "out is NULL");
+    memset(out, 0, sizeof *out);
+    REQ(packed_dir, "packed_dir is NULL");
+    REQ(bits == 4 || bits == 8, "unsupported packed width %u", bits);
+    if (map_weights(packed_dir, DF2P_FILE, DF2P_PAYLOAD + DF2P_FOOTER, DFLASH2_FILE_BYTES, out, err, en))
+        return -1;
+    int rc = init_schema(&out->model, out->impl, err, en);
+    if (!rc) rc = check_packed(out, out->impl, bits, err, en);
+    if (rc) dflash2_weights_close(out);
     return rc;
 }
 
@@ -308,6 +377,6 @@ id<MTLBuffer> dflash2_weights_newBuffer(const dflash2_weights *w, id<MTLDevice> 
                                                 length:w->map_bytes
                                                options:MTLResourceStorageModeShared
                                            deallocator:nil];
-    b.label = @"DFlash2 weights (BF16, read-only)";
+    b.label = @"DFlash2 weights (read-only)";
     return b;
 }
