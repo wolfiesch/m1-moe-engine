@@ -1,0 +1,1073 @@
+{
+ "format": "m1moe-dflash2-source",
+ "version": 1,
+ "source": {
+  "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+  "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+  "base_model": "Qwen/Qwen4-35B-A3B",
+  "base_model_relation": "adapter",
+  "access": "hub file downloads of the pinned revision; revision verified from x-repo-commit of every saved response, LFS sha256 / git blob ids verified against x-linked-etag"
+ },
+ "license": {
+  "readme_front_matter": "apache-2.0",
+  "license_file": "Apache License 2.0 (LICENSE, sha256 below)",
+  "handling": "checkpoint stays LOCAL under ~/m1moe/models; not copied into the repo, fixtures or any artifact"
+ },
+ "checkpoint": {
+  "model.safetensors": {
+   "bytes": 790326352,
+   "sha256": "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d",
+   "hub_x_repo_commit": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+   "hub_lfs_sha256_matches": true,
+   "header_bytes": 8776,
+   "header_sha256": "ba026d61df15ff6130d4e14f02adb630e5c1ec2c01e48dfe0581ed88b18637c6",
+   "data_offset": 8784,
+   "tensors": 81,
+   "metadata": {
+    "format": "pt"
+   }
+  },
+  "config.json": {
+   "bytes": 2072,
+   "sha256": "62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f",
+   "hub_x_repo_commit": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+   "git_blob_sha1": "b2daeb1fd1a7ba4cd3949be7a999338747fe97ee",
+   "hub_git_blob_matches": true
+  },
+  "LICENSE": {
+   "bytes": 11539,
+   "sha256": "233865af62bb52d7674c43c1478f1744c9022aee9561085296fdfbc7d1b384ea",
+   "hub_x_repo_commit": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+   "git_blob_sha1": "1c378baa9a808a6b8bf85301a1d9ca2cc0565281",
+   "hub_git_blob_matches": true
+  },
+  "README.md": {
+   "bytes": 3950,
+   "sha256": "326c15966794cc99291f2d9236fdd29912b8cea5ef6c1b1098c8bac00447ce13",
+   "hub_x_repo_commit": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
+   "git_blob_sha1": "df4616bf5a65f2316776e03518f2a2f56b6b5b31",
+   "hub_git_blob_matches": true
+  }
+ },
+ "config": {
+  "hidden_size": 2048,
+  "vocab_size": 248320,
+  "draft_vocab_size": 248320,
+  "max_position_embeddings": 1048576,
+  "initializer_range": 0.02,
+  "num_hidden_layers": 5,
+  "model_type": "qwen3",
+  "tie_word_embeddings": false,
+  "intermediate_size": 6144,
+  "hidden_act": "silu",
+  "rms_norm_eps": 1e-06,
+  "use_gemma_norm": false,
+  "num_attention_heads": 16,
+  "attention_bias": false,
+  "attention_dropout": 0.0,
+  "is_causal": true,
+  "layer_types": [
+   "sliding_attention",
+   "sliding_attention",
+   "sliding_attention",
+   "sliding_attention",
+   "sliding_attention"
+  ],
+  "sliding_window": 2048,
+  "use_sliding_window": true,
+  "max_window_layers": 5,
+  "rope_theta": 10000000,
+  "partial_rotary_factor": 1.0,
+  "rope_scaling": {
+   "rope_theta": 10000000,
+   "partial_rotary_factor": 1.0,
+   "rope_type": "default",
+   "use_fope": false
+  },
+  "rope_parameters": {
+   "rope_theta": 10000000,
+   "partial_rotary_factor": 1.0,
+   "rope_type": "default",
+   "use_fope": false
+  },
+  "rope_is_neox_style": true,
+  "is_neox_style": true,
+  "attention_sink_bias": false,
+  "pad_token_id": null,
+  "bos_token_id": null,
+  "eos_token_id": null,
+  "num_key_value_heads": 2,
+  "head_dim": 128,
+  "block_size": 8,
+  "num_target_layers": null,
+  "has_embed_tokens": false,
+  "dflash_config": {
+   "block_size": 8,
+   "target_layer_ids": [
+    19,
+    23,
+    27,
+    31,
+    35
+   ],
+   "num_target_layers": null,
+   "mask_token_id": 248077,
+   "mask_token": "<|MASK|>",
+   "attention_mode": "gqa",
+   "conv_kernel_size": 2,
+   "conv_group_size": 16,
+   "selector_rank": 256,
+   "selector_top_k": 16,
+   "output_multiplier": 1.0,
+   "final_logit_softcapping": null,
+   "projector_type": null,
+   "attention_sink_bias": false,
+   "attention_value_scale": null
+  },
+  "architectures": [
+   "DFlash2DraftModel"
+  ],
+  "torch_dtype": "bfloat16",
+  "specforge_artifact": {
+   "format": "sglang",
+   "version": 1,
+   "converter_version": 1,
+   "sglang_commit": "c19e9c7d19a873498c4fee1d789596c1a2b6e6f0"
+  },
+  "dtype": "bfloat16"
+ },
+ "claims_not_adopted": "the README's acceptance-length / speed figures belong to its own GB300 NVFP4 SGLang setup; nothing in this repo measures or asserts them for this engine",
+ "upstream": {
+  "specforge": {
+   "repo": "sgl-project/SpecForge",
+   "tree": "9d585d675ad21c83adb2a33b15d74dc0aba17d85",
+   "role": "primary semantics: draft layers, masks, rope, conv, candidate selector, objective",
+   "blobs": {
+    "docs/sections/concepts/DFlash2.md": "12d36853f74dc285b74c408574707ef7445133fe",
+    "specforge/algorithms/objectives/protocols/dflash2.py": "4553270da627278c9aadf03151baef228b02446d",
+    "specforge/checkpoint/formats/sglang/converters.py": "695eba1fdccd1982ef21dfe7934b1405f729ed11",
+    "specforge/config/draft/architecture/block.py": "d46724da8413623451ac42a4773ce3da38a53902",
+    "specforge/config/draft/architecture/dflash2.py": "6bccecbc291f5b7e7498227350e435b550044b58",
+    "specforge/modeling/draft/backbone.py": "a0b75eb0a5260f6ef4261fe272085e486aa926ed",
+    "specforge/modeling/draft/bindings.py": "56f8cd8b85c87e14b009fab2971a662d51bd798b",
+    "specforge/modeling/draft/heads/candidate_selector.py": "adcf3534d8084747e6c81d6135a680ee2a179df0",
+    "specforge/modeling/draft/layers/attention/backends/eager.py": "24a156a46977096c3acdd88c98f1bc91051a82f2",
+    "specforge/modeling/draft/layers/attention/gqa.py": "27d17a9914a0e7ee5387907083080b9b8130e134",
+    "specforge/modeling/draft/layers/attention/masks.py": "9697aea0b3154ef890f61e98c2a5fd4da66b6e0b",
+    "specforge/modeling/draft/layers/conv/grouped_causal.py": "5085b5843a2c79b5b73fc7ed064be455e2ebf33d",
+    "specforge/modeling/draft/layers/decoder.py": "b005d62766c69064e05e7507c97f2ba00b8b1df1",
+    "specforge/modeling/draft/layers/inputs.py": "07747f7277c57ef74368209e9bd53365c84124f2",
+    "specforge/modeling/draft/layers/norm/rms.py": "127caee4d20f81b51e2d3d1b0cd940a986801226",
+    "specforge/modeling/draft/layers/residual/standard.py": "4ab6fc8d959de501fbc0b8df2304664d79d645b4",
+    "specforge/modeling/draft/layers/rope/apply.py": "02e3ec7876fc21b2572830e78c9e1e873060a5c8",
+    "specforge/modeling/draft/layers/rope/base.py": "176fb5ca741fcf1b5fdc1095f90da453c62e4c6b",
+    "specforge/modeling/draft/layers/rope/default.py": "1252c3370bb32c6540d8d71fd871921942b54499",
+    "specforge/modeling/draft/models/assembly.py": "aa23902d5c4aef0f57607b5ca7bcb8246dd2dd04",
+    "specforge/modeling/draft/models/context.py": "7517bbe512532a351ef81f166ad18dcfc58faa52",
+    "specforge/modeling/draft/models/dflash2.py": "ec0fd53ea9e4742034ddb4d077eda8377cf760de"
+   }
+  },
+  "gufo": {
+   "repo": "gufo-org/gufo",
+   "pull": 1660,
+   "head": "962cfde6f307a9651b7aecf1beb4a72bfcf18d33",
+   "role": "second implementation, used for the tap convention (target layer id + 1) and engine-side window; NOT the mask authority: it applies one lower bound anchor-2047 to all block rows where SpecForge is per query row",
+   "blobs": {
+    "docs/internal/models/qwen4-35b-a3b/README.md": "2d2bcaad32568c5d13cf81d7173439861bf53421",
+    "src/families/qwen/qwen4exp_engine/dflash2.cpp": "ed37d5d7e7dfe237fb79996d01766443b1dda02c",
+    "src/families/qwen/qwen4exp_engine/dflash2.hpp": "c7013d22b9aa14bd26fefd5ca6ab0e580dc648a8",
+    "src/families/qwen/qwen4exp_engine/dflash2_checkpoint.cpp": "612d97cb334f4158fa103404cdee64a77e123355",
+    "src/families/qwen/qwen4exp_engine/dflash2_checkpoint.hpp": "b668c20cb1fcee585271204e710807472f191693",
+    "tools/models/qwen4_35b_a3b/convert_dflash2.py": "d1d2741776b7b2523ebe1687fbaf1128f11c1f89"
+   }
+  }
+ },
+ "tensors": [
+  {
+   "name": "candidate_selector.hidden_projection.weight",
+   "dtype": "BF16",
+   "shape": [
+    256,
+    2048
+   ],
+   "offset": 8784,
+   "bytes": 1048576,
+   "sha256": "0ce08f3fb49f87dc6278c9a6b1140299df11192714677896bf9f9eae82a787e6"
+  },
+  {
+   "name": "candidate_selector.predecessor_codebook",
+   "dtype": "BF16",
+   "shape": [
+    248320,
+    256
+   ],
+   "offset": 1057360,
+   "bytes": 127139840,
+   "sha256": "91afed55ec806250e521710084f8ffd47ed39e92b1cdfb15e2179a95b1b8da5c"
+  },
+  {
+   "name": "candidate_selector.successor_codebook",
+   "dtype": "BF16",
+   "shape": [
+    248320,
+    256
+   ],
+   "offset": 128197200,
+   "bytes": 127139840,
+   "sha256": "dfc0795861f0dc1a829383a243d0d244d014ac977b0c860c264e13c31d05201f"
+  },
+  {
+   "name": "fc.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    10240
+   ],
+   "offset": 255337040,
+   "bytes": 41943040,
+   "sha256": "a43d0d24270f02f77353469bd21b0ce9c38129b2280026074618603186e1fe77"
+  },
+  {
+   "name": "hidden_norm.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "offset": 297280080,
+   "bytes": 4096,
+   "sha256": "da8b6a81ece9e337516e58e43c9b87d9242f305fe33486d93dae2ba82d79af1b"
+  },
+  {
+   "name": "layers.0.attention_conv.base_kernel",
+   "dtype": "BF16",
+   "shape": [
+    2,
+    2,
+    2048
+   ],
+   "offset": 297284176,
+   "bytes": 16384,
+   "sha256": "7b17b2f71d8b6678b05e4e512471d2f01a75472a7468d1062403dccc3dc9e8c5"
+  },
+  {
+   "name": "layers.0.attention_conv.kernel_projection.weight",
+   "dtype": "BF16",
+   "shape": [
+    512,
+    2048
+   ],
+   "offset": 297300560,
+   "bytes": 2097152,
+   "sha256": "25c593065e4b80e2fb3ceedc6f4a48bb08d29cd7511fb9794ae9640aa8106954"
+  },
+  {
+   "name": "layers.0.input_layernorm.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "offset": 299397712,
+   "bytes": 4096,
+   "sha256": "c60aa841468689e6a66cb316d7cbae9d61b66c8977a7159fd69d6c450ac6be78"
+  },
+  {
+   "name": "layers.0.mlp.down_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    6144
+   ],
+   "offset": 299401808,
+   "bytes": 25165824,
+   "sha256": "a7c373b69f85b8611948a09750004ed02aadf41eebc181be784b5dbb1d3831f5"
+  },
+  {
+   "name": "layers.0.mlp.gate_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    6144,
+    2048
+   ],
+   "offset": 324567632,
+   "bytes": 25165824,
+   "sha256": "d9bdf5a578dad05126aad6ea3f9dbac855e99ac6ca012694479a3faddd8970ec"
+  },
+  {
+   "name": "layers.0.mlp.up_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    6144,
+    2048
+   ],
+   "offset": 349733456,
+   "bytes": 25165824,
+   "sha256": "d48592fb8c44f3b7aa83dd719ce1fd8412c2fb644c7eccd2749783c6f8cb5753"
+  },
+  {
+   "name": "layers.0.mlp_conv.base_kernel",
+   "dtype": "BF16",
+   "shape": [
+    2,
+    2,
+    2048
+   ],
+   "offset": 374899280,
+   "bytes": 16384,
+   "sha256": "e360289631cf56820e568516f036495b810b36d4850e5159aeb3e4554c8b75b0"
+  },
+  {
+   "name": "layers.0.mlp_conv.kernel_projection.weight",
+   "dtype": "BF16",
+   "shape": [
+    512,
+    2048
+   ],
+   "offset": 374915664,
+   "bytes": 2097152,
+   "sha256": "1b56acde99284b86da4417f7b6008f54e39a6530eaf413078d5b0e148d9c3f95"
+  },
+  {
+   "name": "layers.0.post_attention_layernorm.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "offset": 377012816,
+   "bytes": 4096,
+   "sha256": "56ad951833231da3522993b55ede8d97a2b73f769078f6dbc4cf6c9386c69810"
+  },
+  {
+   "name": "layers.0.self_attn.k_norm.weight",
+   "dtype": "BF16",
+   "shape": [
+    128
+   ],
+   "offset": 377016912,
+   "bytes": 256,
+   "sha256": "b78378d4a02a87215ef05bc304595f85e785d8c5f1ba8f5a634d0d83a53da4a9"
+  },
+  {
+   "name": "layers.0.self_attn.k_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    256,
+    2048
+   ],
+   "offset": 377017168,
+   "bytes": 1048576,
+   "sha256": "d78e51a56ae005c0a32827478adc736acf219061383329437680940ee4c5b206"
+  },
+  {
+   "name": "layers.0.self_attn.o_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    2048
+   ],
+   "offset": 378065744,
+   "bytes": 8388608,
+   "sha256": "4394bb55ae35f7c69c4e874ea432e3ed0dfa8bbda2a06b8432ab050aca8091fa"
+  },
+  {
+   "name": "layers.0.self_attn.q_norm.weight",
+   "dtype": "BF16",
+   "shape": [
+    128
+   ],
+   "offset": 386454352,
+   "bytes": 256,
+   "sha256": "b9b900455c5914ba19ec30fd04fa28ed2a9f4fd74c52558b3b832d1bc07eb844"
+  },
+  {
+   "name": "layers.0.self_attn.q_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    2048
+   ],
+   "offset": 386454608,
+   "bytes": 8388608,
+   "sha256": "2ebda3873b952e65f5b274123c2082f3f338e2a7917c8d5a9a896dffa8f89707"
+  },
+  {
+   "name": "layers.0.self_attn.v_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    256,
+    2048
+   ],
+   "offset": 394843216,
+   "bytes": 1048576,
+   "sha256": "55a245c9160d90f2f662c26f77a14a0bf42347ac037cb3acbee736c9bab54e81"
+  },
+  {
+   "name": "layers.1.attention_conv.base_kernel",
+   "dtype": "BF16",
+   "shape": [
+    2,
+    2,
+    2048
+   ],
+   "offset": 395891792,
+   "bytes": 16384,
+   "sha256": "80429f2c96ec501412e7e01cbf2c86e4c9feabbd14eee43086cd8d97f38dd506"
+  },
+  {
+   "name": "layers.1.attention_conv.kernel_projection.weight",
+   "dtype": "BF16",
+   "shape": [
+    512,
+    2048
+   ],
+   "offset": 395908176,
+   "bytes": 2097152,
+   "sha256": "ebadfb1a39d74a2b1550c7730ee0845a40f8ee656f4390f2021f0346ea1f574b"
+  },
+  {
+   "name": "layers.1.input_layernorm.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "offset": 398005328,
+   "bytes": 4096,
+   "sha256": "eea67b194f90db6d9b17ee9bd9c2f30e6212439b42aeef07b5a8552df2ddcbbd"
+  },
+  {
+   "name": "layers.1.mlp.down_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    6144
+   ],
+   "offset": 398009424,
+   "bytes": 25165824,
+   "sha256": "1a3d45c002db99cea3de33a2633ffaa7b0359603643da407dd1a07d19f95f09b"
+  },
+  {
+   "name": "layers.1.mlp.gate_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    6144,
+    2048
+   ],
+   "offset": 423175248,
+   "bytes": 25165824,
+   "sha256": "2abdb0e196d23d53a011199b01a37b07c4e0fc4f9af675cf66efa248c18506d7"
+  },
+  {
+   "name": "layers.1.mlp.up_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    6144,
+    2048
+   ],
+   "offset": 448341072,
+   "bytes": 25165824,
+   "sha256": "c358ce5d269b9d8666eca85629123e7864789e08bbda080bc058356e475a6c9a"
+  },
+  {
+   "name": "layers.1.mlp_conv.base_kernel",
+   "dtype": "BF16",
+   "shape": [
+    2,
+    2,
+    2048
+   ],
+   "offset": 473506896,
+   "bytes": 16384,
+   "sha256": "a3dc64625335914f387fe25177eae67b7509ded65d7a02fb83c297d088120c03"
+  },
+  {
+   "name": "layers.1.mlp_conv.kernel_projection.weight",
+   "dtype": "BF16",
+   "shape": [
+    512,
+    2048
+   ],
+   "offset": 473523280,
+   "bytes": 2097152,
+   "sha256": "c4998cc4a60f22b4678b808a6deaa8e2e70b44b25cc06b76d4ef980ec1900c2e"
+  },
+  {
+   "name": "layers.1.post_attention_layernorm.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "offset": 475620432,
+   "bytes": 4096,
+   "sha256": "e0101d82d8cdc11b1f1c6cb5abd73a1a829d386ec8dc8ceb9ede10b2af866eec"
+  },
+  {
+   "name": "layers.1.self_attn.k_norm.weight",
+   "dtype": "BF16",
+   "shape": [
+    128
+   ],
+   "offset": 475624528,
+   "bytes": 256,
+   "sha256": "bb89647ba03d262ab9b1373060f7f8c6f3f4b655a928593cd87f0054ce480f8c"
+  },
+  {
+   "name": "layers.1.self_attn.k_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    256,
+    2048
+   ],
+   "offset": 475624784,
+   "bytes": 1048576,
+   "sha256": "2f8c8e5f94e99307b995b73a59a5af24571322370160823892ef5263d528f197"
+  },
+  {
+   "name": "layers.1.self_attn.o_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    2048
+   ],
+   "offset": 476673360,
+   "bytes": 8388608,
+   "sha256": "46e9e2701706d4da68f67e38e7052dd7c64d0899d2f28d87a5146d19b9fcecd4"
+  },
+  {
+   "name": "layers.1.self_attn.q_norm.weight",
+   "dtype": "BF16",
+   "shape": [
+    128
+   ],
+   "offset": 485061968,
+   "bytes": 256,
+   "sha256": "82acc8ca414430931ca2f56fda745570d5eae86be06b48fabfca2c9f08a260ce"
+  },
+  {
+   "name": "layers.1.self_attn.q_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    2048
+   ],
+   "offset": 485062224,
+   "bytes": 8388608,
+   "sha256": "1b90f96be74c7fc1638826b96c47302e0789008665a01632266a7c01b8705e92"
+  },
+  {
+   "name": "layers.1.self_attn.v_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    256,
+    2048
+   ],
+   "offset": 493450832,
+   "bytes": 1048576,
+   "sha256": "289bcc330b5aa5c33907f07718343370d571a2704bf8379787b6df532426c0e9"
+  },
+  {
+   "name": "layers.2.attention_conv.base_kernel",
+   "dtype": "BF16",
+   "shape": [
+    2,
+    2,
+    2048
+   ],
+   "offset": 494499408,
+   "bytes": 16384,
+   "sha256": "2bde7575b63917914c2eb0dfe602b8770c116addc22367f4793d6b30d9bac2de"
+  },
+  {
+   "name": "layers.2.attention_conv.kernel_projection.weight",
+   "dtype": "BF16",
+   "shape": [
+    512,
+    2048
+   ],
+   "offset": 494515792,
+   "bytes": 2097152,
+   "sha256": "4df4dad515797d96dc43b2eeb98d7e6d2ca20fac5e4babb448e00ae6e641ca58"
+  },
+  {
+   "name": "layers.2.input_layernorm.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "offset": 496612944,
+   "bytes": 4096,
+   "sha256": "116c324c9dda1b915bb53b27c0598570c66c588aea6bd46ddeb91c6f6bf6bc0d"
+  },
+  {
+   "name": "layers.2.mlp.down_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    6144
+   ],
+   "offset": 496617040,
+   "bytes": 25165824,
+   "sha256": "fcc0017019f62ae0f5a56ab59c5b32c4b9566181dc33872e1d75ef37fb6c0a33"
+  },
+  {
+   "name": "layers.2.mlp.gate_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    6144,
+    2048
+   ],
+   "offset": 521782864,
+   "bytes": 25165824,
+   "sha256": "8becad62d3dcdb6f718be5ba802956568ccc4773a57b6c630e3a3ef00c74212d"
+  },
+  {
+   "name": "layers.2.mlp.up_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    6144,
+    2048
+   ],
+   "offset": 546948688,
+   "bytes": 25165824,
+   "sha256": "5fac23abab440d92f46dd8080676c7ca4d4375b83c1b413e1a47bf095a364ea0"
+  },
+  {
+   "name": "layers.2.mlp_conv.base_kernel",
+   "dtype": "BF16",
+   "shape": [
+    2,
+    2,
+    2048
+   ],
+   "offset": 572114512,
+   "bytes": 16384,
+   "sha256": "97f6458ce739fa07ad52d7a356398cf7f2063f009e4e41a68b5d7a48e9869a59"
+  },
+  {
+   "name": "layers.2.mlp_conv.kernel_projection.weight",
+   "dtype": "BF16",
+   "shape": [
+    512,
+    2048
+   ],
+   "offset": 572130896,
+   "bytes": 2097152,
+   "sha256": "0f2f6c09d8b8d6a5c38eb70d7d244b1340fbc09da8385a733003a411816c22a4"
+  },
+  {
+   "name": "layers.2.post_attention_layernorm.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "offset": 574228048,
+   "bytes": 4096,
+   "sha256": "517f60e66c79160b320182ffe59e8e4ef3d8e39ade0581259eb2dfb611d30525"
+  },
+  {
+   "name": "layers.2.self_attn.k_norm.weight",
+   "dtype": "BF16",
+   "shape": [
+    128
+   ],
+   "offset": 574232144,
+   "bytes": 256,
+   "sha256": "2cfa23f08c6e812464f8bfe5e17e93f8885cb1e28e0a983c84eafdbe45ead3cb"
+  },
+  {
+   "name": "layers.2.self_attn.k_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    256,
+    2048
+   ],
+   "offset": 574232400,
+   "bytes": 1048576,
+   "sha256": "5d539b36720cb287e6d58f08db96073a3aabec38ee05b07cddceeb798442874c"
+  },
+  {
+   "name": "layers.2.self_attn.o_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    2048
+   ],
+   "offset": 575280976,
+   "bytes": 8388608,
+   "sha256": "874805e2bc3b352099a1fa5fbff53659c92d78b9e2e41d353ae4decdc39ec9dc"
+  },
+  {
+   "name": "layers.2.self_attn.q_norm.weight",
+   "dtype": "BF16",
+   "shape": [
+    128
+   ],
+   "offset": 583669584,
+   "bytes": 256,
+   "sha256": "ee63434ffbdd0d72850a915c2188456fa08eed9354f510052fd1468fc9697461"
+  },
+  {
+   "name": "layers.2.self_attn.q_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    2048
+   ],
+   "offset": 583669840,
+   "bytes": 8388608,
+   "sha256": "9a441aa05c5da6c92f94a24bb4864b54f422139ec010efaf10588fda6a8094d6"
+  },
+  {
+   "name": "layers.2.self_attn.v_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    256,
+    2048
+   ],
+   "offset": 592058448,
+   "bytes": 1048576,
+   "sha256": "702394745828dc3019ea70b0a1e8d94357f6e59a4b79e20301e2c35e4f302f65"
+  },
+  {
+   "name": "layers.3.attention_conv.base_kernel",
+   "dtype": "BF16",
+   "shape": [
+    2,
+    2,
+    2048
+   ],
+   "offset": 593107024,
+   "bytes": 16384,
+   "sha256": "5e81ada2eb6d96d9692e9221bdb90f97f5de6cf7dfb98f334395fa21027adcab"
+  },
+  {
+   "name": "layers.3.attention_conv.kernel_projection.weight",
+   "dtype": "BF16",
+   "shape": [
+    512,
+    2048
+   ],
+   "offset": 593123408,
+   "bytes": 2097152,
+   "sha256": "158e70c122f4349ebcec4e7defd7c73ca114d002d70b38c1e1c25ab91620ca2d"
+  },
+  {
+   "name": "layers.3.input_layernorm.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "offset": 595220560,
+   "bytes": 4096,
+   "sha256": "8c2b7084a02d10f1708ba605a562dbf636d73ff2fea5c5ece3a94567ccecee64"
+  },
+  {
+   "name": "layers.3.mlp.down_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    6144
+   ],
+   "offset": 595224656,
+   "bytes": 25165824,
+   "sha256": "cd6efb5a05730b2c7018afb9bbec41e38bf543c377a5b10106d9e0030509be52"
+  },
+  {
+   "name": "layers.3.mlp.gate_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    6144,
+    2048
+   ],
+   "offset": 620390480,
+   "bytes": 25165824,
+   "sha256": "47e9f4c42b36dac63fce8fe518e0567d97488ba4a7cf8c4d93dbdfe3d5ec0c9d"
+  },
+  {
+   "name": "layers.3.mlp.up_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    6144,
+    2048
+   ],
+   "offset": 645556304,
+   "bytes": 25165824,
+   "sha256": "2c90f60b4a12c54f64b82a904b8d16426d8a66a25f23c4373b8259acbef5e781"
+  },
+  {
+   "name": "layers.3.mlp_conv.base_kernel",
+   "dtype": "BF16",
+   "shape": [
+    2,
+    2,
+    2048
+   ],
+   "offset": 670722128,
+   "bytes": 16384,
+   "sha256": "da9906e94bd1f7adf45c94a355b1e33fc52ee10f69c414e24767d38de72af9cb"
+  },
+  {
+   "name": "layers.3.mlp_conv.kernel_projection.weight",
+   "dtype": "BF16",
+   "shape": [
+    512,
+    2048
+   ],
+   "offset": 670738512,
+   "bytes": 2097152,
+   "sha256": "5327f28c75f99ec83e0f89fcb0a9f3e79d93eeb1aa243d8acb79eb8a427fd04c"
+  },
+  {
+   "name": "layers.3.post_attention_layernorm.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "offset": 672835664,
+   "bytes": 4096,
+   "sha256": "e64c0bf2356ceffbc4c0512ef105951509d85c371b5940299c4098e2b1a6c871"
+  },
+  {
+   "name": "layers.3.self_attn.k_norm.weight",
+   "dtype": "BF16",
+   "shape": [
+    128
+   ],
+   "offset": 672839760,
+   "bytes": 256,
+   "sha256": "f6881a573ad8180cea7672387ceabe254c851104ba7a48aa2d7e5dbc16d6f778"
+  },
+  {
+   "name": "layers.3.self_attn.k_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    256,
+    2048
+   ],
+   "offset": 672840016,
+   "bytes": 1048576,
+   "sha256": "0d5b0be7aa494d490b300d51e701720243eabb0287e92bdb520c043cc337ab99"
+  },
+  {
+   "name": "layers.3.self_attn.o_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    2048
+   ],
+   "offset": 673888592,
+   "bytes": 8388608,
+   "sha256": "fe5f4ba9802581609aae3821b9405d685434ca85f6adea65971f32f059f112fb"
+  },
+  {
+   "name": "layers.3.self_attn.q_norm.weight",
+   "dtype": "BF16",
+   "shape": [
+    128
+   ],
+   "offset": 682277200,
+   "bytes": 256,
+   "sha256": "5c8e1f8b2f03e5d0c0ed32d3a199867591f652ac31cddc4963f24806389f0a0f"
+  },
+  {
+   "name": "layers.3.self_attn.q_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    2048
+   ],
+   "offset": 682277456,
+   "bytes": 8388608,
+   "sha256": "fc8a7de0892254bcb2dc4637bf31dd56b524ce2c36abda44193a75ca1a251437"
+  },
+  {
+   "name": "layers.3.self_attn.v_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    256,
+    2048
+   ],
+   "offset": 690666064,
+   "bytes": 1048576,
+   "sha256": "9ab5e9339492f2a4cc7189c630a1e079eebcb9d5c6d162a5737f0818bac0e7ee"
+  },
+  {
+   "name": "layers.4.attention_conv.base_kernel",
+   "dtype": "BF16",
+   "shape": [
+    2,
+    2,
+    2048
+   ],
+   "offset": 691714640,
+   "bytes": 16384,
+   "sha256": "96b5e6d901120c0132d059a1f73e5e6528e06f7a4a6631dc0889e0e53bad5653"
+  },
+  {
+   "name": "layers.4.attention_conv.kernel_projection.weight",
+   "dtype": "BF16",
+   "shape": [
+    512,
+    2048
+   ],
+   "offset": 691731024,
+   "bytes": 2097152,
+   "sha256": "6e3ac077c12cb2600ed4a2142b9f8bb97912272c0cda0746a04b61891bdcb0f6"
+  },
+  {
+   "name": "layers.4.input_layernorm.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "offset": 693828176,
+   "bytes": 4096,
+   "sha256": "c99d6d004d94bbe61a8d8f87e418c8311c281d3c95b3201c864bb27a67c46d09"
+  },
+  {
+   "name": "layers.4.mlp.down_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    6144
+   ],
+   "offset": 693832272,
+   "bytes": 25165824,
+   "sha256": "81c5d1273c614c3028aacdc17966bd04c2cc0819772491b20f184d95e3976c5d"
+  },
+  {
+   "name": "layers.4.mlp.gate_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    6144,
+    2048
+   ],
+   "offset": 718998096,
+   "bytes": 25165824,
+   "sha256": "804ed6e8d094c6b3045d37d8c5a34af1659ecccdfbfe2221875ef7121bab004e"
+  },
+  {
+   "name": "layers.4.mlp.up_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    6144,
+    2048
+   ],
+   "offset": 744163920,
+   "bytes": 25165824,
+   "sha256": "6228f5f27e4128f00ec4ce65450fff8a48365c255a1393088db5669f3c191efe"
+  },
+  {
+   "name": "layers.4.mlp_conv.base_kernel",
+   "dtype": "BF16",
+   "shape": [
+    2,
+    2,
+    2048
+   ],
+   "offset": 769329744,
+   "bytes": 16384,
+   "sha256": "970c21bd52c32e73c8375e13b7eea712e58e2ee2fa3920ed56530489987a3b47"
+  },
+  {
+   "name": "layers.4.mlp_conv.kernel_projection.weight",
+   "dtype": "BF16",
+   "shape": [
+    512,
+    2048
+   ],
+   "offset": 769346128,
+   "bytes": 2097152,
+   "sha256": "0f30ee0d80d7a90bab165702c7c81f83ccd5375a3577a90760de321c4acbda82"
+  },
+  {
+   "name": "layers.4.post_attention_layernorm.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "offset": 771443280,
+   "bytes": 4096,
+   "sha256": "90c99f7375ef9f9cbe8894c2ec4d63687559e26b773eb91e13896af555b77e5a"
+  },
+  {
+   "name": "layers.4.self_attn.k_norm.weight",
+   "dtype": "BF16",
+   "shape": [
+    128
+   ],
+   "offset": 771447376,
+   "bytes": 256,
+   "sha256": "e9d55e15b97543db3916e3dd06e05c1872ac859aa5402babfec086d6bcfd904b"
+  },
+  {
+   "name": "layers.4.self_attn.k_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    256,
+    2048
+   ],
+   "offset": 771447632,
+   "bytes": 1048576,
+   "sha256": "fb2b38e096f2cd9e665e019efb037da11be0fd8508eb99de6d6380534023957d"
+  },
+  {
+   "name": "layers.4.self_attn.o_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    2048
+   ],
+   "offset": 772496208,
+   "bytes": 8388608,
+   "sha256": "b77d98ebc701a2d628d0e4c6472c3ef871fa5b3e47737ced5e70dcd5085e681d"
+  },
+  {
+   "name": "layers.4.self_attn.q_norm.weight",
+   "dtype": "BF16",
+   "shape": [
+    128
+   ],
+   "offset": 780884816,
+   "bytes": 256,
+   "sha256": "b0d2fc308f8ee09f6f18ac4f9b0895c9f13c1c6f09478499f0af20da735f6676"
+  },
+  {
+   "name": "layers.4.self_attn.q_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048,
+    2048
+   ],
+   "offset": 780885072,
+   "bytes": 8388608,
+   "sha256": "1eee24a3f376b9353aa6a8f6883d3772a7542f9e308952e5615aaba7df42d033"
+  },
+  {
+   "name": "layers.4.self_attn.v_proj.weight",
+   "dtype": "BF16",
+   "shape": [
+    256,
+    2048
+   ],
+   "offset": 789273680,
+   "bytes": 1048576,
+   "sha256": "6542298cb7eb47b72a09af871b552889357e9265744b2b595be23de035a27c09"
+  },
+  {
+   "name": "norm.weight",
+   "dtype": "BF16",
+   "shape": [
+    2048
+   ],
+   "offset": 790322256,
+   "bytes": 4096,
+   "sha256": "2e8157d72387d02888b9c445567c931140965f259cc9e3624056d6231cd74093"
+  }
+ ],
+ "dest": {
+  "path": "~/m1moe/models/dflash2-162f0a55",
+  "layout": "safetensors as published; tensor offsets here are absolute file offsets (header offsets + 8784)"
+ },
+ "built_utc": "2026-12-08T09:20:32Z",
+ "script": "phase2/dflash2_oracle/source_receipt.py",
+ "script_sha256": "77ce9ff72ae39409d7d4925fb837b3f677b4954345f3b773cdf2318dbdf04676"
+}
