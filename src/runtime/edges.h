@@ -1,0 +1,66 @@
+#ifndef M1MOE_NATIVE_EDGES_H
+#define M1MOE_NATIVE_EDGES_H
+
+#include "../kernels/hc_engram.h"
+
+#ifdef __OBJC__
+NS_ASSUME_NONNULL_BEGIN
+
+@interface Q4EdgeChunk : NSObject
+@property(nonatomic, readonly) uint32_t tokenCount;
+@end
+
+@interface Q4EdgeResult : NSObject
+@property(nonatomic, readonly, nullable) id<MTLBuffer> logits;  /* FP32 [logits count, vocab] in request order */
+@property(nonatomic, readonly, nullable) id<MTLBuffer> greedy;  /* one U32 ID for the last tile position */
+@end
+
+/* One sequence and at most one active tile. Methods take place on the caller's
+ * serial runner thread; the object owns a private CPU Engram prefetch queue.
+ * Pack is borrowed until no object/active tile remains; resident is retained.
+ * Use Metal command buffers with retained references. No method commits or
+ * waits for a Metal command buffer. */
+@interface Q4NativeEdges : NSObject
+@property(nonatomic, readonly) uint32_t hiddenSize, vocabSize;
+@property(nonatomic, readonly) float rmsEpsilon;
+- (nullable instancetype)initWithPack:(const packfmt *)pack device:(id<MTLDevice>)device
+                              library:(id<MTLLibrary>)library resident:(id<MTLBuffer>)resident
+                           textConfig:(NSDictionary *)config error:(NSError **)error;
+
+/* Copies the IDs/mask and starts native Engram reads as soon as IDs are known.
+ * A masked token still embeds its own ID; only its PLE hash uses EOS. */
+- (nullable Q4EdgeChunk *)beginChunkWithTokenIDs:(const uint32_t *)ids count:(uint32_t)count
+                                     validMask:(const uint8_t * _Nullable)mask error:(NSError **)error;
+- (BOOL)encodeIngress:(id<MTLComputeCommandEncoder>)encoder chunk:(Q4EdgeChunk *)chunk
+                output:(hc_slice)output error:(NSError **)error;
+/* Stateless embedding-only path; tokenIDs contains count valid U32 vocabulary
+ * IDs at byte offset zero, independently of CPU visibility. The distinct
+ * output slice receives dense FP32 [count,4,H]. Does not touch Engram state. */
+- (BOOL)encodeEmbeddings:(id<MTLComputeCommandEncoder>)encoder tokenIDs:(id<MTLBuffer>)tokenIDs
+                    count:(uint32_t)count output:(hc_slice)output error:(NSError **)error;
+/* Join once before L00 (e.g. after submitting ingress GPU work). */
+- (BOOL)waitForPLE:(Q4EdgeChunk *)chunk error:(NSError **)error;
+- (NSUInteger)pleWorkspaceBytesForChunk:(Q4EdgeChunk *)chunk layer:(uint32_t)layer;
+/* Only configured zero-based PLE layers are valid. Uses prefetched rows and
+ * per-layer history; next history is not committed until finishChunk. */
+- (BOOL)encodePLE:(id<MTLComputeCommandEncoder>)encoder chunk:(Q4EdgeChunk *)chunk layer:(uint32_t)layer
+            hidden:(hc_slice)hidden output:(hc_slice)output workspace:(hc_slice)workspace error:(NSError **)error;
+/* After all encoded GPU work has settled. Pass NO to abandon (including after
+ * prefetch/encode failure); previous token and convolution history survives. */
+- (BOOL)finishChunk:(Q4EdgeChunk *)chunk success:(BOOL)success error:(NSError **)error;
+- (BOOL)resetSequence;
+
+/* Select tile-local row indices, in caller order (duplicates allowed). No
+ * full-vocabulary projection for unrequested rows except the last row if
+ * needed for greedy. Greedy ties select the smallest ID. */
+- (nullable Q4EdgeResult *)encodeOutput:(id<MTLComputeCommandEncoder>)encoder hidden:(hc_slice)hidden
+                            tokenCount:(uint32_t)tokenCount logitsRows:(const uint32_t * _Nullable)rows
+                                 count:(uint32_t)count greedyLast:(BOOL)greedyLast error:(NSError **)error;
+/* Greedy IDs for all tile rows in original order, with the same tie rule.
+ * Returns shared U32[tokenCount], ready after the caller's GPU work completes. */
+- (nullable id<MTLBuffer>)encodeGreedyRows:(id<MTLComputeCommandEncoder>)encoder hidden:(hc_slice)hidden
+                                 tokenCount:(uint32_t)tokenCount error:(NSError **)error;
+@end
+NS_ASSUME_NONNULL_END
+#endif
+#endif
