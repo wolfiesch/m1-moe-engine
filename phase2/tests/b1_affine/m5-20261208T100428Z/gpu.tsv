@@ -1,0 +1,257 @@
+case	phase	pair	slot	mode	event	gpu_seconds
+L00-router-Q8	first-post-check	0	0	baseline	start	
+L00-router-Q8	first-post-check	0	0	baseline	complete	0.000083083
+L00-router-Q8	first-post-check	0	1	candidate	start	
+L00-router-Q8	first-post-check	0	1	candidate	complete	0.000034625
+L00-router-Q8	warmup	1	0	candidate	start	
+L00-router-Q8	warmup	1	0	candidate	complete	0.000036042
+L00-router-Q8	warmup	1	1	baseline	start	
+L00-router-Q8	warmup	1	1	baseline	complete	0.000082417
+L00-router-Q8	warmup	2	0	baseline	start	
+L00-router-Q8	warmup	2	0	baseline	complete	0.000079917
+L00-router-Q8	warmup	2	1	candidate	start	
+L00-router-Q8	warmup	2	1	candidate	complete	0.000034833
+L00-router-Q8	warmup	3	0	candidate	start	
+L00-router-Q8	warmup	3	0	candidate	complete	0.000034500
+L00-router-Q8	warmup	3	1	baseline	start	
+L00-router-Q8	warmup	3	1	baseline	complete	0.000079958
+L00-router-Q8	measured	4	0	baseline	start	
+L00-router-Q8	measured	4	0	baseline	complete	0.000079917
+L00-router-Q8	measured	4	1	candidate	start	
+L00-router-Q8	measured	4	1	candidate	complete	0.000034583
+L00-router-Q8	measured	5	0	candidate	start	
+L00-router-Q8	measured	5	0	candidate	complete	0.000036833
+L00-router-Q8	measured	5	1	baseline	start	
+L00-router-Q8	measured	5	1	baseline	complete	0.000081792
+L00-router-Q8	measured	6	0	baseline	start	
+L00-router-Q8	measured	6	0	baseline	complete	0.000082542
+L00-router-Q8	measured	6	1	candidate	start	
+L00-router-Q8	measured	6	1	candidate	complete	0.000036125
+L00-router-Q8	measured	7	0	candidate	start	
+L00-router-Q8	measured	7	0	candidate	complete	0.000034542
+L00-router-Q8	measured	7	1	baseline	start	
+L00-router-Q8	measured	7	1	baseline	complete	0.000080000
+L00-router-Q8	measured	8	0	baseline	start	
+L00-router-Q8	measured	8	0	baseline	complete	0.000079917
+L00-router-Q8	measured	8	1	candidate	start	
+L00-router-Q8	measured	8	1	candidate	complete	0.000034625
+L00-router-Q8	measured	9	0	candidate	start	
+L00-router-Q8	measured	9	0	candidate	complete	0.000034750
+L00-router-Q8	measured	9	1	baseline	start	
+L00-router-Q8	measured	9	1	baseline	complete	0.000079917
+L00-router-Q8	measured	10	0	baseline	start	
+L00-router-Q8	measured	10	0	baseline	complete	0.000080125
+L00-router-Q8	measured	10	1	candidate	start	
+L00-router-Q8	measured	10	1	candidate	complete	0.000034625
+L00-router-Q8	measured	11	0	candidate	start	
+L00-router-Q8	measured	11	0	candidate	complete	0.000034750
+L00-router-Q8	measured	11	1	baseline	start	
+L00-router-Q8	measured	11	1	baseline	complete	0.000080167
+L00-router-Q8	measured	12	0	baseline	start	
+L00-router-Q8	measured	12	0	baseline	complete	0.000080000
+L00-router-Q8	measured	12	1	candidate	start	
+L00-router-Q8	measured	12	1	candidate	complete	0.000034417
+L00-router-Q8	measured	13	0	candidate	start	
+L00-router-Q8	measured	13	0	candidate	complete	0.000034667
+L00-router-Q8	measured	13	1	baseline	start	
+L00-router-Q8	measured	13	1	baseline	complete	0.000080000
+L00-router-Q8	measured	14	0	baseline	start	
+L00-router-Q8	measured	14	0	baseline	complete	0.000079958
+L00-router-Q8	measured	14	1	candidate	start	
+L00-router-Q8	measured	14	1	candidate	complete	0.000034625
+L00-router-Q8	measured	15	0	candidate	start	
+L00-router-Q8	measured	15	0	candidate	complete	0.000034750
+L00-router-Q8	measured	15	1	baseline	start	
+L00-router-Q8	measured	15	1	baseline	complete	0.000079875
+L03-indexer-Q8	first-post-check	0	0	baseline	start	
+L03-indexer-Q8	first-post-check	0	0	baseline	complete	0.000082625
+L03-indexer-Q8	first-post-check	0	1	candidate	start	
+L03-indexer-Q8	first-post-check	0	1	candidate	complete	0.000038125
+L03-indexer-Q8	warmup	1	0	candidate	start	
+L03-indexer-Q8	warmup	1	0	candidate	complete	0.000038125
+L03-indexer-Q8	warmup	1	1	baseline	start	
+L03-indexer-Q8	warmup	1	1	baseline	complete	0.000082417
+L03-indexer-Q8	warmup	2	0	baseline	start	
+L03-indexer-Q8	warmup	2	0	baseline	complete	0.000082958
+L03-indexer-Q8	warmup	2	1	candidate	start	
+L03-indexer-Q8	warmup	2	1	candidate	complete	0.000038000
+L03-indexer-Q8	warmup	3	0	candidate	start	
+L03-indexer-Q8	warmup	3	0	candidate	complete	0.000037750
+L03-indexer-Q8	warmup	3	1	baseline	start	
+L03-indexer-Q8	warmup	3	1	baseline	complete	0.000082708
+L03-indexer-Q8	measured	4	0	baseline	start	
+L03-indexer-Q8	measured	4	0	baseline	complete	0.000082958
+L03-indexer-Q8	measured	4	1	candidate	start	
+L03-indexer-Q8	measured	4	1	candidate	complete	0.000014125
+L03-indexer-Q8	measured	5	0	candidate	start	
+L03-indexer-Q8	measured	5	0	candidate	complete	0.000014292
+L03-indexer-Q8	measured	5	1	baseline	start	
+L03-indexer-Q8	measured	5	1	baseline	complete	0.000031083
+L03-indexer-Q8	measured	6	0	baseline	start	
+L03-indexer-Q8	measured	6	0	baseline	complete	0.000031000
+L03-indexer-Q8	measured	6	1	candidate	start	
+L03-indexer-Q8	measured	6	1	candidate	complete	0.000014125
+L03-indexer-Q8	measured	7	0	candidate	start	
+L03-indexer-Q8	measured	7	0	candidate	complete	0.000014125
+L03-indexer-Q8	measured	7	1	baseline	start	
+L03-indexer-Q8	measured	7	1	baseline	complete	0.000031125
+L03-indexer-Q8	measured	8	0	baseline	start	
+L03-indexer-Q8	measured	8	0	baseline	complete	0.000031125
+L03-indexer-Q8	measured	8	1	candidate	start	
+L03-indexer-Q8	measured	8	1	candidate	complete	0.000014250
+L03-indexer-Q8	measured	9	0	candidate	start	
+L03-indexer-Q8	measured	9	0	candidate	complete	0.000014208
+L03-indexer-Q8	measured	9	1	baseline	start	
+L03-indexer-Q8	measured	9	1	baseline	complete	0.000031000
+L03-indexer-Q8	measured	10	0	baseline	start	
+L03-indexer-Q8	measured	10	0	baseline	complete	0.000030875
+L03-indexer-Q8	measured	10	1	candidate	start	
+L03-indexer-Q8	measured	10	1	candidate	complete	0.000014167
+L03-indexer-Q8	measured	11	0	candidate	start	
+L03-indexer-Q8	measured	11	0	candidate	complete	0.000014208
+L03-indexer-Q8	measured	11	1	baseline	start	
+L03-indexer-Q8	measured	11	1	baseline	complete	0.000031000
+L03-indexer-Q8	measured	12	0	baseline	start	
+L03-indexer-Q8	measured	12	0	baseline	complete	0.000030875
+L03-indexer-Q8	measured	12	1	candidate	start	
+L03-indexer-Q8	measured	12	1	candidate	complete	0.000014250
+L03-indexer-Q8	measured	13	0	candidate	start	
+L03-indexer-Q8	measured	13	0	candidate	complete	0.000014167
+L03-indexer-Q8	measured	13	1	baseline	start	
+L03-indexer-Q8	measured	13	1	baseline	complete	0.000031042
+L03-indexer-Q8	measured	14	0	baseline	start	
+L03-indexer-Q8	measured	14	0	baseline	complete	0.000031167
+L03-indexer-Q8	measured	14	1	candidate	start	
+L03-indexer-Q8	measured	14	1	candidate	complete	0.000014042
+L03-indexer-Q8	measured	15	0	candidate	start	
+L03-indexer-Q8	measured	15	0	candidate	complete	0.000014125
+L03-indexer-Q8	measured	15	1	baseline	start	
+L03-indexer-Q8	measured	15	1	baseline	complete	0.000031125
+L00-delta-qkv-Q4	first-post-check	0	0	baseline	start	
+L00-delta-qkv-Q4	first-post-check	0	0	baseline	complete	0.000273375
+L00-delta-qkv-Q4	first-post-check	0	1	candidate	start	
+L00-delta-qkv-Q4	first-post-check	0	1	candidate	complete	0.000097375
+L00-delta-qkv-Q4	warmup	1	0	candidate	start	
+L00-delta-qkv-Q4	warmup	1	0	candidate	complete	0.000097500
+L00-delta-qkv-Q4	warmup	1	1	baseline	start	
+L00-delta-qkv-Q4	warmup	1	1	baseline	complete	0.000273125
+L00-delta-qkv-Q4	warmup	2	0	baseline	start	
+L00-delta-qkv-Q4	warmup	2	0	baseline	complete	0.000273000
+L00-delta-qkv-Q4	warmup	2	1	candidate	start	
+L00-delta-qkv-Q4	warmup	2	1	candidate	complete	0.000097667
+L00-delta-qkv-Q4	warmup	3	0	candidate	start	
+L00-delta-qkv-Q4	warmup	3	0	candidate	complete	0.000097667
+L00-delta-qkv-Q4	warmup	3	1	baseline	start	
+L00-delta-qkv-Q4	warmup	3	1	baseline	complete	0.000272833
+L00-delta-qkv-Q4	measured	4	0	baseline	start	
+L00-delta-qkv-Q4	measured	4	0	baseline	complete	0.000273167
+L00-delta-qkv-Q4	measured	4	1	candidate	start	
+L00-delta-qkv-Q4	measured	4	1	candidate	complete	0.000097500
+L00-delta-qkv-Q4	measured	5	0	candidate	start	
+L00-delta-qkv-Q4	measured	5	0	candidate	complete	0.000097750
+L00-delta-qkv-Q4	measured	5	1	baseline	start	
+L00-delta-qkv-Q4	measured	5	1	baseline	complete	0.000272708
+L00-delta-qkv-Q4	measured	6	0	baseline	start	
+L00-delta-qkv-Q4	measured	6	0	baseline	complete	0.000273375
+L00-delta-qkv-Q4	measured	6	1	candidate	start	
+L00-delta-qkv-Q4	measured	6	1	candidate	complete	0.000097542
+L00-delta-qkv-Q4	measured	7	0	candidate	start	
+L00-delta-qkv-Q4	measured	7	0	candidate	complete	0.000097500
+L00-delta-qkv-Q4	measured	7	1	baseline	start	
+L00-delta-qkv-Q4	measured	7	1	baseline	complete	0.000273708
+L00-delta-qkv-Q4	measured	8	0	baseline	start	
+L00-delta-qkv-Q4	measured	8	0	baseline	complete	0.000273333
+L00-delta-qkv-Q4	measured	8	1	candidate	start	
+L00-delta-qkv-Q4	measured	8	1	candidate	complete	0.000097667
+L00-delta-qkv-Q4	measured	9	0	candidate	start	
+L00-delta-qkv-Q4	measured	9	0	candidate	complete	0.000097750
+L00-delta-qkv-Q4	measured	9	1	baseline	start	
+L00-delta-qkv-Q4	measured	9	1	baseline	complete	0.000273542
+L00-delta-qkv-Q4	measured	10	0	baseline	start	
+L00-delta-qkv-Q4	measured	10	0	baseline	complete	0.000272792
+L00-delta-qkv-Q4	measured	10	1	candidate	start	
+L00-delta-qkv-Q4	measured	10	1	candidate	complete	0.000097542
+L00-delta-qkv-Q4	measured	11	0	candidate	start	
+L00-delta-qkv-Q4	measured	11	0	candidate	complete	0.000097500
+L00-delta-qkv-Q4	measured	11	1	baseline	start	
+L00-delta-qkv-Q4	measured	11	1	baseline	complete	0.000273250
+L00-delta-qkv-Q4	measured	12	0	baseline	start	
+L00-delta-qkv-Q4	measured	12	0	baseline	complete	0.000273500
+L00-delta-qkv-Q4	measured	12	1	candidate	start	
+L00-delta-qkv-Q4	measured	12	1	candidate	complete	0.000097375
+L00-delta-qkv-Q4	measured	13	0	candidate	start	
+L00-delta-qkv-Q4	measured	13	0	candidate	complete	0.000097750
+L00-delta-qkv-Q4	measured	13	1	baseline	start	
+L00-delta-qkv-Q4	measured	13	1	baseline	complete	0.000272708
+L00-delta-qkv-Q4	measured	14	0	baseline	start	
+L00-delta-qkv-Q4	measured	14	0	baseline	complete	0.000272833
+L00-delta-qkv-Q4	measured	14	1	candidate	start	
+L00-delta-qkv-Q4	measured	14	1	candidate	complete	0.000097625
+L00-delta-qkv-Q4	measured	15	0	candidate	start	
+L00-delta-qkv-Q4	measured	15	0	candidate	complete	0.000097500
+L00-delta-qkv-Q4	measured	15	1	baseline	start	
+L00-delta-qkv-Q4	measured	15	1	baseline	complete	0.000272625
+full-lm-head-Q4	first-post-check	0	0	baseline	start	
+full-lm-head-Q4	first-post-check	0	0	baseline	complete	0.004844167
+full-lm-head-Q4	first-post-check	0	1	candidate	start	
+full-lm-head-Q4	first-post-check	0	1	candidate	complete	0.001685708
+full-lm-head-Q4	warmup	1	0	candidate	start	
+full-lm-head-Q4	warmup	1	0	candidate	complete	0.001685750
+full-lm-head-Q4	warmup	1	1	baseline	start	
+full-lm-head-Q4	warmup	1	1	baseline	complete	0.004844875
+full-lm-head-Q4	warmup	2	0	baseline	start	
+full-lm-head-Q4	warmup	2	0	baseline	complete	0.004843417
+full-lm-head-Q4	warmup	2	1	candidate	start	
+full-lm-head-Q4	warmup	2	1	candidate	complete	0.001686917
+full-lm-head-Q4	warmup	3	0	candidate	start	
+full-lm-head-Q4	warmup	3	0	candidate	complete	0.001686750
+full-lm-head-Q4	warmup	3	1	baseline	start	
+full-lm-head-Q4	warmup	3	1	baseline	complete	0.004844500
+full-lm-head-Q4	measured	4	0	baseline	start	
+full-lm-head-Q4	measured	4	0	baseline	complete	0.004843083
+full-lm-head-Q4	measured	4	1	candidate	start	
+full-lm-head-Q4	measured	4	1	candidate	complete	0.001686250
+full-lm-head-Q4	measured	5	0	candidate	start	
+full-lm-head-Q4	measured	5	0	candidate	complete	0.001686375
+full-lm-head-Q4	measured	5	1	baseline	start	
+full-lm-head-Q4	measured	5	1	baseline	complete	0.004843250
+full-lm-head-Q4	measured	6	0	baseline	start	
+full-lm-head-Q4	measured	6	0	baseline	complete	0.004843750
+full-lm-head-Q4	measured	6	1	candidate	start	
+full-lm-head-Q4	measured	6	1	candidate	complete	0.001686500
+full-lm-head-Q4	measured	7	0	candidate	start	
+full-lm-head-Q4	measured	7	0	candidate	complete	0.001686958
+full-lm-head-Q4	measured	7	1	baseline	start	
+full-lm-head-Q4	measured	7	1	baseline	complete	0.004844250
+full-lm-head-Q4	measured	8	0	baseline	start	
+full-lm-head-Q4	measured	8	0	baseline	complete	0.004843125
+full-lm-head-Q4	measured	8	1	candidate	start	
+full-lm-head-Q4	measured	8	1	candidate	complete	0.001686000
+full-lm-head-Q4	measured	9	0	candidate	start	
+full-lm-head-Q4	measured	9	0	candidate	complete	0.001686583
+full-lm-head-Q4	measured	9	1	baseline	start	
+full-lm-head-Q4	measured	9	1	baseline	complete	0.004843750
+full-lm-head-Q4	measured	10	0	baseline	start	
+full-lm-head-Q4	measured	10	0	baseline	complete	0.004855375
+full-lm-head-Q4	measured	10	1	candidate	start	
+full-lm-head-Q4	measured	10	1	candidate	complete	0.001686083
+full-lm-head-Q4	measured	11	0	candidate	start	
+full-lm-head-Q4	measured	11	0	candidate	complete	0.001686000
+full-lm-head-Q4	measured	11	1	baseline	start	
+full-lm-head-Q4	measured	11	1	baseline	complete	0.004843500
+full-lm-head-Q4	measured	12	0	baseline	start	
+full-lm-head-Q4	measured	12	0	baseline	complete	0.004843000
+full-lm-head-Q4	measured	12	1	candidate	start	
+full-lm-head-Q4	measured	12	1	candidate	complete	0.001685583
+full-lm-head-Q4	measured	13	0	candidate	start	
+full-lm-head-Q4	measured	13	0	candidate	complete	0.001685750
+full-lm-head-Q4	measured	13	1	baseline	start	
+full-lm-head-Q4	measured	13	1	baseline	complete	0.004843875
+full-lm-head-Q4	measured	14	0	baseline	start	
+full-lm-head-Q4	measured	14	0	baseline	complete	0.004843500
+full-lm-head-Q4	measured	14	1	candidate	start	
+full-lm-head-Q4	measured	14	1	candidate	complete	0.001687750
+full-lm-head-Q4	measured	15	0	candidate	start	
+full-lm-head-Q4	measured	15	0	candidate	complete	0.001690958
+full-lm-head-Q4	measured	15	1	baseline	start	
+full-lm-head-Q4	measured	15	1	baseline	complete	0.004849250

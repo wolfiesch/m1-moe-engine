@@ -1,0 +1,11 @@
+device Apple M5 Pro, SIMD width 32, baseline/candidate rows per threadgroup 1/4
+bitwise odd-rows-K64-Q4: all 5 finite rows and output guards
+bitwise odd-rows-K192-Q8: all 3 finite rows and output guards
+loaded L00-router-Q8: 256 x 2048 native Q8, 557056 resident bytes, CRC32 85b85974, L00 moe.router.in row 0
+bitwise L00-router-Q8: all 256 finite rows and output guards
+loaded L03-indexer-Q8: 640 x 2048 native Q8, 1392640 resident bytes, CRC32 08cdc978, L03 attn.in row 0
+bitwise L03-indexer-Q8: all 640 finite rows and output guards
+loaded L00-delta-qkv-Q4: 8192 x 2048 native Q4, 9437184 resident bytes, CRC32 da311919, L00 attn.in row 0
+bitwise L00-delta-qkv-Q4: all 8192 finite rows and output guards
+loaded full-lm-head-Q4: 248320 x 2048 native Q4, 286064640 resident bytes, CRC32 e1577013, L00 attn.in row 0
+bitwise full-lm-head-Q4: all 248320 finite rows and output guards

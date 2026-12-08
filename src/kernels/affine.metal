@@ -29,6 +29,53 @@ kernel void q4_affine_project(device const uchar *w [[buffer(0)]], device const 
     }
 }
 
+// Group-64 layout gives each SIMD32 lane two consecutive baseline steps,
+// separated by 32 columns. Hoist scale/bias across those steps and keep the
+// lane's FMA chain and SIMD reduction in the original order.
+template <uint Bits>
+static float q4_affine_b1_row(device const uchar *q, device const half *scale, device const half *bias,
+                              device const float *input, uint groups, uint lane) {
+    float acc = 0;
+    for (uint g = 0; g < groups; ++g) {
+        const float s = float(scale[g]), b = float(bias[g]);
+        uint a, z;
+        if (Bits == 4) {
+            const uint shift = (lane & 1u) * 4;
+            // One coalesced 16-byte slab per half-group. Adjacent lanes read
+            // the same byte and select opposite nibbles.
+            a = (q[lane >> 1] >> shift) & 15u;
+            z = (q[(lane >> 1) + 16] >> shift) & 15u;
+        } else {
+            a = q[lane];
+            z = q[lane + 32];
+        }
+        const float x0 = input[lane], x1 = input[lane + 32];
+        acc = fma(x0, fma(float(a), s, b), acc);
+        acc = fma(x1, fma(float(z), s, b), acc);
+        input += Q4_GROUP_SIZE;
+        q += Q4_GROUP_SIZE * Bits / 8;
+    }
+    return acc;
+}
+
+kernel void q4_affine_project_b1(device const uchar *w [[buffer(0)]], device const uchar *x [[buffer(1)]],
+                                 device uchar *y [[buffer(2)]], constant q4_affine_view &v [[buffer(3)]],
+                                 constant ulong2 &offsets [[buffer(4)]],
+                                 uint pos [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    const ulong row = ulong(pos) * Q4_AFFINE_B1_ROWS + simd;
+    if (row >= v.rows) return; // Entire SIMD-group agrees; other rows proceed independently.
+    const uint groups = v.cols / Q4_GROUP_SIZE;
+    const device uchar *q = w + v.q.offset + row * (v.cols / 8) * v.bits;
+    const device half *scale = reinterpret_cast<device const half *>(w + v.scale.offset) + row * groups;
+    const device half *bias = reinterpret_cast<device const half *>(w + v.bias.offset) + row * groups;
+    const device float *input = reinterpret_cast<device const float *>(x + offsets.x);
+    const float acc = v.bits == 4 ? q4_affine_b1_row<4>(q, scale, bias, input, groups, lane)
+                                  : q4_affine_b1_row<8>(q, scale, bias, input, groups, lane);
+    const float total = simd_sum(acc);
+    if (lane == 0) reinterpret_cast<device float *>(y + offsets.y)[row] = total;
+}
+
 // Each group computes a [token tile, row tile] of the output. It loads each
 // input tile once for four output rows; each SIMD-group owns one output row
 // and decodes each of its weights once for all eight token accumulators.

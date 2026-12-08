@@ -33,6 +33,17 @@ id<MTLComputePipelineState> q4_affine_batch_pipeline(id<MTLDevice> device, id<MT
     return p;
 }
 
+id<MTLComputePipelineState> q4_affine_b1_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, NSError **error) {
+    id<MTLComputePipelineState> p = pipeline(device, lib, @"q4_affine_project_b1", error);
+    if (!p) return nil;
+    if (p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < Q4_AFFINE_B1_ROWS * p.threadExecutionWidth) {
+        if (error) *error = [NSError errorWithDomain:@"m1moe.affine" code:3
+                                           userInfo:@{NSLocalizedDescriptionKey:@"Metal affine B1 candidate requires four SIMD32 groups"}];
+        return nil;
+    }
+    return p;
+}
+
 static BOOL span(NSUInteger total, q4_range r, uint64_t required) {
     return r.bytes == required && r.offset <= total && required <= total - r.offset;
 }
@@ -42,7 +53,9 @@ static NSUInteger width(uint32_t kind) {
 static BOOL activation(NSUInteger total, NSUInteger off, NSUInteger bytes, uint64_t elements) {
     return bytes && off % bytes == 0 && off <= total && elements <= (total - off) / bytes;
 }
-static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p, BOOL tiled,
+typedef enum { BaselineDispatch, BatchDispatch, B1Dispatch } AffineDispatch;
+
+static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p, AffineDispatch dispatch,
                    id<MTLBuffer> weights, q4_affine_view v,
                    id<MTLBuffer> input, NSUInteger inputOffset, id<MTLBuffer> output, NSUInteger outputOffset,
                    uint32_t tokens, uint32_t inputDtype, uint32_t outputDtype) {
@@ -56,13 +69,18 @@ static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState>
     uint64_t offsets[] = {inputOffset, outputOffset}; uint32_t types[] = {inputDtype, outputDtype};
     [enc setComputePipelineState:p];
     [enc setBuffer:weights offset:0 atIndex:0]; [enc setBuffer:input offset:0 atIndex:1]; [enc setBuffer:output offset:0 atIndex:2];
-    [enc setBytes:&v length:sizeof v atIndex:3]; [enc setBytes:offsets length:sizeof offsets atIndex:4]; [enc setBytes:types length:sizeof types atIndex:5];
-    if (tiled) {
+    [enc setBytes:&v length:sizeof v atIndex:3]; [enc setBytes:offsets length:sizeof offsets atIndex:4];
+    if (dispatch != B1Dispatch) [enc setBytes:types length:sizeof types atIndex:5];
+    if (dispatch == BatchDispatch) {
         [enc setBytes:&tokens length:sizeof tokens atIndex:6];
         const NSUInteger rows = ((NSUInteger)v.rows + Q4_AFFINE_BATCH_ROWS - 1) / Q4_AFFINE_BATCH_ROWS;
         const NSUInteger tiles = ((NSUInteger)tokens + Q4_AFFINE_BATCH_TOKENS - 1) / Q4_AFFINE_BATCH_TOKENS;
         [enc dispatchThreadgroups:MTLSizeMake(rows, tiles, 1)
              threadsPerThreadgroup:MTLSizeMake(Q4_AFFINE_BATCH_ROWS * p.threadExecutionWidth, 1, 1)];
+    } else if (dispatch == B1Dispatch) {
+        const NSUInteger rows = ((NSUInteger)v.rows + Q4_AFFINE_B1_ROWS - 1) / Q4_AFFINE_B1_ROWS;
+        [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(Q4_AFFINE_B1_ROWS * p.threadExecutionWidth, 1, 1)];
     } else {
         [enc dispatchThreadgroups:MTLSizeMake(v.rows,tokens,1) threadsPerThreadgroup:MTLSizeMake(p.threadExecutionWidth,1,1)];
     }
@@ -73,7 +91,7 @@ BOOL q4_affine_encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineSta
                       id<MTLBuffer> weights, q4_affine_view v,
                       id<MTLBuffer> input, NSUInteger inputOffset, id<MTLBuffer> output, NSUInteger outputOffset,
                       uint32_t tokens, uint32_t inputDtype, uint32_t outputDtype) {
-    return encode(enc, p, NO, weights, v, input, inputOffset, output, outputOffset, tokens, inputDtype, outputDtype);
+    return encode(enc, p, BaselineDispatch, weights, v, input, inputOffset, output, outputOffset, tokens, inputDtype, outputDtype);
 }
 
 BOOL q4_affine_encode_batched(id<MTLComputeCommandEncoder> enc,
@@ -83,6 +101,14 @@ BOOL q4_affine_encode_batched(id<MTLComputeCommandEncoder> enc,
                               uint32_t tokens, uint32_t inputDtype, uint32_t outputDtype) {
     const BOOL tiled = batch_enabled && tokens >= 4;
     if (tiled && (!baseline || !batch || batch.threadExecutionWidth != baseline.threadExecutionWidth)) return NO;
-    return encode(enc, tiled ? batch : baseline, tiled, weights, v, input, inputOffset, output, outputOffset,
+    return encode(enc, tiled ? batch : baseline, tiled ? BatchDispatch : BaselineDispatch, weights, v, input, inputOffset, output, outputOffset,
                   tokens, inputDtype, outputDtype);
+}
+
+BOOL q4_affine_encode_b1_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
+                             id<MTLBuffer> weights, q4_affine_view v,
+                             id<MTLBuffer> input, NSUInteger inputOffset,
+                             id<MTLBuffer> output, NSUInteger outputOffset) {
+    return encode(enc, p, B1Dispatch, weights, v, input, inputOffset, output, outputOffset,
+                  1, Q4_DTYPE_F32, Q4_DTYPE_F32);
 }

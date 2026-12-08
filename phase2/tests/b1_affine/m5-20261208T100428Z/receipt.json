@@ -1,0 +1,313 @@
+{
+  "format": "m1moe-b1-affine-receipt-v1",
+  "build_started_utc": "2026-12-08T10:04:29.020362+00:00",
+  "build_reuse": false,
+  "base_head": "67989a1717d6e72991757b1e8998f1f2bf07216d",
+  "source": {
+    "files": {
+      "src/kernels/affine.m": "cd41a1aeb8bc61e6b0b047e290fa78d14be947e6fd85dadcc333dd18181c5b7e",
+      "src/packfmt/packfmt.c": "fb6bfe3cb65112155a53bbb251e9b17c1554f199833d9c711bda63862d9bb735",
+      "src/packfmt/internal.c": "069762152875d22e26b621bf7cab9cae99f0388b16634502efb75fc0cf9fe68c",
+      "phase2/diff/fixture.c": "5c9aefb3cd22a921de536df6182938aaa252e4a914ac6ef12e6ffc1ee27f12e1",
+      "phase2/tests/b1_affine/check.m": "a41bdc6f3085b772faf9b66b5144ae76207f092c4eedd924ee47aeca25fb29f0",
+      "src/kernels/affine.metal": "eae20e761705cd2c14c5aeffe8c12149532fa3c85bc22ea1a419e842676a929f",
+      "src/kernels/affine.h": "6032bb3c9b8c4e27722cd9c6a7eb0849d37dd203d49cb62da9b2815c5ce04bf6",
+      "include/q4_contract.h": "9e66e23e2778aa8cea78628bdb6eee023e0e452c6cf1ee6a0d17126163326cd6",
+      "phase2/diff/fixture.h": "9609b02aa5e5bc88639c4b461738ba7e90522a6de2f3b3cb3b0b55f2c42d30a4",
+      "src/packfmt/internal.h": "4c75ed2437532b4fad79c305212c6f815b11d36523792d6f5ff6419b6e2fd4f7",
+      "phase2/tests/b1_affine/run.py": "e625c9c33c34214cbcaa9b013135c966651672922721f6b966f3cd1aba3ad729"
+    },
+    "sha256": "b4f8cd4c1401e2a5c01d346a58fa4e08af3a67a18d73e8d47c8ddf2055c09ed5"
+  },
+  "inputs": {
+    "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+    "manifest": {
+      "sha256": "90eb17ccd74d833228f350527b90a4c3c778488ced0953b415e367db5562f3af",
+      "size_bytes": 653202,
+      "mtime_ns": 1796712046214991630
+    },
+    "projections": {
+      "L00-router-Q8": {
+        "tensor": "model.language_model.layers.0.mlp.gate.weight",
+        "shape": [
+          256,
+          2048
+        ],
+        "bits": 8,
+        "logical_dtype": "BF16",
+        "activation": "L00:moe.router.in[0]",
+        "planes": {
+          "q": [
+            309706752,
+            524288
+          ],
+          "scale": [
+            310231040,
+            16384
+          ],
+          "bias": [
+            310247424,
+            16384
+          ]
+        },
+        "crc32_hex": "85b85974"
+      },
+      "L03-indexer-Q8": {
+        "tensor": "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight",
+        "shape": [
+          640,
+          2048
+        ],
+        "bits": 8,
+        "logical_dtype": "BF16",
+        "activation": "L03:attn.in[0]",
+        "planes": {
+          "q": [
+            411287552,
+            1310720
+          ],
+          "scale": [
+            412598272,
+            40960
+          ],
+          "bias": [
+            412639232,
+            40960
+          ]
+        },
+        "crc32_hex": "08cdc978"
+      },
+      "L00-delta-qkv-Q4": {
+        "tensor": "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+        "shape": [
+          8192,
+          2048
+        ],
+        "bits": 4,
+        "logical_dtype": "BF16",
+        "activation": "L00:attn.in[0]",
+        "planes": {
+          "q": [
+            290816000,
+            8388608
+          ],
+          "scale": [
+            299204608,
+            524288
+          ],
+          "bias": [
+            299728896,
+            524288
+          ]
+        },
+        "crc32_hex": "da311919"
+      },
+      "full-lm-head-Q4": {
+        "tensor": "lm_head.weight",
+        "shape": [
+          248320,
+          2048
+        ],
+        "bits": 4,
+        "logical_dtype": "BF16",
+        "activation": "L00:attn.in[0] (not final-normalized)",
+        "planes": {
+          "q": [
+            1504034816,
+            254279680
+          ],
+          "scale": [
+            1758314496,
+            15892480
+          ],
+          "bias": [
+            1774206976,
+            15892480
+          ]
+        },
+        "crc32_hex": "e1577013"
+      }
+    },
+    "fixtures": {
+      "phase2/oracle/results/L00": {
+        "index": {
+          "sha256": "1a7ab0e2bd4a2af824c7187f4193d902c7e35bf902321e5d1d223ad98acbf015",
+          "size_bytes": 10062,
+          "mtime_ns": 1796715913691185116
+        },
+        "payload": {
+          "file": "payload.bin",
+          "bytes": 3488896,
+          "sha256": "6592420983d7a32c593d36bc0d075caa1e9904feb870365558b6aa803e7b33b3"
+        },
+        "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7"
+      },
+      "phase2/oracle/results/L03": {
+        "index": {
+          "sha256": "6755b9e0d306b98a336bdc29fef01bf7f4d47fa70f552b034d15e508556c4d5b",
+          "size_bytes": 10590,
+          "mtime_ns": 1796715915596131055
+        },
+        "payload": {
+          "file": "payload.bin",
+          "bytes": 3486976,
+          "sha256": "f8bebe2340e7ed5dba7dfad024ad4e4c2ba70eb50ce398cbcacf47779276dd0a"
+        },
+        "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7"
+      }
+    }
+  },
+  "machine": {
+    "model": "Mac17,9",
+    "chip": "Apple M5 Pro",
+    "arch": "arm64",
+    "os_build": "25F80"
+  },
+  "toolchain": {
+    "metal": "Apple metal version 32023.883 (metalfe-32023.883)\nTarget: air64-apple-darwin25.5.0\nThread model: posix",
+    "clang": "Apple clang version 21.0.0 (clang-2100.1.1.101)\nTarget: arm64-apple-darwin25.5.0\nThread model: posix"
+  },
+  "postrun_normalization": "Removed compiler InstalledDir lines only. Source hashes identify the original measured runner, before it was updated to omit those lines.",
+  "build_mode": "local optimized host O2 / Metal O3 precise math",
+  "build_commands": [
+    [
+      "xcrun",
+      "-sdk",
+      "macosx",
+      "metal",
+      "-std=metal3.0",
+      "-O3",
+      "-fno-fast-math",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-c",
+      "src/kernels/affine.metal",
+      "-o",
+      "b1.air"
+    ],
+    [
+      "xcrun",
+      "-sdk",
+      "macosx",
+      "metallib",
+      "b1.air",
+      "-o",
+      "b1.metallib"
+    ],
+    [
+      "xcrun",
+      "-sdk",
+      "macosx",
+      "clang",
+      "-std=c11",
+      "-O2",
+      "-fobjc-arc",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-framework",
+      "Foundation",
+      "-framework",
+      "Metal",
+      "-lz",
+      "src/kernels/affine.m",
+      "src/packfmt/packfmt.c",
+      "src/packfmt/internal.c",
+      "phase2/diff/fixture.c",
+      "phase2/tests/b1_affine/check.m",
+      "-o",
+      "b1-check"
+    ]
+  ],
+  "scenario": "One F32 token in/out. Isolated native group-64 projection; preloaded shared storage, one matrix at a time. No model decode.",
+  "baseline": "q4_affine_encode: one SIMD32 and one output row per threadgroup",
+  "candidate": "q4_affine_encode_b1_f32: four SIMD32 for four rows, specialized Q4/Q8 and hoisted group metadata",
+  "measurement": "one projection per completed command buffer, Metal GPUEndTime - GPUStartTime; same executable/metallib and reused matrix/input bytes; alternate AB and BA pairs",
+  "warmup_pairs": 3,
+  "measured_pairs": 12,
+  "first_post_check_pairs": 1,
+  "cache_state": "No cold claim. Bitwise comparison touches both paths before timing each shape; first post-check pair reported separately. No global cache flush.",
+  "per_dispatch_timeout_seconds": 5,
+  "per_build_command_timeout_seconds": 20,
+  "overall_workload_timeout_seconds": 25,
+  "metal_validation": false,
+  "raw": "gpu.tsv",
+  "log": "run.log",
+  "built": {
+    "b1.air": {
+      "sha256": "72ad8e02d140f4337271092df704e3ba580721a6459d9d83d01bd9ae299f693f",
+      "size_bytes": 9376,
+      "mtime_ns": 1796724269128934873
+    },
+    "b1.metallib": {
+      "sha256": "fe9e3a4a8db1e3ecc445151e546566210b372aaf9f2382b2062a63bbfbd563d9",
+      "size_bytes": 17725,
+      "mtime_ns": 1796724269150569936
+    },
+    "b1-check": {
+      "sha256": "acbaf6b0e54abc25274ee6eb7a4b19b810777d6d5a7a3bebae7271f7fb44badb",
+      "size_bytes": 92456,
+      "mtime_ns": 1796724269735425263
+    }
+  },
+  "run_started_utc": "2026-12-08T10:04:29.757685+00:00",
+  "summary": {
+    "L00-router-Q8": {
+      "baseline": {
+        "first_post_check_gpu_seconds": 8.3083e-05,
+        "median_warm_gpu_seconds": 8e-05
+      },
+      "candidate": {
+        "first_post_check_gpu_seconds": 3.4625e-05,
+        "median_warm_gpu_seconds": 3.4646e-05
+      },
+      "warm_baseline_over_candidate": 2.3090688679789877
+    },
+    "L03-indexer-Q8": {
+      "baseline": {
+        "first_post_check_gpu_seconds": 8.2625e-05,
+        "median_warm_gpu_seconds": 3.10625e-05
+      },
+      "candidate": {
+        "first_post_check_gpu_seconds": 3.8125e-05,
+        "median_warm_gpu_seconds": 1.4167e-05
+      },
+      "warm_baseline_over_candidate": 2.1925954683419215
+    },
+    "L00-delta-qkv-Q4": {
+      "baseline": {
+        "first_post_check_gpu_seconds": 0.000273375,
+        "median_warm_gpu_seconds": 0.0002732085
+      },
+      "candidate": {
+        "first_post_check_gpu_seconds": 9.7375e-05,
+        "median_warm_gpu_seconds": 9.7542e-05
+      },
+      "warm_baseline_over_candidate": 2.8009319062557667
+    },
+    "full-lm-head-Q4": {
+      "baseline": {
+        "first_post_check_gpu_seconds": 0.004844167,
+        "median_warm_gpu_seconds": 0.004843625
+      },
+      "candidate": {
+        "first_post_check_gpu_seconds": 0.001685708,
+        "median_warm_gpu_seconds": 0.0016863124999999999
+      },
+      "warm_baseline_over_candidate": 2.872317556799229
+    }
+  },
+  "status": "passed",
+  "finished_utc": "2026-12-08T10:04:30.156156+00:00",
+  "gpu_identity": {
+    "sha256": "59d1ec02b591037b934773237916d96dbdf7acbfd27c855cd6e4d1abbf41b8b4",
+    "size_bytes": 13484,
+    "mtime_ns": 1796724270115564957
+  },
+  "run_identity": {
+    "sha256": "8eb43efb0af7410a969aba66f9cb9b29441b1f7ff77f8fe7c75f26d594d6e5b5",
+    "size_bytes": 882,
+    "mtime_ns": 1796724270004997335
+  }
+}

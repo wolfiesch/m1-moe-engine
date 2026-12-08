@@ -2,7 +2,7 @@
 #define M1MOE_AFFINE_H
 #include "../../include/q4_contract.h"
 
-enum { Q4_AFFINE_BATCH_ROWS = 4, Q4_AFFINE_BATCH_TOKENS = 8 };
+enum { Q4_AFFINE_BATCH_ROWS = 4, Q4_AFFINE_BATCH_TOKENS = 8, Q4_AFFINE_B1_ROWS = 4 };
 
 #ifndef __METAL_VERSION__
 #import <Metal/Metal.h>
@@ -35,6 +35,15 @@ BOOL q4_affine_encode_batched(id<MTLComputeCommandEncoder> enc,
                               id<MTLBuffer> weights, q4_affine_view v,
                               id<MTLBuffer> input, NSUInteger inputOffset, id<MTLBuffer> output, NSUInteger outputOffset,
                               uint32_t tokens, uint32_t inputDtype, uint32_t outputDtype);
+
+/* Explicit one-token FP32→FP32 candidate. The caller selects it only for
+ * that shape and retains q4_affine_encode as the unchanged baseline.
+ * Native group-64 Q4/Q8 views and byte offsets have the same contract. */
+id<MTLComputePipelineState> q4_affine_b1_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, NSError **error);
+BOOL q4_affine_encode_b1_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
+                             id<MTLBuffer> weights, q4_affine_view v,
+                             id<MTLBuffer> input, NSUInteger inputOffset,
+                             id<MTLBuffer> output, NSUInteger outputOffset);
 #ifdef __cplusplus
 }
 #endif
