@@ -1,0 +1,680 @@
+diff --git a/phase2/tests/moe/bench.m b/phase2/tests/moe/bench.m
+index 1d76d7f..590e484 100644
+--- a/phase2/tests/moe/bench.m
++++ b/phase2/tests/moe/bench.m
+@@ -1,9 +1,10 @@
+ #import "support.h"
++#include "seeded_check.h"
+ #include <inttypes.h>
+ #include <time.h>
+ 
+ enum { BANKS = 16, WARMUPS = 16, SAMPLES = 64, COMMAND_TIMEOUT_S = 5, TOTAL_TIMEOUT_S = 45 };
+-
++enum { TUNE_WARMUPS = 96, TUNE_SAMPLES = 96 };
+ static uint32_t rng(uint32_t *s) {
+     uint32_t x = *s;
+     x ^= x << 13;
+@@ -52,9 +53,86 @@ static void check_bank(const moe_workspace *w, id<MTLBuffer> space, id<MTLBuffer
+     require(maxabs > 0.0f, "bank %u did not compute a nonzero result", bank);
+ }
+ 
++static const char *const stage_names[] = {"router_projection", "topk", "gate_up", "down", "combine"};
++
++static void run_isolated(id<MTLCommandQueue> queue, M1MoE *moe, id<MTLBuffer> resident,
++                         id<MTLBuffer> slab, id<MTLBuffer> table, const moe_buffers *b,
++                         uint64_t deadline, const char *phase, unsigned iteration, q4_u32 bank,
++                         const uint64_t *stage_bytes, const uint64_t *stage_macs) {
++    for (moe_stage stage = MOE_STAGE_PROJECT; stage < MOE_STAGE_COUNT; ++stage) {
++        uint64_t begin = now_ns();
++        id<MTLCommandBuffer> cmd = [queue commandBuffer];
++        id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
++        require(moe_encode_stage(moe, e, resident, slab, table, b, 1, stage),
++                "MoE stage %s encode failed", stage_names[stage]);
++        uint64_t before_submit = now_ns();
++        require(before_submit < deadline, "benchmark exceeded overall timeout");
++        finish_before(cmd, e, MIN(COMMAND_TIMEOUT_S * (uint64_t)NSEC_PER_SEC, deadline - before_submit));
++        uint64_t elapsed = now_ns() - begin;
++        if (phase) {
++            double gpu_ns = (cmd.GPUEndTime - cmd.GPUStartTime) * 1e9;
++            require(cmd.GPUStartTime > 0 && gpu_ns > 0, "Metal stage %s GPU timing unavailable", stage_names[stage]);
++            printf("%s,%u,%u,%s,%.0f,%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
++                   phase, iteration, bank, stage_names[stage], gpu_ns, elapsed, stage_bytes[stage], stage_macs[stage]);
++        }
++    }
++}
++
++static id<MTLCommandBuffer> run_full(id<MTLCommandQueue> queue, M1MoE *moe, id<MTLBuffer> resident,
++                                    id<MTLBuffer> slab, id<MTLBuffer> table,
++                                    const moe_buffers *b, uint64_t deadline) {
++    id<MTLCommandBuffer> cmd = [queue commandBuffer];
++    id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
++    require(moe_encode(moe, e, resident, slab, table, b, 1), "MoE encode failed");
++    uint64_t before_submit = now_ns();
++    require(before_submit < deadline, "benchmark exceeded overall timeout");
++    finish_before(cmd, e, MIN(COMMAND_TIMEOUT_S * (uint64_t)NSEC_PER_SEC, deadline - before_submit));
++    return cmd;
++}
++
++static void power_state(const char *phase) {
++    NSProcessInfo *p = NSProcessInfo.processInfo;
++    printf("power_state phase=%s thermal_state=%ld low_power=%d\n", phase, (long)p.thermalState, p.lowPowerModeEnabled);
++}
++
++static void check_seeded_pair(id<MTLCommandQueue> queue, M1MoE *native, M1MoE *candidate,
++                              id<MTLBuffer> resident, id<MTLBuffer> slab, id<MTLBuffer> table,
++                              const moe_resident_views *v, moe_shape s, const moe_buffers *b,
++                              const moe_workspace *w, q4_u32 bank, uint64_t deadline) {
++    id<MTLBuffer> space = b->workspace, output = b->output;
++    memset(space.contents, 0, space.length);
++    run_full(queue, native, resident, slab, table, b, deadline);
++    check_bank(w, space, output, bank, s.hidden);
++    check_seeded(resident, slab, table, v, s, b, w, bank, "native-full");
++    float full[s.hidden];
++    memcpy(full, output.contents, sizeof full);
++    NSData *native_space = candidate ? [NSData dataWithBytes:space.contents length:space.length] : nil;
++
++    memset(space.contents, 0, space.length);
++    memset(output.contents, 0, output.length);
++    run_isolated(queue, native, resident, slab, table, b, deadline, NULL, 0, bank, NULL, NULL);
++    check_seeded(resident, slab, table, v, s, b, w, bank, "native-isolated");
++    require(!memcmp(full, output.contents, sizeof full), "native full and isolated outputs differ");
++    if (candidate) {
++        memset(space.contents, 0, space.length);
++        memset(output.contents, 0, output.length);
++        run_full(queue, candidate, resident, slab, table, b, deadline);
++        check_bank(w, space, output, bank, s.hidden);
++        check_seeded(resident, slab, table, v, s, b, w, bank, "half2-full");
++        require(!memcmp(full, output.contents, sizeof full) &&
++                !memcmp(native_space.bytes, space.contents, space.length),
++                "bank %u: half2 output or intermediate differs bitwise from native", bank);
++        printf("seeded_native_parity bank=%u bitwise=all-workspace-and-output\n", bank);
++    }
++}
++
+ int main(int argc, const char *argv[]) {
+     @autoreleasepool {
+-        require(argc == 2, "usage: moe-bench METALLIB");
++        bool profile = argc == 3 && strcmp(argv[2], "profile") == 0;
++        bool tune = argc == 4 && (!strcmp(argv[3], "tune-q4") || !strcmp(argv[3], "tune-q4-check"));
++        bool check = (argc == 3 && !strcmp(argv[2], "check")) || (tune && !strcmp(argv[3], "tune-q4-check"));
++        require(argc == 2 || profile || tune || check,
++                "usage: moe-bench METALLIB [profile | check] | NATIVE HALF2 {tune-q4 | tune-q4-check}");
+         uint64_t start = now_ns(), deadline = start + TOTAL_TIMEOUT_S * (uint64_t)NSEC_PER_SEC;
+         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+         id<MTLLibrary> lib = load_library(device, argv[1]);
+@@ -66,6 +144,7 @@ int main(int argc, const char *argv[]) {
+         moe_resident_views v = resident_layout(&resident_bytes, s);
+         moe_expert_view packed[Q4_ROUTER_K];
+         for (q4_u32 k = 0; k < Q4_ROUTER_K; ++k) packed[k] = expert_layout(&slab_bytes, s);
++        M1MoE *candidate = tune ? make_moe(device, load_library(device, argv[2]), &v, s.intermediate) : nil;
+         M1MoE *moe = make_moe(device, lib, &v, s.intermediate);
+         moe_workspace w = layout(moe, 1);
+         id<MTLBuffer> resident[BANKS], slabs[BANKS], table[BANKS];
+@@ -76,7 +155,7 @@ int main(int argc, const char *argv[]) {
+         uint32_t seed = 0x977AC4E3;
+         float *x = input.contents;
+         for (q4_u32 h = 0; h < s.hidden; ++h) x[h] = 0.05f + (rng(&seed) & 255) / 2560.0f;
+-        for (q4_u32 i = 0; i < BANKS; ++i) {
++        for (q4_u32 i = 0; i < (check ? 2 : BANKS); ++i) {
+             resident[i] = buffer(device, resident_bytes);
+             slabs[i] = buffer(device, slab_bytes);
+             table[i] = buffer(device, s.experts * sizeof(moe_expert_view));
+@@ -104,6 +183,15 @@ int main(int argc, const char *argv[]) {
+             }
+         }
+ 
++        if (check) {
++            printf("seeded_check device=%s\n", device.name.UTF8String);
++            for (q4_u32 bank = 0; bank < 2; ++bank)
++                check_seeded_pair(queue, moe, candidate, resident[bank], slabs[bank], table[bank],
++                                  &v, s, &b, &w, bank, deadline);
++            puts("status=seeded-correctness-passed");
++            return 0;
++        }
++
+         uint64_t resident_weight_bytes = weight_bytes(v.router) + weight_bytes(v.shared_gate) + weight_bytes(v.shared_up)
+                                        + weight_bytes(v.shared_down) + weight_bytes(v.shared_router);
+         uint64_t expert_weight_bytes = 0;
+@@ -114,37 +202,81 @@ int main(int argc, const char *argv[]) {
+             macs += projection_macs(packed[k].gate_up) + projection_macs(packed[k].down);
+         }
+         uint64_t bytes = resident_weight_bytes + expert_weight_bytes;
++        uint64_t stage_bytes[MOE_STAGE_COUNT] = {
++            [MOE_STAGE_PROJECT] = weight_bytes(v.router) + weight_bytes(v.shared_router),
++            [MOE_STAGE_GATE_UP] = weight_bytes(v.shared_gate) + weight_bytes(v.shared_up),
++            [MOE_STAGE_DOWN] = weight_bytes(v.shared_down),
++        };
++        uint64_t stage_macs[MOE_STAGE_COUNT] = {
++            [MOE_STAGE_PROJECT] = projection_macs(v.router) + projection_macs(v.shared_router),
++            [MOE_STAGE_GATE_UP] = projection_macs(v.shared_gate) + projection_macs(v.shared_up),
++            [MOE_STAGE_DOWN] = projection_macs(v.shared_down),
++        };
++        for (q4_u32 k = 0; k < Q4_ROUTER_K; ++k) {
++            stage_bytes[MOE_STAGE_GATE_UP] += weight_bytes(packed[k].gate_up);
++            stage_bytes[MOE_STAGE_DOWN] += weight_bytes(packed[k].down);
++            stage_macs[MOE_STAGE_GATE_UP] += projection_macs(packed[k].gate_up);
++            stage_macs[MOE_STAGE_DOWN] += projection_macs(packed[k].down);
++        }
+         printf("device=%s apple9_or_newer=%d scenario=1-token-cached-Q4-MoE-with-Q8-router h=%u i=%u shared_i=%u experts=%u topk=%u\n",
+                device.name.UTF8String, [device supportsFamily:MTLGPUFamilyApple9],
+                s.hidden, s.intermediate, s.shared_intermediate, s.experts, Q4_ROUTER_K);
+-        printf("banks=%d first_gpu_use=%d warmups=%d warm_rotating_samples=%d command_timeout_s=%d overall_timeout_s=%d\n",
+-               BANKS, BANKS, WARMUPS, SAMPLES, COMMAND_TIMEOUT_S, TOTAL_TIMEOUT_S);
++        unsigned warmups = tune ? TUNE_WARMUPS : WARMUPS, samples = tune ? TUNE_SAMPLES : SAMPLES;
++        printf("banks=%d first_gpu_use=%d warmups=%u warm_rotating_samples=%u command_timeout_s=%d overall_timeout_s=%d\n",
++               BANKS, BANKS, warmups, samples, COMMAND_TIMEOUT_S, TOTAL_TIMEOUT_S);
+         printf("resident_weight_bytes=%" PRIu64 " expert_weight_bytes=%" PRIu64 " working_set_weight_bytes=%" PRIu64 "\n",
+                resident_weight_bytes, expert_weight_bytes, bytes * BANKS);
+-        puts("scope=one-serialized-command-buffer/routing+shared+routed+combine; excludes provisioning and I/O");
+         puts("cache=first-GPU-use after CPU initialization, then rotating through independent banks; no cache flush");
+-        puts("byte_rate=logical Q+FP16-scale+FP16-bias planes/GPU duration; not measured DRAM traffic");
+-        puts("phase,iteration,bank,gpu_ns,host_encode_submit_wait_ns,weight_bytes,projection_macs,effective_weight_GB_s");
+-        for (unsigned i = 0; i < BANKS + WARMUPS + SAMPLES; ++i) {
++        if (profile) {
++            puts("scope=one-serialized-command-buffer-per-stage; includes GPU command overhead and different cache/scheduling from full MoE");
++            puts("do-not-sum-stage-durations-as-full-MoE; weight_bytes covers packed weight planes only");
++            puts("phase,iteration,bank,stage,gpu_ns,host_encode_submit_wait_ns,weight_bytes,projection_macs");
++        } else {
++            puts("scope=one-serialized-command-buffer/routing+shared+routed+combine; excludes provisioning and I/O");
++            puts("byte_rate=logical Q+FP16-scale+FP16-bias planes/GPU duration; not measured DRAM traffic");
++            if (tune) {
++                puts("variant_order=both orders three times per warm bank; same bank per pair, one queue and process");
++                puts("phase,iteration,bank,variant,order_slot,gpu_ns,host_encode_submit_wait_ns,weight_bytes,projection_macs,effective_weight_GB_s");
++            } else {
++                puts("phase,iteration,bank,gpu_ns,host_encode_submit_wait_ns,weight_bytes,projection_macs,effective_weight_GB_s");
++            }
++        }
++        for (unsigned i = 0; i < BANKS + warmups + samples; ++i) {
+             @autoreleasepool {
+                 q4_u32 bank = i % BANKS;
+-                uint64_t begin = now_ns();
+-                require(begin < deadline, "benchmark exceeded overall timeout");
+-                id<MTLCommandBuffer> cmd = [queue commandBuffer];
+-                id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
+-                require(moe_encode(moe, e, resident[bank], slabs[bank], table[bank], &b, 1), "MoE encode failed");
+-                uint64_t before_submit = now_ns();
+-                require(before_submit < deadline, "benchmark exceeded overall timeout");
+-                finish_before(cmd, e, MIN(COMMAND_TIMEOUT_S * (uint64_t)NSEC_PER_SEC, deadline - before_submit));
+-                uint64_t elapsed = now_ns() - begin;
+-                double gpu_ns = (cmd.GPUEndTime - cmd.GPUStartTime) * 1e9;
+-                require(cmd.GPUStartTime > 0 && gpu_ns > 0, "Metal GPU timing unavailable at sample %u", i);
+-                const char *phase = i < BANKS ? "first_gpu_use" : i < BANKS + WARMUPS ? "warmup" : "warm_rotating";
+-                printf("%s,%u,%u,%.0f,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%.6f\n",
+-                       phase, i, bank, gpu_ns, elapsed, bytes, macs, (double)bytes / gpu_ns);
++                const char *phase = i < BANKS ? "first_gpu_use" : i < BANKS + warmups ? "warmup" : "warm_rotating";
++                if (i == 0 || i == BANKS || i == BANKS + warmups) power_state(phase);
++                if (profile) {
++                    run_isolated(queue, moe, resident[bank], slabs[bank], table[bank], &b, deadline,
++                                 phase, i, bank, stage_bytes, stage_macs);
++                } else {
++                    unsigned count = tune ? 2 : 1;
++                    for (unsigned slot = 0; slot < count; ++slot) {
++                        bool use_half2 = tune && ((i / BANKS + bank + slot) & 1);
++                        uint64_t begin = now_ns();
++                        id<MTLCommandBuffer> cmd = run_full(queue, use_half2 ? candidate : moe,
++                                                           resident[bank], slabs[bank], table[bank], &b, deadline);
++                        uint64_t elapsed = now_ns() - begin;
++                        double gpu_ns = (cmd.GPUEndTime - cmd.GPUStartTime) * 1e9;
++                        require(cmd.GPUStartTime > 0 && gpu_ns > 0, "Metal GPU timing unavailable at sample %u", i);
++                        printf("%s,%u,%u,", phase, i, bank);
++                        if (tune) printf("%s,%u,", use_half2 ? "half2" : "native", slot);
++                        printf("%.0f,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%.6f\n",
++                               gpu_ns, elapsed, bytes, macs, (double)bytes / gpu_ns);
++                        if (i < BANKS) check_bank(&w, space, output, bank, s.hidden);
++                    }
++                    continue;
++                }
+                 if (i < BANKS) check_bank(&w, space, output, bank, s.hidden);
+             }
+         }
++        power_state("end");
++        if (tune) {
++            for (q4_u32 bank = 0; bank < 2; ++bank)
++                check_seeded_pair(queue, moe, candidate, resident[bank], slabs[bank], table[bank],
++                                  &v, s, &b, &w, bank, deadline);
++            puts("status=seeded-correctness-passed");
++        }
+         printf("status=complete runtime_ns=%" PRIu64 "\n", now_ns() - start);
+     }
+     return 0;
+diff --git a/phase2/tests/moe/run.sh b/phase2/tests/moe/run.sh
+index 9cd53e8..4e7e976 100755
+--- a/phase2/tests/moe/run.sh
++++ b/phase2/tests/moe/run.sh
+@@ -5,43 +5,55 @@ root=$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+ cd -- "$root"
+ mode=${1:-test}
+ usage() {
+-    printf 'usage: %s [test [SOURCE_FIXTURE [PACKED_ORACLE]] | bench | build-bench]\n' "$0" >&2
++    printf 'usage: %s [test [SOURCE_FIXTURE [PACKED_ORACLE]] | bench | profile | check | build-bench | tune-q4 | tune-q4-check | build-tune-q4]\n' "$0" >&2
+     exit 2
+ }
+ case "$mode" in
+     test) [[ $# -le 3 ]] || usage ;;
+-    bench|build-bench) [[ $# -eq 1 ]] || usage ;;
++    bench|profile|check|build-bench|tune-q4|tune-q4-check|build-tune-q4) [[ $# -eq 1 ]] || usage ;;
+     *) usage ;;
+ esac
+ 
+ build=$(mktemp -d /tmp/m1moe-moe.XXXXXX)
+-trap 'rm -f -- "$build/moe.air" "$build/moe.metallib" "$build/fixture-test" "$build/moe-bench"; rmdir -- "$build"' EXIT
++trap 'rm -f -- "$build/"{moe,half2}.{air,metallib} "$build/fixture-test" "$build/moe-bench"; rmdir -- "$build"' EXIT
+ xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c src/kernels/moe.metal -o "$build/moe.air"
+ xcrun -sdk macosx metallib "$build/moe.air" -o "$build/moe.metallib"
+ cc=(xcrun -sdk macosx clang -std=c11 -O3 -fobjc-arc -Wall -Wextra -Werror
+     -framework Foundation -framework Metal src/kernels/moe.m)
+ tests=phase2/tests/moe
++if [[ "$mode" == *tune-q4* ]]; then
++    xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -DM1MOE_MOE_TUNE_HALF2 \
++        -c src/kernels/moe.metal -o "$build/half2.air"
++    xcrun -sdk macosx metallib "$build/half2.air" -o "$build/half2.metallib"
++fi
+ 
+ if [[ "$mode" == test ]]; then
+     "${cc[@]}" "$tests/fixture_test.m" phase2/diff/{fixture,diff}.c src/packfmt/internal.c -o "$build/fixture-test"
+     "$build/fixture-test" "$build/moe.metallib" "${2:-phase2/fixtures/L00}" "${3:-phase2/oracle/results/L00}"
+ else
+-    "${cc[@]}" "$tests/bench.m" -o "$build/moe-bench"
+-    if [[ "$mode" == build-bench ]]; then
++    "${cc[@]}" -DM1MOE_MOE_BENCH_STAGES "$tests/bench.m" -o "$build/moe-bench"
++    if [[ "$mode" == build-bench || "$mode" == build-tune-q4 ]]; then
+         exit 0
+     fi
+-    if [[ "${MTL_DEBUG_LAYER:-0}" != 0 || "${MTL_SHADER_VALIDATION:-0}" != 0 ]]; then
++    if [[ "$mode" != check && "$mode" != tune-q4-check && ( "${MTL_DEBUG_LAYER:-0}" != 0 || "${MTL_SHADER_VALIDATION:-0}" != 0 ) ]]; then
+         printf 'Benchmark requires Metal validation layers disabled.\n' >&2
+         exit 2
+     fi
+     printf 'timestamp_utc=%s machine=%s arch=%s macos=%s\n' \
+         "$(date -u +%FT%TZ)" "$(sysctl -n hw.model)" "$(uname -m)" "$(sw_vers -productVersion)"
+-    printf 'build=fresh-local release=-O3 metal_standard=metal3.0 fast_math=off\n'
++    printf 'build=fresh-local release=-O3 metal_standard=metal3.0 fast_math=off variant=paired-down mode=%s\n' "$mode"
+     printf 'clang=%s\n' "$(xcrun -sdk macosx clang -dumpversion)"
+     printf 'metal=%s\n' "$(xcrun -sdk macosx metal --version | awk '/^Apple metal version / {print $4}')"
+     printf 'source_sha256=%s\n' "$(shasum -a 256 include/q4_contract.h src/kernels/moe.{h,m,metal} \
+-        "$tests"/{support.h,bench.m,run.sh} | shasum -a 256 | cut -d ' ' -f1)"
++        "$tests"/{support.h,seeded_check.h,q4_half2.h,bench.m,run.sh} | shasum -a 256 | cut -d ' ' -f1)"
+     printf 'binary_sha256=%s\n' "$(shasum -a 256 "$build/moe-bench" | cut -d ' ' -f1)"
+     printf 'metallib_sha256=%s\n' "$(shasum -a 256 "$build/moe.metallib" | cut -d ' ' -f1)"
+-    "$build/moe-bench" "$build/moe.metallib"
++    if [[ "$mode" == bench ]]; then
++        "$build/moe-bench" "$build/moe.metallib"
++    elif [[ "$mode" == tune-q4 || "$mode" == tune-q4-check ]]; then
++        printf 'half2_metallib_sha256=%s\n' "$(shasum -a 256 "$build/half2.metallib" | cut -d ' ' -f1)"
++        "$build/moe-bench" "$build/moe.metallib" "$build/half2.metallib" "$mode"
++    else
++        "$build/moe-bench" "$build/moe.metallib" "$mode"
++    fi
+ fi
+diff --git a/phase2/tests/moe/seeded_check.h b/phase2/tests/moe/seeded_check.h
+new file mode 100644
+index 0000000..fa3d9d7
+--- /dev/null
++++ b/phase2/tests/moe/seeded_check.h
+@@ -0,0 +1,117 @@
++#ifndef M1MOE_SEEDED_CHECK_H
++#define M1MOE_SEEDED_CHECK_H
++
++// Independent scalar unpack/dequantize/dot, with a double accumulator for
++// the oracle. Do not share Metal's algebraic affine-dot decomposition.
++static float expected_row(id<MTLBuffer> packed, q4_affine_view v, q4_u32 row, const float *x) {
++    size_t groups = v.cols / Q4_GROUP_SIZE, meta = row * groups;
++    const uint8_t *q = contents_at(packed, v.q.offset + meta * v.bits * 8);
++    const _Float16 *scale = contents_at(packed, v.scale.offset + meta * sizeof(*scale));
++    const _Float16 *bias = contents_at(packed, v.bias.offset + meta * sizeof(*bias));
++    double sum = 0;
++    for (q4_u32 j = 0; j < v.cols; j += Q4_GROUP_SIZE) {
++        double s = (float)scale[j / Q4_GROUP_SIZE], b = (float)bias[j / Q4_GROUP_SIZE];
++        for (q4_u32 k = j; k < j + Q4_GROUP_SIZE; ++k) {
++            q4_u32 code = v.bits == 4 ? (q[k / 2] >> ((k % 2) * 4)) & 15u : q[k];
++            sum += (s * code + b) * x[k];
++        }
++    }
++    return (float)sum;
++}
++
++static float expected_silu(float x) {
++    return x / (1.0f + expf(-x));
++}
++
++typedef struct { double max_abs, error_sq, ref_sq; } seeded_error;
++
++static void compare_value(seeded_error *e, float got, float want) {
++    require(isfinite(got) && isfinite(want), "nonfinite seeded projection");
++    double d = (double)got - want;
++    e->max_abs = fmax(e->max_abs, fabs(d));
++    e->error_sq += d * d;
++    e->ref_sq += (double)want * want;
++}
++
++static void check_seeded(id<MTLBuffer> resident, id<MTLBuffer> slab, id<MTLBuffer> table,
++                         const moe_resident_views *v, moe_shape s, const moe_buffers *b,
++                         const moe_workspace *w, q4_u32 bank, const char *path) {
++    const float *x = contents_at(b->input, b->input_offset);
++    const uint8_t *space = contents_at(b->workspace, b->workspace_offset);
++    const float *gpu_logits = (const void *)(space + w->logits);
++    const q4_router_topk *gpu_top = (const void *)(space + w->topk);
++    const float *gpu_shared_logit = (const void *)(space + w->shared_logit);
++    const float *gpu_shared_gate = (const void *)(space + w->shared_gate);
++    const float *gpu_active = (const void *)(space + w->activated);
++    const float *gpu_down = (const void *)(space + w->down);
++    const float *gpu_shared = (const void *)(space + w->shared);
++    const float *gpu_routed = (const void *)(space + w->routed);
++    const float *gpu_out = contents_at(b->output, b->output_offset);
++    const moe_expert_view *entries = table.contents;
++    enum { LOGITS, PROBS, SHARED_LOGIT, SHARED_GATE, ACTIVE, DOWN, SHARED, ROUTED, TOTAL, CHECKS };
++    seeded_error errs[CHECKS] = {0};
++    float logits[MOE_MAX_EXPERTS], prob[MOE_MAX_EXPERTS], maximum = -INFINITY, denom = 0;
++    for (q4_u32 j = 0; j < s.experts; ++j) {
++        logits[j] = expected_row(resident, v->router, j, x);
++        maximum = fmaxf(maximum, logits[j]);
++        compare_value(&errs[LOGITS], gpu_logits[j], logits[j]);
++    }
++    for (q4_u32 j = 0; j < s.experts; ++j) denom += (prob[j] = expf(logits[j] - maximum));
++    for (q4_u32 j = 0; j < s.experts; ++j) prob[j] /= denom;
++    q4_router_topk top;
++    float selected_sum = 0;
++    for (q4_u32 k = 0; k < Q4_ROUTER_K; ++k) {
++        q4_u32 winner = 0;
++        for (q4_u32 j = 1; j < s.experts; ++j) if (prob[j] > prob[winner]) winner = j;
++        top.ids[k] = winner;
++        require(gpu_top->ids[k] == winner && entries[winner].gate_up.rows,
++                "bank %u slot %u: seeded router GPU id %u expected %u", bank, k, gpu_top->ids[k], winner);
++        selected_sum += (top.weights[k] = prob[winner]);
++        prob[winner] = -INFINITY;
++    }
++    for (q4_u32 k = 0; k < Q4_ROUTER_K; ++k) {
++        top.weights[k] /= selected_sum;
++        compare_value(&errs[PROBS], gpu_top->weights[k], top.weights[k]);
++    }
++    float gate_logit = expected_row(resident, v->shared_router, 0, x);
++    float gate_probability = 1.0f / (1.0f + expf(-gate_logit));
++    compare_value(&errs[SHARED_LOGIT], *gpu_shared_logit, gate_logit);
++    compare_value(&errs[SHARED_GATE], *gpu_shared_gate, gate_probability);
++    float active[MAX(s.intermediate, s.shared_intermediate)];
++    double routed[s.hidden];
++    memset(routed, 0, sizeof routed);
++    for (q4_u32 k = 0; k < Q4_ROUTER_K; ++k) {
++        const moe_expert_view *e = &entries[top.ids[k]];
++        for (q4_u32 j = 0; j < s.intermediate; ++j) {
++            float gate = expected_row(slab, e->gate_up, 2 * j, x);
++            float up = expected_row(slab, e->gate_up, 2 * j + 1, x);
++            active[j] = expected_silu(gate) * up;
++            compare_value(&errs[ACTIVE], gpu_active[k * s.intermediate + j], active[j]);
++        }
++        for (q4_u32 h = 0; h < s.hidden; ++h) {
++            float y = expected_row(slab, e->down, h, active);
++            compare_value(&errs[DOWN], gpu_down[k * s.hidden + h], y);
++            routed[h] += (double)y * top.weights[k];
++        }
++    }
++    for (q4_u32 j = 0; j < s.shared_intermediate; ++j) {
++        float gate = expected_row(resident, v->shared_gate, j, x);
++        float up = expected_row(resident, v->shared_up, j, x);
++        active[j] = expected_silu(gate) * up;
++        compare_value(&errs[ACTIVE], gpu_active[Q4_ROUTER_K * s.intermediate + j], active[j]);
++    }
++    for (q4_u32 h = 0; h < s.hidden; ++h) {
++        float shared = expected_row(resident, v->shared_down, h, active);
++        compare_value(&errs[SHARED], gpu_shared[h], shared);
++        compare_value(&errs[ROUTED], gpu_routed[h], (float)routed[h]);
++        compare_value(&errs[TOTAL], gpu_out[h], (float)(gate_probability * (double)shared + routed[h]));
++    }
++    const char *names[] = {"logits", "weights", "shared_logit", "shared_gate", "activated", "down", "shared", "routed", "out"};
++    for (size_t j = 0; j < CHECKS; ++j) {
++        double rel = sqrt(errs[j].error_sq / fmax(errs[j].ref_sq, 1e-20));
++        printf("seeded_check path=%s bank=%u stage=%s max_abs=%.8g rel_l2=%.8g\n", path, bank, names[j], errs[j].max_abs, rel);
++        require(errs[j].max_abs <= (j == LOGITS ? 3e-5 : 5e-6) && rel <= 3e-5,
++                "bank %u: seeded %s exceeded numerical tolerance", bank, names[j]);
++    }
++}
++#endif
+diff --git a/src/kernels/moe.h b/src/kernels/moe.h
+index 2cdc305..2287ef0 100644
+--- a/src/kernels/moe.h
++++ b/src/kernels/moe.h
+@@ -18,7 +18,7 @@ typedef struct {
+     q4_u32 hidden, intermediate, shared_intermediate, experts;
+ } moe_shape;
+ 
+-enum { MOE_MAX_EXPERTS = 256 };
++enum { MOE_MAX_EXPERTS = 256, MOE_DOWN_ROWS_PER_SIMD = 2 };
+ 
+ #ifndef __METAL_VERSION__
+ #import <Metal/Metal.h>
+@@ -74,6 +74,16 @@ BOOL moe_encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder,
+                         const moe_buffers *buffers, q4_u32 tokens);
+ BOOL moe_encode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                 id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers, q4_u32 tokens);
++#ifdef M1MOE_MOE_BENCH_STAGES
++typedef enum {
++    MOE_STAGE_PROJECT, MOE_STAGE_TOPK, MOE_STAGE_GATE_UP, MOE_STAGE_DOWN, MOE_STAGE_COMBINE, MOE_STAGE_COUNT
++} moe_stage;
++/* For isolated diagnostics only. Encode each stage in order in a separate
++ * command buffer on the same queue. Earlier stage results must be complete. */
++BOOL moe_encode_stage(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
++                      id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers,
++                      q4_u32 tokens, moe_stage stage);
++#endif
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/kernels/moe.m b/src/kernels/moe.m
+index d6a83b2..2e4dcea 100644
+--- a/src/kernels/moe.m
++++ b/src/kernels/moe.m
+@@ -160,8 +160,8 @@ static void rows(id<MTLComputeCommandEncoder> e, NSUInteger threads, NSUInteger
+ #define BUFFER(arg, buf) [e setBuffer:(buf) offset:0 atIndex:arg]
+ #define BYTES(arg, value) [e setBytes:&(value) length:sizeof(value) atIndex:arg]
+ 
+-static void encode_router(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
+-                          const moe_buffers *b, q4_u32 tokens, const moe_workspace *w) {
++static void encode_project(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
++                           const moe_buffers *b, q4_u32 tokens, const moe_workspace *w) {
+     [e setComputePipelineState:moe->router_project];
+     BUFFER(0, resident);
+     [e setBuffer:b->input offset:b->input_offset atIndex:1];
+@@ -170,8 +170,10 @@ static void encode_router(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuff
+     BYTES(4, moe->views);
+     WORK(5, shared_gate);
+     rows(e, moe->simd_threads, (NSUInteger)moe->shape.experts + 1, tokens, 1);
++}
+ 
+-    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++static void encode_topk(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_buffers *b,
++                        q4_u32 tokens, const moe_workspace *w) {
+     [e setComputePipelineState:moe->router_topk];
+     WORK(0, logits);
+     WORK(1, topk);
+@@ -179,23 +181,34 @@ static void encode_router(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuff
+     [e dispatchThreadgroups:MTLSizeMake(tokens, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+ }
+ 
+-static void encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
+-                           id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b,
+-                           q4_u32 tokens, const moe_workspace *w) {
++static void encode_router(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
++                          const moe_buffers *b, q4_u32 tokens, const moe_workspace *w) {
++    encode_project(moe, e, resident, b, tokens, w);
+     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+-    [e setComputePipelineState:moe->gate_up];
++    encode_topk(moe, e, b, tokens, w);
++}
++
++static void bind_experts(id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident, id<MTLBuffer> slab,
++                         id<MTLBuffer> experts, const moe_buffers *b, const moe_workspace *w) {
+     BUFFER(0, resident);
+     BUFFER(1, slab);
+     BUFFER(2, experts);
+     WORK(3, topk);
++}
++
++static void encode_gate_up(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_buffers *b,
++                           q4_u32 tokens, const moe_workspace *w) {
++    [e setComputePipelineState:moe->gate_up];
+     [e setBuffer:b->input offset:b->input_offset atIndex:4];
+     WORK(5, activated);
+     BYTES(6, moe->views);
+     BYTES(7, moe->shape);
+     rows(e, moe->simd_threads, MAX(moe->shape.intermediate, moe->shape.shared_intermediate),
+          tokens, Q4_ROUTER_K + 1);
++}
+ 
+-    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++static void encode_down(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_buffers *b,
++                        q4_u32 tokens, const moe_workspace *w) {
+     [e setComputePipelineState:moe->down];
+     WORK(4, activated);
+     WORK(5, down);
+@@ -203,9 +216,11 @@ static void encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuf
+     BYTES(7, moe->views.shared_down);
+     BYTES(8, moe->shape);
+     WORK(9, missing);
+-    rows(e, moe->simd_threads, moe->shape.hidden, tokens, Q4_ROUTER_K + 1);
++    rows(e, moe->simd_threads, moe->shape.hidden / MOE_DOWN_ROWS_PER_SIMD, tokens, Q4_ROUTER_K + 1);
++}
+ 
+-    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++static void encode_combine(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_buffers *b,
++                           q4_u32 tokens, const moe_workspace *w) {
+     [e setComputePipelineState:moe->combine];
+     WORK(0, topk);
+     WORK(1, shared_gate);
+@@ -218,6 +233,18 @@ static void encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuf
+     [e dispatchThreads:MTLSizeMake(moe->shape.hidden, tokens, 1)
+         threadsPerThreadgroup:MTLSizeMake(moe->simd_threads, 1, 1)];
+ }
++
++static void encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
++                           id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b,
++                           q4_u32 tokens, const moe_workspace *w) {
++    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++    bind_experts(e, resident, slab, experts, b, w);
++    encode_gate_up(moe, e, b, tokens, w);
++    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++    encode_down(moe, e, b, tokens, w);
++    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
++    encode_combine(moe, e, b, tokens, w);
++}
+ #undef WORK
+ #undef BUFFER
+ #undef BYTES
+@@ -249,3 +276,26 @@ BOOL moe_encode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer>
+     encode_experts(moe, encoder, resident, slab, experts, b, tokens, &w);
+     return YES;
+ }
++
++#ifdef M1MOE_MOE_BENCH_STAGES
++BOOL moe_encode_stage(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
++                      id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b,
++                      q4_u32 tokens, moe_stage stage) {
++    moe_workspace w;
++    if (!check_buffers(moe, encoder, resident, b, tokens, &w, stage == MOE_STAGE_COMBINE)) return NO;
++    switch (stage) {
++    case MOE_STAGE_PROJECT: encode_project(moe, encoder, resident, b, tokens, &w); return YES;
++    case MOE_STAGE_TOPK: encode_topk(moe, encoder, b, tokens, &w); return YES;
++    case MOE_STAGE_GATE_UP:
++    case MOE_STAGE_DOWN:
++        if (!check_expert_buffers(moe, slab, experts)) return NO;
++        bind_experts(encoder, resident, slab, experts, b, &w);
++        if (stage == MOE_STAGE_GATE_UP) encode_gate_up(moe, encoder, b, tokens, &w);
++        else encode_down(moe, encoder, b, tokens, &w);
++        return YES;
++    case MOE_STAGE_COMBINE: encode_combine(moe, encoder, b, tokens, &w); return YES;
++    case MOE_STAGE_COUNT: break;
++    }
++    return NO;
++}
++#endif
+diff --git a/src/kernels/moe.metal b/src/kernels/moe.metal
+index 2debae8..5d8a00d 100644
+--- a/src/kernels/moe.metal
++++ b/src/kernels/moe.metal
+@@ -21,11 +21,15 @@ static inline AffineRow affine_row(device const uchar *base, q4_affine_view v, u
+             v.bits, groups};
+ }
+ 
++#ifdef M1MOE_MOE_TUNE_HALF2
++#include "../../phase2/tests/moe/q4_half2.h"
++#else
+ static inline float code_dot_4(device const uchar *codes, uint word, float4 x, float4 y) {
+     uint q = reinterpret_cast<device const uint *>(codes)[word];
+     return dot(float4(q & 15u, (q >> 4) & 15u, (q >> 8) & 15u, (q >> 12) & 15u), x)
+          + dot(float4((q >> 16) & 15u, (q >> 20) & 15u, (q >> 24) & 15u, q >> 28), y);
+ }
++#endif
+ 
+ static inline float code_dot_8(device const uchar *codes, uint word, float4 x, float4 y) {
+     uint2 q = reinterpret_cast<device const uint2 *>(codes)[word];
+@@ -187,8 +191,10 @@ kernel void moe_gate_up(device const uchar *resident [[buffer(0)]],
+         AffineRow up = affine_row(slab, e.gate_up, 2 * row + 1);
+         gu = affine_dot<true, true>(gate, up, x, lane);
+     }
+-    if (lane == 0) activated[activated_offset(shape, group.y, group.z) + row] =
+-        (gu.x * sigmoid(gu.x)) * gu.y;
++    if (lane == 0) {
++        ulong offset = activated_offset(shape, group.y, group.z) + row;
++        activated[offset] = (gu.x * sigmoid(gu.x)) * gu.y;
++    }
+ }
+ 
+ kernel void moe_down(device const uchar *resident [[buffer(0)]],
+@@ -205,14 +211,19 @@ kernel void moe_down(device const uchar *resident [[buffer(0)]],
+                      uint3 threads [[threads_per_threadgroup]],
+                      uint simd [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+-    uint row = output_row(group.x, simd, threads.x);
++    // Two output rows reuse the activation loads and groupwise bias sums
++    // without changing the FP32 reduction order for either row.
++    uint row = output_row(group.x, simd, threads.x) * MOE_DOWN_ROWS_PER_SIMD;
+     if (row >= shape.hidden) return;
+     device const float *x = activated + activated_offset(shape, group.y, group.z);
+     if (group.z == Q4_ROUTER_K) {
+         AffineRow a = affine_row(resident, shared_view, row);
+-        float result = affine_dot<false>(a, a, x, lane).x;
++        AffineRow b = affine_row(resident, shared_view, row + 1);
++        float2 result = affine_dot<true>(a, b, x, lane);
+         if (lane == 0) {
+-            shared[ulong(group.y) * shape.hidden + row] = result;
++            ulong y = ulong(group.y) * shape.hidden + row;
++            shared[y] = result.x;
++            shared[y + 1] = result.y;
+             if (row == 0) {
+                 uint mask = 0;
+                 #pragma unroll
+@@ -225,8 +236,13 @@ kernel void moe_down(device const uchar *resident [[buffer(0)]],
+         constant moe_expert_view &e = experts[topk[group.y].ids[group.z]];
+         if (!present(e)) return;
+         AffineRow a = affine_row(slab, e.down, row);
+-        float result = affine_dot<false, true>(a, a, x, lane).x;
+-        if (lane == 0) down[(ulong(group.y) * Q4_ROUTER_K + group.z) * shape.hidden + row] = result;
++        AffineRow b = affine_row(slab, e.down, row + 1);
++        float2 result = affine_dot<true, true>(a, b, x, lane);
++        if (lane == 0) {
++            ulong y = (ulong(group.y) * Q4_ROUTER_K + group.z) * shape.hidden + row;
++            down[y] = result.x;
++            down[y + 1] = result.y;
++        }
+     }
+ }
+ 
+diff --git a/phase2/tests/moe/q4_half2.h b/phase2/tests/moe/q4_half2.h
+new file mode 100644
+index 0000000..bdacb5d
+--- /dev/null
++++ b/phase2/tests/moe/q4_half2.h
+@@ -0,0 +1,14 @@
++/* Benchmark candidate, Apple GPU half2 lanes. The binary16 ULP at 1024 is
++ * 1, and at 64 it is 1/16. OR-ing the nibble bits into those mantissas
++ * gives base + code exactly, and subtracting base is exact. The resulting
++ * codes are then cast to FP32; neither activations nor dot math use FP16. */
++static inline float code_dot_4(device const uchar *codes, uint word, float4 x, float4 y) {
++    uint q = reinterpret_cast<device const uint *>(codes)[word];
++    uint q8 = q >> 8;
++    half2 n04 = as_type<half2>((q  & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
++    half2 n15 = as_type<half2>((q  & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
++    half2 n26 = as_type<half2>((q8 & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
++    half2 n37 = as_type<half2>((q8 & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
++    return dot(float4(n04.x, n15.x, n26.x, n37.x), x)
++         + dot(float4(n04.y, n15.y, n26.y, n37.y), y);
++}

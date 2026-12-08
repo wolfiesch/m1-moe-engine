@@ -21,10 +21,18 @@ static inline AffineRow affine_row(device const uchar *base, q4_affine_view v, u
             v.bits, groups};
 }
 
+// The binary16 ULP at 1024 is 1 and at 64 it is 1/16. Inserting a
+// nibble into the mantissa at bit 0 or 4 respectively yields base + code
+// exactly. The subtraction and FP32 widening are exact; the dot stays FP32.
 static inline float code_dot_4(device const uchar *codes, uint word, float4 x, float4 y) {
     uint q = reinterpret_cast<device const uint *>(codes)[word];
-    return dot(float4(q & 15u, (q >> 4) & 15u, (q >> 8) & 15u, (q >> 12) & 15u), x)
-         + dot(float4((q >> 16) & 15u, (q >> 20) & 15u, (q >> 24) & 15u, q >> 28), y);
+    uint q8 = q >> 8;
+    half2 n04 = as_type<half2>((q  & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+    half2 n15 = as_type<half2>((q  & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+    half2 n26 = as_type<half2>((q8 & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+    half2 n37 = as_type<half2>((q8 & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+    return dot(float4(n04.x, n15.x, n26.x, n37.x), x)
+         + dot(float4(n04.y, n15.y, n26.y, n37.y), y);
 }
 
 static inline float code_dot_8(device const uchar *codes, uint word, float4 x, float4 y) {
