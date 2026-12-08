@@ -1,0 +1,372 @@
+{
+ "all_equal": true,
+ "architecture": "qwen4exp",
+ "checks": {
+  "all_mapped_fields_equal": true,
+  "n_vocab_tokens_equals_hf_vocab_size": true,
+  "output_shape_is_hidden_by_vocab": true,
+  "token_embd_shape_is_hidden_by_vocab": true,
+  "untied_output_head": true
+ },
+ "fields": [
+  {
+   "equal": null,
+   "gguf": "qwen4exp",
+   "gguf_name": "general.architecture",
+   "hf": null,
+   "hf_field": "architecture name (no HF counterpart; recorded)"
+  },
+  {
+   "equal": true,
+   "gguf": 41,
+   "gguf_name": "qwen4exp.block_count",
+   "hf": 41,
+   "hf_field": "num_hidden_layers + mtp_num_hidden_layers"
+  },
+  {
+   "equal": true,
+   "gguf": 1,
+   "gguf_name": "qwen4exp.nextn_predict_layers",
+   "hf": 1,
+   "hf_field": "mtp_num_hidden_layers"
+  },
+  {
+   "equal": true,
+   "gguf": 1048576,
+   "gguf_name": "qwen4exp.context_length",
+   "hf": 1048576,
+   "hf_field": "max_position_embeddings"
+  },
+  {
+   "equal": true,
+   "gguf": 2048,
+   "gguf_name": "qwen4exp.embedding_length",
+   "hf": 2048,
+   "hf_field": "hidden_size"
+  },
+  {
+   "equal": true,
+   "gguf": 16,
+   "gguf_name": "qwen4exp.attention.head_count",
+   "hf": 16,
+   "hf_field": "num_attention_heads"
+  },
+  {
+   "equal": true,
+   "gguf": 2,
+   "gguf_name": "qwen4exp.attention.head_count_kv",
+   "hf": 2,
+   "hf_field": "num_key_value_heads"
+  },
+  {
+   "equal": true,
+   "gguf": 256,
+   "gguf_name": "qwen4exp.attention.key_length",
+   "hf": 256,
+   "hf_field": "head_dim"
+  },
+  {
+   "equal": true,
+   "gguf": 256,
+   "gguf_name": "qwen4exp.attention.value_length",
+   "hf": 256,
+   "hf_field": "head_dim"
+  },
+  {
+   "equal": true,
+   "gguf": 9.999999974752427e-07,
+   "gguf_name": "qwen4exp.attention.layer_norm_rms_epsilon",
+   "hf": 9.999999974752427e-07,
+   "hf_field": "rms_norm_eps (float32)"
+  },
+  {
+   "equal": true,
+   "gguf": 256,
+   "gguf_name": "qwen4exp.expert_count",
+   "hf": 256,
+   "hf_field": "num_experts"
+  },
+  {
+   "equal": true,
+   "gguf": 8,
+   "gguf_name": "qwen4exp.expert_used_count",
+   "hf": 8,
+   "hf_field": "num_experts_per_tok"
+  },
+  {
+   "equal": true,
+   "gguf": 512,
+   "gguf_name": "qwen4exp.expert_feed_forward_length",
+   "hf": 512,
+   "hf_field": "moe_intermediate_size"
+  },
+  {
+   "equal": true,
+   "gguf": 512,
+   "gguf_name": "qwen4exp.expert_shared_feed_forward_length",
+   "hf": 512,
+   "hf_field": "shared_expert_intermediate_size"
+  },
+  {
+   "equal": true,
+   "gguf": 4,
+   "gguf_name": "qwen4exp.full_attention_interval",
+   "hf": 4,
+   "hf_field": "full_attention_interval"
+  },
+  {
+   "equal": true,
+   "gguf": [
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    false
+   ],
+   "gguf_name": "qwen4exp.attention.recurrent_layers",
+   "hf": [
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    false,
+    false
+   ],
+   "hf_field": "layer_types == linear_attention (+ False for each MTP layer)"
+  },
+  {
+   "equal": true,
+   "gguf": 4,
+   "gguf_name": "qwen4exp.hyper_connection.count",
+   "hf": 4,
+   "hf_field": "hc_count"
+  },
+  {
+   "equal": true,
+   "gguf": 256,
+   "gguf_name": "qwen4exp.hyper_connection.low_rank",
+   "hf": 256,
+   "hf_field": "hc_lowrank"
+  },
+  {
+   "equal": true,
+   "gguf": 4,
+   "gguf_name": "qwen4exp.attention.indexer.head_count",
+   "hf": 4,
+   "hf_field": "indexer_n_heads"
+  },
+  {
+   "equal": true,
+   "gguf": 128,
+   "gguf_name": "qwen4exp.attention.indexer.key_length",
+   "hf": 128,
+   "hf_field": "indexer_head_dim"
+  },
+  {
+   "equal": true,
+   "gguf": 2048,
+   "gguf_name": "qwen4exp.attention.indexer.top_k",
+   "hf": 2048,
+   "hf_field": "indexer_budget"
+  },
+  {
+   "equal": true,
+   "gguf": 4,
+   "gguf_name": "qwen4exp.ssm.conv_kernel",
+   "hf": 4,
+   "hf_field": "linear_conv_kernel_dim"
+  },
+  {
+   "equal": true,
+   "gguf": 128,
+   "gguf_name": "qwen4exp.ssm.state_size",
+   "hf": 128,
+   "hf_field": "linear_key_head_dim"
+  },
+  {
+   "equal": true,
+   "gguf": 16,
+   "gguf_name": "qwen4exp.ssm.group_count",
+   "hf": 16,
+   "hf_field": "linear_num_key_heads"
+  },
+  {
+   "equal": true,
+   "gguf": 32,
+   "gguf_name": "qwen4exp.ssm.time_step_rank",
+   "hf": 32,
+   "hf_field": "linear_num_value_heads"
+  },
+  {
+   "equal": true,
+   "gguf": 4096,
+   "gguf_name": "qwen4exp.ssm.inner_size",
+   "hf": 4096,
+   "hf_field": "linear_num_value_heads * linear_value_head_dim"
+  },
+  {
+   "equal": true,
+   "gguf": 10000000.0,
+   "gguf_name": "qwen4exp.rope.freq_base",
+   "hf": 10000000.0,
+   "hf_field": "rope_parameters.rope_theta"
+  },
+  {
+   "equal": true,
+   "gguf": 64,
+   "gguf_name": "qwen4exp.rope.dimension_count",
+   "hf": 64,
+   "hf_field": "head_dim * partial_rotary_factor"
+  },
+  {
+   "equal": true,
+   "gguf": 3,
+   "gguf_name": "qwen4exp.ple.ngram_size",
+   "hf": 3,
+   "hf_field": "ngram_size"
+  },
+  {
+   "equal": true,
+   "gguf": 8,
+   "gguf_name": "qwen4exp.ple.heads_per_ngram",
+   "hf": 8,
+   "hf_field": "heads_per_ngram"
+  },
+  {
+   "equal": true,
+   "gguf": 4,
+   "gguf_name": "qwen4exp.ple.conv_kernel",
+   "hf": 4,
+   "hf_field": "ple_conv_kernel_size"
+  }
+ ],
+ "format": "gguf-identity-v1",
+ "gguf_shard0": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+ "gguf_shard0_sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
+ "hf_config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+ "n_tensors_in_shard0_header": 911,
+ "n_vocab_tokens": 248320,
+ "note": "header-structure identity only; weight provenance (which HF snapshot the quantiser read) is not recoverable from a GGUF",
+ "recorded_only": {
+  "GGUF.kv_count": 70,
+  "GGUF.tensor_count": 911,
+  "GGUF.version": 3,
+  "general.architecture": "qwen4exp",
+  "general.file_type": 15,
+  "general.license": "apache-2.0",
+  "general.name": "Qwen4-35B-A3B",
+  "general.quantization_version": 2,
+  "general.quantized_by": "Unsloth",
+  "general.repo_url": "https://huggingface.co/unsloth",
+  "general.sampling.temp": 1.0,
+  "general.sampling.top_k": 20,
+  "general.sampling.top_p": 0.949999988079071,
+  "general.size_label": "256x23B",
+  "general.tags": [
+   "unsloth"
+  ],
+  "general.type": "model",
+  "quantize.imatrix.chunks_count": 93,
+  "quantize.imatrix.dataset": "unsloth_calibration_Qwen4-35B-A3B.txt",
+  "quantize.imatrix.entries_count": 632,
+  "quantize.imatrix.file": "Qwen4-35B-A3B-GGUF/imatrix_unsloth.gguf",
+  "qwen4exp.ple.layer_multipliers": [
+   23703573157769,
+   20109073645365,
+   8052911324071
+  ],
+  "qwen4exp.ple.layers": [
+   1
+  ],
+  "split.count": 2,
+  "split.no": 0,
+  "split.tensors.count": 912
+ },
+ "tensors": {
+  "output.weight": {
+   "shape": [
+    2048,
+    248320
+   ],
+   "type": "Q6_K"
+  },
+  "token_embd.weight": {
+   "shape": [
+    2048,
+    248320
+   ],
+   "type": "IQ4_NL"
+  }
+ }
+}

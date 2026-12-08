@@ -1,0 +1,131 @@
+{
+ "base_pack_reference": {
+  "final_npz_sha256": "246cb6dc5f868ba18c13e419f3de52c57cf5d31d824380f2b802c2e91ec0c4b8",
+  "note": "routed-Q4 base pack scores used only for the informational paired comparison",
+  "quality_prereg_sha256": "753f0bd35d271a0f855ccb3f7a3dfd26b8e3514c8d3400e1ca59fdf825934864"
+ },
+ "basis": {
+  "candidate": "UD-Q4_K_XL GGUF (2 shards, sha256 pinned) run by the pinned llama.cpp CPU backend through the libllama C API: the locked token ids of one prompt are decoded as ONE batch (single ubatch, positions 0..T-1, sequence 0, memory cleared per prompt, no retokenisation, no sampling); logits are requested only at the locked eval positions; fp32 rows are taken as returned. KV cache type and flash-attention mode are the libllama defaults (recorded in the run meta)",
+  "metric": "forward KL(P_golden || Q_gguf) in nats = sum_v P(v) (log P(v) - log Q(v)); both log-softmaxes in float64 over the FULL vocabulary row (no top-k truncation, no token masking, no renormalisation); top-1 = argmax of the GGUF row equals argmax of the golden row (torch argmax of the float64 log-probabilities, as the base-pack arrays use); aggregation = phase1.reference.metrics.aggregate / agreement (macro over prompts primary, pooled, domains, p50/p90/p99/max)",
+  "position_semantics": "row at eval position p is the next-token distribution after tokens 0..p (same rows the golden records); teacher-forced on the locked ids",
+  "reference": "BF16 golden logits (`golden/final.safetensors`, `{prompt}/logits`, bf16 -> fp32) at the locked eval positions of the 20 locked prompts (2442 positions)",
+  "vocab_dimension": "both sides must have exactly 248320 logits per row (libllama n_vocab and the golden width); a different width is an incompatibility, not something to crop or pad"
+ },
+ "bootstrap": {
+  "resamples": 10000,
+  "seed": 0
+ },
+ "code": {
+  "gguf_identity_py_sha256": "1d3c52cd34cc6241f07143058da6d2f83f4e5fa3b2e8813f93edf9416d91daed",
+  "phase1_metrics_sha256": "aba3211c1e817bee329fbad1d210cc34d957cb7e5f0d04cc90a7a90ae1baf855",
+  "quality_gate_sha256": "a0efe265441f6d0f20f9b1c66cfa6afd69236b46ef30cc0035186087e18769c9",
+  "udq4_kl_py_sha256": "6043eadc40fea23b05a87c6402ec903c0a9103a962a04fba8c7054e419be17f0"
+ },
+ "coverage": {
+  "otherwise": "status `partial` or `failed`: per-position numbers that exist are kept, no headline (macro) figure is computed, nothing is imputed or dropped",
+  "required": "all 20 prompts and all 2442 eval positions present, in order, each row n_vocab wide and finite"
+ },
+ "created_utc": "2026-12-08T10:02:25Z",
+ "determinism": {
+  "check": "prompt `chat_status` is decoded a second time at the end of the same process; its rows are compared to the first pass by sha256",
+  "rule": "identical rows: bitwise deterministic. Otherwise the max |delta logit| and the KL between the two passes are reported as the measurement noise of this setup; the score is the first pass either way"
+ },
+ "format": "udq4-kl-prereg-v1",
+ "identity_receipt": {
+  "all_equal": true,
+  "architecture": "qwen4exp",
+  "fields_compared": 31,
+  "golden_source_config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+  "hf_config_matches_golden_source": true,
+  "hf_config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+  "sha256": "0c0fba94b4a93e43a604b1b261073c859165dc18aecf9773c7cb50e9f92dd07c"
+ },
+ "model_identity": {
+  "file_identity": "both GGUF shards must hash to the phase0-pinned sha256 digests (no download, no re-quantisation)",
+  "forward_scope": "the scored path is the 40 main blocks plus head; the nextn/MTP block is loaded but not part of the logits",
+  "if_unequal": "a header or digest mismatch makes the prereg status `incompatible`: no scoring, evidence reported instead",
+  "structure": "the shard-0 header (architecture, 41 blocks = 40 + 1 MTP, 256 experts / 8 used, hidden 2048, hyper-connections, indexer, SSM, RoPE and PLE fields, vocab 248320, untied Q6_K head) must equal the pinned HF config.json whose sha256 equals the golden manifest source config (checked by gguf_identity.py; every mapped field listed in its receipt)",
+  "weight_provenance": "not recoverable from a GGUF: the file records the Unsloth quantiser and imatrix, not the HF snapshot read. The result is therefore reported as \"UD-Q4_K_XL GGUF vs the pinned BF16 golden\" and any residual is quantisation plus any upstream weight difference; it is never attributed to quantisation alone"
+ },
+ "reference": {
+  "golden_final_sha256": "9139c03e6eb911252d569d21148a8fc4acf7d33570e6ddb0c58badb0637bb54a",
+  "golden_manifest_sha256": "928f85860bcad723011eb5ac590943d06a55f3e9707cc34416f86b8c8525c12a",
+  "positions": 2442,
+  "prompt_lock_sha256": "b5e3d644c4003b50d2fe2f871043fcfbc10476d76919f370e7ecff66e2d03418",
+  "prompts": 20,
+  "prompts_sha256": "f325294622f6142b5e4f56d00ef06828a26a4c88e790bd0e47f619735f2660a9"
+ },
+ "reporting": {
+  "gating": "NONE. The UD-Q4_K_XL numbers are an absolute reference for the pack frontier and carry no pass/fail line. The candidate-vs-base pack gate is `quality_gate.py` and is evaluated independently.",
+  "informational": "paired comparison pack - UD per prompt and per position, macro delta with prompt bootstrap (10000 resamples, seed 0); positive delta = the pack is farther from BF16 than the GGUF",
+  "not_controlled": "the GGUF forward (llama.cpp: quantised activations in dot products, f16 KV cache, its own kernels, imatrix-calibrated mixed quant plan) and the pack forward (fp32 torch on dequantised weights) differ in many ways beyond weight bits; the comparison is a reference point, not an attribution"
+ },
+ "runtime": {
+  "backend": "CPU only (n_gpu_layers=0), mmap load",
+  "cli_version": "1.1.1-dev (build 1, commit aa16847)",
+  "compile": "g++ -O2 -std=c++17 -Wno-deprecated-declarations -I$LLAMA_CPP/include -I$LLAMA_CPP/ggml/include llama_logit_stream.cpp -o llama_logit_stream -L$LLAMA_CPP/build/bin -lllama -lggml -lggml-base -Wl,-rpath,$LLAMA_CPP/build/bin",
+  "invocation": {
+   "n_batch": 3072,
+   "n_ctx": 3072,
+   "n_outputs_max": "largest per-prompt eval count",
+   "n_seq_max": 1,
+   "n_ubatch": 3072,
+   "per_prompt": "one decode call, one ubatch",
+   "threads": 32
+  },
+  "libraries_sha256": {
+   "libggml-base.so.1.2.0": "0d624cc3eeb6b07127129e92ef88d6e11f272ea811c09476e2de2e573467d410",
+   "libggml-cpu.so.1.2.0": "180634a8ac47cda784c33363ca057164c82cba9b4a87ef9a88068b8a6c2f2520",
+   "libggml.so.1.2.0": "da67e9a6cb2f531f9505569e9997e249e59072aa5601bdd93c84143cda08ffbb",
+   "libllama-cli-impl.so": "291e866b63dcde17658e3ffc419255c6a1e931348b6aad6ce7343814b3e82de9",
+   "libllama-common.so.1.1.1": "d15a04992670bbc0adc6be3055200b13ad79db153cac10c696ecc51c4fc12809",
+   "libllama-server-impl.so": "6eaef2f6aad47e613fe533ac19df206f259cc2141e429b0028b816b99debdfb5",
+   "libllama.so.1.1.1": "5d0c369aeb5c9c27785a027600d3bd1173fc47589bb8ca2a656e6ecd94421c05",
+   "libmtmd.so.1.1.1": "6d2ca4d635925ec1c364fd486fd209ee5c11d3dbd9abe9c556d3682a9634181d"
+  },
+  "llama_cpp_revision": "aa16847d7c49c1094d076dc8e1cdd2413b485a98",
+  "llama_cpp_tree_clean": true,
+  "tool_binary_sha256": "280b5f485848d18b6843c8b150e540082991ad8d5d2f11c0269b603ddf9d9c02",
+  "tool_source_sha256": "c3d73d87d7e041399925012d5ac12e0a66f7c320369b6a77d765441b02b5af16"
+ },
+ "statement": "Frozen before any UD-Q4_K_XL logit row was reduced. Absolute reference only: it has no pass/fail line and does not touch the relative candidate-vs-base gate in quality-prereg.json.",
+ "status": "frozen",
+ "subject": {
+  "architecture": "qwen4exp",
+  "identity_rule": "both shard sha256 equal the phase0-pinned digests; no download, no re-quantisation",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL GGUF (Unsloth, imatrix)",
+  "shards": [
+   {
+    "bytes": 24719106144,
+    "matches_pinned": true,
+    "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "pinned_sha256_phase0": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
+    "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+   },
+   {
+    "bytes": 11520258240,
+    "matches_pinned": true,
+    "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    "pinned_sha256_phase0": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+    "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+   }
+  ]
+ },
+ "tokenizer_equivalence_receipt": {
+  "assigned_ids": 248077,
+  "expected_table_sha256": "6ae755c9a8d98c77dae51a2431534aef676500758263056bb9dcfbd3537a3e3f",
+  "llama_table_sha256": "6ae755c9a8d98c77dae51a2431534aef676500758263056bb9dcfbd3537a3e3f",
+  "locked_ids_max": 248069,
+  "padding_slots": 243,
+  "retokenisation_identical": 20,
+  "sha256": "5c82752a0bb305845215caba298bcad0ac1a9e8c599f999c374c9900df59dc0b",
+  "table_equal": true,
+  "table_mismatches": 0
+ },
+ "tokenizer_ids": {
+  "ids": "the locked prompt token ids (tokenizer sha256 0962a705...) are injected directly; the GGUF tokenizer never tokenises a scored prompt",
+  "padding_columns": "padding slots are logit columns present on both sides; they stay in the full-vocabulary softmax unmasked (masking them would change the metric away from the stated full-vocab KL) and the probability mass each side puts on them is reported per position as a diagnostic, never as a score input",
+  "retokenisation": "diagnostic only: every locked prompt is decoded to text with the oracle tokenizer and re-tokenised by libllama (parse_special=true, add_special=false); disagreement is reported with positions and does not change scoring, because the locked ids are what is scored",
+  "table_precondition": "every id 0..n_vocab-1 is compared and must denote the same thing on both sides. Base ids 0..248043: byte string (GGUF byte-level BPE text decoded through the GPT-2 byte map vs tiktoken.model rank bytes). Named specials 248044..248076 (tokenizer_config.json added_tokens_decoder): literal token text. Remaining ids (248077..n_vocab-1): padding slots; the oracle has no token there and the GGUF must label each `[PAD<id>]` (llama.cpp HF-converter padding, attr UNUSED). Every locked prompt id must be below the first padding slot. Any other difference makes the result `incompatible`: no KL is reported"
+ }
+}

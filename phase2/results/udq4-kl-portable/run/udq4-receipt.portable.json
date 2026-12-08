@@ -1,0 +1,963 @@
+{
+ "absolute": {
+  "kl": {
+   "domains": {
+    "chat": 0.04334073664530982,
+    "code": 0.009864394013558004,
+    "long": 0.021287532405240166,
+    "math": 0.007955122512964699,
+    "multilingual": 0.05011925078155387,
+    "tool": 0.01945362405436979
+   },
+   "macro": 0.025710585884161523,
+   "max": 2.6546466594714877,
+   "n_positions": 2442,
+   "p50": 0.0003308953294634609,
+   "p90": 0.060713058843351146,
+   "p99": 0.3937068246093311,
+   "per_prompt": {
+    "chat_kyoto": 0.08026241479364499,
+    "chat_sky": 0.041427912410043934,
+    "chat_status": 0.008331882732240522,
+    "code_debounce": 0.013092471773379619,
+    "code_lru": 0.00802847224368651,
+    "code_merge": 0.009501998950086762,
+    "code_sql": 0.008834633087079121,
+    "long_ledger": 0.025829617702992174,
+    "long_registry": 0.016745447107488154,
+    "math_arrangements": 0.010814860206678696,
+    "math_quadratic": 0.004574662658099951,
+    "math_trains": 0.008475844674115445,
+    "ml_ar": 0.04658283479402206,
+    "ml_es": 0.025691872528471594,
+    "ml_ja": 0.11333037173096354,
+    "ml_zh": 0.014871924072758285,
+    "tool_event": 0.0025985004510496175,
+    "tool_json_extract": 0.02775247409475948,
+    "tool_roundtrip": 0.018090952053668067,
+    "tool_weather": 0.029372569618001998
+   },
+   "pooled": 0.026477737271351363
+  },
+  "kl_macro_heldout8": 0.0341788966556304,
+  "kl_macro_search12": 0.020065045369848943,
+  "top1": {
+   "macro": 0.9621219179200582,
+   "pooled": 0.9606879606879607
+  },
+  "top1_per_prompt": {
+   "chat_kyoto": 0.8888888888888888,
+   "chat_sky": 0.9177215189873418,
+   "chat_status": 0.9795918367346939,
+   "code_debounce": 0.9891304347826086,
+   "code_lru": 1.0,
+   "code_merge": 0.9935483870967742,
+   "code_sql": 0.9875776397515528,
+   "long_ledger": 0.9436619718309859,
+   "long_registry": 0.9882352941176471,
+   "math_arrangements": 0.9703703703703703,
+   "math_quadratic": 0.9908256880733946,
+   "math_trains": 0.9760479041916168,
+   "ml_ar": 0.898989898989899,
+   "ml_es": 0.96,
+   "ml_ja": 0.8360655737704918,
+   "ml_zh": 0.9710144927536232,
+   "tool_event": 1.0,
+   "tool_json_extract": 0.98,
+   "tool_roundtrip": 0.988950276243094,
+   "tool_weather": 0.9818181818181818
+  }
+ },
+ "base_pack": {
+  "kl": {
+   "domains": {
+    "chat": 0.1284142000022568,
+    "code": 0.03569569100355794,
+    "long": 0.0692704943213768,
+    "math": 0.03813200291618236,
+    "multilingual": 0.1574876395721468,
+    "tool": 0.04751562170768151
+   },
+   "macro": 0.0800487703265808,
+   "max": 4.6502203974575425,
+   "n_positions": 2442,
+   "p50": 0.0013648544746570383,
+   "p90": 0.24414008066936715,
+   "p99": 1.0320923129898432,
+   "per_prompt": {
+    "chat_kyoto": 0.23061737000196958,
+    "chat_sky": 0.12195544527396084,
+    "chat_status": 0.032669784730840014,
+    "code_debounce": 0.03608536400332308,
+    "code_lru": 0.03550460943238218,
+    "code_merge": 0.04276536332765924,
+    "code_sql": 0.028427427250867256,
+    "long_ledger": 0.10758088017984394,
+    "long_registry": 0.030960108462909662,
+    "math_arrangements": 0.0613098326422037,
+    "math_quadratic": 0.03155051702409065,
+    "math_trains": 0.021535659082252707,
+    "ml_ar": 0.14700502060682014,
+    "ml_es": 0.10191298856388031,
+    "ml_ja": 0.3011019031858314,
+    "ml_zh": 0.07993064593205525,
+    "tool_event": 0.0026923271149555186,
+    "tool_json_extract": 0.07714202083282236,
+    "tool_roundtrip": 0.0276889368976644,
+    "tool_weather": 0.08253920198528378
+   },
+   "pooled": 0.08195748943564267
+  },
+  "kl_macro_heldout8": 0.09604204418686033,
+  "kl_macro_search12": 0.06938658775306111,
+  "top1": {
+   "macro": 0.9243641361425429,
+   "pooled": 0.9221949221949222
+  },
+  "top1_per_prompt": {
+   "chat_kyoto": 0.798941798941799,
+   "chat_sky": 0.8670886075949367,
+   "chat_status": 0.9591836734693877,
+   "code_debounce": 0.967391304347826,
+   "code_lru": 0.9739583333333334,
+   "code_merge": 0.9612903225806452,
+   "code_sql": 0.9627329192546584,
+   "long_ledger": 0.8450704225352113,
+   "long_registry": 0.9882352941176471,
+   "math_arrangements": 0.9259259259259259,
+   "math_quadratic": 0.944954128440367,
+   "math_trains": 0.9640718562874252,
+   "ml_ar": 0.9090909090909091,
+   "ml_es": 0.896,
+   "ml_ja": 0.7540983606557377,
+   "ml_zh": 0.8985507246376812,
+   "tool_event": 1.0,
+   "tool_json_extract": 0.96,
+   "tool_roundtrip": 0.9834254143646409,
+   "tool_weather": 0.9272727272727272
+  }
+ },
+ "basis": {
+  "candidate": "UD-Q4_K_XL GGUF (2 shards, sha256 pinned) run by the pinned llama.cpp CPU backend through the libllama C API: the locked token ids of one prompt are decoded as ONE batch (single ubatch, positions 0..T-1, sequence 0, memory cleared per prompt, no retokenisation, no sampling); logits are requested only at the locked eval positions; fp32 rows are taken as returned. KV cache type and flash-attention mode are the libllama defaults (recorded in the run meta)",
+  "metric": "forward KL(P_golden || Q_gguf) in nats = sum_v P(v) (log P(v) - log Q(v)); both log-softmaxes in float64 over the FULL vocabulary row (no top-k truncation, no token masking, no renormalisation); top-1 = argmax of the GGUF row equals argmax of the golden row (torch argmax of the float64 log-probabilities, as the base-pack arrays use); aggregation = phase1.reference.metrics.aggregate / agreement (macro over prompts primary, pooled, domains, p50/p90/p99/max)",
+  "position_semantics": "row at eval position p is the next-token distribution after tokens 0..p (same rows the golden records); teacher-forced on the locked ids",
+  "reference": "BF16 golden logits (`golden/final.safetensors`, `{prompt}/logits`, bf16 -> fp32) at the locked eval positions of the 20 locked prompts (2442 positions)",
+  "vocab_dimension": "both sides must have exactly 248320 logits per row (libllama n_vocab and the golden width); a different width is an incompatibility, not something to crop or pad"
+ },
+ "coverage": {
+  "complete": true,
+  "non_finite_rows": 0,
+  "positions_expected": 2442,
+  "positions_with_rows": 2442,
+  "prompt_row_count_mismatches": [],
+  "prompts_expected": 20,
+  "prompts_with_rows": 20
+ },
+ "created_utc": "2026-12-08T10:18:51Z",
+ "determinism": {
+  "bitwise_identical": true,
+  "max_abs_delta_logit": 0.0,
+  "max_kl_pass1_vs_pass2": 0.0,
+  "positions": 49,
+  "prompt": "chat_status"
+ },
+ "format": "udq4-receipt-v1",
+ "forward": {
+  "elapsed_s": 960.1567327976227,
+  "load": {
+   "event": "load",
+   "flash_attn_type": -1,
+   "max_eval": 192,
+   "max_tokens": 2765,
+   "model_desc": "qwen4exp 35B.A3B Q4_K - Medium",
+   "model_size": 36228357632,
+   "n_batch": 3072,
+   "n_ctx": 3072,
+   "n_outputs_max": 192,
+   "n_params": 56376690560,
+   "n_prompts": 21,
+   "n_ubatch": 3072,
+   "n_vocab": 248320,
+   "seconds": 68.1,
+   "threads": 32,
+   "type_k": 1,
+   "type_v": 1
+  },
+  "prompt_decode_seconds": {
+   "chat_kyoto": 36.27,
+   "chat_sky": 33.34,
+   "chat_status": 40.09,
+   "chat_status#repeat": 37.37,
+   "code_debounce": 37.14,
+   "code_lru": 39.03,
+   "code_merge": 44.3,
+   "code_sql": 38.24,
+   "long_ledger": 61.2,
+   "long_registry": 48.96,
+   "math_arrangements": 49.9,
+   "math_quadratic": 37.44,
+   "math_trains": 37.33,
+   "ml_ar": 34.21,
+   "ml_es": 49.83,
+   "ml_ja": 45.01,
+   "ml_zh": 48.23,
+   "tool_event": 41.76,
+   "tool_json_extract": 34.7,
+   "tool_roundtrip": 41.2,
+   "tool_weather": 42.37
+  },
+  "returncode": 0,
+  "system_info": "CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | "
+ },
+ "gating": "NONE. The UD-Q4_K_XL numbers are an absolute reference for the pack frontier and carry no pass/fail line. The candidate-vs-base pack gate is `quality_gate.py` and is evaluated independently.",
+ "model_identity": {
+  "all_equal": true,
+  "architecture": "qwen4exp",
+  "fields_compared": 31,
+  "golden_source_config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+  "hf_config_matches_golden_source": true,
+  "hf_config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+  "sha256": "0c0fba94b4a93e43a604b1b261073c859165dc18aecf9773c7cb50e9f92dd07c"
+ },
+ "model_identity_rules": {
+  "file_identity": "both GGUF shards must hash to the phase0-pinned sha256 digests (no download, no re-quantisation)",
+  "forward_scope": "the scored path is the 40 main blocks plus head; the nextn/MTP block is loaded but not part of the logits",
+  "if_unequal": "a header or digest mismatch makes the prereg status `incompatible`: no scoring, evidence reported instead",
+  "structure": "the shard-0 header (architecture, 41 blocks = 40 + 1 MTP, 256 experts / 8 used, hidden 2048, hyper-connections, indexer, SSM, RoPE and PLE fields, vocab 248320, untied Q6_K head) must equal the pinned HF config.json whose sha256 equals the golden manifest source config (checked by gguf_identity.py; every mapped field listed in its receipt)",
+  "weight_provenance": "not recoverable from a GGUF: the file records the Unsloth quantiser and imatrix, not the HF snapshot read. The result is therefore reported as \"UD-Q4_K_XL GGUF vs the pinned BF16 golden\" and any residual is quantisation plus any upstream weight difference; it is never attributed to quantisation alone"
+ },
+ "padding_columns": {
+  "assigned_ids": 248077,
+  "candidate_mass": {
+   "max": 4.6644977386617796e-05,
+   "mean": 5.754454257818095e-07,
+   "positions": 2442
+  },
+  "golden_mass": {
+   "max": 5.5563983182050933e-05,
+   "mean": 5.689569127326611e-07,
+   "positions": 2442
+  },
+  "slots": 243
+ },
+ "paired_basepack_minus_ud": {
+  "base": {
+   "domains": {
+    "chat": 0.04334073664530982,
+    "code": 0.009864394013558004,
+    "long": 0.021287532405240166,
+    "math": 0.007955122512964699,
+    "multilingual": 0.05011925078155387,
+    "tool": 0.01945362405436979
+   },
+   "macro": 0.025710585884161523,
+   "max": 2.6546466594714877,
+   "n_positions": 2442,
+   "p50": 0.0003308953294634609,
+   "p90": 0.060713058843351146,
+   "p99": 0.3937068246093311,
+   "per_prompt": {
+    "chat_kyoto": 0.08026241479364499,
+    "chat_sky": 0.041427912410043934,
+    "chat_status": 0.008331882732240522,
+    "code_debounce": 0.013092471773379619,
+    "code_lru": 0.00802847224368651,
+    "code_merge": 0.009501998950086762,
+    "code_sql": 0.008834633087079121,
+    "long_ledger": 0.025829617702992174,
+    "long_registry": 0.016745447107488154,
+    "math_arrangements": 0.010814860206678696,
+    "math_quadratic": 0.004574662658099951,
+    "math_trains": 0.008475844674115445,
+    "ml_ar": 0.04658283479402206,
+    "ml_es": 0.025691872528471594,
+    "ml_ja": 0.11333037173096354,
+    "ml_zh": 0.014871924072758285,
+    "tool_event": 0.0025985004510496175,
+    "tool_json_extract": 0.02775247409475948,
+    "tool_roundtrip": 0.018090952053668067,
+    "tool_weather": 0.029372569618001998
+   },
+   "pooled": 0.026477737271351363
+  },
+  "candidate": {
+   "domains": {
+    "chat": 0.1284142000022568,
+    "code": 0.03569569100355794,
+    "long": 0.0692704943213768,
+    "math": 0.03813200291618236,
+    "multilingual": 0.1574876395721468,
+    "tool": 0.04751562170768151
+   },
+   "macro": 0.0800487703265808,
+   "max": 4.6502203974575425,
+   "n_positions": 2442,
+   "p50": 0.0013648544746570383,
+   "p90": 0.24414008066936715,
+   "p99": 1.0320923129898432,
+   "per_prompt": {
+    "chat_kyoto": 0.23061737000196958,
+    "chat_sky": 0.12195544527396084,
+    "chat_status": 0.032669784730840014,
+    "code_debounce": 0.03608536400332308,
+    "code_lru": 0.03550460943238218,
+    "code_merge": 0.04276536332765924,
+    "code_sql": 0.028427427250867256,
+    "long_ledger": 0.10758088017984394,
+    "long_registry": 0.030960108462909662,
+    "math_arrangements": 0.0613098326422037,
+    "math_quadratic": 0.03155051702409065,
+    "math_trains": 0.021535659082252707,
+    "ml_ar": 0.14700502060682014,
+    "ml_es": 0.10191298856388031,
+    "ml_ja": 0.3011019031858314,
+    "ml_zh": 0.07993064593205525,
+    "tool_event": 0.0026923271149555186,
+    "tool_json_extract": 0.07714202083282236,
+    "tool_roundtrip": 0.0276889368976644,
+    "tool_weather": 0.08253920198528378
+   },
+   "pooled": 0.08195748943564267
+  },
+  "domains": {
+   "chat": {
+    "base": 0.04334073664530982,
+    "candidate": 0.1284142000022568,
+    "delta": 0.08507346335694699
+   },
+   "code": {
+    "base": 0.009864394013558004,
+    "candidate": 0.03569569100355794,
+    "delta": 0.025831296989999936
+   },
+   "long": {
+    "base": 0.021287532405240166,
+    "candidate": 0.0692704943213768,
+    "delta": 0.047982961916136636
+   },
+   "math": {
+    "base": 0.007955122512964699,
+    "candidate": 0.03813200291618236,
+    "delta": 0.030176880403217657
+   },
+   "multilingual": {
+    "base": 0.05011925078155387,
+    "candidate": 0.1574876395721468,
+    "delta": 0.10736838879059292
+   },
+   "tool": {
+    "base": 0.01945362405436979,
+    "candidate": 0.04751562170768151,
+    "delta": 0.028061997653311722
+   }
+  },
+  "macro": {
+   "base": 0.025710585884161523,
+   "bootstrap": {
+    "ci95": [
+     0.03565910490983779,
+     0.07667650443004954
+    ],
+    "p_delta_le_0": 0.0,
+    "resamples": 10000,
+    "seed": 0
+   },
+   "candidate": 0.0800487703265808,
+   "delta": 0.05433818444241927
+  },
+  "per_prompt": [
+   {
+    "base_kl": 0.041427912410043934,
+    "base_top1": 0.9177215189873418,
+    "candidate_kl": 0.12195544527396084,
+    "candidate_top1": 0.8670886075949367,
+    "delta": 0.0805275328639169,
+    "domain": "chat",
+    "flips_to_right": 3,
+    "flips_to_wrong": 11,
+    "n": 158,
+    "prompt": "chat_sky",
+    "search": true
+   },
+   {
+    "base_kl": 0.08026241479364499,
+    "base_top1": 0.8888888888888888,
+    "candidate_kl": 0.23061737000196958,
+    "candidate_top1": 0.798941798941799,
+    "delta": 0.1503549552083246,
+    "domain": "chat",
+    "flips_to_right": 7,
+    "flips_to_wrong": 24,
+    "n": 189,
+    "prompt": "chat_kyoto",
+    "search": false
+   },
+   {
+    "base_kl": 0.008331882732240522,
+    "base_top1": 0.9795918367346939,
+    "candidate_kl": 0.032669784730840014,
+    "candidate_top1": 0.9591836734693877,
+    "delta": 0.02433790199859949,
+    "domain": "chat",
+    "flips_to_right": 1,
+    "flips_to_wrong": 2,
+    "n": 49,
+    "prompt": "chat_status",
+    "search": true
+   },
+   {
+    "base_kl": 0.009501998950086762,
+    "base_top1": 0.9935483870967742,
+    "candidate_kl": 0.04276536332765924,
+    "candidate_top1": 0.9612903225806452,
+    "delta": 0.03326336437757248,
+    "domain": "code",
+    "flips_to_right": 0,
+    "flips_to_wrong": 5,
+    "n": 155,
+    "prompt": "code_merge",
+    "search": true
+   },
+   {
+    "base_kl": 0.008834633087079121,
+    "base_top1": 0.9875776397515528,
+    "candidate_kl": 0.028427427250867256,
+    "candidate_top1": 0.9627329192546584,
+    "delta": 0.019592794163788133,
+    "domain": "code",
+    "flips_to_right": 2,
+    "flips_to_wrong": 6,
+    "n": 161,
+    "prompt": "code_sql",
+    "search": false
+   },
+   {
+    "base_kl": 0.00802847224368651,
+    "base_top1": 1.0,
+    "candidate_kl": 0.03550460943238218,
+    "candidate_top1": 0.9739583333333334,
+    "delta": 0.027476137188695668,
+    "domain": "code",
+    "flips_to_right": 0,
+    "flips_to_wrong": 5,
+    "n": 192,
+    "prompt": "code_lru",
+    "search": true
+   },
+   {
+    "base_kl": 0.013092471773379619,
+    "base_top1": 0.9891304347826086,
+    "candidate_kl": 0.03608536400332308,
+    "candidate_top1": 0.967391304347826,
+    "delta": 0.02299289222994346,
+    "domain": "code",
+    "flips_to_right": 1,
+    "flips_to_wrong": 3,
+    "n": 92,
+    "prompt": "code_debounce",
+    "search": false
+   },
+   {
+    "base_kl": 0.029372569618001998,
+    "base_top1": 0.9818181818181818,
+    "candidate_kl": 0.08253920198528378,
+    "candidate_top1": 0.9272727272727272,
+    "delta": 0.05316663236728178,
+    "domain": "tool",
+    "flips_to_right": 0,
+    "flips_to_wrong": 3,
+    "n": 55,
+    "prompt": "tool_weather",
+    "search": true
+   },
+   {
+    "base_kl": 0.0025985004510496175,
+    "base_top1": 1.0,
+    "candidate_kl": 0.0026923271149555186,
+    "candidate_top1": 1.0,
+    "delta": 9.382666390590115e-05,
+    "domain": "tool",
+    "flips_to_right": 0,
+    "flips_to_wrong": 0,
+    "n": 109,
+    "prompt": "tool_event",
+    "search": false
+   },
+   {
+    "base_kl": 0.018090952053668067,
+    "base_top1": 0.988950276243094,
+    "candidate_kl": 0.0276889368976644,
+    "candidate_top1": 0.9834254143646409,
+    "delta": 0.009597984843996332,
+    "domain": "tool",
+    "flips_to_right": 1,
+    "flips_to_wrong": 2,
+    "n": 181,
+    "prompt": "tool_roundtrip",
+    "search": true
+   },
+   {
+    "base_kl": 0.02775247409475948,
+    "base_top1": 0.98,
+    "candidate_kl": 0.07714202083282236,
+    "candidate_top1": 0.96,
+    "delta": 0.04938954673806288,
+    "domain": "tool",
+    "flips_to_right": 0,
+    "flips_to_wrong": 1,
+    "n": 50,
+    "prompt": "tool_json_extract",
+    "search": false
+   },
+   {
+    "base_kl": 0.008475844674115445,
+    "base_top1": 0.9760479041916168,
+    "candidate_kl": 0.021535659082252707,
+    "candidate_top1": 0.9640718562874252,
+    "delta": 0.013059814408137261,
+    "domain": "math",
+    "flips_to_right": 1,
+    "flips_to_wrong": 3,
+    "n": 167,
+    "prompt": "math_trains",
+    "search": true
+   },
+   {
+    "base_kl": 0.004574662658099951,
+    "base_top1": 0.9908256880733946,
+    "candidate_kl": 0.03155051702409065,
+    "candidate_top1": 0.944954128440367,
+    "delta": 0.026975854365990704,
+    "domain": "math",
+    "flips_to_right": 1,
+    "flips_to_wrong": 6,
+    "n": 109,
+    "prompt": "math_quadratic",
+    "search": true
+   },
+   {
+    "base_kl": 0.010814860206678696,
+    "base_top1": 0.9703703703703703,
+    "candidate_kl": 0.0613098326422037,
+    "candidate_top1": 0.9259259259259259,
+    "delta": 0.050494972435525004,
+    "domain": "math",
+    "flips_to_right": 2,
+    "flips_to_wrong": 8,
+    "n": 135,
+    "prompt": "math_arrangements",
+    "search": false
+   },
+   {
+    "base_kl": 0.014871924072758285,
+    "base_top1": 0.9710144927536232,
+    "candidate_kl": 0.07993064593205525,
+    "candidate_top1": 0.8985507246376812,
+    "delta": 0.06505872185929697,
+    "domain": "multilingual",
+    "flips_to_right": 1,
+    "flips_to_wrong": 11,
+    "n": 138,
+    "prompt": "ml_zh",
+    "search": true
+   },
+   {
+    "base_kl": 0.025691872528471594,
+    "base_top1": 0.96,
+    "candidate_kl": 0.10191298856388031,
+    "candidate_top1": 0.896,
+    "delta": 0.07622111603540872,
+    "domain": "multilingual",
+    "flips_to_right": 1,
+    "flips_to_wrong": 9,
+    "n": 125,
+    "prompt": "ml_es",
+    "search": true
+   },
+   {
+    "base_kl": 0.11333037173096354,
+    "base_top1": 0.8360655737704918,
+    "candidate_kl": 0.3011019031858314,
+    "candidate_top1": 0.7540983606557377,
+    "delta": 0.18777153145486786,
+    "domain": "multilingual",
+    "flips_to_right": 11,
+    "flips_to_wrong": 21,
+    "n": 122,
+    "prompt": "ml_ja",
+    "search": false
+   },
+   {
+    "base_kl": 0.04658283479402206,
+    "base_top1": 0.898989898989899,
+    "candidate_kl": 0.14700502060682014,
+    "candidate_top1": 0.9090909090909091,
+    "delta": 0.10042218581279808,
+    "domain": "multilingual",
+    "flips_to_right": 6,
+    "flips_to_wrong": 5,
+    "n": 99,
+    "prompt": "ml_ar",
+    "search": true
+   },
+   {
+    "base_kl": 0.025829617702992174,
+    "base_top1": 0.9436619718309859,
+    "candidate_kl": 0.10758088017984394,
+    "candidate_top1": 0.8450704225352113,
+    "delta": 0.08175126247685176,
+    "domain": "long",
+    "flips_to_right": 0,
+    "flips_to_wrong": 7,
+    "n": 71,
+    "prompt": "long_ledger",
+    "search": true
+   },
+   {
+    "base_kl": 0.016745447107488154,
+    "base_top1": 0.9882352941176471,
+    "candidate_kl": 0.030960108462909662,
+    "candidate_top1": 0.9882352941176471,
+    "delta": 0.014214661355421508,
+    "domain": "long",
+    "flips_to_right": 1,
+    "flips_to_wrong": 1,
+    "n": 85,
+    "prompt": "long_registry",
+    "search": false
+   }
+  ],
+  "pooled_delta": 0.0554797521642913,
+  "position_tails": {
+   "base": {
+    "max": 2.6546466594714877,
+    "p50": 0.0003308953294634609,
+    "p90": 0.060713058843351146,
+    "p99": 0.3937068246093311
+   },
+   "best_improvements": [
+    {
+     "base_kl": 1.2039069253543837,
+     "candidate_kl": 0.3572875514401345,
+     "index": 148,
+     "prompt": "chat_kyoto"
+    },
+    {
+     "base_kl": 0.9337749844926501,
+     "candidate_kl": 0.28539717989687163,
+     "index": 112,
+     "prompt": "ml_ja"
+    },
+    {
+     "base_kl": 0.9376009830730108,
+     "candidate_kl": 0.3592827425728736,
+     "index": 34,
+     "prompt": "ml_ar"
+    },
+    {
+     "base_kl": 1.0441827153411825,
+     "candidate_kl": 0.5576503518937639,
+     "index": 0,
+     "prompt": "tool_roundtrip"
+    },
+    {
+     "base_kl": 0.7023307028750692,
+     "candidate_kl": 0.28539450272613276,
+     "index": 72,
+     "prompt": "long_registry"
+    },
+    {
+     "base_kl": 1.465553067619779,
+     "candidate_kl": 1.14471953653309,
+     "index": 63,
+     "prompt": "chat_sky"
+    },
+    {
+     "base_kl": 0.41704874134012704,
+     "candidate_kl": 0.13049141992414998,
+     "index": 23,
+     "prompt": "chat_sky"
+    },
+    {
+     "base_kl": 0.435447072001926,
+     "candidate_kl": 0.15551167809815078,
+     "index": 73,
+     "prompt": "math_trains"
+    },
+    {
+     "base_kl": 0.4220642195901384,
+     "candidate_kl": 0.16654150384254773,
+     "index": 70,
+     "prompt": "ml_ja"
+    },
+    {
+     "base_kl": 0.22313228872021518,
+     "candidate_kl": 0.012928218680583796,
+     "index": 132,
+     "prompt": "code_sql"
+    }
+   ],
+   "candidate": {
+    "max": 4.6502203974575425,
+    "p50": 0.0013648544746570383,
+    "p90": 0.24414008066936715,
+    "p99": 1.0320923129898432
+   },
+   "positions_better": 452,
+   "positions_worse": 1990,
+   "worst_regressions": [
+    {
+     "base_kl": 1.1698545763857933,
+     "candidate_kl": 4.062281012541134,
+     "index": 69,
+     "prompt": "ml_ja"
+    },
+    {
+     "base_kl": 0.04395352474732071,
+     "candidate_kl": 2.1705820218025007,
+     "index": 93,
+     "prompt": "ml_ja"
+    },
+    {
+     "base_kl": 2.6546466594714877,
+     "candidate_kl": 4.6502203974575425,
+     "index": 22,
+     "prompt": "ml_ja"
+    },
+    {
+     "base_kl": 0.09990401458111611,
+     "candidate_kl": 1.699856313225356,
+     "index": 87,
+     "prompt": "ml_ja"
+    },
+    {
+     "base_kl": 0.003622494561896832,
+     "candidate_kl": 1.4884380224935345,
+     "index": 33,
+     "prompt": "code_lru"
+    },
+    {
+     "base_kl": 1.2927067870232454,
+     "candidate_kl": 2.762206681219541,
+     "index": 0,
+     "prompt": "tool_json_extract"
+    },
+    {
+     "base_kl": 0.0985200036410175,
+     "candidate_kl": 1.5175064413363348,
+     "index": 85,
+     "prompt": "chat_kyoto"
+    },
+    {
+     "base_kl": 0.03762724840155155,
+     "candidate_kl": 1.4103669623594155,
+     "index": 158,
+     "prompt": "chat_kyoto"
+    },
+    {
+     "base_kl": 0.30921135710303277,
+     "candidate_kl": 1.681381510435084,
+     "index": 43,
+     "prompt": "ml_ar"
+    },
+    {
+     "base_kl": 0.002439714271800325,
+     "candidate_kl": 1.2974103957457843,
+     "index": 93,
+     "prompt": "math_arrangements"
+    }
+   ]
+  },
+  "prompt_tails": {
+   "best_improvements": [
+    {
+     "delta": 9.382666390590115e-05,
+     "prompt": "tool_event"
+    },
+    {
+     "delta": 0.009597984843996332,
+     "prompt": "tool_roundtrip"
+    },
+    {
+     "delta": 0.013059814408137261,
+     "prompt": "math_trains"
+    }
+   ],
+   "max_prompt_kl": {
+    "base": 0.11333037173096354,
+    "candidate": 0.3011019031858314
+   },
+   "prompts_worse": 20,
+   "prompts_worse_by_gt_0.01": 18,
+   "prompts_worse_by_gt_0.05": 9,
+   "worst_regressions": [
+    {
+     "delta": 0.18777153145486786,
+     "prompt": "ml_ja"
+    },
+    {
+     "delta": 0.1503549552083246,
+     "prompt": "chat_kyoto"
+    },
+    {
+     "delta": 0.10042218581279808,
+     "prompt": "ml_ar"
+    }
+   ]
+  },
+  "subsets": {
+   "all": {
+    "base_macro": 0.025710585884161523,
+    "bootstrap": {
+     "ci95": [
+      0.03565910490983779,
+      0.07667650443004954
+     ],
+     "p_delta_le_0": 0.0,
+     "resamples": 10000,
+     "seed": 0
+    },
+    "candidate_macro": 0.0800487703265808,
+    "macro_delta": 0.054338184442419266,
+    "prompts": 20
+   },
+   "heldout": {
+    "base_macro": 0.0341788966556304,
+    "bootstrap": {
+     "ci95": [
+      0.021524075912929555,
+      0.11047856374901417
+     ],
+     "p_delta_le_0": 0.0,
+     "resamples": 10000,
+     "seed": 0
+    },
+    "candidate_macro": 0.09604204418686033,
+    "macro_delta": 0.061863147531229914,
+    "prompts": 8
+   },
+   "search": {
+    "base_macro": 0.020065045369848943,
+    "bootstrap": {
+     "ci95": [
+      0.03316216862752344,
+      0.066394772443846
+     ],
+     "p_delta_le_0": 0.0,
+     "resamples": 10000,
+     "seed": 0
+    },
+    "candidate_macro": 0.06938658775306111,
+    "macro_delta": 0.04932154238321217,
+    "prompts": 12
+   }
+  },
+  "top1": {
+   "base": {
+    "macro": 0.9621219179200582,
+    "pooled": 0.9606879606879607
+   },
+   "candidate": {
+    "macro": 0.9243641361425429,
+    "pooled": 0.9221949221949222
+   },
+   "exact_sign_p": 3.2982402685658346e-13,
+   "flips_to_right": 39,
+   "flips_to_wrong": 133,
+   "macro_drop_pp": 3.775778177751532
+  }
+ },
+ "prereg_sha256": "5687ab63b61069bff2ee4bfcbbd3200da08355f84bda858bbf07e3af3290777f",
+ "prereg_status": "frozen",
+ "reduction_receipt": {
+  "chain_digest_sha256": "cb40788fb245c3bea7b01a4ec84179c918b04a171564f669ffccb84a2b64238a",
+  "final_npz_sha256": "9a0c70ea08b04cc940ad5741fbdd74199a72800889e991163ac7aa7db8682eca",
+  "first_position_rows": {
+   "dir": "ud_logit_rows",
+   "payload_sha256": "59e581383ab3c1bbba39a51b8570e874d05cc4e4195f4d9a72008707632bd917",
+   "rows": 20
+  },
+  "independent_kl_check": {
+   "max_abs_diff_numpy_vs_torch_kl": 1.3889959925376385e-13,
+   "method": "numpy float64 row_kl (quality_gate) vs torch float64 stream",
+   "rows": 20
+  },
+  "per_position": "udq4-positions.json (row sha256, KL, top-1, ranks)",
+  "positions_json_sha256": "60133b3d38df687842a139a0775940047dd675cc417b9becaf9533269494db4e",
+  "row_storage": "none except the first eval position of each prompt (ud_logit_rows/)",
+  "rows_reduced": 2491,
+  "run_meta": "udq4-run-meta.json"
+ },
+ "reporting": {
+  "gating": "NONE. The UD-Q4_K_XL numbers are an absolute reference for the pack frontier and carry no pass/fail line. The candidate-vs-base pack gate is `quality_gate.py` and is evaluated independently.",
+  "informational": "paired comparison pack - UD per prompt and per position, macro delta with prompt bootstrap (10000 resamples, seed 0); positive delta = the pack is farther from BF16 than the GGUF",
+  "not_controlled": "the GGUF forward (llama.cpp: quantised activations in dot products, f16 KV cache, its own kernels, imatrix-calibrated mixed quant plan) and the pack forward (fp32 torch on dequantised weights) differ in many ways beyond weight bits; the comparison is a reference point, not an attribution"
+ },
+ "runtime": {
+  "backend": "CPU only (n_gpu_layers=0), mmap load",
+  "cli_version": "1.1.1-dev (build 1, commit aa16847)",
+  "compile": "g++ -O2 -std=c++17 -Wno-deprecated-declarations -I$LLAMA_CPP/include -I$LLAMA_CPP/ggml/include llama_logit_stream.cpp -o llama_logit_stream -L$LLAMA_CPP/build/bin -lllama -lggml -lggml-base -Wl,-rpath,$LLAMA_CPP/build/bin",
+  "invocation": {
+   "n_batch": 3072,
+   "n_ctx": 3072,
+   "n_outputs_max": "largest per-prompt eval count",
+   "n_seq_max": 1,
+   "n_ubatch": 3072,
+   "per_prompt": "one decode call, one ubatch",
+   "threads": 32
+  },
+  "libraries_sha256": {
+   "libggml-base.so.1.2.0": "0d624cc3eeb6b07127129e92ef88d6e11f272ea811c09476e2de2e573467d410",
+   "libggml-cpu.so.1.2.0": "180634a8ac47cda784c33363ca057164c82cba9b4a87ef9a88068b8a6c2f2520",
+   "libggml.so.1.2.0": "da67e9a6cb2f531f9505569e9997e249e59072aa5601bdd93c84143cda08ffbb",
+   "libllama-cli-impl.so": "291e866b63dcde17658e3ffc419255c6a1e931348b6aad6ce7343814b3e82de9",
+   "libllama-common.so.1.1.1": "d15a04992670bbc0adc6be3055200b13ad79db153cac10c696ecc51c4fc12809",
+   "libllama-server-impl.so": "6eaef2f6aad47e613fe533ac19df206f259cc2141e429b0028b816b99debdfb5",
+   "libllama.so.1.1.1": "5d0c369aeb5c9c27785a027600d3bd1173fc47589bb8ca2a656e6ecd94421c05",
+   "libmtmd.so.1.1.1": "6d2ca4d635925ec1c364fd486fd209ee5c11d3dbd9abe9c556d3682a9634181d"
+  },
+  "llama_cpp_revision": "aa16847d7c49c1094d076dc8e1cdd2413b485a98",
+  "llama_cpp_tree_clean": true,
+  "tool_binary_sha256": "280b5f485848d18b6843c8b150e540082991ad8d5d2f11c0269b603ddf9d9c02",
+  "tool_source_sha256": "c3d73d87d7e041399925012d5ac12e0a66f7c320369b6a77d765441b02b5af16"
+ },
+ "status": "measured",
+ "subject": {
+  "architecture": "qwen4exp",
+  "identity_rule": "both shard sha256 equal the phase0-pinned digests; no download, no re-quantisation",
+  "model": "Qwen4-35B-A3B UD-Q4_K_XL GGUF (Unsloth, imatrix)",
+  "shards": [
+   {
+    "bytes": 24719106144,
+    "matches_pinned": true,
+    "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    "pinned_sha256_phase0": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6",
+    "sha256": "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+   },
+   {
+    "bytes": 11520258240,
+    "matches_pinned": true,
+    "name": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    "pinned_sha256_phase0": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+    "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+   }
+  ]
+ },
+ "tokenizer_equivalence": {
+  "assigned_ids": 248077,
+  "expected_table_sha256": "6ae755c9a8d98c77dae51a2431534aef676500758263056bb9dcfbd3537a3e3f",
+  "llama_table_sha256": "6ae755c9a8d98c77dae51a2431534aef676500758263056bb9dcfbd3537a3e3f",
+  "locked_ids_max": 248069,
+  "padding_slots": 243,
+  "retokenisation_identical": 20,
+  "sha256": "5c82752a0bb305845215caba298bcad0ac1a9e8c599f999c374c9900df59dc0b",
+  "table_equal": true,
+  "table_mismatches": 0
+ },
+ "tokenizer_ids": {
+  "ids": "the locked prompt token ids (tokenizer sha256 0962a705...) are injected directly; the GGUF tokenizer never tokenises a scored prompt",
+  "padding_columns": "padding slots are logit columns present on both sides; they stay in the full-vocabulary softmax unmasked (masking them would change the metric away from the stated full-vocab KL) and the probability mass each side puts on them is reported per position as a diagnostic, never as a score input",
+  "retokenisation": "diagnostic only: every locked prompt is decoded to text with the oracle tokenizer and re-tokenised by libllama (parse_special=true, add_special=false); disagreement is reported with positions and does not change scoring, because the locked ids are what is scored",
+  "table_precondition": "every id 0..n_vocab-1 is compared and must denote the same thing on both sides. Base ids 0..248043: byte string (GGUF byte-level BPE text decoded through the GPT-2 byte map vs tiktoken.model rank bytes). Named specials 248044..248076 (tokenizer_config.json added_tokens_decoder): literal token text. Remaining ids (248077..n_vocab-1): padding slots; the oracle has no token there and the GGUF must label each `[PAD<id>]` (llama.cpp HF-converter padding, attr UNUSED). Every locked prompt id must be below the first padding slot. Any other difference makes the result `incompatible`: no KL is reported"
+ }
+}

@@ -1,0 +1,258 @@
+{
+ "chain_digest_sha256": "cb40788fb245c3bea7b01a4ec84179c918b04a171564f669ffccb84a2b64238a",
+ "code_sha256": {
+  "gguf_identity_py_sha256": "1d3c52cd34cc6241f07143058da6d2f83f4e5fa3b2e8813f93edf9416d91daed",
+  "phase1_metrics_sha256": "aba3211c1e817bee329fbad1d210cc34d957cb7e5f0d04cc90a7a90ae1baf855",
+  "quality_gate_sha256": "a0efe265441f6d0f20f9b1c66cfa6afd69236b46ef30cc0035186087e18769c9",
+  "udq4_kl_py_sha256": "6043eadc40fea23b05a87c6402ec903c0a9103a962a04fba8c7054e419be17f0"
+ },
+ "command": [
+  "../bin/llama_logit_stream",
+  "--mode",
+  "logits",
+  "--model",
+  "$GGUF_DIR/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "--prompts",
+  "../out/udq4-run/prompts.m1p",
+  "--threads",
+  "32",
+  "--n-batch",
+  "3072"
+ ],
+ "coverage": {
+  "complete": true,
+  "non_finite_rows": 0,
+  "positions_expected": 2442,
+  "positions_with_rows": 2442,
+  "prompt_row_count_mismatches": [],
+  "prompts_expected": 20,
+  "prompts_with_rows": 20
+ },
+ "created_utc": "2026-12-08T10:18:42Z",
+ "determinism": {
+  "bitwise_identical": true,
+  "max_abs_delta_logit": 0.0,
+  "max_kl_pass1_vs_pass2": 0.0,
+  "positions": 49,
+  "prompt": "chat_status"
+ },
+ "elapsed_s": 960.1567327976227,
+ "final_npz_sha256": "9a0c70ea08b04cc940ad5741fbdd74199a72800889e991163ac7aa7db8682eca",
+ "first_position_rows": {
+  "dir": "ud_logit_rows",
+  "payload_sha256": "59e581383ab3c1bbba39a51b8570e874d05cc4e4195f4d9a72008707632bd917",
+  "rows": 20
+ },
+ "format": "udq4-run-meta-v1",
+ "independent_kl_check": {
+  "max_abs_diff_numpy_vs_torch_kl": 1.3889959925376385e-13,
+  "method": "numpy float64 row_kl (quality_gate) vs torch float64 stream",
+  "rows": 20
+ },
+ "numpy": "2.5.5",
+ "positions_json_sha256": "60133b3d38df687842a139a0775940047dd675cc417b9becaf9533269494db4e",
+ "prereg_sha256": "5687ab63b61069bff2ee4bfcbbd3200da08355f84bda858bbf07e3af3290777f",
+ "prompts_file_sha256": "1148b6eaaf016cdb558d74cd1d945b3af015847843aa8dd7b7c3222ac2e60136",
+ "python": "3.12.14",
+ "returncode": 0,
+ "rows_reduced": 2491,
+ "stream_events": [
+  {
+   "event": "load",
+   "flash_attn_type": -1,
+   "max_eval": 192,
+   "max_tokens": 2765,
+   "model_desc": "qwen4exp 35B.A3B Q4_K - Medium",
+   "model_size": 36228357632,
+   "n_batch": 3072,
+   "n_ctx": 3072,
+   "n_outputs_max": 192,
+   "n_params": 56376690560,
+   "n_prompts": 21,
+   "n_ubatch": 3072,
+   "n_vocab": 248320,
+   "seconds": 68.1,
+   "threads": 32,
+   "type_k": 1,
+   "type_v": 1
+  },
+  {
+   "event": "system_info",
+   "text": "CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX_VNNI = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | AVX512 = 1 | AVX512_VBMI = 1 | AVX512_VNNI = 1 | AVX512_BF16 = 1 | LLAMAFILE = 1 | OPENMP = 1 | REPACK = 1 | "
+  },
+  {
+   "decode_seconds": 33.34,
+   "event": "prompt",
+   "index": 0,
+   "n_eval": 158,
+   "n_tokens": 198,
+   "name": "chat_sky"
+  },
+  {
+   "decode_seconds": 36.27,
+   "event": "prompt",
+   "index": 1,
+   "n_eval": 189,
+   "n_tokens": 248,
+   "name": "chat_kyoto"
+  },
+  {
+   "decode_seconds": 40.09,
+   "event": "prompt",
+   "index": 2,
+   "n_eval": 49,
+   "n_tokens": 147,
+   "name": "chat_status"
+  },
+  {
+   "decode_seconds": 44.3,
+   "event": "prompt",
+   "index": 3,
+   "n_eval": 155,
+   "n_tokens": 200,
+   "name": "code_merge"
+  },
+  {
+   "decode_seconds": 38.24,
+   "event": "prompt",
+   "index": 4,
+   "n_eval": 161,
+   "n_tokens": 228,
+   "name": "code_sql"
+  },
+  {
+   "decode_seconds": 39.03,
+   "event": "prompt",
+   "index": 5,
+   "n_eval": 192,
+   "n_tokens": 309,
+   "name": "code_lru"
+  },
+  {
+   "decode_seconds": 37.14,
+   "event": "prompt",
+   "index": 6,
+   "n_eval": 92,
+   "n_tokens": 175,
+   "name": "code_debounce"
+  },
+  {
+   "decode_seconds": 42.37,
+   "event": "prompt",
+   "index": 7,
+   "n_eval": 55,
+   "n_tokens": 480,
+   "name": "tool_weather"
+  },
+  {
+   "decode_seconds": 41.76,
+   "event": "prompt",
+   "index": 8,
+   "n_eval": 109,
+   "n_tokens": 564,
+   "name": "tool_event"
+  },
+  {
+   "decode_seconds": 41.2,
+   "event": "prompt",
+   "index": 9,
+   "n_eval": 181,
+   "n_tokens": 716,
+   "name": "tool_roundtrip"
+  },
+  {
+   "decode_seconds": 34.7,
+   "event": "prompt",
+   "index": 10,
+   "n_eval": 50,
+   "n_tokens": 153,
+   "name": "tool_json_extract"
+  },
+  {
+   "decode_seconds": 37.33,
+   "event": "prompt",
+   "index": 11,
+   "n_eval": 167,
+   "n_tokens": 246,
+   "name": "math_trains"
+  },
+  {
+   "decode_seconds": 37.44,
+   "event": "prompt",
+   "index": 12,
+   "n_eval": 109,
+   "n_tokens": 161,
+   "name": "math_quadratic"
+  },
+  {
+   "decode_seconds": 49.9,
+   "event": "prompt",
+   "index": 13,
+   "n_eval": 135,
+   "n_tokens": 184,
+   "name": "math_arrangements"
+  },
+  {
+   "decode_seconds": 48.23,
+   "event": "prompt",
+   "index": 14,
+   "n_eval": 138,
+   "n_tokens": 173,
+   "name": "ml_zh"
+  },
+  {
+   "decode_seconds": 49.83,
+   "event": "prompt",
+   "index": 15,
+   "n_eval": 125,
+   "n_tokens": 167,
+   "name": "ml_es"
+  },
+  {
+   "decode_seconds": 45.01,
+   "event": "prompt",
+   "index": 16,
+   "n_eval": 122,
+   "n_tokens": 164,
+   "name": "ml_ja"
+  },
+  {
+   "decode_seconds": 34.21,
+   "event": "prompt",
+   "index": 17,
+   "n_eval": 99,
+   "n_tokens": 134,
+   "name": "ml_ar"
+  },
+  {
+   "decode_seconds": 61.2,
+   "event": "prompt",
+   "index": 18,
+   "n_eval": 71,
+   "n_tokens": 2765,
+   "name": "long_ledger"
+  },
+  {
+   "decode_seconds": 48.96,
+   "event": "prompt",
+   "index": 19,
+   "n_eval": 85,
+   "n_tokens": 999,
+   "name": "long_registry"
+  },
+  {
+   "decode_seconds": 37.37,
+   "event": "prompt",
+   "index": 20,
+   "n_eval": 49,
+   "n_tokens": 147,
+   "name": "chat_status#repeat"
+  },
+  {
+   "event": "end",
+   "rows": 2491,
+   "total_seconds": 958.99
+  }
+ ],
+ "torch": "2.15.0+cpu"
+}

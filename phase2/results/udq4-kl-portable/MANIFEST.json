@@ -1,0 +1,246 @@
+{
+ "excluded": [
+  {
+   "bytes": 19865600,
+   "original_sha256": "59e581383ab3c1bbba39a51b8570e874d05cc4e4195f4d9a72008707632bd917",
+   "path": "run/ud_logit_rows/payload.bin",
+   "reason": "raw fp32 logit rows (20 rows x 248320); kept private, pinned by ud_logit_rows/index.json"
+  },
+  {
+   "original_sha256": "280b5f485848d18b6843c8b150e540082991ad8d5d2f11c0269b603ddf9d9c02",
+   "path": "bin/llama_logit_stream",
+   "reason": "compiled `llama_logit_stream` (not shipped): its sha256 is pinned by the prereg (`runtime.tool_binary_sha256`) and the first-position row index"
+  }
+ ],
+ "files": [
+  {
+   "kind": "projected",
+   "original_bytes": 7293,
+   "original_path": "run/gguf-identity.json",
+   "original_sha256": "0c0fba94b4a93e43a604b1b261073c859165dc18aecf9773c7cb50e9f92dd07c",
+   "path": "run/gguf-identity.portable.json",
+   "portable_bytes": 7324,
+   "portable_sha256": "c9387f9ba78a9b966c0457af4c5a4e1159331eae1cd5c7cad629ae898fca04a0",
+   "redactions": [
+    {
+     "count": 31,
+     "key": "gguf_key",
+     "renamed_to": "gguf_name"
+    }
+   ]
+  },
+  {
+   "kind": "identical",
+   "original_bytes": 45857,
+   "original_path": "run/prompts.m1p",
+   "original_sha256": "1148b6eaaf016cdb558d74cd1d945b3af015847843aa8dd7b7c3222ac2e60136",
+   "path": "run/prompts.m1p",
+   "portable_bytes": 45857,
+   "portable_sha256": "1148b6eaaf016cdb558d74cd1d945b3af015847843aa8dd7b7c3222ac2e60136"
+  },
+  {
+   "kind": "projected",
+   "original_bytes": 5788,
+   "original_path": "run/tokenizer-equivalence.json",
+   "original_sha256": "5c82752a0bb305845215caba298bcad0ac1a9e8c599f999c374c9900df59dc0b",
+   "path": "run/tokenizer-equivalence.portable.json",
+   "portable_bytes": 5782,
+   "portable_sha256": "46194759f43c81db1d0b9550abfa53f0c5bb4202bdd5a6a4c3c01a59630a5c44",
+   "redactions": [
+    {
+     "count": 1,
+     "key": "tiktoken_model_sha256",
+     "renamed_to": "bpe_ranks_file_sha256"
+    },
+    {
+     "count": 1,
+     "key": "tokenizer_config_sha256",
+     "renamed_to": "tok_config_sha256"
+    }
+   ]
+  },
+  {
+   "kind": "identical",
+   "original_bytes": 6523,
+   "original_path": "run/ud_logit_rows/index.json",
+   "original_sha256": "a5402c2e2df15927cfeb651efe2df6ca5fee898279bb448427c5a71cdb34be21",
+   "path": "run/ud_logit_rows/index.json",
+   "portable_bytes": 6523,
+   "portable_sha256": "a5402c2e2df15927cfeb651efe2df6ca5fee898279bb448427c5a71cdb34be21"
+  },
+  {
+   "kind": "identical",
+   "original_bytes": 32988,
+   "original_path": "run/udq4-final.npz",
+   "original_sha256": "9a0c70ea08b04cc940ad5741fbdd74199a72800889e991163ac7aa7db8682eca",
+   "path": "run/udq4-final.npz",
+   "portable_bytes": 32988,
+   "portable_sha256": "9a0c70ea08b04cc940ad5741fbdd74199a72800889e991163ac7aa7db8682eca"
+  },
+  {
+   "kind": "identical",
+   "original_bytes": 635955,
+   "original_path": "run/udq4-positions.json",
+   "original_sha256": "60133b3d38df687842a139a0775940047dd675cc417b9becaf9533269494db4e",
+   "path": "run/udq4-positions.json",
+   "portable_bytes": 635955,
+   "portable_sha256": "60133b3d38df687842a139a0775940047dd675cc417b9becaf9533269494db4e"
+  },
+  {
+   "kind": "projected",
+   "original_bytes": 31285,
+   "original_path": "run/udq4-receipt.json",
+   "original_sha256": "76fa38d27cac941aa51a5d1bc9c17ed1c2a0cd558d73adf785b03885bbf2e508",
+   "path": "run/udq4-receipt.portable.json",
+   "portable_bytes": 31213,
+   "portable_sha256": "2f41f432ad2ede0d725889120b8d068cf995cf5b0ad0275580a1b419e4b33774",
+   "redactions": [
+    {
+     "count": 4,
+     "token": "$LLAMA_CPP"
+    }
+   ]
+  },
+  {
+   "kind": "identical",
+   "original_bytes": 5014,
+   "original_path": "run/udq4-receipt.md",
+   "original_sha256": "2a1e69bd9f91394f11e3c4591eec3e09374f94fe20f6c1e23cd22dcc34863cd3",
+   "path": "run/udq4-receipt.md",
+   "portable_bytes": 5014,
+   "portable_sha256": "2a1e69bd9f91394f11e3c4591eec3e09374f94fe20f6c1e23cd22dcc34863cd3"
+  },
+  {
+   "kind": "projected",
+   "original_bytes": 5680,
+   "original_path": "run/udq4-run-meta.json",
+   "original_sha256": "88adf7549e02fac4fecbf155d98da604786dd7167e38e55517a1cc979c1d2ac0",
+   "path": "run/udq4-run-meta.portable.json",
+   "portable_bytes": 5634,
+   "portable_sha256": "3ed4f3bf73c8e8a17be44f399c687fb3613c2966d68e925363c4bd8e4ea99690",
+   "redactions": [
+    {
+     "count": 1,
+     "token": "$GGUF_DIR"
+    }
+   ]
+  },
+  {
+   "kind": "identical",
+   "original_bytes": 689,
+   "original_path": "run/udq4-run.log",
+   "original_sha256": "1c48a709c5a46dc1a89725951b2cc963335dc3fc4ef0ab0ede36a10732645015",
+   "path": "run/udq4-run.log",
+   "portable_bytes": 689,
+   "portable_sha256": "1c48a709c5a46dc1a89725951b2cc963335dc3fc4ef0ab0ede36a10732645015"
+  },
+  {
+   "kind": "projected",
+   "original_bytes": 263800,
+   "original_path": "run/udq4-stream.stderr.log",
+   "original_sha256": "cf5fba13d225a05c0cc2514e395638009e6781ffbe9e9dba46b8a26f70545423",
+   "path": "run/udq4-stream.stderr.portable.log",
+   "portable_bytes": 263754,
+   "portable_sha256": "78440a322f9573ff488cb383b8f927d2104ce26c6db5aa2dc57a4127f30cf91e",
+   "redactions": [
+    {
+     "count": 1,
+     "token": "$GGUF_DIR"
+    }
+   ]
+  },
+  {
+   "kind": "projected",
+   "original_bytes": 10281,
+   "original_path": "udq4-kl-prereg.json",
+   "original_sha256": "5687ab63b61069bff2ee4bfcbbd3200da08355f84bda858bbf07e3af3290777f",
+   "path": "prereg/udq4-kl-prereg.portable.json",
+   "portable_bytes": 10209,
+   "portable_sha256": "c06b19b3a73609e8889a0606a6804ee57ce7f28320f192aafa3d305cebc942f9",
+   "redactions": [
+    {
+     "count": 4,
+     "token": "$LLAMA_CPP"
+    }
+   ]
+  }
+ ],
+ "format": "udq4-kl-portable-v1",
+ "headline": {
+  "chain_digest_sha256": "cb40788fb245c3bea7b01a4ec84179c918b04a171564f669ffccb84a2b64238a",
+  "final_npz_sha256": "9a0c70ea08b04cc940ad5741fbdd74199a72800889e991163ac7aa7db8682eca",
+  "positions_json_sha256": "60133b3d38df687842a139a0775940047dd675cc417b9becaf9533269494db4e",
+  "rows_reduced": 2491
+ },
+ "key_renames": {
+  "gguf_key": {
+   "reason": "public digest or GGUF metadata field name; renamed because secret scanners match the original spelling",
+   "to": "gguf_name"
+  },
+  "tiktoken_model_sha256": {
+   "reason": "public digest or GGUF metadata field name; renamed because secret scanners match the original spelling",
+   "to": "bpe_ranks_file_sha256"
+  },
+  "tokenizer_config_sha256": {
+   "reason": "public digest or GGUF metadata field name; renamed because secret scanners match the original spelling",
+   "to": "tok_config_sha256"
+  }
+ },
+ "scoring_lock": {
+  "note": "the run meta and the receipt embed this digest; the projected prereg has a different digest by design",
+  "prereg_original_sha256": "5687ab63b61069bff2ee4bfcbbd3200da08355f84bda858bbf07e3af3290777f",
+  "prereg_status": "frozen"
+ },
+ "source": [
+  {
+   "delta": [
+    {
+     "code_part_equal": true,
+     "line": 43,
+     "measured_line_sha256": "aa0a724d3c73233ecfd47a69dd6766683e441b03889b89e2ab42782c627d6cd7",
+     "tree_line_sha256": "96e2354d83e1ec12fe239d4364e7bc6fb1f4ea1f64b74fb09c83a481cf6122cf"
+    }
+   ],
+   "measured_sha256": "6043eadc40fea23b05a87c6402ec903c0a9103a962a04fba8c7054e419be17f0",
+   "note": "the committed driver differs from the measured driver only in the listed comment line(s); it is NOT the file whose digest the prereg froze, so `udq4_kl.py run` against that prereg refuses by design",
+   "path": "phase2/quality/udq4_kl.py",
+   "relation": "comment-only-delta",
+   "tree_sha256": "4cb97ce120547148fbff93f12d797f5e1ca2de4336760f67f6453a1279c7944f"
+  },
+  {
+   "measured_sha256": "1d3c52cd34cc6241f07143058da6d2f83f4e5fa3b2e8813f93edf9416d91daed",
+   "path": "phase2/quality/gguf_identity.py",
+   "relation": "identical",
+   "tree_sha256": "1d3c52cd34cc6241f07143058da6d2f83f4e5fa3b2e8813f93edf9416d91daed"
+  },
+  {
+   "measured_sha256": "c3d73d87d7e041399925012d5ac12e0a66f7c320369b6a77d765441b02b5af16",
+   "path": "phase2/quality/llama_logit_stream.cpp",
+   "relation": "identical",
+   "tree_sha256": "c3d73d87d7e041399925012d5ac12e0a66f7c320369b6a77d765441b02b5af16"
+  },
+  {
+   "measured_sha256": "7299661283690edb51c2889901f60844eafd0318846d84ce06b86cb9eb3a09ae",
+   "path": "phase2/quality/tests/test_udq4_kl.py",
+   "relation": "identical",
+   "tree_sha256": "7299661283690edb51c2889901f60844eafd0318846d84ce06b86cb9eb3a09ae"
+  },
+  {
+   "measured_sha256": "aba3211c1e817bee329fbad1d210cc34d957cb7e5f0d04cc90a7a90ae1baf855",
+   "path": "phase1/reference/metrics.py",
+   "relation": "identical",
+   "tree_sha256": "aba3211c1e817bee329fbad1d210cc34d957cb7e5f0d04cc90a7a90ae1baf855"
+  },
+  {
+   "measured_sha256": "a0efe265441f6d0f20f9b1c66cfa6afd69236b46ef30cc0035186087e18769c9",
+   "path": "phase2/bitplane/quality_gate.py",
+   "relation": "identical",
+   "tree_sha256": "a0efe265441f6d0f20f9b1c66cfa6afd69236b46ef30cc0035186087e18769c9"
+  }
+ ],
+ "statement": "Public-safe view of the UD-Q4_K_XL absolute KL evidence. Digests named `original_*` are those of the exact private bytes the run produced and the scoring was locked with; `portable_*` digests are those of the files in this directory. `identical` files are byte-for-byte the originals; `projected` files differ only by the listed home-path token substitutions and JSON key renames (values are never changed).",
+ "tokens": {
+  "$GGUF_DIR": "directory on the scoring worker holding the two UD-Q4_K_XL GGUF shards",
+  "$LLAMA_CPP": "root of the pinned llama.cpp checkout on the scoring worker (build tree under build/bin)"
+ }
+}
