@@ -1,0 +1,19 @@
+{
+  "schema": "full-target-split-prereg-v1",
+  "row": {
+    "input_ids": [248045, 8678, 198, 24342],
+    "logit_position": 3,
+    "vocab": 248320
+  },
+  "input_source": "phase2/fixtures/common/prompt_tokens.json:long_ledger.input_ids[:4]",
+  "transport": {
+    "deferred_engram": true,
+    "physical_tiles": 1
+  },
+  "split_exact": {
+    "require_top1": true,
+    "max_abs": 0.01,
+    "max_kl_reference_to_candidate": 0.000001
+  },
+  "split_research": "diagnostic_only"
+}
