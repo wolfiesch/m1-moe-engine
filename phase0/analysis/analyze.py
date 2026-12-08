@@ -106,7 +106,8 @@ def cmd_pregate(args: argparse.Namespace) -> None:
         g = {}
         for t in GGUFReader(args.gguf).tensors:
             parts = t.name.split(".")
-            if len(parts) == 4 and parts[0] == "blk" and parts[2] == "hc_ffn_norm":
+            # blk.L (one past the last trunk layer) is the MTP block; it has no router here
+            if len(parts) == 4 and parts[0] == "blk" and parts[2] == "hc_ffn_norm" and int(parts[1]) < L:
                 g[int(parts[1])] = np.asarray(t.data, dtype=np.float32).reshape(-1, D).mean(axis=0)
         if len(g) == L:
             ratio = np.ones((L, D), dtype=np.float32)

@@ -47,7 +47,7 @@ stage_self() {
   # The model's own reasoning output: decode-time routing is mostly self-generated tokens.
   if grep -q $'\tself\t' "$ROOT/corpus/manifest.tsv"; then echo "self docs already in manifest"; return; fi
   "$LLAMA/build/bin/llama-server" -m "$MODEL" --jinja --host 127.0.0.1 --port 18080 \
-    -t "$THREADS" -c 8192 --parallel 2 > "$ROOT/logs/self-server.log" 2>&1 &
+    -t "$THREADS" -c 8192 --parallel 2 --no-repack > "$ROOT/logs/self-server.log" 2>&1 &
   local pid=$!
   trap 'kill $pid 2>/dev/null || true' RETURN
   until curl -sf http://127.0.0.1:18080/health > /dev/null; do
@@ -62,7 +62,8 @@ stage_self() {
 stage_trace() {
   # router inputs for the first two docs of every domain (pre-gating study)
   local xdocs
-  xdocs=$(awk -F'\t' '{n[$2]++; if (n[$2] <= 2) printf "%s,", $1}' "$ROOT/corpus/manifest.tsv")
+  # long docs skipped: 16K tokens x 40 layers x 2048 fp16 is 2.6 GB per document
+  xdocs=$(awk -F'\t' '$2 != "long" {n[$2]++; if (n[$2] <= 2) printf "%s,", $1}' "$ROOT/corpus/manifest.tsv")
   "$BIN/trace_router" -m "$MODEL" --manifest "$ROOT/corpus/manifest.tsv" --out "$TRACE" \
     --threads "$THREADS" --ctx 32768 --ubatch 2048 --dump-router --x-docs "$xdocs"
 }

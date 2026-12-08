@@ -186,6 +186,9 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
+    // Weight repacking copies ~7 GB of experts into anonymous memory; keep every
+    // weight file-backed so only the page cache grows under the unit's memory cap.
+    mp.use_extra_bufts = false;
     llama_model * model = llama_model_load_from_file(model_path.c_str(), mp);
     if (!model) { fprintf(stderr, "model load failed\n"); return 1; }
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -234,6 +237,9 @@ int main(int argc, char ** argv) {
     }
 
     FILE * index = fopen((out_dir + "/index.tsv").c_str(), "a");
+    // Every token must be an output: otherwise the graph drops non-output rows before
+    // the last layer and its FFN (and router) only sees the final token.
+    std::vector<int8_t> all_out(n_ubatch, 1);
     long long total_tokens = 0;
     const auto t_run = std::chrono::steady_clock::now();
 
@@ -270,6 +276,7 @@ int main(int argc, char ** argv) {
             std::fill(cap.seen_x.begin(), cap.seen_x.end(), 0);
             cap.ub_tokens = -1;
             llama_batch b = llama_batch_get_one(toks.data() + pos, nb);
+            b.logits = all_out.data();
             if (llama_decode(ctx, b) != 0) { fprintf(stderr, "decode failed at %s pos %d\n", d.id.c_str(), pos); return 1; }
 
             const int k = cap.k;
