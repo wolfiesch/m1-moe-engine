@@ -1,0 +1,191 @@
+{
+ "version": "v1",
+ "tokenizer": {
+  "vocab_sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
+  "vocab_size": 248320,
+  "num_base_tokens": 248044
+ },
+ "max_eval_positions": 192,
+ "prompts": [
+  {
+   "name": "chat_sky",
+   "domain": "chat",
+   "search": true,
+   "n_tokens": 198,
+   "n_eval_positions": 158,
+   "ids_sha256": "94114e6cd8b251240b2f22d5cc08875010160d539d6032bc09dddb9b721a7d54",
+   "eval_positions_sha256": "99fe79ace759919dec00774096161112bbaddb22f7401164d3f3dcb4123a55b7"
+  },
+  {
+   "name": "chat_kyoto",
+   "domain": "chat",
+   "search": false,
+   "n_tokens": 248,
+   "n_eval_positions": 189,
+   "ids_sha256": "c1b6baebfa822e338e1d0df4eaf2391dbca17f9a104b3c1179d9a94fb99e8ecf",
+   "eval_positions_sha256": "1fdaca341f27d103ed2778b2860d91272f776f1622bfda39407af73a1b01e72a"
+  },
+  {
+   "name": "chat_status",
+   "domain": "chat",
+   "search": true,
+   "n_tokens": 147,
+   "n_eval_positions": 49,
+   "ids_sha256": "7f5f68012222c20dac145e1daf4441cdf9e8b38fb8ba3db97a77ba312282e894",
+   "eval_positions_sha256": "2b2010658bd89753a5ea0dd79e8ce10221e7c08d3955495f76a25deddaa1ff31"
+  },
+  {
+   "name": "code_merge",
+   "domain": "code",
+   "search": true,
+   "n_tokens": 200,
+   "n_eval_positions": 155,
+   "ids_sha256": "4b6dbdaaca56494c1d3687a0fd59ac45ea23295a1b942dc3aaec4d0dc6806bef",
+   "eval_positions_sha256": "f7c445e927ea51677d0794762bd0dba23f1eae7f80084d60e446a930c504ff0d"
+  },
+  {
+   "name": "code_sql",
+   "domain": "code",
+   "search": false,
+   "n_tokens": 228,
+   "n_eval_positions": 161,
+   "ids_sha256": "07a7a0b2959d48d548be6f97cf8833be06ee5ef5f3cf1417a1c04d88d606a545",
+   "eval_positions_sha256": "583c93ec4def28e685efcf0cac5d2d6b0e2763722c23050cb43e4497dedd40f1"
+  },
+  {
+   "name": "code_lru",
+   "domain": "code",
+   "search": true,
+   "n_tokens": 309,
+   "n_eval_positions": 192,
+   "ids_sha256": "5fc859aa670214e7252468ab51b0794c8810d7ae0938e689025a2ce138ab3bd0",
+   "eval_positions_sha256": "11029f6eacb7efebd743f4903ff31b82fdb19b0717a7c5c5cffd44d37c33b6a3"
+  },
+  {
+   "name": "code_debounce",
+   "domain": "code",
+   "search": false,
+   "n_tokens": 175,
+   "n_eval_positions": 92,
+   "ids_sha256": "c6745ceb4bec21c6ff99546a85fc90e806b66aebabaebbfd9b4d1ff52fb0d781",
+   "eval_positions_sha256": "db91d4fd29cc111830e4db442595cc727b2c9ef68ead9c0ac8101b55df1982c1"
+  },
+  {
+   "name": "tool_weather",
+   "domain": "tool",
+   "search": true,
+   "n_tokens": 480,
+   "n_eval_positions": 55,
+   "ids_sha256": "138194fb99ee64e614aa41a5228e278ae6b8585d5e70098b952a358ce61b98aa",
+   "eval_positions_sha256": "fc34d1cb5104ed85d69fea7d32b3914c8cfbe66e978a4ceb74208ca2226fbc90"
+  },
+  {
+   "name": "tool_event",
+   "domain": "tool",
+   "search": false,
+   "n_tokens": 564,
+   "n_eval_positions": 109,
+   "ids_sha256": "17c5ff08201eb1ee3ba277c05f4807665e779a1d823a7b83f872d01b477a3e85",
+   "eval_positions_sha256": "abb59138fb5794a5d1591d94ca902a45e15ea90d3fcb19905de75eb7d1e425eb"
+  },
+  {
+   "name": "tool_roundtrip",
+   "domain": "tool",
+   "search": true,
+   "n_tokens": 716,
+   "n_eval_positions": 181,
+   "ids_sha256": "33327a2360d3bf06fb87a9e784e58db2ddbf4c592b3ee5d8b17b587ea89c3b20",
+   "eval_positions_sha256": "93fc4b4d396300d0c545d8762c8bd1687c558a0e706b6839798137e31f1f43bd"
+  },
+  {
+   "name": "tool_json_extract",
+   "domain": "tool",
+   "search": false,
+   "n_tokens": 153,
+   "n_eval_positions": 50,
+   "ids_sha256": "a54c8d669e1178866bb68280ddb5e5617482f8da631dbaf4ec57eb7c4e29f481",
+   "eval_positions_sha256": "3993fc7b2893fbcb9cd8305c56771686b0fdd3d74478e20ea3f12d7d9af60f8e"
+  },
+  {
+   "name": "math_trains",
+   "domain": "math",
+   "search": true,
+   "n_tokens": 246,
+   "n_eval_positions": 167,
+   "ids_sha256": "e3d91d035cbfe77b5f5c5ef393a2e6ea12d222738fa53c3fd309257f586fc10d",
+   "eval_positions_sha256": "6d97acee01efc61ec1a41d6d1f7c8a4831339e0a22e9222762d8bbc930dfaa7a"
+  },
+  {
+   "name": "math_quadratic",
+   "domain": "math",
+   "search": true,
+   "n_tokens": 161,
+   "n_eval_positions": 109,
+   "ids_sha256": "dd2013df6ec153b538101d4623aab3c97202be393587696ca7ec9866b4fac950",
+   "eval_positions_sha256": "a06a837257afeb76e8ef2f331cb5e679b886b144d64f419884fbca004a20486a"
+  },
+  {
+   "name": "math_arrangements",
+   "domain": "math",
+   "search": false,
+   "n_tokens": 184,
+   "n_eval_positions": 135,
+   "ids_sha256": "c7d4282a74e1e0b8719ecdccaef0831b647bfd2f4dedfaf0f78cbc5100fea6ac",
+   "eval_positions_sha256": "4031b9172ee225f0d02f9446343629e87db949c038ba255ce5e34c9e9b6d1968"
+  },
+  {
+   "name": "ml_zh",
+   "domain": "multilingual",
+   "search": true,
+   "n_tokens": 173,
+   "n_eval_positions": 138,
+   "ids_sha256": "9905f5d0d3031a80a860332547433a591549e37133058b6a237d036173f0450a",
+   "eval_positions_sha256": "d7e4543abf085e6c3e860154928b68a09f2f9a568adc2a108ab3e1918bf2cedc"
+  },
+  {
+   "name": "ml_es",
+   "domain": "multilingual",
+   "search": true,
+   "n_tokens": 167,
+   "n_eval_positions": 125,
+   "ids_sha256": "5c216e257e11dee609c899d2c4aa915c18aae487a19fb1f175c139ffb443c31a",
+   "eval_positions_sha256": "d8a2c31c2476892760ed5d0c42457a88c26f36c39de4023b63c3534b761cd597"
+  },
+  {
+   "name": "ml_ja",
+   "domain": "multilingual",
+   "search": false,
+   "n_tokens": 164,
+   "n_eval_positions": 122,
+   "ids_sha256": "c755eb7bc848cc610563aafd3c45f6b06dbde16c7c15a8d59a1403efa613b8af",
+   "eval_positions_sha256": "afb23d1e424ddfab1f5b6886ed7f02d8f7bc9f586231bcaa42fd89e3872e7e73"
+  },
+  {
+   "name": "ml_ar",
+   "domain": "multilingual",
+   "search": true,
+   "n_tokens": 134,
+   "n_eval_positions": 99,
+   "ids_sha256": "aa586efce7f31054228c2bfb621c5bed7a03693bbc9a1481d5e0fc0b2dc059c1",
+   "eval_positions_sha256": "dd32db40f427daf3b975643cff69db2060bbc2c73f192cd30cfc82378b683422"
+  },
+  {
+   "name": "long_ledger",
+   "domain": "long",
+   "search": true,
+   "n_tokens": 2765,
+   "n_eval_positions": 71,
+   "ids_sha256": "b22de1b2a1ae78ee6f974bc3d4de9c23936deb0abe443d7b3e5d5747c19ee54f",
+   "eval_positions_sha256": "ced82c2901291b7ef2d291b0114cce02ecf321920891f94a89424d37572811df"
+  },
+  {
+   "name": "long_registry",
+   "domain": "long",
+   "search": false,
+   "n_tokens": 999,
+   "n_eval_positions": 85,
+   "ids_sha256": "b19f91fa47a6c309dfbacd3d716564bfb16f1b8587056a9540975a9465e2ed5a",
+   "eval_positions_sha256": "7988660a92d1fd14c962a258dd87f65efebd63f7cc13d7909b0de957e90575dc"
+  }
+ ]
+}

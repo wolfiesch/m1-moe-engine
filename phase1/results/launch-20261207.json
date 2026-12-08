@@ -1,0 +1,135 @@
+{
+  "observed_at": "2026-12-08T06:05:26.315459+00:00",
+  "host": "pc-worker",
+  "run": "phase1-run.HgLBhQoU",
+  "unit": "m1moe-phase1-main-HgLBhQoU.service",
+  "invocation": "e520587c417e481a8e1caef27afc47e5",
+  "slice": "m1moe.slice",
+  "state": "active",
+  "stage": "stage_source",
+  "armed_utc": "2026-12-08T06:02:09Z",
+  "memory_max_bytes": 21474836480,
+  "swap_max_bytes": 1073741824,
+  "free_bytes": {
+    "/": 140784832512,
+    "/mnt/t5-scratch": 95604645888
+  },
+  "minimum_free_gib": {
+    "/": 50,
+    "/mnt/t5-scratch": 30
+  },
+  "guard_margin_gib": 2,
+  "source": {
+    "repo": "Qwen/Qwen4-35B-A3B",
+    "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d",
+    "weight_shards": 33,
+    "verified_shards_at_observation": 24,
+    "storage": "mounted T5 only",
+    "index_sha256": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947"
+  },
+  "source_cleanup": "normal exit and identity-checked ExecStopPost",
+  "stages": [
+    "convert",
+    "verify",
+    "golden",
+    "search"
+  ],
+  "prompt_set": {
+    "count": 20,
+    "domains": [
+      "chat",
+      "code",
+      "long",
+      "math",
+      "multilingual",
+      "tool"
+    ],
+    "tokens": 8411,
+    "eval_positions": 2442,
+    "lock_sha256": "b5e3d644c4003b50d2fe2f871043fcfbc10476d76919f370e7ecff66e2d03418"
+  },
+  "gates": {
+    "storage": "4 passed",
+    "pack": "44 passed",
+    "reference": "94 passed incl. native encoder and real header inventory"
+  },
+  "note": "Launch receipt; not evidence that conversion, golden activations, or KL results completed.",
+  "code": [
+    {
+      "path": "phase1/execute.sh",
+      "sha256": "971b07249895b92efa67a4a5235d659b69500a8d9666a30a3efdf3535a037e6d"
+    },
+    {
+      "path": "phase1/pack/convert.py",
+      "sha256": "e120b8dfd3b09b4d335adf8415806b55629141d90a48580fe6bfda43bb6232a9"
+    },
+    {
+      "path": "phase1/pack/packfmt.py",
+      "sha256": "00479c49ea0b63567419f4a14dafbb286062e0d5e2e33a9eeab8ce097a6bcbda"
+    },
+    {
+      "path": "phase1/pack/quant.py",
+      "sha256": "09f8699036a527d03e32aa8b391b22a533fd4e414173cf6691ab831df490d812"
+    },
+    {
+      "path": "phase1/pack/source.py",
+      "sha256": "0fb04c90498e4b0f5cf932720eeef2b6a7c8427068a8d645e267d52a8e93c997"
+    },
+    {
+      "path": "phase1/pack/verify.py",
+      "sha256": "ab0523c3ad521cf406fd667b7d5f594340e86016f102a03acbcc9f4313e19bd4"
+    },
+    {
+      "path": "phase1/reference/__init__.py",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "phase1/reference/cli.py",
+      "sha256": "b4e7a14fe1d4de39637773419a6871c72ec40148a8d38b3a80cdcb90b1d7638a"
+    },
+    {
+      "path": "phase1/reference/common.py",
+      "sha256": "25f60a6b99f458f19fca0e853dd346e395ac25452e7ee9a96ef3c07e0b47938a"
+    },
+    {
+      "path": "phase1/reference/golden.py",
+      "sha256": "dcde1dec3758b8b5922eb70b5171e75db3a8f65bed8673c4e6af52fb2dba06ef"
+    },
+    {
+      "path": "phase1/reference/metrics.py",
+      "sha256": "aba3211c1e817bee329fbad1d210cc34d957cb7e5f0d04cc90a7a90ae1baf855"
+    },
+    {
+      "path": "phase1/reference/model.py",
+      "sha256": "3ca042f7f48837a081b8f28a2736de5100a5d67b49b373e94586503ec2949513"
+    },
+    {
+      "path": "phase1/reference/prompts.py",
+      "sha256": "76477c6b53c49111b17419a764e2563e87ec3448201ed81acaab78878d277beb"
+    },
+    {
+      "path": "phase1/reference/prompts_v1.lock.json",
+      "sha256": "b5e3d644c4003b50d2fe2f871043fcfbc10476d76919f370e7ecff66e2d03418"
+    },
+    {
+      "path": "phase1/reference/quant.py",
+      "sha256": "e44263acadfce72de43c438f27d1b75a445160bd3710e6459818bd507eada21c"
+    },
+    {
+      "path": "phase1/reference/run.py",
+      "sha256": "67ca671878a61b986f44b5362519a1235e6bc6c8d0a698bdcdbf7551ed7b06ec"
+    },
+    {
+      "path": "phase1/reference/search.py",
+      "sha256": "623f572be402b78f6e6d25e01d49ccb2620b6020c51c8c77a793dda044e00f28"
+    },
+    {
+      "path": "phase1/reference/st_reader.py",
+      "sha256": "9b2b6c7eb3bd9e947b45238d0610b17b0037eb38690622a8367f538d3e934246"
+    },
+    {
+      "path": "phase1/reference/tokenizer.py",
+      "sha256": "55d61d82f0e581e6309692b122176a3d4eb9c86e24f4073df091e26022b16aa4"
+    }
+  ]
+}
