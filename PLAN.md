@@ -241,9 +241,17 @@ through four gave bit-identical subsequent logits to a clean chain.
 3. **P2: exact hi2+lo2 on hit, midpoint hi2 on miss.** Against the same Q4
    weights, test 3% and 12% misses across all 40 layers and 20 locked prompts.
    Compare against BF16 and exact Q4; report achieved rates, selection policy,
-   per-prompt tails and top-1 changes. Integrate resident hi2 and asynchronous
-   low-plane LRU `pread` only after this gate. Test stalls and SSD bytes
-   separately from quality.
+   per-prompt tails and top-1 changes. Before inspecting the full-run scores,
+   use these engineering tolerances separately for each tested miss policy:
+   upper paired prompt-bootstrap 95% bound on the mean added BF16→candidate
+   KL ≤0.01 nat, no prompt's mean added KL >0.05 nat, and macro top-1
+   agreement with BF16 no more than one percentage point below exact Q4.
+   Weight prompts equally across their locked evaluation positions. Incomplete
+   or nonfinite data do not pass. These margins are rollout choices, not
+   cross-model standards. A pass permits opt-in integration for that tested
+   regime only: a bottom-ranked miss experiment does not validate arbitrary
+   LRU misses. Replay the actual cache policy and test stalls and SSD bytes
+   separately before enabling midpoint fallback by default.
 4. **P3: baked prefill only, expansion stopped.** The [integrated L00
    gate](phase0/probe/results/m4-native-overlap.json) failed the preset
    elementwise tolerance in all four runs. Native Metal passed. The split
