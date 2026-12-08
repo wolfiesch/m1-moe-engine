@@ -1,0 +1,255 @@
+#include <metal_stdlib>
+using namespace metal;
+#include "moe.h"
+
+// Apple GPU SIMD32: four affine groups per SIMD, eight lanes per group,
+// eight adjacent activations per lane. Q4 loads one aligned word per lane.
+// Splitting the affine dot into scale*dot(q,x) + bias*sum(x) avoids lifting
+// each code to an individual weight, and gate/up shares both activation loads.
+struct AffineRow {
+    device const uchar *codes;
+    device const half *scale, *bias;
+    uint bits, groups;
+};
+
+static inline AffineRow affine_row(device const uchar *base, q4_affine_view v, uint row) {
+    uint groups = v.cols / Q4_GROUP_SIZE;
+    ulong meta = ulong(row) * groups;
+    return {base + v.q.offset + meta * (8 * v.bits),
+            reinterpret_cast<device const half *>(base + v.scale.offset) + meta,
+            reinterpret_cast<device const half *>(base + v.bias.offset) + meta,
+            v.bits, groups};
+}
+
+static inline float code_dot_4(device const uchar *codes, uint word, float4 x, float4 y) {
+    uint q = reinterpret_cast<device const uint *>(codes)[word];
+    return dot(float4(q & 15u, (q >> 4) & 15u, (q >> 8) & 15u, (q >> 12) & 15u), x)
+         + dot(float4((q >> 16) & 15u, (q >> 20) & 15u, (q >> 24) & 15u, q >> 28), y);
+}
+
+static inline float code_dot_8(device const uchar *codes, uint word, float4 x, float4 y) {
+    uint2 q = reinterpret_cast<device const uint2 *>(codes)[word];
+    return dot(float4(q.x & 255u, (q.x >> 8) & 255u, (q.x >> 16) & 255u, q.x >> 24), x)
+         + dot(float4(q.y & 255u, (q.y >> 8) & 255u, (q.y >> 16) & 255u, q.y >> 24), y);
+}
+
+template <bool Pair, bool Q4Only = false>
+static inline float2 affine_dot(AffineRow a, AffineRow b, device const float *input, uint lane) {
+    device const float4 *vectors = reinterpret_cast<device const float4 *>(input);
+    uint subgroup = lane >> 3;
+    uint g = subgroup;
+    float2 sum = 0.0f;
+    for (uint base = 0; base < a.groups; base += 4, g += 4) {
+        if (g < a.groups) {
+            uint word = g * 8 + (lane & 7);
+            float4 x = vectors[2 * word], y = vectors[2 * word + 1];
+            float xs = dot(x + y, float4(1.0f));
+            float qa = (Q4Only || a.bits == 4) ? code_dot_4(a.codes, word, x, y)
+                                               : code_dot_8(a.codes, word, x, y);
+            sum.x = fma(float(a.scale[g]), qa, fma(float(a.bias[g]), xs, sum.x));
+            if (Pair) {
+                float qb = (Q4Only || b.bits == 4) ? code_dot_4(b.codes, word, x, y)
+                                                   : code_dot_8(b.codes, word, x, y);
+                sum.y = fma(float(b.scale[g]), qb, fma(float(b.bias[g]), xs, sum.y));
+            }
+        }
+    }
+    float first = simd_sum(sum.x);
+    return float2(first, Pair ? simd_sum(sum.y) : 0.0f);
+}
+
+static inline uint output_row(uint group, uint simd, uint threads) {
+    return group * (threads / 32) + simd;
+}
+
+static inline float sigmoid(float x) {
+    return precise::divide(1.0f, 1.0f + precise::exp(-x));
+}
+
+kernel void moe_router_project(device const uchar *resident [[buffer(0)]],
+                               device const float *input [[buffer(1)]],
+                               device float *logits [[buffer(2)]],
+                               device float *shared_logit [[buffer(3)]],
+                               constant moe_resident_views &views [[buffer(4)]],
+                               device float *shared_gate [[buffer(5)]],
+                               uint3 group [[threadgroup_position_in_grid]],
+                               uint3 threads [[threads_per_threadgroup]],
+                               uint simd [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    uint row = output_row(group.x, simd, threads.x);
+    uint experts = views.router.rows;
+    if (row > experts) return;
+    AffineRow a = row == experts ? affine_row(resident, views.shared_router, 0)
+                                 : affine_row(resident, views.router, row);
+    float out = affine_dot<false>(a, a, input + ulong(group.y) * views.router.cols, lane).x;
+    if (lane == 0) {
+        if (row == experts) {
+            shared_logit[group.y] = out;
+            shared_gate[group.y] = sigmoid(out);
+        } else {
+            logits[ulong(group.y) * experts + row] = out;
+        }
+    }
+}
+
+// One SIMD32 per token. The whole router distribution is normalized in FP32
+// before selecting, then selected probabilities are normalized a second time.
+// Break ties by increasing original expert ID.
+kernel void moe_router_topk(device const float *logits [[buffer(0)]],
+                            device q4_router_topk *topk [[buffer(1)]],
+                            constant uint &experts [[buffer(2)]],
+                            uint token [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint per_lane = MOE_MAX_EXPERTS / 32;
+    device const float *x = logits + ulong(token) * experts;
+    float p[per_lane];
+    float maximum = -INFINITY;
+    #pragma unroll
+    for (uint i = 0; i < per_lane; ++i) {
+        uint id = i * 32 + lane;
+        p[i] = id < experts ? x[id] : -INFINITY;
+        maximum = max(maximum, p[i]);
+    }
+    maximum = simd_max(maximum);
+    float total = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < per_lane; ++i) {
+        p[i] = precise::exp(p[i] - maximum);
+        total += p[i];
+    }
+    total = simd_sum(total);
+    #pragma unroll
+    for (uint i = 0; i < per_lane; ++i) {
+        p[i] = i * 32 + lane < experts ? precise::divide(p[i], total) : -INFINITY;
+    }
+    float picked[Q4_ROUTER_K], selected_sum = 0.0f;
+    for (uint k = 0; k < Q4_ROUTER_K; ++k) {
+        float local = -INFINITY;
+        uint id = 0xffffffffu;
+        #pragma unroll
+        for (uint i = 0; i < per_lane; ++i) {
+            if (p[i] > local) {
+                local = p[i];
+                id = i * 32 + lane;
+            }
+        }
+        float winner_score = simd_max(local);
+        uint winner = simd_min(local == winner_score ? id : 0xffffffffu);
+        if (lane == 0) topk[token].ids[k] = winner;
+        #pragma unroll
+        for (uint i = 0; i < per_lane; ++i) {
+            if (i * 32 + lane == winner) p[i] = -INFINITY;
+        }
+        picked[k] = winner_score;
+        selected_sum += winner_score;
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (uint k = 0; k < Q4_ROUTER_K; ++k)
+            topk[token].weights[k] = precise::divide(picked[k], selected_sum);
+    }
+}
+
+static inline ulong activated_offset(moe_shape shape, uint token, uint slot) {
+    return ulong(token) * (Q4_ROUTER_K * ulong(shape.intermediate) + shape.shared_intermediate)
+         + slot * ulong(shape.intermediate);
+}
+
+static inline bool present(constant moe_expert_view &expert) {
+    return expert.gate_up.rows != 0 && expert.down.rows != 0;
+}
+
+kernel void moe_gate_up(device const uchar *resident [[buffer(0)]],
+                        device const uchar *slab [[buffer(1)]],
+                        constant moe_expert_view *experts [[buffer(2)]],
+                        device const q4_router_topk *topk [[buffer(3)]],
+                        device const float *input [[buffer(4)]],
+                        device float *activated [[buffer(5)]],
+                        constant moe_resident_views &views [[buffer(6)]],
+                        constant moe_shape &shape [[buffer(7)]],
+                        uint3 group [[threadgroup_position_in_grid]],
+                        uint3 threads [[threads_per_threadgroup]],
+                        uint simd [[simdgroup_index_in_threadgroup]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    uint row = output_row(group.x, simd, threads.x);
+    device const float *x = input + ulong(group.y) * shape.hidden;
+    float2 gu;
+    if (group.z == Q4_ROUTER_K) {
+        if (row >= shape.shared_intermediate) return;
+        AffineRow gate = affine_row(resident, views.shared_gate, row);
+        AffineRow up = affine_row(resident, views.shared_up, row);
+        gu = affine_dot<true>(gate, up, x, lane);
+    } else {
+        if (row >= shape.intermediate) return;
+        constant moe_expert_view &e = experts[topk[group.y].ids[group.z]];
+        if (!present(e)) return;
+        AffineRow gate = affine_row(slab, e.gate_up, 2 * row);
+        AffineRow up = affine_row(slab, e.gate_up, 2 * row + 1);
+        gu = affine_dot<true, true>(gate, up, x, lane);
+    }
+    if (lane == 0) activated[activated_offset(shape, group.y, group.z) + row] =
+        (gu.x * sigmoid(gu.x)) * gu.y;
+}
+
+kernel void moe_down(device const uchar *resident [[buffer(0)]],
+                     device const uchar *slab [[buffer(1)]],
+                     constant moe_expert_view *experts [[buffer(2)]],
+                     device const q4_router_topk *topk [[buffer(3)]],
+                     device const float *activated [[buffer(4)]],
+                     device float *down [[buffer(5)]],
+                     device float *shared [[buffer(6)]],
+                     constant q4_affine_view &shared_view [[buffer(7)]],
+                     constant moe_shape &shape [[buffer(8)]],
+                     device uint *missing [[buffer(9)]],
+                     uint3 group [[threadgroup_position_in_grid]],
+                     uint3 threads [[threads_per_threadgroup]],
+                     uint simd [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    uint row = output_row(group.x, simd, threads.x);
+    if (row >= shape.hidden) return;
+    device const float *x = activated + activated_offset(shape, group.y, group.z);
+    if (group.z == Q4_ROUTER_K) {
+        AffineRow a = affine_row(resident, shared_view, row);
+        float result = affine_dot<false>(a, a, x, lane).x;
+        if (lane == 0) {
+            shared[ulong(group.y) * shape.hidden + row] = result;
+            if (row == 0) {
+                uint mask = 0;
+                #pragma unroll
+                for (uint k = 0; k < Q4_ROUTER_K; ++k)
+                    if (!present(experts[topk[group.y].ids[k]])) mask |= 1u << k;
+                missing[group.y] = mask;
+            }
+        }
+    } else {
+        constant moe_expert_view &e = experts[topk[group.y].ids[group.z]];
+        if (!present(e)) return;
+        AffineRow a = affine_row(slab, e.down, row);
+        float result = affine_dot<false, true>(a, a, x, lane).x;
+        if (lane == 0) down[(ulong(group.y) * Q4_ROUTER_K + group.z) * shape.hidden + row] = result;
+    }
+}
+
+kernel void moe_combine(device const q4_router_topk *topk [[buffer(0)]],
+                        device const float *shared_gate [[buffer(1)]],
+                        device const float *down [[buffer(2)]],
+                        device const float *shared [[buffer(3)]],
+                        device float *routed [[buffer(4)]],
+                        device float *out [[buffer(5)]],
+                        device const uint *missing [[buffer(6)]],
+                        constant uint &hidden [[buffer(7)]],
+                        uint2 pos [[thread_position_in_grid]]) {
+    uint row = pos.x, token = pos.y;
+    ulong i = ulong(token) * hidden + row;
+    if (missing[token]) {
+        routed[i] = NAN;
+        out[i] = NAN;
+        return;
+    }
+    float sum = 0.0f;
+    #pragma unroll
+    for (uint k = 0; k < Q4_ROUTER_K; ++k)
+        sum = fma(topk[token].weights[k], down[(ulong(token) * Q4_ROUTER_K + k) * hidden + row], sum);
+    routed[i] = sum;
+    out[i] = fma(shared_gate[token], shared[i], sum);
+}

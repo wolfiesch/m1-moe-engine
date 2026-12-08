@@ -1,0 +1,72 @@
+#ifndef M1MOE_SPARSE_ATTN_H
+#define M1MOE_SPARSE_ATTN_H
+
+#include "../../include/q4_contract.h"
+
+typedef struct {
+    q4_u32 hidden, query_heads, kv_heads, head_dim;
+    q4_u32 index_heads, index_dim, rope_dims, compress_ratio, token_budget;
+    q4_f32 rms_epsilon, rope_theta;
+} q4_sparse_attn_config;
+
+/* Private host/Metal dispatch records. All fields are 32-bit words. */
+typedef struct {
+    q4_u32 first, tokens, dense_rows, score_stride;
+} qsa_batch;
+
+typedef struct {
+    q4_u32 dim, stride, heads, first;
+} qsa_norm_layout;
+
+#ifndef __METAL_VERSION__
+#import <Metal/Metal.h>
+
+@class Q4SparseAttention;
+@class Q4SparseAttentionCache;
+
+typedef struct {
+    q4_affine_view q_gate, k, v, o, index_qk;
+    q4_tensor_view q_norm, k_norm, index_q_norm, index_k_norm;
+} q4_sparse_attn_weights;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Bias-free Qwen text attention. All views are relative to one immutable buffer.
+ * Q/gate rows alternate by head (each head_dim rows); index_qk is all query
+ * heads followed by one raw key head. Norm vectors are dense raw BF16 with
+ * four-byte-aligned offsets (effective scale = 1 + weight). Projection
+ * views are native Q4/Q8 group-64. */
+Q4SparseAttention *q4_sparse_attn_create(id<MTLDevice> device, id<MTLLibrary> library,
+                                         id<MTLBuffer> weights, q4_sparse_attn_config config,
+                                         q4_sparse_attn_weights views, NSError **error);
+
+/* Allocate state for one sequence and reusable scratch for up to max_batch
+ * appended tokens per encode. KV and compressed keys remain GPU-resident. */
+Q4SparseAttentionCache *q4_sparse_attn_cache_create(Q4SparseAttention *attn, q4_u32 capacity,
+                                                    q4_u32 max_batch, NSError **error);
+
+/* Encode a nonempty contiguous append; finite FP32 input/output are
+ * [tokens, hidden] at byte offsets. first_token=0 restarts the sequence;
+ * otherwise it must equal the end of the previous successful encode.
+ * Serialize host calls and submit in order on one queue per cache. No
+ * rollback or interleaved sequences. Restart at zero after discarding
+ * a command buffer or a GPU failure. No commit, wait, or readback here.
+ * Positions are the unpadded, zero-based text ranks (same T/H/W coordinate).
+ * Optional indices are [tokens, token_budget + compress_ratio - 1] int32;
+ * selected blocks are score-descending with lower block ID winning ties,
+ * padded with -1, then the causal unfinished tail (or -1). When every complete
+ * block fits, selection order is chronological; membership is unchanged. */
+BOOL q4_sparse_attn_encode(Q4SparseAttention *attn, Q4SparseAttentionCache *cache,
+                           id<MTLCommandBuffer> command, q4_u32 first_token, q4_u32 tokens,
+                           id<MTLBuffer> input, NSUInteger input_offset,
+                           id<MTLBuffer> output, NSUInteger output_offset,
+                           id<MTLBuffer> indices, NSUInteger indices_offset, NSError **error);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* !__METAL_VERSION__ */
+#endif

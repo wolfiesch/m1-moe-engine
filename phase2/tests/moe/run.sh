@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+cd -- "$root"
+mode=${1:-test}
+usage() {
+    printf 'usage: %s [test [SOURCE_FIXTURE [PACKED_ORACLE]] | bench | build-bench]\n' "$0" >&2
+    exit 2
+}
+case "$mode" in
+    test) [[ $# -le 3 ]] || usage ;;
+    bench|build-bench) [[ $# -eq 1 ]] || usage ;;
+    *) usage ;;
+esac
+
+build=$(mktemp -d /tmp/m1moe-moe.XXXXXX)
+trap 'rm -f -- "$build/moe.air" "$build/moe.metallib" "$build/fixture-test" "$build/moe-bench"; rmdir -- "$build"' EXIT
+xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c src/kernels/moe.metal -o "$build/moe.air"
+xcrun -sdk macosx metallib "$build/moe.air" -o "$build/moe.metallib"
+cc=(xcrun -sdk macosx clang -std=c11 -O3 -fobjc-arc -Wall -Wextra -Werror
+    -framework Foundation -framework Metal src/kernels/moe.m)
+tests=phase2/tests/moe
+
+if [[ "$mode" == test ]]; then
+    "${cc[@]}" "$tests/fixture_test.m" phase2/diff/{fixture,diff}.c src/packfmt/internal.c -o "$build/fixture-test"
+    "$build/fixture-test" "$build/moe.metallib" "${2:-phase2/fixtures/L00}" "${3:-phase2/oracle/results/L00}"
+else
+    "${cc[@]}" "$tests/bench.m" -o "$build/moe-bench"
+    if [[ "$mode" == build-bench ]]; then
+        exit 0
+    fi
+    if [[ "${MTL_DEBUG_LAYER:-0}" != 0 || "${MTL_SHADER_VALIDATION:-0}" != 0 ]]; then
+        printf 'Benchmark requires Metal validation layers disabled.\n' >&2
+        exit 2
+    fi
+    printf 'timestamp_utc=%s machine=%s arch=%s macos=%s\n' \
+        "$(date -u +%FT%TZ)" "$(sysctl -n hw.model)" "$(uname -m)" "$(sw_vers -productVersion)"
+    printf 'build=fresh-local release=-O3 metal_standard=metal3.0 fast_math=off\n'
+    printf 'clang=%s\n' "$(xcrun -sdk macosx clang -dumpversion)"
+    printf 'metal=%s\n' "$(xcrun -sdk macosx metal --version | awk '/^Apple metal version / {print $4}')"
+    printf 'source_sha256=%s\n' "$(shasum -a 256 include/q4_contract.h src/kernels/moe.{h,m,metal} \
+        "$tests"/{support.h,bench.m,run.sh} | shasum -a 256 | cut -d ' ' -f1)"
+    printf 'binary_sha256=%s\n' "$(shasum -a 256 "$build/moe-bench" | cut -d ' ' -f1)"
+    printf 'metallib_sha256=%s\n' "$(shasum -a 256 "$build/moe.metallib" | cut -d ' ' -f1)"
+    "$build/moe-bench" "$build/moe.metallib"
+fi

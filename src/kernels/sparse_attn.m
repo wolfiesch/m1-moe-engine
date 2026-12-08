@@ -1,0 +1,320 @@
+#import "sparse_attn.h"
+#import "affine.h"
+#include <math.h>
+
+@interface Q4SparseAttention : NSObject {
+@public
+    id<MTLDevice> device;
+    id<MTLBuffer> weights, frequencies;
+    id<MTLComputePipelineState> project, norm, pool, save_tail, score, topk, attend, indices;
+    q4_sparse_attn_config config;
+    q4_sparse_attn_weights views;
+    q4_affine_view index_q, index_k;
+}
+@end
+@implementation Q4SparseAttention
+@end
+
+@interface Q4SparseAttentionCache : NSObject {
+@public
+    Q4SparseAttention *owner;
+    q4_u32 capacity, max_batch, next_token;
+    id<MTLBuffer> k, v, pooled, tail;
+    id<MTLBuffer> q_gate, raw, index_q, scores, selected, gated;
+}
+@end
+@implementation Q4SparseAttentionCache
+@end
+
+static BOOL qsa_error(NSError **error, NSString *message) {
+    if (error) *error = [NSError errorWithDomain:@"m1moe.sparse-attention" code:1
+                                       userInfo:@{NSLocalizedDescriptionKey: message}];
+    return NO;
+}
+
+static BOOL span(NSUInteger length, q4_range r, q4_u64 bytes) {
+    return r.bytes == bytes && r.offset <= length && bytes <= length - r.offset;
+}
+
+static BOOL matrix(NSUInteger length, q4_affine_view v, q4_u32 rows, q4_u32 cols) {
+    const q4_u64 elements = (q4_u64)rows * cols;
+    const q4_u64 metadata = elements / Q4_GROUP_SIZE * 2;
+    return v.rows == rows && v.cols == cols && v.group == Q4_GROUP_SIZE &&
+        (v.bits == 4 || v.bits == 8) && !((v.scale.offset | v.bias.offset) & 1) &&
+        span(length, v.q, elements / 8 * v.bits) &&
+        span(length, v.scale, metadata) && span(length, v.bias, metadata);
+}
+
+static BOOL norm_vector(NSUInteger length, q4_tensor_view v, q4_u32 dim) {
+    return v.dtype == Q4_DTYPE_BF16 && v.rank == 1 && v.shape[0] == dim &&
+        v.strides[0] == sizeof(q4_bf16_bits) && v.range.offset % 4 == 0 &&
+        span(length, v.range, (q4_u64)dim * sizeof(q4_bf16_bits));
+}
+
+static q4_range slice(q4_range r, q4_u32 total, q4_u32 first, q4_u32 rows) {
+    const q4_u64 stride = r.bytes / total;
+    return (q4_range){r.offset + stride * first, stride * rows};
+}
+
+static q4_affine_view select_rows(q4_affine_view v, q4_u32 first, q4_u32 rows) {
+    v.q = slice(v.q, v.rows, first, rows);
+    v.scale = slice(v.scale, v.rows, first, rows);
+    v.bias = slice(v.bias, v.rows, first, rows);
+    v.rows = rows;
+    return v;
+}
+
+static id<MTLComputePipelineState> make_pipeline(id<MTLDevice> device, id<MTLLibrary> library,
+                                                 NSString *name, BOOL simd, NSError **error) {
+    id<MTLFunction> f = [library newFunctionWithName:name];
+    if (!f) {
+        qsa_error(error, [@"Missing Metal function " stringByAppendingString:name]);
+        return nil;
+    }
+    id<MTLComputePipelineState> p = [device newComputePipelineStateWithFunction:f error:error];
+    if (p && simd && p.threadExecutionWidth != 32) {
+        qsa_error(error, @"QSA requires a 32-lane Metal SIMD group");
+        return nil;
+    }
+    return p;
+}
+
+Q4SparseAttention *q4_sparse_attn_create(id<MTLDevice> device, id<MTLLibrary> lib,
+                                         id<MTLBuffer> weights, q4_sparse_attn_config c,
+                                         q4_sparse_attn_weights w, NSError **error) {
+    const q4_u64 qwidth = (q4_u64)c.query_heads * c.head_dim;
+    const q4_u64 iqwidth = ((q4_u64)c.index_heads + 1) * c.index_dim;
+    if (!device || !lib || lib.device != device || !weights || weights.device != device ||
+        !c.hidden || c.hidden % Q4_GROUP_SIZE || !c.kv_heads || !qwidth || qwidth > UINT32_MAX / 2 ||
+        qwidth % Q4_GROUP_SIZE || c.query_heads % c.kv_heads || c.head_dim > 256 ||
+        !c.index_heads || iqwidth > UINT32_MAX || c.index_dim > 256 || c.rope_dims < 2 ||
+        c.rope_dims % 2 || c.rope_dims > c.head_dim || c.rope_dims > c.index_dim ||
+        c.compress_ratio < 2 || c.token_budget < c.compress_ratio ||
+        (q4_u64)c.token_budget + c.compress_ratio - 1 > INT32_MAX ||
+        !isfinite(c.rms_epsilon) || c.rms_epsilon <= 0 || !isfinite(c.rope_theta) || c.rope_theta <= 0) {
+        qsa_error(error, @"Invalid Qwen sparse-attention configuration");
+        return nil;
+    }
+    const q4_u32 kvwidth = c.kv_heads * c.head_dim;
+    const NSUInteger len = weights.length;
+    if (!matrix(len, w.q_gate, (q4_u32)(2 * qwidth), c.hidden) ||
+        !matrix(len, w.k, kvwidth, c.hidden) || !matrix(len, w.v, kvwidth, c.hidden) ||
+        !matrix(len, w.o, c.hidden, (q4_u32)qwidth) || !matrix(len, w.index_qk, (q4_u32)iqwidth, c.hidden) ||
+        !norm_vector(len, w.q_norm, c.head_dim) || !norm_vector(len, w.k_norm, c.head_dim) ||
+        !norm_vector(len, w.index_q_norm, c.index_dim) || !norm_vector(len, w.index_k_norm, c.index_dim)) {
+        qsa_error(error, @"Sparse-attention weight views do not match the configuration");
+        return nil;
+    }
+
+    Q4SparseAttention *a = [Q4SparseAttention new];
+    a->device = device;
+    a->weights = weights;
+    a->config = c;
+    a->views = w;
+    a->index_q = select_rows(w.index_qk, 0, c.index_heads * c.index_dim);
+    a->index_k = select_rows(w.index_qk, c.index_heads * c.index_dim, c.index_dim);
+    float freq[128];
+    for (q4_u32 j = 0; j < c.rope_dims / 2; ++j)
+        freq[j] = 1.0f / powf(c.rope_theta, (2.0f * (float)j) / (float)c.rope_dims);
+    a->frequencies = [device newBufferWithBytes:freq length:c.rope_dims / 2 * sizeof(float)
+                                       options:MTLResourceStorageModeShared];
+    if (!a->frequencies) {
+        qsa_error(error, @"Could not allocate QSA rotary frequencies");
+        return nil;
+    }
+    a->project = q4_affine_pipeline(device, lib, error);
+    if (!a->project) return nil;
+    if (!(a->norm = make_pipeline(device, lib, @"qsa_norm_rope", YES, error)) ||
+        !(a->pool = make_pipeline(device, lib, @"qsa_pool", YES, error)) ||
+        !(a->save_tail = make_pipeline(device, lib, @"qsa_save_tail", NO, error)) ||
+        !(a->score = make_pipeline(device, lib, @"qsa_score", YES, error)) ||
+        !(a->topk = make_pipeline(device, lib, @"qsa_topk", NO, error)) ||
+        !(a->attend = make_pipeline(device, lib, @"qsa_attend", YES, error)) ||
+        !(a->indices = make_pipeline(device, lib, @"qsa_indices", NO, error))) return nil;
+    return a;
+}
+
+static id<MTLBuffer> allocate(id<MTLDevice> device, q4_u64 words) {
+    if (words > device.maxBufferLength / 4) return nil;
+    return [device newBufferWithLength:(NSUInteger)words * 4 options:MTLResourceStorageModePrivate];
+}
+
+/* A block that fits within the budget needs no score: all such blocks must
+ * be retained. The return value is the first zero-based token with >budget. */
+static q4_u64 sparse_start(q4_sparse_attn_config c) {
+    return ((q4_u64)(c.token_budget / c.compress_ratio) + 1) * c.compress_ratio - 1;
+}
+
+Q4SparseAttentionCache *q4_sparse_attn_cache_create(Q4SparseAttention *a, q4_u32 capacity,
+                                                    q4_u32 max_batch, NSError **error) {
+    if (!a || capacity > INT32_MAX || !max_batch || max_batch > capacity) {
+        qsa_error(error, @"Invalid sparse-attention capacity or chunk size");
+        return nil;
+    }
+    const q4_sparse_attn_config c = a->config;
+    const q4_u64 kv = (q4_u64)capacity * c.kv_heads * c.head_dim;
+    const q4_u64 queries = (q4_u64)max_batch * c.query_heads * c.head_dim;
+    const q4_u32 blocks = capacity / c.compress_ratio;
+    const q4_u64 start = sparse_start(c);
+    const q4_u32 sparse_rows = start < capacity ? MIN(max_batch, capacity - (q4_u32)start) : 0;
+    Q4SparseAttentionCache *s = [Q4SparseAttentionCache new];
+    s->owner = a;
+    s->capacity = capacity;
+    s->max_batch = max_batch;
+    const id<MTLDevice> device = a->device;
+    if (!(s->k = allocate(device, kv)) || !(s->v = allocate(device, kv)) ||
+        !(s->q_gate = allocate(device, 2 * queries)) || !(s->gated = allocate(device, queries)) ||
+        !(s->raw = allocate(device, (q4_u64)max_batch * c.index_dim)) ||
+        !(s->tail = allocate(device, (q4_u64)MIN(capacity, c.compress_ratio - 1) * c.index_dim)) ||
+        (blocks && !(s->pooled = allocate(device, (q4_u64)blocks * c.index_dim))) ||
+        (sparse_rows && (!(s->index_q = allocate(device, (q4_u64)sparse_rows * c.index_heads * c.index_dim)) ||
+                         !(s->scores = allocate(device, (q4_u64)sparse_rows * blocks)) ||
+                         !(s->selected = allocate(device, (q4_u64)sparse_rows * (c.token_budget / c.compress_ratio)))))) {
+        qsa_error(error, @"Could not allocate sparse-attention cache or scratch");
+        return nil;
+    }
+    return s;
+}
+
+static void simd_grid(id<MTLComputeCommandEncoder> e, NSUInteger x, NSUInteger y) {
+    [e dispatchThreadgroups:MTLSizeMake(x, y, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+static void thread_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p,
+                        NSUInteger x, NSUInteger y) {
+    [e dispatchThreads:MTLSizeMake(x, y, 1) threadsPerThreadgroup:MTLSizeMake(p.threadExecutionWidth, 1, 1)];
+}
+
+static void encode_norm(id<MTLComputeCommandEncoder> e, Q4SparseAttention *a,
+                        id<MTLBuffer> data, NSUInteger offset, q4_tensor_view w,
+                        qsa_norm_layout layout, q4_u32 tokens) {
+    [e setComputePipelineState:a->norm];
+    [e setBuffer:data offset:offset atIndex:0];
+    [e setBuffer:a->weights offset:(NSUInteger)w.range.offset atIndex:1];
+    [e setBuffer:a->frequencies offset:0 atIndex:2];
+    [e setBytes:&a->config length:sizeof a->config atIndex:3];
+    [e setBytes:&layout length:sizeof layout atIndex:4];
+    simd_grid(e, layout.heads, tokens);
+}
+
+static BOOL encode_project(id<MTLComputeCommandEncoder> e, Q4SparseAttention *a, q4_affine_view w,
+                           id<MTLBuffer> in, NSUInteger in_offset, id<MTLBuffer> out, NSUInteger out_offset,
+                           q4_u32 tokens) {
+    return q4_affine_encode(e, a->project, a->weights, w, in, in_offset, out, out_offset,
+                            tokens, Q4_DTYPE_F32, Q4_DTYPE_F32);
+}
+
+static BOOL region(id<MTLBuffer> b, id<MTLDevice> device, NSUInteger off, q4_u64 words) {
+    return b && b.device == device && off % 4 == 0 && off <= b.length && words <= (b.length - off) / 4;
+}
+
+BOOL q4_sparse_attn_encode(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<MTLCommandBuffer> command,
+                           q4_u32 first, q4_u32 tokens, id<MTLBuffer> input, NSUInteger input_offset,
+                           id<MTLBuffer> output, NSUInteger output_offset,
+                           id<MTLBuffer> indices, NSUInteger indices_offset, NSError **error) {
+    if (!a || !s || s->owner != a || !command || command.device != a->device ||
+        !tokens || first >= s->capacity || tokens > s->capacity - first || tokens > s->max_batch)
+        return qsa_error(error, @"Invalid sparse-attention cache or append range");
+    if (first && first != s->next_token)
+        return qsa_error(error, @"Sparse-attention append does not follow the cached prefix");
+    const q4_sparse_attn_config c = a->config;
+    const q4_sparse_attn_weights w = a->views;
+    const q4_u32 index_width = c.token_budget + c.compress_ratio - 1;
+    const q4_u64 act = (q4_u64)tokens * c.hidden;
+    if (!region(input, a->device, input_offset, act) || !region(output, a->device, output_offset, act) ||
+        output == a->weights || (indices && (indices == output || indices == a->weights ||
+        !region(indices, a->device, indices_offset, (q4_u64)tokens * index_width))))
+        return qsa_error(error, @"Invalid sparse-attention input, output or indices buffer");
+
+    const q4_u32 end = first + tokens;
+    const q4_u32 blocks = end / c.compress_ratio;
+    const q4_u32 start_blocks = first / c.compress_ratio;
+    const q4_u32 tail_start = MAX(first, end - end % c.compress_ratio);
+    const q4_u32 dense_rows = (q4_u32)(MAX((q4_u64)first, MIN((q4_u64)end, sparse_start(c))) - first);
+    const q4_u32 sparse_rows = tokens - dense_rows;
+    const qsa_batch b = {first, tokens, dense_rows, blocks};
+    const NSUInteger kv_offset = (NSUInteger)first * c.kv_heads * c.head_dim * sizeof(float);
+    id<MTLComputeCommandEncoder> e = [command computeCommandEncoder];
+    if (!e) return qsa_error(error, @"Could not create sparse-attention compute encoder");
+    e.label = @"Qwen sparse attention";
+    if (!encode_project(e, a, w.q_gate, input, input_offset, s->q_gate, 0, tokens) ||
+        !encode_project(e, a, w.k, input, input_offset, s->k, kv_offset, tokens) ||
+        !encode_project(e, a, w.v, input, input_offset, s->v, kv_offset, tokens) ||
+        !encode_project(e, a, a->index_k, input, input_offset, s->raw, 0, tokens) ||
+        (sparse_rows && !encode_project(e, a, a->index_q, input,
+                                      input_offset + (NSUInteger)dense_rows * c.hidden * sizeof(float),
+                                      s->index_q, 0, sparse_rows))) {
+        [e endEncoding];
+        return qsa_error(error, @"Could not encode sparse-attention input projections");
+    }
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    encode_norm(e, a, s->q_gate, 0, w.q_norm,
+                (qsa_norm_layout){c.head_dim, 2 * c.head_dim, c.query_heads, first}, tokens);
+    encode_norm(e, a, s->k, kv_offset, w.k_norm,
+                (qsa_norm_layout){c.head_dim, c.head_dim, c.kv_heads, first}, tokens);
+    if (sparse_rows) encode_norm(e, a, s->index_q, 0, w.index_q_norm,
+                                (qsa_norm_layout){c.index_dim, c.index_dim, c.index_heads, first + dense_rows}, sparse_rows);
+    if (blocks != start_blocks) {
+        [e setComputePipelineState:a->pool];
+        [e setBuffer:s->raw offset:0 atIndex:0];
+        [e setBuffer:s->tail offset:0 atIndex:1];
+        [e setBuffer:s->pooled offset:0 atIndex:2];
+        [e setBuffer:a->weights offset:(NSUInteger)w.index_k_norm.range.offset atIndex:3];
+        [e setBuffer:a->frequencies offset:0 atIndex:4];
+        [e setBytes:&c length:sizeof c atIndex:5];
+        [e setBytes:&b length:sizeof b atIndex:6];
+        [e setThreadgroupMemoryLength:c.index_dim * sizeof(float) atIndex:0];
+        simd_grid(e, blocks - start_blocks, 1);
+    }
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (end != tail_start) {
+        [e setComputePipelineState:a->save_tail];
+        [e setBuffer:s->raw offset:0 atIndex:0];
+        [e setBuffer:s->tail offset:0 atIndex:1];
+        [e setBytes:&c length:sizeof c atIndex:2];
+        [e setBytes:&b length:sizeof b atIndex:3];
+        thread_grid(e, a->save_tail, c.index_dim, end - tail_start);
+    }
+    if (sparse_rows) {
+        [e setComputePipelineState:a->score];
+        [e setBuffer:s->index_q offset:0 atIndex:0];
+        [e setBuffer:s->pooled offset:0 atIndex:1];
+        [e setBuffer:s->scores offset:0 atIndex:2];
+        [e setBytes:&c length:sizeof c atIndex:3];
+        [e setBytes:&b length:sizeof b atIndex:4];
+        simd_grid(e, blocks, sparse_rows);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [e setComputePipelineState:a->topk];
+        [e setBuffer:s->scores offset:0 atIndex:0];
+        [e setBuffer:s->selected offset:0 atIndex:1];
+        [e setBytes:&c length:sizeof c atIndex:2];
+        [e setBytes:&b length:sizeof b atIndex:3];
+        thread_grid(e, a->topk, sparse_rows, 1);
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+
+    id<MTLBuffer> selected = s->selected ?: s->k; // unread whenever this cache cannot reach the cutoff
+    [e setComputePipelineState:a->attend];
+    [e setBuffer:s->q_gate offset:0 atIndex:0];
+    [e setBuffer:s->k offset:0 atIndex:1];
+    [e setBuffer:s->v offset:0 atIndex:2];
+    [e setBuffer:selected offset:0 atIndex:3];
+    [e setBuffer:s->gated offset:0 atIndex:4];
+    [e setBytes:&c length:sizeof c atIndex:5];
+    [e setBytes:&b length:sizeof b atIndex:6];
+    simd_grid(e, c.query_heads, tokens);
+    if (indices) {
+        [e setComputePipelineState:a->indices];
+        [e setBuffer:selected offset:0 atIndex:0];
+        [e setBuffer:indices offset:indices_offset atIndex:1];
+        [e setBytes:&c length:sizeof c atIndex:2];
+        [e setBytes:&b length:sizeof b atIndex:3];
+        thread_grid(e, a->indices, index_width, tokens);
+    }
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    const BOOL projected = encode_project(e, a, w.o, s->gated, 0, output, output_offset, tokens);
+    [e endEncoding];
+    if (!projected) return qsa_error(error, @"Could not encode sparse-attention output projection");
+    s->next_token = end;
+    return YES;
+}
