@@ -37,4 +37,13 @@ typedef struct {
  * On failure discard the command buffer (never commit partial work). */
 BOOL q4_layer_encode(id<MTLCommandBuffer> command, const q4_layer_model *model, const q4_layer_frame *frame,
                      hc_tile tile, q4_u32 first_token, hc_slice input, hc_slice output, NSError **error);
+
+/* Same layer graph, but route the FP32 [T,H] HC mixed read directly to
+ * attention_read. This is the actual attention input, after optional PLE
+ * and before the attention block, not a stream average or layer output.
+ * The caller supplies a distinct slice; no extra copy or dispatch. */
+BOOL q4_layer_encode_with_attention_read(id<MTLCommandBuffer> command, const q4_layer_model *model,
+                                         const q4_layer_frame *frame, hc_tile tile, q4_u32 first_token,
+                                         hc_slice input, hc_slice output, hc_slice attention_read,
+                                         NSError **error);
 #endif

@@ -1,5 +1,20 @@
 #import "edges.h"
 
+enum {
+    Q4_DFLASH2_TAP_COUNT = 5,
+    Q4_DFLASH2_FEATURE_HC_MIXED_ATTN_READ = 1
+};
+
+/* Published target_layer_ids = [19,23,27,31,35]; gufo's Qwen4 checkpoint
+ * convention uses config ID + 1 as the zero-based attention layer. Each
+ * FP32 [tokenCount,hiddenSize] slice is its actual HC mixed read. */
+typedef struct {
+    uint32_t feature, firstToken, tokenCount, hiddenSize;
+    BOOL committed;
+    uint32_t layers[Q4_DFLASH2_TAP_COUNT];
+    hc_slice reads[Q4_DFLASH2_TAP_COUNT];
+} q4_dflash2_target_taps;
+
 /* Resident 40-layer reference backend. One active sequence; all methods are
  * synchronous at tile boundaries. No layer-to-host activation transfers. */
 @interface Q4Decoder : NSObject
@@ -26,4 +41,13 @@
 @property(nonatomic, readonly) id<MTLCommandQueue> queue;
 @property(nonatomic, readonly) Q4NativeEdges *edges;
 - (BOOL)lmHeadBuffer:(id<MTLBuffer> *)buffer view:(q4_affine_view *)view;
+/* Off by default. Enable before append to observe that tile. Changing the
+ * mode during pending verification is invalid. A reset clears old taps. */
+- (BOOL)setDFlash2TapCaptureEnabled:(BOOL)enabled error:(NSError **)error;
+/* Last captured tile, on this decoder's queue. Borrowed only until the next
+ * append, verify, resolve, reset or capture toggle. Long appends expose only
+ * their final internal tile. Pending verify is tentative (committed == NO).
+ * Keep-all commits it, partial keep publishes replayed rows, keep-zero
+ * restores the previous committed tap tile (or no taps). */
+- (BOOL)getDFlash2TargetTaps:(q4_dflash2_target_taps *)out;
 @end

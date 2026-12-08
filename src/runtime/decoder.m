@@ -10,6 +10,74 @@ static BOOL reject(NSError **err, NSString *why) {
 }
 static hc_slice whole(id<MTLBuffer> b) { return (hc_slice){b,0}; }
 
+/* gufo 962cfde docs/internal/models/qwen4-35b-a3b/README.md, DFlash2:
+ * config IDs plus one, then the mixed read actually consumed by attention. */
+static const uint32_t tap_layers[Q4_DFLASH2_TAP_COUNT] = {20,24,28,32,36};
+enum { TapCommitted, TapTentative };
+typedef struct {
+    __strong id<MTLBuffer> buffers[2];
+    uint32_t first[2], count[2];
+    BOOL enabled;
+} tap_store;
+
+static void tap_clear(tap_store *s) { s->count[TapCommitted] = s->count[TapTentative] = 0; }
+
+static void tap_enable(tap_store *s, BOOL enabled) {
+    if (s->enabled == enabled) return;
+    s->enabled = enabled;
+    tap_clear(s);
+    if (!enabled) s->buffers[TapCommitted] = s->buffers[TapTentative] = nil;
+}
+
+static NSUInteger tap_stride(uint32_t tileLimit, uint32_t hidden) {
+    return (NSUInteger)tileLimit*hidden*sizeof(float);
+}
+
+static id<MTLBuffer> tap_prepare(tap_store *s, id<MTLDevice> device, BOOL verifying,
+                                uint32_t tileLimit, uint32_t hidden) {
+    if (!s->enabled) return nil;
+    const unsigned bank = verifying ? TapTentative : TapCommitted;
+    const NSUInteger bytes = Q4_DFLASH2_TAP_COUNT*tap_stride(tileLimit,hidden);
+    if (s->buffers[bank].length < bytes)
+        s->buffers[bank] = [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    return s->buffers[bank];
+}
+
+static void tap_record(tap_store *s, BOOL verifying, uint32_t first, uint32_t count) {
+    if (!s->enabled) return;
+    const unsigned bank = verifying ? TapTentative : TapCommitted;
+    s->first[bank] = first;
+    s->count[bank] = count;
+}
+
+/* A partial or zero keep always discards the tentative bank. Partial replay
+ * subsequently records into the committed bank just like a normal append. */
+static void tap_resolve(tap_store *s, uint32_t keep) {
+    if (!s->count[TapTentative]) return;
+    if (keep == s->count[TapTentative]) {
+        id<MTLBuffer> previous = s->buffers[TapCommitted];
+        s->buffers[TapCommitted] = s->buffers[TapTentative];
+        s->buffers[TapTentative] = previous;
+        s->first[TapCommitted] = s->first[TapTentative];
+        s->count[TapCommitted] = s->count[TapTentative];
+    }
+    s->count[TapTentative] = 0;
+}
+
+static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden, q4_dflash2_target_taps *out) {
+    if (!out) return NO;
+    const unsigned bank = s->count[TapTentative] ? TapTentative : TapCommitted;
+    if (!s->enabled || !s->count[bank]) { *out = (q4_dflash2_target_taps){0}; return NO; }
+    *out = (q4_dflash2_target_taps){.feature=Q4_DFLASH2_FEATURE_HC_MIXED_ATTN_READ,
+        .firstToken=s->first[bank],.tokenCount=s->count[bank],.hiddenSize=hidden,.committed=bank==TapCommitted};
+    const NSUInteger stride = tap_stride(tileLimit,hidden);
+    for (unsigned i = 0; i < Q4_DFLASH2_TAP_COUNT; ++i) {
+        out->layers[i] = tap_layers[i];
+        out->reads[i] = (hc_slice){s->buffers[bank],i*stride};
+    }
+    return YES;
+}
+
 @implementation Q4Decoder {
     packfmt *_pack;
     id<MTLDevice> _device;
@@ -23,6 +91,7 @@ static hc_slice whole(id<MTLBuffer> b) { return (hc_slice){b,0}; }
     uint32_t _ids[Q4_SPARSE_ATTN_SPECULATION_MAX];
     id<MTLBuffer> _lastBuffer, _priorRow;
     uint32_t _lastTileCount;
+    tap_store _taps;
 }
 - (instancetype)initWithPackDirectory:(NSString *)path config:(NSDictionary *)cfg
                                device:(id<MTLDevice>)device library:(id<MTLLibrary>)lib error:(NSError **)error {
@@ -56,11 +125,24 @@ static hc_slice whole(id<MTLBuffer> b) { return (hc_slice){b,0}; }
     if (!buffer || !view || packfmt_resident(_pack,"lm_head.weight",&v) || !v.is_affine) return NO;
     *buffer = _layers.residentBuffer; *view = v.affine; return YES;
 }
+- (BOOL)setDFlash2TapCaptureEnabled:(BOOL)enabled error:(NSError **)error {
+    if (_pending) return reject(error,@"Cannot change DFlash2 tap capture during verification");
+    tap_enable(&_taps,enabled);
+    return YES;
+}
+- (BOOL)getDFlash2TargetTaps:(q4_dflash2_target_taps *)out {
+    if (!_capacity) {
+        if (out) *out = (q4_dflash2_target_taps){0};
+        return NO;
+    }
+    return tap_snapshot(&_taps,_tileLimit,_edges.hiddenSize,out);
+}
 - (BOOL)resetWithCapacity:(uint32_t)capacity error:(NSError **)error {
     _capacity = 0;
     if (_pending) { [_edges finishChunk:_pending success:NO error:NULL]; _pending = nil; }
     [_txn invalidate];
     _txn = nil; _lastBuffer = nil; _lastTileCount = 0;
+    tap_clear(&_taps);
     if (!capacity || capacity > _maxPositions) return reject(error,@"Sequence capacity outside model position limit");
     _tileLimit = MIN(32u,capacity);
     if (![_edges resetSequence]) return reject(error,@"Previous Engram tile still active");
@@ -77,6 +159,7 @@ static hc_slice whole(id<MTLBuffer> b) { return (hc_slice){b,0}; }
     Q4EdgeChunk *chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL error:error];
     if (!chunk) return NO;
     BOOL ok = NO;
+    id<MTLBuffer> tapBuffer = nil;
     @try {
         id<MTLCommandBuffer> cb = [_queue commandBuffer];
         if (targets) {
@@ -98,6 +181,9 @@ static hc_slice whole(id<MTLBuffer> b) { return (hc_slice){b,0}; }
         if (!ingress || ![_edges waitForPLE:chunk error:error]) return NO;
         unsigned cur = 0;
         hc_tile tile = {n,_edges.hiddenSize,_edges.rmsEpsilon};
+        if (_taps.enabled && !(tapBuffer = tap_prepare(&_taps,_device,targets != NULL,_tileLimit,tile.hidden)))
+            return reject(error,@"Could not allocate DFlash2 attention reads");
+        unsigned tapSlot = 0;
         for (unsigned layer=0; layer<_layerCount; ++layer) {
             const q4_layer_model *model = [_layers modelAtLayer:layer];
             if (!model) return reject(error,@"Decoder layer unavailable");
@@ -115,7 +201,13 @@ static hc_slice whole(id<MTLBuffer> b) { return (hc_slice){b,0}; }
                 if (!applied) return NO;
                 cur ^= 1; bound.ple = NULL;
             }
-            if (!q4_layer_encode(cb,&bound,&frame,tile,_cursor,whole(_residual[cur]),whole(_residual[cur^1]),error)) return NO;
+            if (tapBuffer && tapSlot < Q4_DFLASH2_TAP_COUNT && layer == tap_layers[tapSlot]) {
+                const hc_slice read = {tapBuffer,tapSlot++*tap_stride(_tileLimit,tile.hidden)};
+                if (!q4_layer_encode_with_attention_read(cb,&bound,&frame,tile,_cursor,
+                                                         whole(_residual[cur]),whole(_residual[cur^1]),read,error))
+                    return NO;
+            } else if (!q4_layer_encode(cb,&bound,&frame,tile,_cursor,whole(_residual[cur]),whole(_residual[cur^1]),error))
+                return NO;
             cur ^= 1;
         }
         Q4EdgeResult *result = nil;
@@ -147,6 +239,7 @@ static hc_slice whole(id<MTLBuffer> b) { return (hc_slice){b,0}; }
     } @finally {
         if ((!targets || !ok) && ![_edges finishChunk:chunk success:ok error:ok ? error : NULL]) ok = NO;
     }
+    if (ok && tapBuffer) tap_record(&_taps,targets != NULL,_cursor,n);
     return ok;
 }
 - (BOOL)append:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits greedy:(uint32_t *)greedy error:(NSError **)error {
@@ -174,6 +267,7 @@ static hc_slice whole(id<MTLBuffer> b) { return (hc_slice){b,0}; }
     if (keep == n) {
         BOOL ok = [_txn commit:error];
         if (![_edges finishChunk:chunk success:ok error:ok ? error : NULL] || !ok) { _capacity = 0; return NO; }
+        tap_resolve(&_taps,keep);
         _cursor += n; return YES;
     }
     id<MTLCommandBuffer> restore = _queue.commandBuffer;
@@ -182,6 +276,7 @@ static hc_slice whole(id<MTLBuffer> b) { return (hc_slice){b,0}; }
     [restore commit]; [restore waitUntilCompleted];
     if (restore.status != MTLCommandBufferStatusCompleted) { _capacity = 0; return reject(error,restore.error.localizedDescription ?: @"Target rollback failed"); }
     _lastBuffer = _priorRow; _lastTileCount = 1;
+    tap_resolve(&_taps,keep);
     return !keep || [self append:_ids count:keep logits:NULL greedy:NULL error:error];
 }
 @end
