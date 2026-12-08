@@ -1,4 +1,4 @@
-"""Stage only five real fixture blobs; other offsets are sparse, never requested.
+"""Stage only the selected real fixture blobs; other offsets are sparse, never requested.
 
 The disposable FORMAT.md §§2/6 envelope retains original offsets and CRCs.
 Its resident and Engram payloads are empty: this is not an inference pack.
@@ -12,7 +12,7 @@ import zlib
 from pathlib import Path
 
 PAGE = 16384
-SELECTED = {0: (2, 5, 8, 21), 1: (21,)}
+SELECTED = {0: (2, 5, 8, 21, 25, 48), 1: (21, 25, 48)}
 
 
 def header(kind, size, meta, pack_id):

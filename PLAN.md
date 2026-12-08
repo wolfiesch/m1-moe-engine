@@ -256,6 +256,20 @@ through four gave bit-identical subsequent logits to a clean chain.
    regime only: a bottom-ranked miss experiment does not validate arbitrary
    LRU misses. Replay the actual cache policy and test stalls and SSD bytes
    separately before enabling midpoint fallback by default.
+   [Full-model result](phase2/results/bitplane-kl.md): both 3.1% policies
+   passed; all three 12–12.5% policies failed. Leave unrestricted midpoint
+   disabled. The [opt-in integration check](phase2/tests/bitplane_io/run.sh)
+   exercised eight real L00 experts through sidecar conversion, async cache
+   and Metal. A cold refill read 786,432 bytes for the missing expert;
+   warm reuse needed no reads. Exact replay after a rejected rank-0 miss
+   reproduced all-hit output bit-for-bit. This is not a zero-stall result.
+   In an [offline BF16 route replay](phase2/results/bitplane-cache-replay.md),
+   even the optimistic 16 GB capacity (5,263 slots) missed 4.69% with cache
+   state carried between prompts and 6.49% with a cold cache per prompt.
+   The 12 GB bound (176 slots) missed every access: returning to the same
+   layer requires passing 39 other layers with eight distinct keys each.
+   These are simulated cache misses, not wall time, Q4 routes, or measured
+   SSD throughput. Keep these regimes separate from the 3.1% quality gate.
 4. **P3: baked prefill only, expansion stopped.** The [integrated L00
    gate](phase0/probe/results/m4-native-overlap.json) failed the preset
    elementwise tolerance in all four runs. Native Metal passed. The split

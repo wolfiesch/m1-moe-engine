@@ -1,0 +1,55 @@
+{
+  "scenario": "Opt-in split gate/up and paired-down correctness on two natural-routed L00 fixture tokens; negative replay guards; no model-trunk or timing measurements",
+  "build": {
+    "command": "bash phase2/tests/moe/bitplane_run.sh build",
+    "result": "pass, local compile-only, no GPU execution",
+    "flags": "-O3, Metal 3.0, fast math off, C11 and Objective-C ARC, warnings as errors",
+    "binary_retention": "Temporary builds removed by runner; executable and metallib hashes were not captured."
+  },
+  "cpu": {
+    "command": "bash phase2/tests/moe/bitplane_run.sh pack",
+    "result": "pass, real L00 expert 2 original Q4 byte reconstruction and unchanged FP16 scale/bias"
+  },
+  "gpu": {
+    "command": "MTL_DEBUG_LAYER=1 bash phase2/tests/moe/bitplane_run.sh test",
+    "device": "Apple M5 workstation GPU (parent-run Metal API validation)",
+    "result": "pass",
+    "evidence": "Parent reported all cases and summary values, not a retained raw GPU trace.",
+    "cases_passed": ["all hit", "admitted bottom", "exact-only bottom", "nonbottom miss", "two misses", "invalid low slot", "unknown eligibility", "zero low slots"],
+    "all_hit": "Bitwise equality to the native Q4 workspace and full FP32 output. Ready expert IDs map through a permuted low-slot table.",
+    "midpoint_vs_cpu_rel_l2": {"gate_up": 9.8745832e-7, "down": 1.0142517e-6, "combined": 5.3637303e-8},
+    "replay": "Layer/token/masks/original ranked expert IDs observed; output and routed value are finite zero but invalid on any denied miss. Other tokens retain exact hits or independent replay."
+  },
+  "fixtures": {
+    "layer": 0,
+    "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+    "source_index_sha256": "419a93e3ddddd438976e39d1fcde688684ff652f69df138f8b7b844b73869fc1",
+    "oracle_index_sha256": "1a7ab0e2bd4a2af824c7187f4193d902c7e35bf902321e5d1d223ad98acbf015",
+    "source_payload_bytes": 119271424,
+    "oracle_payload_bytes": 3488896,
+    "identity_check": "The fixture reader verifies declared tensor slice SHA-256 before lending views."
+  },
+  "source_identity": {
+    "scope": "Hashes recorded before documenting the additional high-record precondition in moe.h; that follow-up changed comments only.",
+    "sha256": {
+      "include/q4_contract.h": "9e66e23e2778aa8cea78628bdb6eee023e0e452c6cf1ee6a0d17126163326cd6",
+      "include/q4_bitplanes.h": "8532666a9e05cfea47f808752a7547132acab3530ee206d507cf71d0e8af490c",
+      "src/kernels/moe.h": "e96d17bc2801348f79c31427bb8ceb7b303e304eabafbc270550f21ad9cc89d9",
+      "src/kernels/moe.m": "deec3dd4d6e8c1172e2d8878313bbe40c016ed495d35713face3e89949e50039",
+      "src/kernels/moe.metal": "41bd9c4eca8372f261757384ac85c502016ab0321d287b9589240f9e22a56ad1",
+      "phase2/tests/moe/support.h": "226e1dd6da3763e176a0a52af23e9ec6e79aff325ac1d9e78bcc8af1fc48e4c7",
+      "phase2/tests/moe/bitplane_test.m": "4bebe8cd4d6dd5f624faee747d17b4b08001fae53840e607d58be9e015469059",
+      "phase2/tests/moe/bitplane_run.sh": "022f42ed01f4f337a4bf4c5a42d1a06efe8720210e0a8624d385a075189d7ecf",
+      "phase2/diff/fixture.h": "9609b02aa5e5bc88639c4b461738ba7e90522a6de2f3b3cb3b0b55f2c42d30a4",
+      "phase2/diff/fixture.c": "5c9aefb3cd22a921de536df6182938aaa252e4a914ac6ef12e6ffc1ee27f12e1",
+      "src/packfmt/internal.h": "4c75ed2437532b4fad79c305212c6f815b11d36523792d6f5ff6419b6e2fd4f7",
+      "src/packfmt/internal.c": "069762152875d22e26b621bf7cab9cae99f0388b16634502efb75fc0cf9fe68c"
+    }
+  },
+  "limits": [
+    "This focused test derives hi/lo from real fixture Q4 bytes in memory. It is independent of the separate producer-sidecar-cache witness and does not characterize LRU miss sequences or model quality.",
+    "The original Q4 encoding remains default. A ready hit always uses exact Q4 math, even when midpoint eligibility is set. Rank-only withheld-slot proof does not qualify eligibility intersected with actual cache misses.",
+    "Full-model callers must verify a base-bound ALL_LAYERS high inventory. A partial sidecar requires pre-resolved natural routes and presence checks for every selected high record, including midpoint candidates; a sparse buffer's byte length is not presence evidence.",
+    "A caller must reject or resolve exact replay before using invalid output or committing decode state. No throughput measurements or transaction rollback verification are claimed."
+  ]
+}

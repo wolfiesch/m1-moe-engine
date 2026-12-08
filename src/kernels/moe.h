@@ -2,6 +2,7 @@
 #define M1MOE_KERNEL_MOE_H
 
 #include "../../include/q4_contract.h"
+#include "../../include/q4_bitplanes.h"
 
 /* Native weight views: all offsets in a resident view are relative to its
  * resident buffer; all offsets in an expert view are relative to the expert
@@ -19,6 +20,13 @@ typedef struct {
 } moe_shape;
 
 enum { MOE_MAX_EXPERTS = 256, MOE_DOWN_ROWS_PER_SIMD = 2 };
+
+/* One record per token. Masks use natural top-k rank bits, not expert IDs;
+ * ids[rank] gives the original global expert ID even on a miss. */
+typedef struct {
+    q4_u32 layer, token, missing_mask, midpoint_mask, replay_mask;
+    q4_u32 ids[Q4_ROUTER_K];
+} moe_split_verdict;
 
 #ifndef __METAL_VERSION__
 #import <Metal/Metal.h>
@@ -45,6 +53,13 @@ typedef struct {
     NSUInteger input_offset, workspace_offset, output_offset;
 } moe_buffers;
 
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> high, low, ready, eligible, verdicts;
+    NSUInteger high_offset, ready_offset, eligible_offset, verdicts_offset;
+    q4_u32 layer, low_slots;
+    const q4bp_geometry *geometry;
+} moe_split_buffers;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -53,6 +68,9 @@ extern "C" {
  * routed expert matrices are Q4. Caller owns buffers and command submission. */
 M1MoE *moe_create(id<MTLDevice> device, id<MTLLibrary> library,
                   const moe_resident_views *views, q4_u32 intermediate, NSError **error);
+/* Opt-in: creates the standard pipelines plus the split-bitplane pipelines. */
+M1MoE *moe_create_split(id<MTLDevice> device, id<MTLLibrary> library,
+                        const moe_resident_views *views, q4_u32 intermediate, NSError **error);
 moe_shape moe_get_shape(M1MoE *moe);
 BOOL moe_workspace_layout(M1MoE *moe, q4_u32 tokens, moe_workspace *out);
 BOOL moe_validate_expert(M1MoE *moe, const moe_expert_view *view, NSUInteger slab_bytes);
@@ -74,6 +92,43 @@ BOOL moe_encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder,
                         const moe_buffers *buffers, q4_u32 tokens);
 BOOL moe_encode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
                 id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers, q4_u32 tokens);
+
+/* Split experts use the q4_bitplanes sidecar layout with expert-local high
+ * views (including original group64 FP16 scale/bias) and dense low slots.
+ * Pass checked geometry from q4bp_get_info; high_offset points to this
+ * layer's first high record. The low buffer begins at dense slot zero
+ * (no file header), and may be nil only when low_slots is zero.
+ * ready_offset selects this layer's array of one q4_u32 slot per global
+ * expert ID. UINT32_MAX marks non-ready; any other out-of-bounds slot
+ * requires replay. Pin immutable readiness and weights through completion.
+ *
+ * High-record presence is a caller precondition, independent of low
+ * readiness. Runtimes enabling normal full-model routing must require
+ * a base-verified Q4BP_SCOPE_ALL_LAYERS sidecar. A partial fixture is
+ * allowed only after resolving the natural top-k for the exact encoded
+ * inputs and checking every selected high record (q4bp_has_expert),
+ * including the candidate for midpoint use; if any is absent, refuse or
+ * use the original Q4 path instead. A sparse file's zero-filled holes
+ * are not resident experts. Buffer bounds alone cannot prove presence.
+ *
+ * eligible is optional. When present, only the q4_u32 value 1 explicitly
+ * admits a missing rank K-1 for that token, never another rank or more
+ * than one miss. The caller owns the admission budget and may pass nil
+ * for exact-only operation. verdicts contains one moe_split_verdict per
+ * token; the caller must keep verdicts separate from inputs/workspace/output.
+ *
+ * A replay record clears midpoint_mask, names the missing ranks/IDs and
+ * marks that token's routed/output tensors invalid (zeroed); its activated,
+ * down, and shared projection scratch is undefined. Workspace missing
+ * mirrors replay_mask. An admitted midpoint is valid under the explicit
+ * policy only. The caller MUST resolve replay before consuming output,
+ * committing decode state, or publishing tokens. Encoding never waits.
+ * YES means commands were encoded, not that the lookup was a hit.
+ * Use moe_encode_router before the experts-only variant, as for full Q4. */
+BOOL moe_encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                              const moe_split_buffers *split, const moe_buffers *buffers, q4_u32 tokens);
+BOOL moe_encode_split(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                      const moe_split_buffers *split, const moe_buffers *buffers, q4_u32 tokens);
 #ifdef M1MOE_MOE_BENCH_STAGES
 typedef enum {
     MOE_STAGE_PROJECT, MOE_STAGE_TOPK, MOE_STAGE_GATE_UP, MOE_STAGE_DOWN, MOE_STAGE_COMBINE, MOE_STAGE_COUNT

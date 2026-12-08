@@ -1,0 +1,113 @@
+/* Harness for src/packfmt/bitplanes.c, driven by tests/test_split.py.
+ *   test_bitplanes <split_dir> [<base_pack_dir>]
+ * Opens the split (bound to the base pack when given), then for every present expert checks the view,
+ * the stored hi/lo checksums, the byte-exact rebuild of the base blob (compared with the base file bytes
+ * when the base pack is given) and the key round trip; every absent expert must be NOT_FOUND.
+ * Exit 0 and one `OK ...` line, or exit 2 with `open rc=N: message`, or exit 1 with `FAIL ...` lines. */
+#define _POSIX_C_SOURCE 200809L
+#include "../../../include/q4_bitplanes.h"
+
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int failures;
+#define CHECK(cond, ...) do { if (!(cond)) { ++failures; printf("FAIL "); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+static void print_matrix(const char *name, const q4bp_matrix *m, const q4bp_range *bq, const q4bp_range *bs, const q4bp_range *bb) {
+    printf("GEOM %s rows=%u cols=%u hi=%llu,%llu scale=%llu,%llu bias=%llu,%llu lo=%llu,%llu base_q=%llu,%llu base_scale=%llu,%llu "
+           "base_bias=%llu,%llu\n", name, m->rows, m->cols, (unsigned long long)m->hi.offset, (unsigned long long)m->hi.bytes,
+           (unsigned long long)m->scale.offset, (unsigned long long)m->scale.bytes, (unsigned long long)m->bias.offset,
+           (unsigned long long)m->bias.bytes, (unsigned long long)m->lo.offset, (unsigned long long)m->lo.bytes,
+           (unsigned long long)bq->offset, (unsigned long long)bq->bytes, (unsigned long long)bs->offset,
+           (unsigned long long)bs->bytes, (unsigned long long)bb->offset, (unsigned long long)bb->bytes);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2 || argc > 3) return 3;
+    char error[512] = "";
+    q4bp *sc = NULL;
+    const int rc = q4bp_open(argv[1], argc == 3 ? argv[2] : NULL, &sc, error, sizeof error);
+    if (rc) {
+        printf("open rc=%d: %s\n", rc, error);
+        return 2;
+    }
+    const q4bp_info *info = q4bp_get_info(sc);
+    const q4bp_geometry *g = &info->geometry;
+    CHECK(info->base_verified == (argc == 3), "base_verified %u", info->base_verified);
+    CHECK(info->key_count == (uint64_t)info->layer_count * g->experts, "key_count");
+    CHECK(g->hi_first % Q4BP_PAGE_BYTES == 0 && g->hi_stride % Q4BP_PAGE_BYTES == 0 && g->lo_stride % Q4BP_PAGE_BYTES == 0,
+          "page alignment");
+    CHECK(q4bp_metadata_bytes(sc) >= sizeof(q4bp_info), "metadata bytes");
+    printf("GEOM experts=%u hidden=%u inter=%u group=%u hi_first=%llu hi_stride=%llu hi_record=%llu lo_first=%llu lo_stride=%llu "
+           "lo_blob=%llu base_stride=%llu base_blob=%llu\n", g->experts, g->hidden, g->inter, g->group,
+           (unsigned long long)g->hi_first, (unsigned long long)g->hi_stride, (unsigned long long)g->hi_record_bytes,
+           (unsigned long long)g->lo_first, (unsigned long long)g->lo_stride, (unsigned long long)g->lo_blob_bytes,
+           (unsigned long long)g->base_stride, (unsigned long long)g->base_blob_bytes);
+    print_matrix("gate_up", &g->gate_up, &g->base_q[0], &g->base_scale[0], &g->base_bias[0]);
+    print_matrix("down", &g->down, &g->base_q[1], &g->base_scale[1], &g->base_bias[1]);
+    unsigned char *rebuilt = malloc(g->base_stride), *expected = malloc(g->base_stride);
+    size_t present = 0;
+    for (uint32_t slot = 0; slot < info->layer_count; ++slot) {
+        q4bp_layer_view lv;
+        CHECK(q4bp_layer(sc, slot, &lv) == Q4BP_OK, "layer %u", slot);
+        uint32_t found;
+        CHECK(q4bp_layer_slot(sc, lv.layer, lv.mtp != 0, &found) == Q4BP_OK && found == slot, "layer_slot %u", slot);
+        CHECK(lv.hi_file_bytes == lv.hi_experts.offset + lv.hi_experts.bytes &&
+              lv.lo_file_bytes == lv.lo_experts.offset + lv.lo_experts.bytes, "layer %u file bytes", slot);
+        int base_fd = -1;
+        if (argc == 3) {
+            char path[1024];
+            snprintf(path, sizeof path, "%s/experts/%s_%02u.bin", argv[2], lv.mtp ? "mtp" : "layer", lv.layer);
+            base_fd = open(path, O_RDONLY);
+            CHECK(base_fd >= 0, "open %s", path);
+        }
+        uint32_t counted = 0;
+        for (uint32_t e = 0; e < g->experts; ++e) {
+            q4bp_expert_view v;
+            const int erc = q4bp_expert(sc, slot, e, &v);
+            if (!q4bp_has_expert(sc, slot, e)) {
+                CHECK(erc == Q4BP_NOT_FOUND, "absent expert %u/%u rc %d", slot, e, erc);
+                continue;
+            }
+            ++counted;
+            ++present;
+            CHECK(erc == Q4BP_OK, "expert %u/%u rc %d", slot, e, erc);
+            if (erc) continue;
+            CHECK(v.hi_record.offset == g->hi_first + (uint64_t)e * g->hi_stride && v.hi_record.bytes == g->hi_record_bytes &&
+                  v.lo_blob.offset == g->lo_first + (uint64_t)e * g->lo_stride && v.lo_blob.bytes == g->lo_blob_bytes,
+                  "expert %u/%u ranges", slot, e);
+            CHECK(v.gate_up.hi.offset == v.hi_record.offset + g->gate_up.hi.offset &&
+                  v.down.lo.offset == v.lo_blob.offset + g->down.lo.offset, "expert %u/%u matrix offsets", slot, e);
+            uint64_t key;
+            q4bp_expert_view w;
+            CHECK(q4bp_key(sc, lv.layer, lv.mtp != 0, e, &key) == Q4BP_OK && key == v.key &&
+                  q4bp_expert_by_key(sc, key, &w) == Q4BP_OK && w.slot == slot && w.expert == e, "expert %u/%u key", slot, e);
+            const int vrc = q4bp_verify_expert(&v);
+            CHECK(vrc == Q4BP_OK, "verify_expert %u/%u rc %d", slot, e, vrc);
+            const int rrc = q4bp_verify_roundtrip(&v, g);
+            CHECK(rrc == Q4BP_OK, "verify_roundtrip %u/%u rc %d", slot, e, rrc);
+            if (base_fd >= 0 && !vrc) {
+                CHECK(q4bp_rebuild_base_expert(&v, g, rebuilt, g->base_stride) == Q4BP_OK, "rebuild %u/%u", slot, e);
+                const ssize_t got = pread(base_fd, expected, g->base_stride, (off_t)(g->hi_first + (uint64_t)e * g->base_stride));
+                CHECK(got == (ssize_t)g->base_stride && !memcmp(rebuilt, expected, g->base_stride), "rebuilt blob %u/%u differs from the base file", slot, e);
+            }
+        }
+        CHECK(counted == lv.experts_present, "layer %u present %u != %u", slot, counted, lv.experts_present);
+        if (base_fd >= 0) close(base_fd);
+    }
+    q4bp_expert_view none = {0};
+    CHECK(q4bp_expert(sc, info->layer_count, 0, &none) == Q4BP_NOT_FOUND, "slot out of range");
+    CHECK(q4bp_expert(sc, 0, g->experts, &none) == Q4BP_NOT_FOUND, "expert out of range");
+    CHECK(q4bp_expert_by_key(sc, info->key_count, &none) == Q4BP_NOT_FOUND, "key out of range");
+    CHECK(q4bp_rebuild_base_expert(&none, g, rebuilt, 1) == Q4BP_INVALID, "small destination");
+    if (!failures)
+        printf("OK scope=%u layers=%u experts=%u present=%zu base_verified=%u metadata=%zu\n", info->scope, info->layer_count,
+               g->experts, present, info->base_verified, q4bp_metadata_bytes(sc));
+    free(rebuilt);
+    free(expected);
+    q4bp_close(sc);
+    return failures ? 1 : 0;
+}
