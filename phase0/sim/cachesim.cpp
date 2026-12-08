@@ -270,6 +270,9 @@ void print_result(const char * policy, int cap, double param, const Result & r, 
         for (size_t m = 0; m < h.size(); ++m) printf("%s%llu", m ? ", " : "", (unsigned long long) h[m]);
         printf("]");
     };
+    printf("}, \"domain_accesses\": {");
+    for (size_t d = 0; d < s.domains.size(); ++d)
+        printf("%s\"%s\": %llu", d ? ", " : "", s.domains[d].c_str(), (unsigned long long) r.dom_acc[d]);
     printf("}, \"layer_miss_hist\": ");
     hist(r.layer_hist);
     printf(", \"by_domain_layer_miss_hist\": {");

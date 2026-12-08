@@ -19,7 +19,7 @@ Host `m1-worker` (Apple M1, 8 GB, macOS 15.7.7), run 2026-12-08T01:21Z via `run_
 | GPU->CPU sync, empty command buffer | p50 11.8 us, p90 16.5, p99 20.9 |
 | GPU matvec idle vs 8-thread expert pread | 57.5 vs 56.2 GB/s, slowdown ratio (idle/loaded) 1.02; concurrent pread 2.80 GB/s |
 
-Reading the table: the SSD saturates at about 2.9 GB/s from QD4 up (about 1650 experts/s), and latency then grows linearly with QD (queueing, not parallelism). QD1 reaches 77% of peak, so a single in-flight expert read costs about 0.8 ms. Reading 8 experts in parallel takes about 5 ms, the same as reading them back to back.
+At QD8 the concurrent readers sustained about 1,571 probe-sized reads/s (2.92 GB/s). The 5.0 ms median is the latency of one read while eight threads are active. This run did not time a batch from dispatch to last completion, or compare it against eight serial reads at the same offsets.
 
 ## How each number was measured
 

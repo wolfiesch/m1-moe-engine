@@ -24,7 +24,11 @@ import numpy as np
 # params: classify every tensor in the GGUF and count parameters per class
 
 
-def classify(name: str) -> str:
+def classify(name: str, trunk_layers: int) -> str:
+    is_block = name.startswith("blk.")
+    # The MTP suffix contains full blocks, not just the tensors named nextn.
+    if (is_block and int(name.split(".", 2)[1]) >= trunk_layers) or "nextn" in name or ".mtp" in name:
+        return "mtp"
     if name.startswith("per_layer_token_embd"):
         return "engram_table"
     if name.startswith("token_embd"):
@@ -41,9 +45,7 @@ def classify(name: str) -> str:
         return "hyper_connections"
     if ".ple_" in name:
         return "engram_fusion"
-    if "nextn" in name or ".mtp" in name:
-        return "mtp"
-    if name.startswith("blk."):
+    if is_block:
         return "mixer_and_norms"
     return "other"
 
@@ -53,8 +55,10 @@ def cmd_params(args: argparse.Namespace) -> None:
 
     classes: dict[str, dict] = {}
     meta: dict[str, object] = {}
-    for path in args.gguf:
-        r = GGUFReader(path)
+    # Only the first shard carries architecture metadata. Resolve the trunk
+    # boundary before classifying tensors from any shard.
+    readers = [GGUFReader(path) for path in args.gguf]
+    for r in readers:
         for f in r.fields.values():
             if f.name == "general.architecture":
                 meta[f.name] = f.contents()
@@ -67,15 +71,18 @@ def cmd_params(args: argparse.Namespace) -> None:
             if isinstance(v, list) and len(v) > 64:
                 v = f"<list len={len(v)}>"
             meta[f.name] = v
+
+    arch = str(meta["general.architecture"])
+    trunk_layers = int(meta[f"{arch}.block_count"]) - int(meta.get(f"{arch}.nextn_predict_layers", 0))
+    for r in readers:
         for t in r.tensors:
-            c = classes.setdefault(classify(t.name), {"params": 0, "bytes": 0, "tensors": 0, "types": {}})
+            c = classes.setdefault(classify(t.name, trunk_layers), {"params": 0, "bytes": 0, "tensors": 0, "types": {}})
             c["params"] += int(t.n_elements)
             c["bytes"] += int(t.n_bytes)
             c["tensors"] += 1
             tn = t.tensor_type.name
             c["types"][tn] = c["types"].get(tn, 0) + int(t.n_elements)
-    arch = str(meta.get("general.architecture", "qwen4exp"))
-    out = {"meta": meta, "classes": classes, "arch": arch}
+    out = {"meta": meta, "classes": classes, "arch": arch, "trunk_layers": trunk_layers}
     Path(args.out).write_text(json.dumps(out, indent=2, default=str))
     total = sum(c["params"] for c in classes.values())
     for k, c in sorted(classes.items(), key=lambda kv: -kv[1]["params"]):
@@ -129,16 +136,17 @@ def cmd_pregate(args: argparse.Namespace) -> None:
         for l in range(L):
             actual = topk[:, l, :]
             logits_same = x[:, l, :] @ W[l].T
-            pred_same = np.argpartition(-logits_same, K, axis=1)[:, :K]
+            pred_same = np.argpartition(-logits_same, K - 1, axis=1)[:, :K]
             same_hit[l] += _overlap(pred_same, actual)
             if l + 1 < L:
                 logits_next = x[:, l, :] @ W[l + 1].T
-                order = np.argpartition(-logits_next, 16, axis=1)
+                # A partition at 16 alone does not rank the first eight of those 16.
+                order = np.argpartition(-logits_next, (K - 1, 15), axis=1)
                 actual_next = topk[:, l + 1, :]
                 next_hit8[l + 1] += _overlap(order[:, :K], actual_next)
                 next_hit16[l + 1] += _overlap(order[:, :16], actual_next)
                 if ratio is not None:
-                    order = np.argpartition(-((x[:, l, :] * ratio[l]) @ W[l + 1].T), 16, axis=1)
+                    order = np.argpartition(-((x[:, l, :] * ratio[l]) @ W[l + 1].T), (K - 1, 15), axis=1)
                     next_hit8_rs[l + 1] += _overlap(order[:, :K], actual_next)
                     next_hit16_rs[l + 1] += _overlap(order[:, :16], actual_next)
         n_tok += T
@@ -217,13 +225,14 @@ class IoModel:
     """Batch completion time for m concurrent reads, either measured or assumed."""
 
     def __init__(self, name: str, expert_rows: list[dict], expert_probe_bytes: float, k4_rows: list[dict],
-                 sync_s: float, gpu_slowdown: float, stat: str):
+                 sync_s: float, gpu_slowdown: float, stat: str, bulk_gbps: float):
         self.name, self.stat = name, stat
         self.expert = sorted(expert_rows, key=lambda r: r["qd"])
         self.k4 = sorted(k4_rows, key=lambda r: r["qd"])
         self.probe_bytes = expert_probe_bytes
         self.sync_s = sync_s
         self.gpu_slowdown = gpu_slowdown
+        self.bulk_gbps = bulk_gbps
 
     @staticmethod
     def _batch(rows: list[dict], m: int, stat: str) -> float:
@@ -246,19 +255,28 @@ class IoModel:
         return self._batch(self.k4, m, self.stat)
 
     def peak_gbps(self) -> float:
-        return max(r["gbps"] for r in self.expert)
+        return self.bulk_gbps
 
 
-def io_models(probe_path: str | None, expert_bytes: float) -> list[IoModel]:
+def io_models(probe_path: str | None, expert_bytes: float, cohorts_path: str | None) -> list[IoModel]:
+    if cohorts_path and not probe_path:
+        raise ValueError("--cohorts requires --probe for sync and bulk throughput")
     if probe_path:
         pr = json.loads(Path(probe_path).read_text())
         sync = pr["gpu_cpu_sync"]
         sync_us = sync.get("us_p50") or sync.get("shared_event", {}).get("us_p50")
         slow = (pr.get("gpu_under_io") or {}).get("slowdown_ratio") or 1.0
         out = []
-        for stat in ("lat_us_mean", "lat_us_p90"):
-            out.append(IoModel(f"m1-probe/{stat.removeprefix('lat_us_')}", pr["pread_expert"]["rows"],
-                               pr["pread_expert"]["bytes"], pr["pread_4k"]["rows"], sync_us * 1e-6, slow, stat))
+        bulk = max(r["gbps"] for r in pr["pread_expert"]["rows"])
+        if cohorts_path:
+            c = json.loads(Path(cohorts_path).read_text())
+            experts, small, size, prefix = c["expert"], c["k4"], c["expert_bytes"], "batch_us_"
+        else:
+            experts, small = pr["pread_expert"]["rows"], pr["pread_4k"]["rows"]
+            size, prefix = pr["pread_expert"]["bytes"], "lat_us_"
+        for quantile in ("mean", "p90"):
+            out.append(IoModel(f"m1-probe/{quantile}", experts, size, small,
+                               sync_us * 1e-6, slow, prefix + quantile, bulk))
         return out
     out = []
     for gbps in (2.0, 2.8, 3.5):
@@ -266,7 +284,7 @@ def io_models(probe_path: str | None, expert_bytes: float) -> list[IoModel]:
             return [{"qd": q, "lat_us_model": ASSUMED_READ_FLOOR_US + q * nbytes / (gbps * 1e9) * 1e6, "gbps": gbps}
                     for q in (1, 2, 4, 8, 16)]
         out.append(IoModel(f"assumed/{gbps}GBps", rows(expert_bytes), expert_bytes, rows(4096),
-                           ASSUMED_SYNC_US * 1e-6, 1.0, "lat_us_model"))
+                           ASSUMED_SYNC_US * 1e-6, 1.0, "lat_us_model", gbps))
     return out
 
 
@@ -275,10 +293,12 @@ def cmd_speed(args: argparse.Namespace) -> None:
     cls = params["classes"]
     meta = params["meta"]
     arch = params["arch"]
-    L = int(meta.get(f"{arch}.block_count", 40))
-    E = int(meta.get(f"{arch}.expert_count", 256))
-    K = int(meta.get(f"{arch}.expert_used_count", 8))
-    n_embd = int(meta.get(f"{arch}.embedding_length", 2048))
+    if "trunk_layers" not in params:
+        raise SystemExit("Params file predates trunk/MTP accounting; rerun params with all GGUF shards.")
+    L = params["trunk_layers"]
+    E = int(meta[f"{arch}.expert_count"])
+    K = int(meta[f"{arch}.expert_used_count"])
+    n_embd = int(meta[f"{arch}.embedding_length"])
 
     expert_params = cls["routed_experts"]["params"] / (L * E)
     expert_bytes = expert_params * BITS_EXPERT / 8
@@ -301,7 +321,7 @@ def cmd_speed(args: argparse.Namespace) -> None:
     sims = [json.loads(Path(p).read_text()) for p in args.sim]
     base = next(s for s in sims if s["min_weight"] == 0)
     policies = ["lru", "lru_per_layer", "lfu_decay", "static", "static_lru_0.5", "static_lru_0.75"]
-    ios = io_models(args.probe, expert_bytes)
+    ios = io_models(args.probe, expert_bytes, args.cohorts)
     # DRAM efficiency of decode compute: assumed 0.6/0.7, plus the probe's measured
     # 4-bit matvec efficiency (an upper bound: mixers and attention run below it)
     etas = [0.6, 0.7]
@@ -319,14 +339,17 @@ def cmd_speed(args: argparse.Namespace) -> None:
             hits = {p: interp_runs(runs, p, cap, lambda r: r["hit_rate"]) for p in policies}
             hits = {p: h for p, h in hits.items() if h is not None}
             policy = max(hits, key=hits.get)
-            belady = interp_runs(runs, "belady", cap, lambda r: r["hit_rate"])
-            k_eff = sim["avg_k"]
             domains = ["all"] + sorted(runs[0]["by_domain"])
             for dom in domains:
                 if dom == "all":
+                    k_eff = sim["avg_k"]
+                    belady = interp_runs(runs, "belady", cap, lambda r: r["hit_rate"])
                     hit = hits[policy]
                     hist = interp_runs(runs, policy, cap, lambda r: _norm_hist(r["layer_miss_hist"]))
                 else:
+                    steps = sum(runs[0]["by_domain_layer_miss_hist"][dom])
+                    k_eff = runs[0]["domain_accesses"][dom] / steps
+                    belady = interp_runs(runs, "belady", cap, lambda r, d=dom: r["by_domain"][d])
                     hit = interp_runs(runs, policy, cap, lambda r, d=dom: r["by_domain"][d])
                     hist = interp_runs(runs, policy, cap, lambda r, d=dom: _norm_hist(r["by_domain_layer_miss_hist"][d]))
                 ms = np.arange(len(hist))
@@ -342,7 +365,8 @@ def cmd_speed(args: argparse.Namespace) -> None:
                         t_tok = t_compute + t_io + t_engram_stall
                         # upper bound for perfect next-layer prediction: reads for layer l+1
                         # overlap layer l compute (slowed by concurrent I/O) and need no sync
-                        t_ideal = L * float((hist * np.maximum(t_layer * io.gpu_slowdown, batch)).sum())
+                        slowed = np.where(ms > 0, t_layer * io.gpu_slowdown, t_layer)
+                        t_ideal = L * float((hist * np.maximum(slowed, batch)).sum()) + t_engram_stall
                         misses = L * float((hist * ms).sum())
                         rows.append({
                             "machine": machine, "cache_experts": cap, "cache_share": cap / (L * E),
@@ -360,7 +384,7 @@ def cmd_speed(args: argparse.Namespace) -> None:
     pf = []
     for p in base["prefill"]:
         for io in ios:
-            if io.stat == "lat_us_p90":
+            if io.stat.endswith("_p90"):
                 continue
             t_io = p["loads_per_token"] * expert_bytes / (io.peak_gbps() * 1e9)
             t_cmp = flops_per_token / (0.5 * M1_GPU_TFLOPS * 1e12)
@@ -370,7 +394,9 @@ def cmd_speed(args: argparse.Namespace) -> None:
     out = {
         "constants": {"m1_bw_gbps": M1_BW_GBPS, "m1_gpu_tflops": M1_GPU_TFLOPS, "bits_expert": BITS_EXPERT,
                       "resident_bits": 5.0, "machines": MACHINES, "kv_and_state": KV_AND_STATE, "scratch": SCRATCH,
-                      "probe": args.probe, "assumed_sync_us": None if args.probe else ASSUMED_SYNC_US},
+                      "probe": Path(args.probe).name if args.probe else None,
+                      "cohorts": Path(args.cohorts).name if args.cohorts else None,
+                      "assumed_sync_us": None if args.probe else ASSUMED_SYNC_US},
         "model": {"layers": L, "experts": E, "k": K, "n_embd": n_embd, "expert_params": expert_params,
                   "expert_bytes": expert_bytes, "resident_params": resident_params, "resident_bytes": resident_bytes,
                   "active_params": active_params, "engram_rows_per_token": engram_rows, "first_ple_layer": first_ple},
@@ -396,6 +422,7 @@ def main() -> None:
     p.add_argument("--gguf", help="model GGUF (part 1) to read hc_ffn_norm gammas for the rescaled predictor")
     p = sub.add_parser("speed"); p.add_argument("--params", required=True); p.add_argument("--sim", action="append", required=True); p.add_argument("--out", required=True)
     p.add_argument("--probe", help="m1-probe.json from phase0/probe; without it the I/O model uses assumed constants")
+    p.add_argument("--cohorts", help="fixed-cohort dispatch-to-last-read timings; otherwise approximate with per-read latency")
     args = ap.parse_args()
     {"params": cmd_params, "pregate": cmd_pregate, "speed": cmd_speed}[args.cmd](args)
 

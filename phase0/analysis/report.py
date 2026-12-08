@@ -86,6 +86,7 @@ def main() -> None:
           "- **Min weight:** experts whose normalized router weight is below it are skipped (adaptive K); the top expert is always kept.",
           f"- **η:** fraction of the 68.25 GB/s bus that compute achieves; {eta_probe:g} is the probe's 4-bit matvec, an upper bound.",
           "- **Ideal pre-gate:** every miss for layer l+1 is fetched during layer l compute, with no sync stall.",
+          "- Mean and p90 are read-cost scenarios; neither is an end-to-end throughput percentile.",
           "- **Bandwidth-only:** the earlier model (misses x bytes / peak SSD rate) for comparison; it ignores queue-depth latency and sync.", ""]
 
     L += ["## Cache hit rate by policy (min weight 0, test stream)", ""]
@@ -130,7 +131,7 @@ def main() -> None:
     L += table(["Predictor", "Recall"], rows)
     L += ["", f"{pregate['tokens']:,} tokens from {len(pregate['docs'])} documents with captured router inputs.", ""]
 
-    L += ["## Prefill (2,048-token chunks, read in bulk at peak SSD rate)", ""]
+    L += ["## Prefill (chunk-size sweep, bulk reads at peak SSD rate)", ""]
     rows = [[p["chunk"], p["pinned"], f"{p['experts_per_chunk']:.0f}", f"{p['loads_per_token']:.2f}",
              f"{p['t_io_ms_per_token']:.2f}", f"{p['t_compute_ms_per_token']:.2f}", f"{p['tok_s_serial']:.0f}"]
             for p in speed["prefill"] if p["io_model"] == "m1-probe/mean"]
@@ -158,7 +159,14 @@ def main() -> None:
 
     L += ["## Receipts", ""]
     L += [f"- {kv.split('=', 1)[0]}: {kv.split('=', 1)[1]}" for kv in a.receipt]
-    L += ["- Raw outputs: `phase0/results/*.json`, `phase0/probe/results/m1-probe.json`", ""]
+    L += ["- Model and simulation outputs: `results/*.json`",
+          "- [M1 component probe](probe/results/m1-probe.json)", ""]
+    if speed["constants"]["cohorts"]:
+        L += [("Expert-miss timing uses the [fixed-cohort samples](probe/results/m1-cohorts.json): "
+              "dispatch through last completed read, scaled by modeled expert bytes. The streaming "
+              "throughput probe above supplies bulk bandwidth only."), ""]
+    else:
+        L += ["Expert-miss timing approximates batch completion with continuous per-read latency.", ""]
 
     L += ["## Caveats", "",
           "- Every tok/s figure is a projection, not a measurement of a running engine.",

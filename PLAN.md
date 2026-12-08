@@ -9,7 +9,7 @@ keeping only the hot part of the model in RAM and streaming the rest from SSD.
 | Item | State |
 |---|---|
 | ⏳ Plan | This document, 2026-12-07 |
-| ⏳ Phase 0 feasibility receipts | Not started |
+| 🔄 Phase 0 feasibility receipts | [M1 hardware probe](phase0/probe/results/m1-probe.md) complete; full-corpus routing trace in progress |
 | 👉 Hardware | No 16 GB M1 in the fleet. `m1-worker` is an 8 GB M1 (MacBookPro17,1): same GPU and 68 GB/s bus, half the RAM |
 | ⚠️ Disk | Workstation 15 GB free, `m1-worker` 8.9 GB free (observed 2026-12-07). The packed model needs about 31 GB |
 
@@ -21,16 +21,17 @@ keeping only the hot part of the model in RAM and streaming the rest from SSD.
 | Engine memory | 18.1 GB [1] | ≤ 10 GB, budget flag | ≤ 4.5 GB on 8 GB M1 |
 | Quality | n/a | Top-1 match and KL vs reference no worse than llama.cpp UD-Q4_K_XL; 100% valid JSON on tool-call suite | Same at 3-bit cold experts |
 
-All target speeds are model-derived estimates until Phase 0 replaces them
-with measurements.
+Phase 0 combines measured M1 component costs with routing traces to project
+engine speed. End-to-end M1 throughput still requires a working engine.
 
 ## Why this is possible
 
 Qwen4-35B-A3B [3]: 40 layers laid out as 10 × (3 Gated DeltaNet + 1 Qwen Sparse
 Attention), each followed by MoE with 256 experts, 8 routed + 1 shared,
-expert width 512, hidden 2048, 4-branch gated residual (rank 256), 1-layer MTP
-head (2B), and a 20B n-gram table (`per_layer_token_embd`, 128 × 160,003,584)
-injected at layer 2 [4].
+expert width 512, hidden 2048, four hyper-connected 2048-wide residual streams
+(8192 total, mixer rank 256), a one-layer MTP head, and a 20B n-gram table
+(`per_layer_token_embd`, 128 × 160,003,584). Gather the PLE rows once at input
+for fusion at layer 2 [4].
 
 | Component | Params | 4-bit size | Read per token | Where it lives |
 |---|---|---|---|---|
@@ -39,7 +40,7 @@ injected at layer 2 [4].
 | lm_head | 0.51B | 0.29 GB | all | RAM |
 | Token embedding | 0.51B | mmap | 1 row | mmap |
 | Engram table | 20.5B | 11.5 GB (IQ4_NL) | a few rows, ~KB | SSD only |
-| MTP head | 2B | ~1.1 GB | all, if enabled | RAM, optional |
+| MTP block (excluded from Phase 0 decode) | 0.859B | 0.594 GB in the two measured GGUF shards | if enabled | Optional |
 
 Three facts make 16 GB work:
 
@@ -62,7 +63,7 @@ Three facts make 16 GB work:
 | KV 32K ctx + indexer keys + DeltaNet state | ~0.8 GB |
 | Scratch, command buffers | ~0.3 GB |
 | **Expert cache** | **~6.5 GB = ~37% of experts** |
-| MTP head (only if Phase 6 proves it pays) | 1.1 GB taken from the cache |
+| MTP block (only if Phase 6 proves it pays) | Excluded here; budget separately for the chosen packing |
 
 ### Decode speed model
 
@@ -108,7 +109,7 @@ flowchart LR
   ST -->|hit| EH[expert kernels on cached slots]
   ST -->|miss list| IO[pread misses into free slots]
   IO --> EM[expert kernels on fresh slots]
-  EH --> C[combine + gated residual + norm]
+  EH --> C[combine + hyper-connection update]
   EM --> C
   C --> LN
   C --> OUT[lm_head + sampler on GPU]
@@ -139,15 +140,15 @@ to the experiment backlog; it does not quietly lower the target.
 ### Phase 0: feasibility receipts (no engine code)
 
 1. **M1 hardware probe** (`m1-worker`): F_NOCACHE `pread` of 1.77 MB at queue
-   depth 1/4/8/16, 4 KB random reads (Engram), achievable 4-bit matvec
+   depth 1/2/4/8/16, 4 KB random reads (Engram), achievable 4-bit matvec
    bandwidth (sets the 0.7 factor), command-buffer round-trip latency, and
    GPU slowdown while SSD DMA runs (the contention claim).
 2. **Routing traces** (pc-worker, 32 GB, 1.7 TB disk): llama.cpp
-   (Qwen4 support, PR #33626 [7]) at Q8_0 with an eval callback that dumps
-   per-layer top-8 experts and weights. Also dump the router logits that layer
-   l+1's router produces from layer l's residual, to test pre-gated
-   prefetch. Corpus of ~200K tokens: chat, code, tool calls, long documents,
-   multilingual.
+   (Qwen4 support, PR #33626 [7]) at UD-Q4_K_XL with an eval callback for
+   per-layer top-8 experts and weights. Save selected router inputs and router
+   matrices to score raw and norm-rescaled next-layer predictions offline.
+   Corpus domains: chat, code, tool calls, long documents, multilingual text,
+   and the model's own generated responses.
 3. **Cache simulator**: replay traces and plot hit rate against cache size for
    LRU, aged LFU, static-hot + LRU, per-layer quotas, and Belady (the upper
    bound). Feed the result into the speed model.
@@ -175,7 +176,7 @@ pre-gated prefetch) by simulated gain before Phase 1.
 
 Built on the workstation (M5 Pro, 64 GB), where the packed model fits in RAM.
 Every kernel is diff-tested against golden activations layer by layer:
-embedding, Engram hash + fuse, 4-branch gated residual, RMSNorm, DeltaNet,
+embedding, Engram hash + fuse, four-stream hyper-connection mixer, RMSNorm, DeltaNet,
 indexer + sparse attention, router, fused expert SwiGLU, shared expert,
 lm_head, sampler. C BPE tokenizer and chat template.
 
@@ -220,7 +221,7 @@ Each one ships only if it improves tok/s and stays inside the KL budget.
 | Pre-gated prefetch (route layer l+1 from layer l's residual) | Hides misses | Flash-MoE's early routing lost 38%; retest with confidence-gated top-2 only |
 | Adaptive K (drop routed experts under a weight threshold) | −20–30% expert bytes [INFERENCE] | Quality; measure KL per threshold |
 | 3-bit cold experts, 4-bit hot | ~25% more experts fit | Quality; never 2-bit |
-| MTP self-speculation (verify 2–3 tokens per pass) | Amortizes resident reads | Costs 1.1 GB of cache; Flash-MoE broke even [5]; may win at high hit rates |
+| MTP self-speculation (verify 2–3 tokens per pass) | Amortizes resident reads | Extra weights reduce cache capacity; Flash-MoE broke even [5]; may win at high hit rates |
 | Static hot set pinned from corpus traces | Better warm start | Workload drift |
 
 **Gate:** 20 tok/s stretch, or a documented ceiling explaining what blocks it.
@@ -250,7 +251,7 @@ throttle, so sustained 5-minute runs are recorded separately.
 |---|---|---|
 | 🔴 Routing too uniform; hit rate < 70% at 37% cache | Decode < 10 tok/s | Phase 0 finds out first; then adaptive K + 3-bit cold experts |
 | 🟡 SSD and GPU contention worse on M1 | No overlap; serial pipeline | Already modeled as serial |
-| 🟡 Architecture details missing from the model card (Engram hashing, gated residual, indexer) | Wrong output | HF modeling code is the spec; llama.cpp PR [7] is the second opinion; golden activations catch drift |
+| 🟡 Architecture details missing from the model card (Engram hashing, hyper-connections, indexer) | Wrong output | HF modeling code is the spec; llama.cpp PR [7] is the second opinion; golden activations catch drift |
 | 🟡 macOS memory compressor fights the cache | Stalls | Explicit budget, `F_NOCACHE`, shrink on pressure |
 | 🟡 Tuning on M5 does not transfer | Wasted work | All tuning runs on the M1; the M5 is only for correctness |
 | 🟢 SSD wear | None: the engine only reads, never swaps | n/a |

@@ -82,6 +82,7 @@ stage_analyze() {
   uv run --script "$SRC/analysis/analyze.py" pregate --trace "$TRACE" --gguf "$MODEL" --out "$RESULTS/pregate.json"
   local probe=()
   [[ -f $SRC/probe/results/m1-probe.json ]] && probe=(--probe "$SRC/probe/results/m1-probe.json")
+  [[ -f $SRC/probe/results/m1-cohorts.json ]] && probe+=(--cohorts "$SRC/probe/results/m1-cohorts.json")
   uv run --script "$SRC/analysis/analyze.py" speed --params "$RESULTS/params.json" \
     --sim "$RESULTS/sim-minw0.json" --sim "$RESULTS/sim-minw0.02.json" --sim "$RESULTS/sim-minw0.05.json" \
     --out "$RESULTS/speed.json" "${probe[@]}"
