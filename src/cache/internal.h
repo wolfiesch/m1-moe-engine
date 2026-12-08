@@ -4,6 +4,7 @@
 #include "slab.h"
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 
 #define NONE UINT32_MAX
 
@@ -39,8 +40,9 @@ struct q4_slab {
     struct gpu_pin *gpu_pins;
     uint32_t free_slot, lru_head, lru_tail, io_head, io_tail;
     uint32_t gpu_free, gpu_free_count, gpu_limit;
-    size_t buckets;
+    size_t buckets, io_pending;  /* io_pending includes queued and active reads */
     uint64_t ready_value, cpu_pins;
+    atomic_int first_io_error; /* published by workers, independent of command records */
     bool stopping;
     pthread_mutex_t lock;
     pthread_cond_t io, changed;

@@ -125,6 +125,8 @@ static void *io_worker(void *arg) {
             err = EBADMSG;
         @autoreleasepool {
             pthread_mutex_lock(&s->lock);
+            if (err && !atomic_load_explicit(&s->first_io_error, memory_order_relaxed))
+                atomic_store_explicit(&s->first_io_error, err, memory_order_relaxed);
             if (!err && s->ready_value == UINT64_MAX) err = EOVERFLOW;
             if (slot->io_account) {
                 struct slab_io_account *a = slot->io_account;
@@ -147,6 +149,7 @@ static void *io_worker(void *arg) {
                 ((__bridge id<MTLSharedEvent>)s->ready_event).signaledValue = slot->ready_value;
                 slot->state = SLOT_READY;
             }
+            --s->io_pending;
             pthread_cond_broadcast(&s->changed);
         }
     }
@@ -202,6 +205,7 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
             if (s->io_tail != NONE) s->slots[s->io_tail].link = index;
             else s->io_head = index;
             s->io_tail = index;
+            ++s->io_pending;
             *access = SLAB_QUEUED;
             pthread_cond_signal(&s->io);
             pthread_cond_broadcast(&s->changed);
@@ -392,6 +396,7 @@ int slab_create(const packfmt *pack, id<MTLDevice> device, const q4_slab_options
     q4_slab *s = calloc(1, sizeof *s);
     if (!s) return ENOMEM;
     s->pack = pack;
+    atomic_init(&s->first_io_error, 0);
     s->sizes = (q4_slab_sizes){.slots = count, .slot_bytes = stride, .slab_bytes = count * stride,
                              .reserved_bytes = plan.reserved_total,
                              .metadata_bytes = plan.metadata_bytes - (plan.slots - count) * slab_slot_metadata()};
