@@ -1,0 +1,38 @@
+{
+ "ok": true,
+ "pack": "candidate pack directory",
+ "pack_id": "3260c91aa768d3951a5575ac23521b88",
+ "seconds": 116.5,
+ "checks": [
+  {
+   "name": "manifest and pack_id",
+   "status": "pass",
+   "detail": "pack_id 3260c91aa768d3951a5575ac23521b88 reproduced from source identity and classes"
+  },
+  {
+   "name": "files",
+   "status": "pass",
+   "detail": "42 files, sizes agree with manifest and layout"
+  },
+  {
+   "name": "resident digests",
+   "status": "pass",
+   "detail": "sha256, header and 894 tensor CRCs match"
+  },
+  {
+   "name": "expert and Engram digests",
+   "status": "pass",
+   "detail": "41 header pages, 40 expert files and 1 Engram tables re-hashed"
+  },
+  {
+   "name": "base relation",
+   "status": "pass",
+   "detail": "classes {'shared_expert': [4, 8], 'deltanet_proj': [4, 8], 'attn_proj': [4, 8], 'indexer': [8, 4]}; 594 resident tensors byte-identical to the base, 300 re-encoded; expert and Engram digests equal the base"
+  },
+  {
+   "name": "re-encoded tensors vs pinned BF16",
+   "status": "pass",
+   "detail": "300 matrices decoded in full: exact requantisation, error within half a step"
+  }
+ ]
+}

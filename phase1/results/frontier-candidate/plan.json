@@ -1,0 +1,53 @@
+{
+ "version": 1,
+ "group": 64,
+ "provisional": true,
+ "classes": {
+  "embedding": 4,
+  "lm_head": 4,
+  "router": 8,
+  "shared_expert": 8,
+  "hyper_connections": 8,
+  "deltanet_proj": 8,
+  "deltanet_ab": 8,
+  "attn_proj": 8,
+  "indexer": 4,
+  "engram_fusion": 8,
+  "engram_table": 4,
+  "mtp_fc": 8
+ },
+ "basis": {
+  "frontier": "phase1/results/kl-20261208/frontier.json: one class quantised alone, every other weight exact; excess KL over the BF16 floor 0.012335 per class at 4/5/6/8 bits",
+  "rule": "resident classes whose 4-bit excess is not noise move to 8 bit (the only widths the runtime kernels accept besides 4); everything the frontier measures at ~0 stays; the owner's explicit indexer=4 takes precedence over the base's 8",
+  "raised_4_to_8": {
+   "attn_proj": [
+    0.0224,
+    0.0005
+   ],
+   "deltanet_proj": [
+    0.0151,
+    -0.0003
+   ],
+   "shared_expert": [
+    0.0079,
+    0.0018
+   ]
+  },
+  "already_8_in_base": [
+   "router",
+   "hyper_connections",
+   "deltanet_ab",
+   "engram_fusion",
+   "mtp_fc"
+  ],
+  "left_at_4": {
+   "lm_head": "excess 0.0054 at 4 bit; +254 MB resident and +254 MB read per token at 8 bit, not taken in this candidate",
+   "embedding": "excess 0.0017 at 4 bit, a lookup (not read per token)",
+   "engram_table": "excess ~0; changing it needs a full conversion"
+  },
+  "routed_experts": "unchanged (fixed 4 bit)",
+  "lowered_8_to_4": {
+   "indexer": "owner decision (explicit indexer=4); frontier excess at 4 bit 0.00005 over the 0.012335 floor (noise); estimated 8.11 MB at 4 bit"
+  }
+ }
+}
