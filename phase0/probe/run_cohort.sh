@@ -14,7 +14,7 @@ LSHA=$(shasum -a 256 "$HERE/cohort.c" | cut -d' ' -f1)
 X "cd $D && clang -O2 -o cohort cohort.c -lpthread && shasum -a 256 cohort.c cohort > sha.txt && clang --version | head -1 > cc.txt && cat sha.txt cc.txt"
 RSHA=$(X "cd $D && sed -n 1p sha.txt | cut -d' ' -f1")
 [ "$RSHA" = "$LSHA" ] || { echo "source sha mismatch"; exit 1; }
-timeout 300 m1-exec "cd $D && COHORT_SRC_SHA=\$(sed -n 1p sha.txt | cut -d' ' -f1) COHORT_BIN_SHA=\$(shasum -a 256 cohort | cut -d' ' -f1) COHORT_COMPILER=\"\$(cat cc.txt)\" perl -e 'alarm 240; exec @ARGV' ./cohort $D $D/m1-cohorts.json 20261208 300 30" 2>&1 | tee "$R/cohort_run.log"
+timeout 300 m1-exec "cd $D && PROBE_HOST=m1-worker COHORT_SRC_SHA=\$(sed -n 1p sha.txt | cut -d' ' -f1) COHORT_BIN_SHA=\$(shasum -a 256 cohort | cut -d' ' -f1) COHORT_COMPILER=\"\$(cat cc.txt)\" perl -e 'alarm 240; exec @ARGV' ./cohort $D $D/m1-cohorts.json 20261208 300 30" 2>&1 | tee "$R/cohort_run.log"
 scp -q m1-worker:m1moe-cohort/m1-cohorts.json "$R/m1-cohorts.json"
 trap - EXIT; cleanup
 python3 - "$R" <<'PY'

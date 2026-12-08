@@ -1,0 +1,375 @@
+[
+ {
+  "check": "gpu cores cross-check",
+  "pass": true,
+  "detail": "20 vs 20"
+ },
+ {
+  "check": "probe file size on disk == requested",
+  "pass": true,
+  "detail": {
+   "samples": 29,
+   "max_observed_bytes": 1500000000,
+   "min_free_kib_observed": 66975500
+  }
+ },
+ {
+  "check": "cohort file size on disk == requested",
+  "pass": true,
+  "detail": {
+   "samples": 8,
+   "max_observed_bytes": 1500000000,
+   "min_free_kib_observed": 67069300
+  }
+ },
+ {
+  "check": "cohort counts",
+  "pass": true,
+  "detail": {
+   "expert": 2400,
+   "k4": 900,
+   "serial8": 300
+  }
+ },
+ {
+  "check": "expert qd1 n",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd1 mean",
+  "pass": true,
+  "detail": [
+   570.8323333333334,
+   570.8
+  ]
+ },
+ {
+  "check": "expert qd1 p90",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd2 n",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd2 mean",
+  "pass": true,
+  "detail": [
+   916.1463333333334,
+   916.1
+  ]
+ },
+ {
+  "check": "expert qd2 p90",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd3 n",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd3 mean",
+  "pass": true,
+  "detail": [
+   1242.029,
+   1242.0
+  ]
+ },
+ {
+  "check": "expert qd3 p90",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd4 n",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd4 mean",
+  "pass": true,
+  "detail": [
+   1989.0216666666668,
+   1989.0
+  ]
+ },
+ {
+  "check": "expert qd4 p90",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd5 n",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd5 mean",
+  "pass": true,
+  "detail": [
+   1812.287,
+   1812.3
+  ]
+ },
+ {
+  "check": "expert qd5 p90",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd6 n",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd6 mean",
+  "pass": true,
+  "detail": [
+   2098.7306666666664,
+   2098.7
+  ]
+ },
+ {
+  "check": "expert qd6 p90",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd7 n",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd7 mean",
+  "pass": true,
+  "detail": [
+   2599.9996666666666,
+   2600.0
+  ]
+ },
+ {
+  "check": "expert qd7 p90",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd8 n",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "expert qd8 mean",
+  "pass": true,
+  "detail": [
+   2825.4646666666667,
+   2825.5
+  ]
+ },
+ {
+  "check": "expert qd8 p90",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "k4 qd1 n",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "k4 qd1 mean",
+  "pass": true,
+  "detail": [
+   137.26600000000002,
+   137.3
+  ]
+ },
+ {
+  "check": "k4 qd1 p90",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "k4 qd4 n",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "k4 qd4 mean",
+  "pass": true,
+  "detail": [
+   164.64666666666668,
+   164.6
+  ]
+ },
+ {
+  "check": "k4 qd4 p90",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "k4 qd8 n",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "k4 qd8 mean",
+  "pass": true,
+  "detail": [
+   170.18666666666667,
+   170.2
+  ]
+ },
+ {
+  "check": "k4 qd8 p90",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "serial8 n/mean",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "pread_expert qd1 lat order",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "pread_expert qd1 gbps ~ qd*bytes/mean_lat",
+  "pass": true,
+  "detail": [
+   2.4993,
+   2.499
+  ]
+ },
+ {
+  "check": "pread_expert qd2 lat order",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "pread_expert qd2 gbps ~ qd*bytes/mean_lat",
+  "pass": true,
+  "detail": [
+   4.6313,
+   4.6304
+  ]
+ },
+ {
+  "check": "pread_expert qd4 lat order",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "pread_expert qd4 gbps ~ qd*bytes/mean_lat",
+  "pass": true,
+  "detail": [
+   5.8474,
+   5.8467
+  ]
+ },
+ {
+  "check": "pread_expert qd8 lat order",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "pread_expert qd8 gbps ~ qd*bytes/mean_lat",
+  "pass": true,
+  "detail": [
+   6.2185,
+   6.217
+  ]
+ },
+ {
+  "check": "pread_expert qd16 lat order",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "pread_expert qd16 gbps ~ qd*bytes/mean_lat",
+  "pass": true,
+  "detail": [
+   6.5109,
+   6.5085
+  ]
+ },
+ {
+  "check": "pread_4k qd1 lat order",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "pread_4k qd1 gbps ~ qd*bytes/mean_lat",
+  "pass": true,
+  "detail": [
+   0.0477,
+   0.0477
+  ]
+ },
+ {
+  "check": "pread_4k qd4 lat order",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "pread_4k qd4 gbps ~ qd*bytes/mean_lat",
+  "pass": true,
+  "detail": [
+   0.1843,
+   0.1841
+  ]
+ },
+ {
+  "check": "pread_4k qd8 lat order",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "pread_4k qd8 gbps ~ qd*bytes/mean_lat",
+  "pass": true,
+  "detail": [
+   0.3601,
+   0.3599
+  ]
+ },
+ {
+  "check": "matvec best = max(A,B)",
+  "pass": true,
+  "detail": [
+   "92.4",
+   "175.6",
+   175.56
+  ]
+ },
+ {
+  "check": "matvec bytes",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "slowdown = idle/loaded",
+  "pass": true,
+  "detail": {
+   "matvec_gbps_idle": 178.81,
+   "matvec_gbps_with_pread_qd8": 179.53,
+   "slowdown_ratio": 0.996,
+   "pread_gbps_concurrent": 6.512
+  }
+ },
+ {
+  "check": "sync percentile order",
+  "pass": true,
+  "detail": ""
+ },
+ {
+  "check": "gpu clock table max",
+  "pass": true,
+  "detail": ""
+ }
+]

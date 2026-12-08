@@ -1,0 +1,4 @@
+dir: ~/m4probe.ISReCL
+REMOVED
+/dev/disk3s5   971319460 859516684  68533332    93% 10700885 685333320    2%   /System/Volumes/Data
+2026-12-08T04:10:10Z

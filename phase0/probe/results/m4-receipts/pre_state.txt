@@ -1,0 +1,7 @@
+/dev/disk3s5   971319460 859529776  68520240    93% 10700878 685202400    2%   /System/Volumes/Data
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     4235.
+Pages active:                                 439463.
+Pages inactive:                               451719.
+The system has 25769803776 (1572864 pages with a page size of 16384).
+System-wide memory free percentage: 59%

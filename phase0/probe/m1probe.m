@@ -240,6 +240,7 @@ int main(int argc, char **argv) {
   if (argc < 3) { fprintf(stderr, "usage: %s scratch_dir out.json [file_bytes]\n", argv[0]); return 2; }
   const char *dir = argv[1], *outp = argv[2];
   uint64_t fbytes = argc > 3 ? strtoull(argv[3], 0, 10) : 1500000000ull;
+  uint64_t fwrite_bytes = fbytes;  // exact requested file size (written in full); timed reads stay inside the 16 KiB-aligned prefix
   fbytes &= ~(ALIGN16K - 1);
   char path[1024]; snprintf(path, sizeof path, "%s/probe.bin", dir);
 
@@ -248,12 +249,13 @@ int main(int argc, char **argv) {
   char chip[128] = "?"; sz = sizeof chip; sysctlbyname("machdep.cpu.brand_string", chip, &sz, NULL, 0);
   uint64_t memsize = 0; sz = sizeof memsize; sysctlbyname("hw.memsize", &memsize, &sz, NULL, 0);
   char host[128] = "?"; gethostname(host, sizeof host);
+  const char *label = getenv("PROBE_HOST"); if (!label || !*label) label = host;  // host label in the JSON; run_m1.sh passes m1-worker
   char date[64]; time_t tt = time(NULL); struct tm tmv; gmtime_r(&tt, &tmv); strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%SZ", &tmv);
-  note("test file %llu bytes, created with F_NOCACHE writes + F_FULLFSYNC; all timed preads use F_NOCACHE on a fresh fd, 16 KiB-aligned page-aligned buffers, random 16 KiB-aligned offsets (xorshift64, per-thread seeds)", (unsigned long long)fbytes);
+  note("test file %llu bytes written (reads use the 16 KiB-aligned first %llu bytes), created with F_NOCACHE writes + F_FULLFSYNC; all timed preads use F_NOCACHE on a fresh fd, 16 KiB-aligned page-aligned buffers, random 16 KiB-aligned offsets (xorshift64, per-thread seeds)", (unsigned long long)fwrite_bytes, (unsigned long long)fbytes);
 
   // ---- file
   uint64_t t0 = now_ns();
-  int wfd = create_file(path, fbytes); if (wfd < 0) return 1; close(wfd);
+  int wfd = create_file(path, fwrite_bytes); if (wfd < 0) return 1; close(wfd);
   fprintf(stderr, "created %.1f MB in %.1fs\n", fbytes / 1e6, (now_ns() - t0) / 1e9);
   int fd = open_nocache(path); if (fd < 0) { perror("open"); return 1; }
 
@@ -400,7 +402,7 @@ emit:;
   close(fd); unlink(path);
 
   FILE *f = fopen(outp, "w");
-  fprintf(f, "{\n  \"host\": \"m1-worker\", \"date\": \"%s\", \"macos\": \"%s\", \"chip\": \"%s\", \"ram_gb\": %llu,\n", date, osver, chip, (unsigned long long)(memsize >> 30));
+  fprintf(f, "{\n  \"host\": \"%s\", \"date\": \"%s\", \"macos\": \"%s\", \"chip\": \"%s\", \"ram_gb\": %llu,\n", label, date, osver, chip, (unsigned long long)(memsize >> 30));
   fprintf(f, "  \"load_avg_at_start\": [%.2f, %.2f, %.2f],\n  \"notes\": [\n", la[0], la[1], la[2]);
   for (int i = 0; i < g_nnotes; i++) fprintf(f, "    \"%s\"%s\n", g_notes[i], i + 1 < g_nnotes ? "," : "");
   fprintf(f, "  ],\n");

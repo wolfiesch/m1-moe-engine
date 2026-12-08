@@ -1,0 +1,3 @@
+  |   "model" = "Apple M4 Pro"
+  |   "gpu-core-count" = 20
+  |   "IOClass" = "AGXAcceleratorG16X"

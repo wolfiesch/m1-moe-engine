@@ -1,0 +1,23 @@
+NOTE: test file 1500000000 bytes written (reads use the 16 KiB-aligned first 1499987968 bytes), created with F_NOCACHE writes + F_FULLFSYNC; all timed preads use F_NOCACHE on a fresh fd, 16 KiB-aligned page-aligned buffers, random 16 KiB-aligned offsets (xorshift64, per-thread seeds)
+created 1500.0 MB in 1.6s
+NOTE: cold check (F_NOCACHE, same 300 offsets read twice, QD1, 1.77 MB): pass1 p50 527 us, pass2 p50 539 us (equal => not served from page cache)
+expert qd= 1 reads=4040 p50=520 p99=14468 us  2.499 GB/s
+expert qd= 2 reads=7489 p50=758 p99=2006 us  4.630 GB/s
+expert qd= 4 reads=9452 p50=1219 p99=2985 us  5.847 GB/s
+expert qd= 8 reads=10054 p50=2284 p99=6193 us  6.217 GB/s
+expert qd=16 reads=10531 p50=4478 p99=7008 us  6.508 GB/s
+4k qd= 1 reads=34970 p50=79.9 p99=130.0 us  0.0477 GB/s
+4k qd= 4 reads=134835 p50=84.7 p99=137.3 us  0.1841 GB/s
+4k qd= 8 reads=263623 p50=84.9 p99=141.7 us  0.3599 GB/s
+NOTE: matvec data: 640 matrices of 2048 x 512 Q4 (32-weight blocks, 16 B nibbles + fp16 scale = 4.5 bit/weight, 589824 B/matrix) = 377.5 MB of weights, device: Apple M4 Pro; one expert (3 such matrices) = 1.77 MB
+NOTE: matvec correctness: GPU output matches fp64 CPU reference on 6 rows (max rel err 1.83e-07)
+matvec A 92.4 GB/s  B 175.6 GB/s
+NOTE: matvec variants (median of 40 after 10 warmups, wall time commit->waitUntilCompleted of one dispatch over all 640 matrices): A (simdgroup per row, 8 B/lane) 92.4 GB/s; B (uint4/lane, 2 rows/simdgroup) 175.6 GB/s; headline = better one (B)
+NOTE: sync (2000 iters each after 200 warmups, serial dependent iterations, wall time from before commandBuffer creation): shared_event = trivial 1-thread kernel then encodeSignalEvent, CPU spins on signaledValue; empty_cb = empty commandBuffer commit+waitUntilCompleted
+NOTE: sync extras (us p50/p90/p99): shared_event with blocking waitUntilSignaledValue 83.1/92.4/158.9; trivial-kernel cb commit+waitUntilCompleted 85.7/88.4/138.0
+sync shared_event p50 75.9 p99 119.0; empty_cb p50 12.5 p99 27.9
+round 0: idle 177.9 loaded 179.7 GB/s, concurrent pread 6.512 GB/s
+round 1: idle 179.2 loaded 177.5 GB/s, concurrent pread 5.832 GB/s
+round 2: idle 178.8 loaded 179.5 GB/s, concurrent pread 6.523 GB/s
+NOTE: gpu_under_io: 3 alternating rounds of (60 matvec reps idle) vs (8 pread threads, 1.77 MB F_NOCACHE, 0.5 s ramp, then 60 matvec reps); values are medians over rounds; slowdown_ratio = idle/loaded (>1 means GPU slower under IO); per-round idle 177.9/178.8/179.2 loaded 177.5/179.5/179.7 GB/s
+NOTE: control WITHOUT F_NOCACHE (same offsets, QD1): pass1 p50 499 us, pass2 p50 101 us => page-cache hits are visibly faster, so the F_NOCACHE numbers above are device reads

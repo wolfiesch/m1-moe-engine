@@ -1,0 +1,21 @@
+date_utc: 2026-12-08T04:09:25Z
+Wolfgangs-MacBook-Pro.local
+20:09  up 49 days,  4:18, 1 user, load averages: 4.98 4.04 3.53
+machdep.cpu.brand_string: Apple M4 Pro
+hw.model: Mac16,8
+hw.memsize: 25769803776
+hw.ncpu: 14
+hw.physicalcpu: 14
+hw.logicalcpu: 14
+hw.perflevel0.logicalcpu: 10
+hw.perflevel1.logicalcpu: 4
+hw.perflevel0.name: Performance
+hw.perflevel1.name: Efficiency
+kern.osproductversion: 26.6.2
+kern.osversion: 25G83
+hw.pagesize: 16384
+hw.l2cachesize: 4194304
+hw.cachelinesize: 128
+ProductName:		macOS
+ProductVersion:		26.6.2
+BuildVersion:		25G83

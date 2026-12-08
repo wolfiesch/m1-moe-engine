@@ -2,18 +2,20 @@
 # requires-python = ">=3.11"
 # dependencies = ["numpy>=2", "pyyaml>=6", "tqdm>=4"]
 # ///
-"""Phase 0 analysis: model byte accounting, pre-gating accuracy, and the M1 speed model.
+"""Phase 0 analysis: model byte accounting, pre-gating accuracy, and hardware speed models.
 
 Run with PYTHONPATH pointing at llama.cpp/gguf-py (the checkout that knows qwen4exp).
 
   analyze.py params   --gguf PART1.gguf [--gguf PART2.gguf]      -> params.json
   analyze.py pregate  --trace DIR [--gguf PART1.gguf]           -> pregate.json
-  analyze.py speed    --params params.json --sim sim.json [...] [--probe m1-probe.json] -> speed.json
+  analyze.py speed    --params params.json --sim sim.json [...] [--probe m1-probe.json]
+                       [--m4-probe m4-probe.json]              -> speed.json
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 from pathlib import Path
@@ -175,7 +177,7 @@ def _overlap(pred: np.ndarray, actual: np.ndarray) -> int:
 
 
 # ---------------------------------------------------------------------------
-# speed: combine byte accounting, simulated misses and M1 I/O + sync costs
+# speed: combine byte accounting, simulated misses and per-hardware I/O + sync costs
 #
 # Decode is modelled layer by layer. A layer whose routed experts all hit the cache
 # costs only its share of DRAM-bound compute. A layer with m >= 1 misses also pays a
@@ -185,11 +187,23 @@ def _overlap(pred: np.ndarray, actual: np.ndarray) -> int:
 
 M1_BW_GBPS = 68.25  # LPDDR4X-4266, 128-bit
 M1_GPU_TFLOPS = 2.6  # 8-core GPU, fp16/fp32 peak
+M4_BW_GBPS = 273.0
+M4_BW_SOURCE = "https://www.apple.com/newsroom/2024/10/apple-introduces-m4-pro-and-m4-max/"
+APPLE9_SOURCE = "https://stonesjtu.github.io/2026/09/09/apple-gpu-evolution/#gpu-evolution"
+APPLE9_LANES_PER_CORE = 128  # 4 shader cores × 32 SIMD lanes
+FLOPS_PER_FMA = 2
+PREFILL_PEAK_FRACTION = 0.5
+ASSUMED_ETAS = (0.6, 0.7)
 BITS_EXPERT = 4.5  # 4-bit affine, group 64, fp16 scale + bias
-MACHINES = {
+M1_TARGETS = {
     # usable engine budget after leaving ~6 GB to macOS and apps (16 GB) or ~3.5 GB (8 GB)
     "M1 16 GB": 10.0e9,
     "M1 8 GB": 4.5e9,
+}
+M4_TARGETS = {
+    # User-specified usable engine budgets; both use the same measured hardware inputs.
+    "M4 Pro 24 GB (clean)": 16.0e9,
+    "M4 Pro 24 GB (shared)": 12.0e9,
 }
 KV_AND_STATE = 0.8e9  # 32K context KV + indexer keys + DeltaNet state
 SCRATCH = 0.3e9
@@ -258,24 +272,19 @@ class IoModel:
         return self.bulk_gbps
 
 
-def io_models(probe_path: str | None, expert_bytes: float, cohorts_path: str | None) -> list[IoModel]:
-    if cohorts_path and not probe_path:
-        raise ValueError("--cohorts requires --probe for sync and bulk throughput")
-    if probe_path:
-        pr = json.loads(Path(probe_path).read_text())
-        sync = pr["gpu_cpu_sync"]
-        sync_us = sync.get("us_p50") or sync.get("shared_event", {}).get("us_p50")
+def io_models(probe_name: str, pr: dict | None, expert_bytes: float, c: dict | None) -> list[IoModel]:
+    if pr is not None:
+        sync_us = sync_p50(pr)
         slow = (pr.get("gpu_under_io") or {}).get("slowdown_ratio") or 1.0
         out = []
         bulk = max(r["gbps"] for r in pr["pread_expert"]["rows"])
-        if cohorts_path:
-            c = json.loads(Path(cohorts_path).read_text())
+        if c is not None:
             experts, small, size, prefix = c["expert"], c["k4"], c["expert_bytes"], "batch_us_"
         else:
             experts, small = pr["pread_expert"]["rows"], pr["pread_4k"]["rows"]
             size, prefix = pr["pread_expert"]["bytes"], "lat_us_"
         for quantile in ("mean", "p90"):
-            out.append(IoModel(f"m1-probe/{quantile}", experts, size, small,
+            out.append(IoModel(f"{probe_name}/{quantile}", experts, size, small,
                                sync_us * 1e-6, slow, prefix + quantile, bulk))
         return out
     out = []
@@ -286,6 +295,95 @@ def io_models(probe_path: str | None, expert_bytes: float, cohorts_path: str | N
         out.append(IoModel(f"assumed/{gbps}GBps", rows(expert_bytes), expert_bytes, rows(4096),
                            ASSUMED_SYNC_US * 1e-6, 1.0, "lat_us_model", gbps))
     return out
+
+
+def sync_p50(probe: dict) -> float:
+    sync = probe["gpu_cpu_sync"]
+    return sync.get("us_p50") or sync.get("shared_event", {}).get("us_p50")
+
+
+def positive_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value < float("inf")
+
+
+def m4_gpu_peak(probe: dict) -> dict:
+    if probe.get("chip") not in ("Apple M4 Pro", "M4 Pro"):
+        raise SystemExit("--m4-probe must have chip 'Apple M4 Pro'.")
+    cores = probe.get("gpu_cores")
+    if type(cores) is not int or cores <= 0:
+        raise SystemExit("--m4-probe must report a positive integer gpu_cores.")
+    clock = probe.get("gpu_max_clock_mhz")
+    if clock is None:
+        # Apple9 SIMD-group FP16: 4.04 TFLOPS for the 10-core base M4.
+        clock = 4.04e6 / (10 * APPLE9_LANES_PER_CORE * FLOPS_PER_FMA)
+        clock_source = "inferred from the source's 4.04 TFLOPS for 10-core M4"
+    else:
+        if not positive_number(clock):
+            raise SystemExit("--m4-probe gpu_max_clock_mhz must be positive when present.")
+        clock_source = "host GPU OPP table maximum (not a runtime clock measurement)"
+    return {
+        "tflops": cores * APPLE9_LANES_PER_CORE * FLOPS_PER_FMA * clock / 1e6,
+        "cores": cores, "lanes_per_core": APPLE9_LANES_PER_CORE, "flops_per_fma": FLOPS_PER_FMA,
+        "clock_mhz": clock, "clock_source": clock_source, "precision": "Apple9 SIMD FP16", "source": APPLE9_SOURCE,
+    }
+
+
+def load_artifact(path: str | None) -> tuple[dict | None, dict | None]:
+    if path is None:
+        return None, None
+    p = Path(path)
+    data = p.read_bytes()
+    return json.loads(data), {"file": p.name, "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def hardware_profiles(args: argparse.Namespace, expert_bytes: float) -> dict[str, tuple[dict, list[IoModel]]]:
+    profiles = {}
+    specs = [
+        ("m4", "Apple M4 Pro", M4_TARGETS, M4_BW_GBPS, M4_BW_SOURCE, args.m4_probe, args.m4_cohorts),
+        ("m1", "Apple M1", M1_TARGETS, M1_BW_GBPS, "LPDDR4X-4266, 128-bit", args.probe, args.cohorts),
+    ]
+    for key, chip, targets, bw, bw_source, probe_path, cohorts_path in specs:
+        probe_flag = "--m4-probe" if key == "m4" else "--probe"
+        if cohorts_path and not probe_path:
+            cohorts_flag = "--m4-cohorts" if key == "m4" else "--cohorts"
+            raise SystemExit(f"{cohorts_flag} requires {probe_flag} for sync and bulk throughput.")
+        if key == "m4" and not probe_path:
+            continue
+        probe, probe_artifact = load_artifact(probe_path)
+        cohorts, cohort_artifact = load_artifact(cohorts_path)
+        receipt = (cohorts or {}).get("receipt", {})
+        mv = probe["metal_q4_matvec"]["gbps_effective"] if probe is not None else None
+        if key == "m4":
+            gpu_peak = m4_gpu_peak(probe)
+            if receipt.get("chip") not in (None, "Apple M4 Pro", "M4 Pro"):
+                raise SystemExit("--m4-cohorts chip does not match the M4 Pro profile.")
+            if not all(positive_number(v) for v in (mv, sync_p50(probe), probe["gpu_under_io"]["slowdown_ratio"])):
+                raise SystemExit("--m4-probe must report positive matvec bandwidth, sync time, and GPU contention ratio.")
+        else:
+            gpu_peak = {"tflops": M1_GPU_TFLOPS, "cores": 8, "precision": "FP16/FP32", "source": "legacy nominal peak"}
+        ios = io_models(f"{key}-probe", probe, expert_bytes, cohorts)
+        profile = {
+            "chip": chip, "targets": targets, "bw_gbps": bw, "bw_source": bw_source, "gpu_peak": gpu_peak,
+            "prefill_peak_fraction": PREFILL_PEAK_FRACTION, "assumed_etas": ASSUMED_ETAS,
+            "measured_matvec_gbps": mv, "measured_eta": round(mv / bw, 3) if mv else None,
+            "probe": probe_artifact, "cohorts": cohort_artifact,
+            "read_timing": "fixed-cohort" if cohorts is not None else ("per-read" if probe is not None else "assumed"),
+            "io_models": {io.name: {"bulk_gbps": io.peak_gbps(), "sync_us": io.sync_s * 1e6,
+                                    "gpu_slowdown": io.gpu_slowdown} for io in ios},
+        }
+        if cohorts is not None:
+            profile["cohort_receipt"] = {k: receipt[k] for k in (
+                "start", "end", "source_sha256", "binary_sha256", "cohorts_per_row", "warmup_cohorts_per_row",
+            ) if k in receipt}
+            profile["cohort_timings"] = {
+                label: [{k: r[k] for k in ("qd", "batch_us_mean", "batch_us_p90")} for r in cohorts[label]]
+                for label in ("expert", "k4")
+            }
+            profile["cohort_expert_bytes"] = cohorts["expert_bytes"]
+        if probe is None:
+            profile["assumed_read_floor_us"] = ASSUMED_READ_FLOOR_US
+        profiles[key] = profile, ios
+    return profiles
 
 
 def cmd_speed(args: argparse.Namespace) -> None:
@@ -321,17 +419,17 @@ def cmd_speed(args: argparse.Namespace) -> None:
     sims = [json.loads(Path(p).read_text()) for p in args.sim]
     base = next(s for s in sims if s["min_weight"] == 0)
     policies = ["lru", "lru_per_layer", "lfu_decay", "static", "static_lru_0.5", "static_lru_0.75"]
-    ios = io_models(args.probe, expert_bytes, args.cohorts)
-    # DRAM efficiency of decode compute: assumed 0.6/0.7, plus the probe's measured
-    # 4-bit matvec efficiency (an upper bound: mixers and attention run below it)
-    etas = [0.6, 0.7]
-    if args.probe:
-        mv = json.loads(Path(args.probe).read_text())["metal_q4_matvec"]["gbps_effective"]
-        if mv:
-            etas.append(round(mv / M1_BW_GBPS, 3))
+    profiles = hardware_profiles(args, expert_bytes)
+    targets = {machine: (key, budget) for key, (profile, _) in profiles.items()
+               for machine, budget in profile["targets"].items()}
 
     rows = []
-    for machine, budget in MACHINES.items():
+    for machine, (key, budget) in targets.items():
+        profile, ios = profiles[key]
+        bw = profile["bw_gbps"]
+        etas = list(ASSUMED_ETAS)
+        if (eta_probe := profile["measured_eta"]) and eta_probe not in etas:
+            etas.append(eta_probe)
         cache_bytes = budget - resident_bytes - KV_AND_STATE - SCRATCH
         cap = max(0, int(cache_bytes // expert_bytes))
         for sim in sims:
@@ -353,28 +451,33 @@ def cmd_speed(args: argparse.Namespace) -> None:
                     hit = interp_runs(runs, policy, cap, lambda r, d=dom: r["by_domain"][d])
                     hist = interp_runs(runs, policy, cap, lambda r, d=dom: _norm_hist(r["by_domain_layer_miss_hist"][d]))
                 ms = np.arange(len(hist))
+                has_miss = ms > 0
+                bytes_per_token = resident_bytes + L * k_eff * expert_bytes
+                sync_layers = L * float(hist[1:].sum())
+                misses = L * float((hist * ms).sum())
                 for io in ios:
+                    batch = np.array([io.expert_batch(int(m), expert_bytes) for m in ms])
+                    t_sync = sync_layers * io.sync_s
+                    stall = np.where(has_miss, io.sync_s + batch, 0.0)
+                    t_io = L * float((hist * stall).sum())
+                    t_engram = io.k4_batch(engram_rows) if engram_rows else 0.0
                     for eta in etas:
-                        t_compute = (resident_bytes + L * k_eff * expert_bytes) / (eta * M1_BW_GBPS * 1e9)
+                        t_compute = bytes_per_token / (eta * bw * 1e9)
                         t_layer = t_compute / L
-                        batch = np.array([io.expert_batch(int(m), expert_bytes) for m in ms])
-                        stall = np.where(ms > 0, io.sync_s + batch, 0.0)
-                        t_io = L * float((hist * stall).sum())
-                        t_engram = io.k4_batch(engram_rows) if engram_rows else 0.0
                         t_engram_stall = max(0.0, t_engram - first_ple * t_layer)
                         t_tok = t_compute + t_io + t_engram_stall
                         # upper bound for perfect next-layer prediction: reads for layer l+1
                         # overlap layer l compute (slowed by concurrent I/O) and need no sync
-                        slowed = np.where(ms > 0, t_layer * io.gpu_slowdown, t_layer)
+                        slowed = np.where(has_miss, t_layer * io.gpu_slowdown, t_layer)
                         t_ideal = L * float((hist * np.maximum(slowed, batch)).sum()) + t_engram_stall
-                        misses = L * float((hist * ms).sum())
                         rows.append({
                             "machine": machine, "cache_experts": cap, "cache_share": cap / (L * E),
                             "min_weight": sim["min_weight"], "avg_k": k_eff, "policy": policy, "domain": dom,
+                            "hardware_profile": key, "budget_bytes": budget,
                             "hit_rate": hit, "belady_hit_rate": belady, "io_model": io.name, "eta": eta,
                             "miss_layers_per_token": L * float(1 - hist[0]), "misses_per_token": misses,
                             "t_compute_ms": t_compute * 1e3, "t_io_ms": t_io * 1e3,
-                            "t_sync_ms": L * float(hist[1:].sum()) * io.sync_s * 1e3,
+                            "t_sync_ms": t_sync * 1e3,
                             "t_engram_ms": t_engram * 1e3, "t_engram_stall_ms": t_engram_stall * 1e3,
                             "tok_s": 1 / t_tok, "tok_s_pregate_ideal": 1 / t_ideal,
                             "tok_s_bandwidth_only": 1 / (t_compute + misses * expert_bytes / (io.peak_gbps() * 1e9)),
@@ -382,18 +485,21 @@ def cmd_speed(args: argparse.Namespace) -> None:
 
     # prefill: expert loads per token at the pinned set, read in bulk at peak bandwidth
     pf = []
-    for p in base["prefill"]:
-        for io in ios:
-            if io.stat.endswith("_p90"):
-                continue
-            t_io = p["loads_per_token"] * expert_bytes / (io.peak_gbps() * 1e9)
-            t_cmp = flops_per_token / (0.5 * M1_GPU_TFLOPS * 1e12)
-            pf.append({**p, "io_model": io.name, "t_io_ms_per_token": t_io * 1e3,
-                       "t_compute_ms_per_token": t_cmp * 1e3, "tok_s_serial": 1 / (t_io + t_cmp)})
+    for key, (profile, ios) in profiles.items():
+        t_cmp = flops_per_token / (profile["prefill_peak_fraction"] * profile["gpu_peak"]["tflops"] * 1e12)
+        for p in base["prefill"]:
+            for io in ios:
+                if io.stat.endswith("_p90"):
+                    continue
+                t_io = p["loads_per_token"] * expert_bytes / (io.peak_gbps() * 1e9)
+                pf.append({**p, "hardware_profile": key, "io_model": io.name, "t_io_ms_per_token": t_io * 1e3,
+                           "t_compute_ms_per_token": t_cmp * 1e3, "tok_s_serial": 1 / (t_io + t_cmp)})
 
     out = {
         "constants": {"m1_bw_gbps": M1_BW_GBPS, "m1_gpu_tflops": M1_GPU_TFLOPS, "bits_expert": BITS_EXPERT,
-                      "resident_bits": 5.0, "machines": MACHINES, "kv_and_state": KV_AND_STATE, "scratch": SCRATCH,
+                      "resident_bits": 5.0, "machines": {m: budget for m, (_, budget) in targets.items()},
+                      "hardware_profiles": {key: profile for key, (profile, _) in profiles.items()},
+                      "kv_and_state": KV_AND_STATE, "scratch": SCRATCH,
                       "probe": Path(args.probe).name if args.probe else None,
                       "cohorts": Path(args.cohorts).name if args.cohorts else None,
                       "assumed_sync_us": None if args.probe else ASSUMED_SYNC_US},
@@ -405,8 +511,8 @@ def cmd_speed(args: argparse.Namespace) -> None:
     }
     Path(args.out).write_text(json.dumps(out, indent=2))
     print(json.dumps(out["model"], indent=2))
-    first_io = ios[0].name
     for r in rows:
+        first_io = profiles[r["hardware_profile"]][1][0].name
         if r["eta"] == 0.7 and r["io_model"] == first_io and r["domain"] in ("all", "self"):
             print(f"{r['machine']:9s} {r['domain']:4s} minw={r['min_weight']:<5} K={r['avg_k']:.2f} cache={r['cache_experts']} "
                   f"({r['cache_share']:.0%}) {r['policy']:13s} hit={r['hit_rate']:.3f} (opt {r['belady_hit_rate']:.3f}) "
@@ -422,7 +528,9 @@ def main() -> None:
     p.add_argument("--gguf", help="model GGUF (part 1) to read hc_ffn_norm gammas for the rescaled predictor")
     p = sub.add_parser("speed"); p.add_argument("--params", required=True); p.add_argument("--sim", action="append", required=True); p.add_argument("--out", required=True)
     p.add_argument("--probe", help="m1-probe.json from phase0/probe; without it the I/O model uses assumed constants")
-    p.add_argument("--cohorts", help="fixed-cohort dispatch-to-last-read timings; otherwise approximate with per-read latency")
+    p.add_argument("--cohorts", help="M1 fixed-cohort dispatch-to-last-read timings; otherwise use per-read latency")
+    p.add_argument("--m4-probe", help="M4 Pro component probe; enables the clean and shared M4 Pro targets")
+    p.add_argument("--m4-cohorts", help="M4 Pro fixed-cohort timings; otherwise use the M4 Pro probe's per-read latency")
     args = ap.parse_args()
     {"params": cmd_params, "pregate": cmd_pregate, "speed": cmd_speed}[args.cmd](args)
 

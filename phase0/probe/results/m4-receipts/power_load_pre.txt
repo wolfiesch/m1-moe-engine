@@ -1,0 +1,26 @@
+Now drawing from 'AC Power'
+ -InternalBattery-0 (id=23003235)	77%; AC attached; not charging present: true
+Note: No thermal warning level has been recorded
+Note: No performance warning level has been recorded
+Note: No CPU power status has been recorded
+ SleepDisabled		1
+ Sleep On Power Button 1
+ hibernatefile        /var/vm/sleepimage
+ networkoversleep     0
+ disksleep            0
+ sleep                0 (sleep prevented by powerd, caffeinate, caffeinate)
+ displaysleep         180 (display sleep prevented by caffeinate)
+ powermode            2
+
+ %CPU %MEM COMM
+104.0 26.8 /System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/FSEvents.framework/Versions/A/Support/fseventsd
+ 74.2  4.1 ~/.omp/agent/ompclaw/updates/releases/0.13.0-222dd7ecad11/ompclaw
+  7.3  0.2 bun
+  6.2  0.1 /System/Library/CoreServices/launchservicesd
+  2.4  0.0 ~/.omp/agent/ompclaw/updates/ompclaw-supervisor
+  2.1  0.5 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+  1.8  0.0 /usr/libexec/opendirectoryd
+  1.7  0.3 /Library/SystemExtensions/<redacted>/io.tailscale.ipn.macsys.network-extension.systemextension/Contents/MacOS/io.tailscale.ipn.macsys.network-extension
+  1.7  0.0 zsh
+  1.3  0.2 /System/Library/DriverExtensions/com.apple.DriverKit-AppleBCMWLAN.dext/com.apple.DriverKit-AppleBCMWLAN
+  1.3  1.4 /System/Library/Frameworks/Virtualization.framework/Versions/A/XPCServices/com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine

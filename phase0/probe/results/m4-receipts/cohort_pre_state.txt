@@ -1,0 +1,2 @@
+/dev/disk3s5   971319460 859515676  68534340    93% 10700894 685343400    2%   /System/Volumes/Data
+20:10  up 49 days,  4:19, 1 user, load averages: 5.29 4.22 3.62

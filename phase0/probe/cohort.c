@@ -18,7 +18,9 @@
 #include <sys/sysctl.h>
 
 #define EXPERT_BYTES 1855979ull
-#define FILE_BYTES (1ull << 30)
+#ifndef FILE_BYTES
+#define FILE_BYTES (1ull << 30)  // default (M1 runs); override at build time with -DFILE_BYTES=<bytes>ull
+#endif
 #define ALIGN16K 16384ull
 #define NT 8
 
@@ -100,12 +102,13 @@ int main(int argc, char **argv) {
   double la0[3] = {0}, la1[3] = {0}; getloadavg(la0, 3);
   char path[1024]; snprintf(path, sizeof path, "%s/cohort.bin", dir);
 
-  // 1 GiB real file, F_NOCACHE writes
+  // FILE_BYTES real file (written in full, exact size), F_NOCACHE writes
   int wfd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600); if (wfd < 0) { perror("open"); return 1; }
   fcntl(wfd, F_NOCACHE, 1);
   { size_t chunk = 8u << 20; void *b; posix_memalign(&b, ALIGN16K, chunk); uint64_t s = 0x9E3779B97F4A7C15ull ^ seed;
     for (uint64_t off = 0; off < FILE_BYTES; off += chunk) { uint64_t *w = b; for (size_t i = 0; i < chunk / 8; i++) w[i] = xs64(&s);
-      if (pwrite(wfd, b, chunk, off) != (ssize_t)chunk) { perror("pwrite"); return 1; } }
+      size_t n = FILE_BYTES - off < chunk ? (size_t)(FILE_BYTES - off) : chunk;
+      if (pwrite(wfd, b, n, off) != (ssize_t)n) { perror("pwrite"); return 1; } }
     fsync(wfd); fcntl(wfd, F_FULLFSYNC, 0); free(b); }
   close(wfd);
   g_fd = open(path, O_RDONLY); if (g_fd < 0) { perror("open ro"); return 1; }
@@ -130,7 +133,8 @@ int main(int argc, char **argv) {
   wfd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600); fcntl(wfd, F_NOCACHE, 1);
   { size_t chunk = 8u << 20; void *b; posix_memalign(&b, ALIGN16K, chunk); uint64_t s = 0xC2B2AE3D27D4EB4Full ^ seed;
     for (uint64_t off = 0; off < FILE_BYTES; off += chunk) { uint64_t *w = b; for (size_t i = 0; i < chunk / 8; i++) w[i] = xs64(&s);
-      if (pwrite(wfd, b, chunk, off) != (ssize_t)chunk) { perror("pwrite"); return 1; } }
+      size_t n = FILE_BYTES - off < chunk ? (size_t)(FILE_BYTES - off) : chunk;
+      if (pwrite(wfd, b, n, off) != (ssize_t)n) { perror("pwrite"); return 1; } }
     fsync(wfd); fcntl(wfd, F_FULLFSYNC, 0); free(b); }
   close(wfd);
   g_fd = open(path, O_RDONLY); nc |= fcntl(g_fd, F_NOCACHE, 1);
@@ -177,6 +181,7 @@ int main(int argc, char **argv) {
   int ncpu = 0, npc = 0, nec = 0; sz = sizeof ncpu; sysctlbyname("hw.ncpu", &ncpu, &sz, NULL, 0);
   sz = sizeof npc; sysctlbyname("hw.perflevel0.logicalcpu", &npc, &sz, NULL, 0); sz = sizeof nec; sysctlbyname("hw.perflevel1.logicalcpu", &nec, &sz, NULL, 0);
   const char *ssha = getenv("COHORT_SRC_SHA"), *bsha = getenv("COHORT_BIN_SHA"), *comp = getenv("COHORT_COMPILER");
+  const char *label = getenv("PROBE_HOST"); if (!label || !*label) label = hostn;  // run_cohort.sh passes m1-worker
 
   FILE *f = fopen(outp, "w");
   fprintf(f, "{\n  \"expert_bytes\": %llu,\n  \"k4_bytes\": 4096,\n  \"expert\": [\n", EXPERT_BYTES);
@@ -191,7 +196,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < N; i++) fprintf(f, "%.1f%s", ser[i], i + 1 < N ? ", " : ""); fprintf(f, "]},\n"); free(c); }
   fprintf(f, "  \"receipt\": {\n");
   fprintf(f, "    \"host\": \"%s\", \"hostname\": \"%s\", \"chip\": \"%s\", \"hw_model\": \"%s\", \"macos\": \"%s\", \"ram_bytes\": %llu, \"ncpu\": %d, \"perf_cores\": %d, \"eff_cores\": %d,\n",
-          "m1-worker", hostn, chip, model, osv, (unsigned long long)mem, ncpu, npc, nec);
+          label, hostn, chip, model, osv, (unsigned long long)mem, ncpu, npc, nec);
   fprintf(f, "    \"start\": \"%s\", \"end\": \"%s\", \"load_avg_start\": [%.2f, %.2f, %.2f], \"load_avg_end\": [%.2f, %.2f, %.2f],\n", start, end, la0[0], la0[1], la0[2], la1[0], la1[1], la1[2]);
   fprintf(f, "    \"compiler\": \"%s\", \"source_sha256\": \"%s\", \"binary_sha256\": \"%s\",\n", comp ? comp : "", ssha ? ssha : "", bsha ? bsha : "");
   fprintf(f, "    \"seed\": %llu, \"cohorts_per_row\": %d, \"warmup_cohorts_per_row\": %d, \"measured_cohorts\": {\"expert\": %d, \"k4\": %d, \"serial8\": %d}, \"warmup_cohorts_total\": %d,\n", (unsigned long long)seed, N, W, total_expert, total_k4, total_serial, total_warm);

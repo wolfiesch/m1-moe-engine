@@ -1,0 +1,22 @@
+{
+  "device" : "Apple M4 Pro",
+  "has_unified_memory" : true,
+  "max_buffer_length" : 14302248960,
+  "recommended_max_working_set_bytes" : 19069665280,
+  "supported_families" : [
+    "Apple1",
+    "Apple2",
+    "Apple3",
+    "Apple4",
+    "Apple5",
+    "Apple6",
+    "Apple7",
+    "Apple8",
+    "Apple9",
+    "Common1",
+    "Common2",
+    "Common3",
+    "Metal3",
+    "Metal4"
+  ]
+}

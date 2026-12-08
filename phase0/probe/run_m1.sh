@@ -10,6 +10,6 @@ X "mkdir -p $RDIR"
 scp -q "$HERE/m1probe.m" "m1-worker:m1moe-probe/m1probe.m"
 trap 'X "rm -rf $RDIR" || true; X "df -h /System/Volumes/Data | tail -1" | tee "$HERE/results/post_state.txt"' EXIT
 X 'cd ~/m1moe-probe && clang -O2 -fobjc-arc -framework Metal -framework Foundation m1probe.m -o m1probe'
-X 'cd ~/m1moe-probe && ./m1probe ~/m1moe-probe ~/m1moe-probe/m1-probe.json 1500000000' 2>&1 | tee "$HERE/results/run.log"
+X 'cd ~/m1moe-probe && PROBE_HOST=m1-worker ./m1probe ~/m1moe-probe ~/m1moe-probe/m1-probe.json 1500000000' 2>&1 | tee "$HERE/results/run.log"
 scp -q "m1-worker:m1moe-probe/m1-probe.json" "$HERE/results/m1-probe.json"
 python3 -c "import json,sys; json.load(open('$HERE/results/m1-probe.json')); print('json ok')"

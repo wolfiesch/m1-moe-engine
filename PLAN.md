@@ -1,8 +1,8 @@
-# m1-moe-engine: Qwen4-35B-A3B on a 16 GB M1
+# m1-moe-engine: Qwen4-35B-A3B on M1 and M4 Pro
 
-One model, one chip. A from-scratch C/Objective-C + Metal engine that runs
-**Qwen4-35B-A3B with its 20B n-gram (Engram) table** on a **16 GB Apple M1** by
-keeping only the hot part of the model in RAM and streaming the rest from SSD.
+Evaluate a C/Objective-C + Metal engine for **Qwen4-35B-A3B and its 20B n-gram
+table** on M1 (8 GB and 16 GB) and M4 Pro (24 GB). Keep hot experts in RAM
+and read missing experts from SSD.
 
 ## Status and targets
 
@@ -10,7 +10,7 @@ keeping only the hot part of the model in RAM and streaming the rest from SSD.
 |---|---|
 | ⏳ Plan | This document, 2026-12-07 |
 | 🔄 Phase 0 feasibility receipts | [M1 hardware probe](phase0/probe/results/m1-probe.md) complete; full-corpus routing trace in progress |
-| 👉 Hardware | No 16 GB M1 in the fleet. `m1-worker` is an 8 GB M1 (MacBookPro17,1): same GPU and 68 GB/s bus, half the RAM |
+| Hardware | Direct probe hosts: 8 GB M1 and 24 GB M4 Pro (`Mac16,8`). The 16 GB M1 projection uses the 8 GB M1 probe. |
 | ⚠️ Disk | Workstation 15 GB free, `m1-worker` 8.9 GB free (observed 2026-12-07). The packed model needs about 31 GB |
 
 | Metric (16 GB M1) | Best known today | Target | Stretch |
@@ -21,8 +21,10 @@ keeping only the hot part of the model in RAM and streaming the rest from SSD.
 | Engine memory | 18.1 GB [1] | ≤ 10 GB, budget flag | ≤ 4.5 GB on 8 GB M1 |
 | Quality | n/a | Top-1 match and KL vs reference no worse than llama.cpp UD-Q4_K_XL; 100% valid JSON on tool-call suite | Same at 3-bit cold experts |
 
-Phase 0 combines measured M1 component costs with routing traces to project
-engine speed. End-to-end M1 throughput still requires a working engine.
+Phase 0 combines hardware-specific component measurements with a common routing
+trace. On M4 Pro, compare a 16 GB engine budget (clean) with 12 GB (shared
+with Lima). These are memory-budget scenarios; neither measures VM contention
+or end-to-end engine throughput.
 
 ## Why this is possible
 

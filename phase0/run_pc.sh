@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Phase 0 pipeline on pc-worker. Stages are idempotent; run one or several:
-#   run_pc.sh build | corpus | wait_model | smoke | self | trace | sim | analyze
+#   run_pc.sh build | corpus | wait_model | smoke | self | trace | sim | analyze | project
 # Layout (override with M1MOE_ROOT): $ROOT/{llama.cpp,models,src,corpus,traces,results,logs,tmp}
 set -euo pipefail
 
@@ -69,6 +69,7 @@ stage_trace() {
 }
 
 stage_sim() {
+  # Largest modeled cache: (16e9 - 1447995600 - 0.8e9 - 0.3e9) / 1769472 = 7602 slots.
   local caps=512,1024,1536,2048,2560,3072,3584,4096,5120,6144,8192
   for mw in 0 0.02 0.05; do
     "$BIN/cachesim" --trace "$TRACE" --caps "$caps" --min-weight "$mw" --pinned-caps 1500,3600 \
@@ -80,12 +81,24 @@ stage_analyze() {
   export PYTHONPATH=$LLAMA/gguf-py
   uv run --script "$SRC/analysis/analyze.py" params --gguf "$MODEL" --gguf "$MODEL2" --out "$RESULTS/params.json"
   uv run --script "$SRC/analysis/analyze.py" pregate --trace "$TRACE" --gguf "$MODEL" --out "$RESULTS/pregate.json"
-  local probe=()
-  [[ -f $SRC/probe/results/m1-probe.json ]] && probe=(--probe "$SRC/probe/results/m1-probe.json")
-  [[ -f $SRC/probe/results/m1-cohorts.json ]] && probe+=(--cohorts "$SRC/probe/results/m1-cohorts.json")
+  stage_project
+}
+
+# Re-run just the hardware projections/report when a probe or budget changes.
+stage_project() {
+  local p=$SRC/probe/results
   uv run --script "$SRC/analysis/analyze.py" speed --params "$RESULTS/params.json" \
     --sim "$RESULTS/sim-minw0.json" --sim "$RESULTS/sim-minw0.02.json" --sim "$RESULTS/sim-minw0.05.json" \
-    --out "$RESULTS/speed.json" "${probe[@]}"
+    --probe "$p/m1-probe.json" --cohorts "$p/m1-cohorts.json" \
+    --m4-probe "$p/m4-probe.json" --m4-cohorts "$p/m4-cohorts.json" \
+    --out "$RESULTS/speed.next.json"
+  mv "$RESULTS/speed.next.json" "$RESULTS/speed.json"
+  uv run --script "$SRC/analysis/report.py" --results "$RESULTS" \
+    --probe "$p/m1-probe.json" --m4-probe "$p/m4-probe.json" \
+    --receipt "Model=Qwen4-35B-A3B UD-Q4_K_XL, two GGUF shards" \
+    --receipt "Trace runtime=llama.cpp $(git -C "$LLAMA" rev-parse --short HEAD), CPU, no repack" \
+    --out "$RESULTS/RESULTS.next.md"
+  mv "$RESULTS/RESULTS.next.md" "$RESULTS/RESULTS.md"
 }
 
 for s in "$@"; do "stage_$s"; done
