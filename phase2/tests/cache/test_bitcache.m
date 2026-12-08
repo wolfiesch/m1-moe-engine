@@ -152,6 +152,7 @@ static void snapshot_test(const char *base_dir, const char *split_dir, packfmt *
     q4_bitcache_release(draw); /* GPU owns pins now even with no CPU handle */
     assert(q4_bitcache_begin(cache, &extra) == EAGAIN && !extra);
     assert(q4_bitcache_prefetch(work, &d, 1) == EAGAIN);
+    assert(!q4_bitcache_wait_io_idle(cache)); /* the outstanding GPU gate must not block IO drain */
     assert(q4_bitcache_destroy(cache) == EBUSY);
     gate.signaledValue = 1;
     [cb waitUntilCompleted];
@@ -163,6 +164,17 @@ static void snapshot_test(const char *base_dir, const char *split_dir, packfmt *
     assert_reads(extra, 0);
     q4_bitcache_release(extra);
     q4_bitcache_release(work);
+
+    assert(!q4_bitcache_begin(cache, &extra));
+    assert(!q4_bitcache_prefetch(extra, &b, 1));
+    assert(q4_bitcache_get_stats(extra).queued == 1);
+    q4_bitcache_release(extra);
+    assert(!q4_bitcache_wait_io_idle(cache));
+    assert(!q4_bitcache_begin(cache, &extra));
+    assert(!q4_bitcache_freeze(extra, 0, 2));
+    assert(slot_for(extra, b) < 2); /* eviction and reload finished even after its command was released */
+    assert_reads(extra, 0);
+    q4_bitcache_release(extra);
     assert(!q4_bitcache_destroy(cache));
 }
 
@@ -185,6 +197,7 @@ static void corrupt(const char *path, const q4bp_expert_view *view, bool short_r
 
 static void failure_test(const char *base_dir, const char *split_dir, id<MTLDevice> dev) {
     q4_bitcache *cache = make_cache(base_dir, split_dir, dev, 1);
+    assert(!q4_bitcache_io_error(cache));
     q4bp *sidecar;
     assert(!q4bp_open(split_dir, base_dir, &sidecar, NULL, 0));
     for (uint32_t layer = 0; layer < 2; ++layer) {
@@ -199,8 +212,10 @@ static void failure_test(const char *base_dir, const char *split_dir, id<MTLDevi
         corrupt(split_dir, &view, layer == 1);
         q4_bitcache_command *cmd;
         assert(!q4_bitcache_begin(cache, &cmd));
+        assert(q4_bitcache_io_error(cache) == (layer ? EBADMSG : 0));
         int failure = layer ? EIO : EBADMSG;
-        assert(q4_bitcache_freeze_exact(cmd, &key, 1) == failure);
+        if (layer) assert(q4_bitcache_freeze_exact(cmd, &key, 1) == failure);
+        else assert(!q4_bitcache_prefetch(cmd, &key, 1));
         assert(q4_bitcache_wait_reads(cmd) == failure && !q4_bitcache_ready_buffer(cmd));
         q4_bitcache_stats stats = q4_bitcache_get_stats(cmd);
         assert(stats.queued == 1 && stats.read_failures == 1 && !stats.reads_completed && !stats.reads_pending);
@@ -208,6 +223,8 @@ static void failure_test(const char *base_dir, const char *split_dir, id<MTLDevi
         assert(!q4_bitcache_freeze(cmd, 0, 2));
         assert(slot_for(cmd, key) == UINT32_MAX && !q4_bitcache_get_stats(cmd).snapshot_ready);
         q4_bitcache_release(cmd);
+        assert(q4_bitcache_io_error(cache) == EBADMSG);
+        assert(q4_bitcache_wait_io_idle(cache) == EBADMSG);
     }
     q4bp_close(sidecar);
     assert(!q4_bitcache_destroy(cache));

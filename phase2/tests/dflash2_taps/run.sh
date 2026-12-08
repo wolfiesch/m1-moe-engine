@@ -10,6 +10,6 @@ for k in "${kernels[@]}"; do
 done
 xcrun -sdk macosx metallib "${air[@]}" -o "$d/taps.metallib"
 clang -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework Metal \
-  "${host[@]}" src/runtime/{bind,edges,txn}.m src/layer.m src/engram.c src/packfmt/{packfmt,internal}.c \
+  "${host[@]}" src/runtime/{bind,edges,txn}.m src/layer.m src/engram.c src/packfmt/{packfmt,internal,bitplanes}.c src/cache/{slab.m,bitcache.m,budget.c} \
   phase2/diff/fixture.c phase2/tests/dflash2_taps/check.m -o "$d/check" -lz
 MTL_DEBUG_LAYER=1 "$d/check" "$d/taps.metallib"

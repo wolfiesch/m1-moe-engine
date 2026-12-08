@@ -18,7 +18,7 @@ done
 xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c src/draft/mtp.metal -o "$d/mtp.air"
 xcrun -sdk macosx metallib "${air[@]}" "$d/mtp.air" -o "$d/mtp.metallib"
 sources=("${host[@]}" src/runtime/{decoder,bind,edges,txn}.m src/draft/mtp.m src/draft/mtp_weights.c src/draft/mtp_oracle.c
-         src/layer.m src/engram.c src/packfmt/{internal,packfmt}.c src/cache/budget.c)
+         src/layer.m src/engram.c src/packfmt/{internal,packfmt,bitplanes}.c src/cache/{slab.m,bitcache.m,budget.c})
 # decoder.m links the edges kernels, so the test library carries them too.
 xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c src/runtime/edges.metal -o "$d/edges.air"
 xcrun -sdk macosx metallib "${air[@]}" "$d/edges.air" "$d/mtp.air" -o "$d/mtp.metallib"

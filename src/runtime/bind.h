@@ -14,6 +14,10 @@ NS_ASSUME_NONNULL_BEGIN
                                config:(NSDictionary *)textConfig
                                device:(id<MTLDevice>)device
                               library:(id<MTLLibrary>)lib
+                                error:(NSError * _Nullable * _Nullable)error;
+- (nullable instancetype)initWithPack:(packfmt *)pack config:(NSDictionary *)textConfig
+                               device:(id<MTLDevice>)device library:(id<MTLLibrary>)lib
+                         splitExperts:(BOOL)split batchedMoE:(BOOL)batched
                                 error:(NSError * _Nullable * _Nullable)error NS_DESIGNATED_INITIALIZER;
 
 /* The pack is borrowed only during init; keep it open separately for Engram

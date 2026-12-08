@@ -20,7 +20,7 @@ xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c src/draft/mtp.metal 
 xcrun -sdk macosx metallib "${air[@]}" "$d/edges.air" "$d/mtp.air" -o "$out/decoder.metallib"
 cp phase2/fixtures/common/config.json phase2/fixtures/common/prompt_tokens.json phase2/fixtures/common/generation_config.json "$out/"
 sources=("${host[@]}" src/runtime/{decoder,bind,edges,txn,mtp_decode}.m src/draft/mtp.m src/draft/mtp_weights.c src/draft/spec_{verify,state,loop}.c
-         src/layer.m src/engram.c src/packfmt/{internal,packfmt}.c src/cache/budget.c)
+         src/layer.m src/engram.c src/packfmt/{internal,packfmt,bitplanes}.c src/cache/{slab.m,bitcache.m,budget.c})
 objects=()
 for src in "${sources[@]}"; do
     obj="$d/${src//\//_}.o"; objects+=("$obj")

@@ -53,6 +53,18 @@ q4_bitcache_stats q4_bitcache_get_stats(q4_bitcache_command *command);
  * freeze_exact can wait for a specific key regardless of read ownership. */
 int q4_bitcache_wait_reads(q4_bitcache_command *command);
 
+/* Nonblocking sample of the first terminal worker read/integrity errno; 0
+ * until published, EINVAL for NULL. Persists for the cache lifetime, even
+ * after command release or reuse. Request backpressure and lookup failures
+ * are not latched. This does not wait for or fence pending reads. */
+int q4_bitcache_io_error(const q4_bitcache *cache);
+
+/* Recovery only: wait for all low reads to become terminal, including reads
+ * whose originating records were released. Quiesce request producers first
+ * so the drain is bounded by the slab capacity. Does not wait on GPU or
+ * release pins. Returns the latched IO errno, or EINVAL for NULL. */
+int q4_bitcache_wait_io_idle(q4_bitcache *cache);
+
 /* Freeze one immutable global [layer][expert] uint32_t table; UINT32_MAX
  * means not READY (or outside this interval). Pins every published slot.
  * No subsequent reads can change the table until the command is released

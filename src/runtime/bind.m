@@ -278,6 +278,7 @@ static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1
     q4_deltanet_weights _deltaWeights[LayerCount];
     hc_ple_weights _ple;
     float _epsilon;
+    BOOL _batchedMoE;
     id<MTLBuffer> _scratch[ScratchCount], _deltaState[LayerCount];
     Q4SparseAttentionCache *_sparseCache[LayerCount];
     uint32_t _capacity, _tileLimit, _sparseCapacity, _sparseTileLimit;
@@ -285,6 +286,12 @@ static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1
 
 - (instancetype)initWithPack:(packfmt *)pack config:(NSDictionary *)config device:(id<MTLDevice>)device
                        library:(id<MTLLibrary>)lib error:(NSError **)error {
+    return [self initWithPack:pack config:config device:device library:lib splitExperts:NO batchedMoE:NO error:error];
+}
+
+- (instancetype)initWithPack:(packfmt *)pack config:(NSDictionary *)config device:(id<MTLDevice>)device
+                       library:(id<MTLLibrary>)lib splitExperts:(BOOL)split batchedMoE:(BOOL)batched
+                         error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
     if (!pack || !device || lib.device != device) {
@@ -302,6 +309,7 @@ static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1
     }
 
     _device = device;
+    _batchedMoE = batched;
     _epsilon = delta.rms_epsilon;
     _hc = [[Q4HCMetal alloc] initWithDevice:device library:lib error:error];
     if (!_hc) return nil;
@@ -335,11 +343,13 @@ static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1
         }
         moe_resident_views w;
         if (!moe_weights(s, &w, error)) return nil;
-        _moe[layer] = moe_create(device, lib, &w, Intermediate, error);
+        _moe[layer] = batched ? moe_create_batched(device, lib, &w, Intermediate, split, error) :
+                     split ? moe_create_split(device, lib, &w, Intermediate, error) :
+                             moe_create(device, lib, &w, Intermediate, error);
         if (!_moe[layer]) return nil;
         m->moe = _moe[layer];
     }
-    for (unsigned layer = 0; layer < LayerCount; ++layer) {
+    for (unsigned layer = 0; !split && layer < LayerCount; ++layer) {
         if (!read_experts(pack, layer, device, _moe[layer], &_slabs[layer], &_tables[layer], error)) return nil;
         _models[layer].expert_slab = _slabs[layer];
         _models[layer].expert_table = _tables[layer];
@@ -354,7 +364,8 @@ static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1
     if (!tileLimit || tileLimit > capacity || capacity > PositionLimit)
         return bind_error(error, @"Native sequence limits require 0 < tile limit <= capacity <= max positions");
     moe_workspace moe;
-    if (!moe_workspace_layout(_moe[0], tileLimit, &moe))
+    if (!(_batchedMoE && tileLimit >= 4 ? moe_batched_workspace_layout(_moe[0], tileLimit, &moe) :
+                                         moe_workspace_layout(_moe[0], tileLimit, &moe)))
         return bind_error(error, @"Cannot size MoE scratch for this tile limit");
     const hc_tile tile = {tileLimit, Hidden, _epsilon};
     const uint64_t bytes[ScratchCount] = {

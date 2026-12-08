@@ -1,4 +1,5 @@
 #import "edges.h"
+#import "../kernels/moe.h"
 
 enum {
     Q4_DFLASH2_TAP_COUNT = 5,
@@ -15,13 +16,81 @@ typedef struct {
     hc_slice reads[Q4_DFLASH2_TAP_COUNT];
 } q4_dflash2_target_taps;
 
-/* Resident 40-layer reference backend. One active sequence; all methods are
- * synchronous at tile boundaries. No layer-to-host activation transfers. */
+typedef NS_ENUM(uint32_t, Q4DecoderExpertMode) {
+    Q4DecoderExpertResident = 0,
+    Q4DecoderExpertSplitExact,
+    Q4DecoderExpertSplitResearchMidpoint
+};
+
+enum {
+    Q4_DECODER_LAYERS = 40,
+    Q4_DECODER_MAX_TILE = 512,
+    Q4_DECODE_RANGE_INGRESS = 0,
+    Q4_DECODE_RANGE_LAYER0 = 1,
+    Q4_DECODE_RANGE_PLE = 41,
+    Q4_DECODE_RANGE_HEAD = 42,
+    Q4_DECODE_RANGES = 43
+};
+
+typedef struct {
+    Q4DecoderExpertMode expertMode;
+    BOOL batchedMoE;                 /* off by default; B1–3 still use control */
+    BOOL batchedAffine;             /* independent dense candidate; B1–3 stay GEMV */
+    uint32_t tileLimit;              /* 0: resident/research 32, split exact 8 */
+    uint64_t splitMemoryBudgetBytes; /* includes resident/high/low/cache metadata */
+    uint64_t splitStateReserveBytes; /* explicit budget charge for runtime state/scratch */
+} q4_decoder_options;
+
+typedef struct {
+    uint64_t host_wall_ns, cpu_encode_ns, ple_join_ns, gpu_host_wait_ns, cache_join_ns, gpu_elapsed_ns;
+    uint64_t command_buffers, gpu_host_waits, gpu_timestamped_buffers;
+    uint64_t tiles, tile_rows[Q4_DECODER_MAX_TILE+1], fast_split_tiles, split_replays, rollback_buffers;
+    uint64_t exact_recovery_buffers, exact_pread_calls, exact_pread_bytes;
+    uint64_t split_rank_routes[Q4_ROUTER_K], split_rank_misses[Q4_ROUTER_K], split_rank_midpoints[Q4_ROUTER_K];
+    uint64_t gpu_range_ticks[Q4_DECODE_RANGES], gpu_range_samples[Q4_DECODE_RANGES];
+    BOOL gpu_ranges_available;
+} q4_decoder_profile;
+
+typedef struct {
+    uint64_t metal_allocated_bytes, process_phys_footprint_bytes;
+    uint64_t split_high_bytes, split_low_bytes, split_cache_charged_bytes, split_low_slots;
+    BOOL process_phys_footprint_available;
+} q4_decoder_memory;
+
+/* Borrowed after a successful split tile; verdicts shape is [40, layerStride]
+ * and only the first tokenCount rows of each layer are valid. A reset uses
+ * a fresh nonce; ordinal numbers completed tiles within that sequence. */
+typedef struct {
+    uint8_t split_id[16];
+    uint64_t nonce, ordinal;
+    uint32_t firstToken, tokenCount, layerStride;
+    BOOL committed;
+    const moe_split_verdict *verdicts;
+} q4_decoder_route_trace;
+
+/* Native 40-layer target. Resident exact weights are the default. One
+ * active sequence, synchronous tile boundaries. Resident mode does not
+ * transfer layer activations to the host. */
 @interface Q4Decoder : NSObject
 - (instancetype)init NS_UNAVAILABLE;
 - (instancetype)initWithPackDirectory:(NSString *)path config:(NSDictionary *)textConfig
                                device:(id<MTLDevice>)device library:(id<MTLLibrary>)library
+                                error:(NSError **)error;
+- (instancetype)initWithPackDirectory:(NSString *)path config:(NSDictionary *)textConfig
+                               device:(id<MTLDevice>)device library:(id<MTLLibrary>)library
+                       splitDirectory:(NSString *)splitPath options:(q4_decoder_options)options
                                 error:(NSError **)error NS_DESIGNATED_INITIALIZER;
+/* Opt-in counters, cumulative until changed/cleared, no extra CBs or waits.
+ * Range durations are native GPU counter ticks and are absent on devices
+ * without stage sampling. Memory quantities cover different domains: do not
+ * add device allocation bytes to task physical footprint. */
+- (void)setStepProfilingEnabled:(BOOL)enabled gpuRanges:(BOOL)ranges;
+- (void)clearStepProfile;
+- (BOOL)getStepProfile:(q4_decoder_profile *)out;
+- (BOOL)getMemoryFootprint:(q4_decoder_memory *)out;
+/* Split modes only. Read before the next decode mutation. A verification
+ * trace is tentative until keep-all; keep-zero invalidates a pending trace. */
+- (BOOL)getSplitRouteTrace:(q4_decoder_route_trace *)out;
 @property(nonatomic, readonly) uint32_t vocabSize;
 - (BOOL)resetWithCapacity:(uint32_t)capacity error:(NSError **)error;
 /* Append real IDs to the current sequence. Return only the last position's

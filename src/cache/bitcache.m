@@ -259,6 +259,20 @@ q4_bitcache_stats q4_bitcache_get_stats(q4_bitcache_command *cmd) {
     return stats;
 }
 
+int q4_bitcache_io_error(const q4_bitcache *cache) {
+    return cache ? atomic_load_explicit(&cache->slab->first_io_error, memory_order_relaxed) : EINVAL;
+}
+
+int q4_bitcache_wait_io_idle(q4_bitcache *cache) {
+    if (!cache) return EINVAL;
+    q4_slab *s = cache->slab;
+    pthread_mutex_lock(&s->lock);
+    while (s->io_pending) pthread_cond_wait(&s->changed, &s->lock);
+    int err = q4_bitcache_io_error(cache);
+    pthread_mutex_unlock(&s->lock);
+    return err;
+}
+
 int q4_bitcache_wait_reads(q4_bitcache_command *cmd) {
     if (!cmd || !cmd->held) return EINVAL;
     q4_slab *s = cmd->owner->slab;
