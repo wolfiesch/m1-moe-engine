@@ -131,6 +131,8 @@ typedef struct {
  * final row is retained. Use the same queue for cooperating draft work. */
 @property(nonatomic, readonly) hc_slice lastTileHidden;
 @property(nonatomic, readonly) uint32_t lastTileCount;
+/* Physical append tile width after a successful reset. Borrowed hidden/tap rows cover at most one tile. */
+@property(nonatomic, readonly) uint32_t prefillTileLimit;
 @property(nonatomic, readonly) id<MTLCommandQueue> queue;
 @property(nonatomic, readonly) Q4NativeEdges *edges;
 - (BOOL)lmHeadBuffer:(id<MTLBuffer> *)buffer view:(q4_affine_view *)view;

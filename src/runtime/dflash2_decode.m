@@ -57,6 +57,8 @@ static NSError *where(NSError *e, NSString *context) {
     q4_dflash2_target_taps taps;
     if (![_target getDFlash2TargetTaps:&taps]) return fail(error, [NSString stringWithFormat:@"%@: the target holds no DFlash2 taps (capture off or nothing appended)", stage]);
     if (!taps.committed) return fail(error, [NSString stringWithFormat:@"%@: the target's newest taps are tentative", stage]);
+    if (taps.firstToken > _draft.contextLength)
+        return fail(error, [NSString stringWithFormat:@"%@: missing taps at position %u", stage, _draft.contextLength]);
     if (taps.firstToken > expected || taps.tokenCount > expected - taps.firstToken || taps.firstToken + taps.tokenCount != expected)
         return fail(error, [NSString stringWithFormat:@"%@: taps cover positions %u..%u but %u are committed", stage, taps.firstToken,
                             taps.firstToken + taps.tokenCount, expected]);
@@ -213,8 +215,9 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     _captureOn = YES;
     if (![_draft resetWithError:&err]) { if (error) *error = where(err, @"drafter reset"); return NO; }
     uint32_t first = 0;
+    const uint32_t tile = MIN((uint32_t)Q4_SPEC_PREFILL_TILE, _target.prefillTileLimit);
     for (uint32_t s = 0; s < count;) {
-        const uint32_t n = MIN((uint32_t)Q4_SPEC_PREFILL_TILE, count - s); const BOOL last = s + n == count;
+        const uint32_t n = MIN(tile, count - s); const BOOL last = s + n == count;
         if (![_target append:prompt + s count:n logits:NULL greedy:last ? &first : NULL error:&err]) { if (error) *error = where(err, [NSString stringWithFormat:@"target prefill chunk at %u", s]); return NO; }
         stats->target_prefill_passes++;
         /* An append exposes only its final internal tile and the next append replaces it: ingest every chunk. */

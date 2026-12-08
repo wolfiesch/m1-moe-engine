@@ -43,6 +43,7 @@ static NSError *err_of(NSString *m) { return [NSError errorWithDomain:@"fake" co
     id<MTLBuffer> _buf; uint32_t _cap, _cursor, _tile, _pendN, _pendIds[8]; uint64_t _h, _pendHash[8];
 }
 @property int failVerifyAt, failResolveAt, failAppendAt;
+@property(nonatomic) uint32_t prefillTileLimit;
 @property(nonatomic) BOOL lastResolveReplayed;
 @property uint32_t verifyCalls, resolveCalls, replayCalls, appendCalls;
 - (instancetype)initWithDevice:(id<MTLDevice>)d;
@@ -51,6 +52,7 @@ static NSError *err_of(NSString *m) { return [NSError errorWithDomain:@"fake" co
 - (instancetype)initWithDevice:(id<MTLDevice>)d {
     if (!(self = [super init])) return nil;
     _buf = [d newBufferWithLength:TILE * ROW * sizeof(float) options:MTLResourceStorageModeShared];
+    _prefillTileLimit = TILE;
     _failVerifyAt = _failResolveAt = _failAppendAt = -1; return self;
 }
 - (float *)rows { return _buf.contents; }
@@ -61,7 +63,7 @@ static NSError *err_of(NSString *m) { return [NSError errorWithDomain:@"fake" co
     if (_pendN || !_cap || !ids || !n || n > _cap - _cursor) { if (e) *e = err_of(@"append rejected"); return NO; }
     if ((int)_appendCalls++ == _failAppendAt) { _cap = 0; if (e) *e = err_of(@"injected append failure"); return NO; }
     for (uint32_t s = 0; s < n;) {
-        uint32_t c = MIN((uint32_t)TILE, n - s); [self poison];
+        uint32_t c = MIN(_prefillTileLimit, n - s); [self poison];
         for (uint32_t i = 0; i < c; ++i) { _h = mix(_h, ids[s + i]); fill_row(self.rows, i, _cursor + i, _h); }
         _cursor += c; _tile = c; s += c;
     }
@@ -171,6 +173,7 @@ static void run_case(id<MTLDevice> dev, Case c, int seed) {
     expected_of(&truth, c.count, c.max_new, eos, n_eos, want, &wantN, &wantStop);
 
     FakeTarget *t = [[FakeTarget alloc] initWithDevice:dev]; FakeDraft *d = [[FakeDraft alloc] initWithMode:c.mode truth:truth];
+    t.prefillTileLimit = seed % 2 ? TILE : 8;
     Q4SpecRunner *r = [[Q4SpecRunner alloc] initWithTarget:t draft:d targetIdentity:kId draftIdentity:kId draftName:@"fake-mtp" artifactSHA256:kSha];
     Q4SpecOptions o = {.k = c.k, .max_new = c.max_new, .eos = eos, .n_eos = n_eos, .trace = YES};
     uint32_t plain[256], spec[256]; Q4SpecStats ps, ss; NSError *err = nil;
@@ -189,7 +192,7 @@ static void run_case(id<MTLDevice> dev, Case c, int seed) {
     /* accounting against the fakes' own counters */
     CHECK(ss.rounds == t.verifyCalls && ss.target_decode_passes == t.verifyCalls && t.resolveCalls == t.verifyCalls, "%s pass accounting %llu/%u/%u", tag, ss.rounds, t.verifyCalls, t.resolveCalls);
     CHECK(ss.target_replay_rounds == t.replayCalls, "%s replay accounting %llu/%u", tag, ss.target_replay_rounds, t.replayCalls);
-    CHECK(ss.target_prefill_passes == (c.count + TILE - 1) / TILE, "%s prefill passes %llu", tag, ss.target_prefill_passes);
+    CHECK(ss.target_prefill_passes == 1 + (c.count - 1) / t.prefillTileLimit, "%s prefill passes %llu", tag, ss.target_prefill_passes);
     CHECK(ss.draft_tiles == d.tiles && ss.draft_tile_rows == d.tileRows && ss.draft_chain_steps == d.chains && ss.draft_truncations == d.truncs,
           "%s draft accounting tiles %llu/%u rows %llu/%u chain %llu/%u trunc %llu/%u", tag, ss.draft_tiles, d.tiles, ss.draft_tile_rows, d.tileRows, ss.draft_chain_steps, d.chains, ss.draft_truncations, d.truncs);
     uint64_t histMatched = 0;

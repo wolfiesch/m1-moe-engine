@@ -27,7 +27,7 @@ NS_ASSUME_NONNULL_BEGIN
 enum {
     Q4_SPEC_MAX_BATCH = 8,                    /* target inputs per verify pass: pending + up to 7 drafts */
     Q4_SPEC_MAX_DRAFT = Q4_SPEC_MAX_BATCH - 1,
-    Q4_SPEC_PREFILL_TILE = 32                 /* equals the decoder tile limit */
+    Q4_SPEC_PREFILL_TILE = 32                 /* maximum chunk requested by a speculative runner */
 };
 
 /* The part of Q4Decoder the runner uses; tests supply a host model with the same contract. */
@@ -40,6 +40,7 @@ enum {
 @property(nonatomic, readonly) BOOL lastResolveReplayed;
 @property(nonatomic, readonly) hc_slice lastTileHidden;
 @property(nonatomic, readonly) uint32_t lastTileCount;
+@property(nonatomic, readonly) uint32_t prefillTileLimit; /* nonzero after reset */
 @end
 
 @interface Q4Decoder (Q4SpecTarget) <Q4SpecTarget>
@@ -60,7 +61,7 @@ typedef struct {
     uint64_t drafted, matched, emitted, verified_inputs; /* sd_decode_stats */
     uint64_t matched_hist[Q4_SPEC_MAX_DRAFT + 1];        /* draft-carrying rounds by number of matching drafts */
     uint64_t no_draft_rounds;        /* verify passes with no draft (final-token tail, or the draft proposed nothing): rounds == sum(matched_hist) + no_draft_rounds */
-    uint64_t target_prefill_passes;  /* decoder appends issued for the prompt (32-token tiles) */
+    uint64_t target_prefill_passes;  /* target tiles for the prompt */
     uint64_t target_decode_passes;   /* single-token appends (plain) or verify passes (speculative) */
     uint64_t target_replay_rounds;   /* resolves which executed an accepted-prefix forward pass */
     uint64_t draft_tiles, draft_tile_rows, draft_chain_steps, draft_truncations;
