@@ -1,0 +1,102 @@
+{
+  "schema": "m1moe-decode-step-receipt-v1",
+  "scope": "Descriptive paired target-step observations for the captured build; not a current-checkout or product-level speedup claim.",
+  "machine": {"device": "Apple M5 Pro", "model": "Mac17,9", "architecture": "arm64", "macos": "26.5.1"},
+  "build": {
+    "source_manifest_sha256": "b000d70e6e380bbf4f37422a85cfe7a93ff1adbc0d3cba666f38ef59cb95d9b9",
+    "binary_sha256": "30d3a7fb9e56d599936bd6c4c6ff38ea66b5364d83c1ef628ead69ed9fc95035",
+    "metallib_sha256": "b1810af08c2a8031d26c5ff8857a3bb013a6377a7f35763e63f1e9b6d747e9d6",
+    "mode": "fresh isolated source; host O2 ARC C11; Metal O3 no-fast-math Metal 3.0",
+    "known_source_drift": "The current affine, Engram and edges sources changed after the captured build."
+  },
+  "input": {
+    "prompt_file": "phase2/fixtures/common/prompt_tokens.json",
+    "prompt_key": "long_ledger",
+    "prompt_sha256": "0e403794ccb70e3264df50a4df14792f1d82b38a9e7a23fefb73ea5b3930134c",
+    "base_manifest_sha256": "90eb17ccd74d833228f350527b90a4c3c778488ced0953b415e367db5562f3af"
+  },
+  "method": {
+    "runner": "phase2/tests/decode_step/run.py",
+    "control": {"mode": "resident", "batched_affine": false, "batched_moe": false},
+    "candidate": {"mode": "resident-dense", "batched_affine": true, "batched_moe": false},
+    "order": "One process per side per scenario, same binary. Process order alternated across scenarios, not within a scenario.",
+    "physical_tile_limit": 32,
+    "gpu_range_profiling": true,
+    "metal_validation": false,
+    "timeout_seconds_per_process": 40,
+    "warmups_excluded_per_process": 1,
+    "latency_scope": "Measured target-step host wall time includes CPU PLE join and GPU completion wait. Load, reset, prefix work, follow logits, and separately counted rollback are excluded. GPU host wait and GPU elapsed overlap. OS caches were not flushed."
+  },
+  "median_time_fields_ms": ["host_wall", "gpu_elapsed", "cpu_encode", "cpu_ple_join", "gpu_completion_host_wait"],
+  "samples": {
+    "b1": {
+      "work": "plain one-token append, last greedy row, no taps; dense affine remains the scalar implementation",
+      "order": ["control", "dense"], "measured_per_side": 2, "tile_rows": 1, "tiles": 1, "command_buffers": 1, "gpu_host_waits": 1,
+      "control_median_ms": [43.967854, 42.157041, 0.4654585, 0.0271665, 43.358729],
+      "dense_median_ms": [48.1139375, 43.0457075, 1.446333, 2.876604, 43.699021],
+      "greedy_ids": [198]
+    },
+    "b4-k3-target-verify": {
+      "work": "true K3 verifier transaction: anchor plus three proposals, all-row greedy head, DFlash2 taps enabled",
+      "order": ["dense", "control"], "measured_per_side": 2, "tile_rows": 4, "tiles": 1, "command_buffers": 1, "gpu_host_waits": 1,
+      "control_median_ms": [126.4733125, 119.090770, 0.553250, 2.0734165, 123.742854],
+      "dense_median_ms": [94.301208, 91.2170825, 0.5099585, 0.020854, 93.7403125],
+      "greedy_ids": [198, 198, 198, 198]
+    },
+    "b8-k7-target-verify": {
+      "work": "true K7 verifier transaction: anchor plus seven proposals, all-row greedy head, DFlash2 taps enabled",
+      "order": ["control", "dense"], "measured_per_side": 2, "tile_rows": 8, "tiles": 1, "command_buffers": 1, "gpu_host_waits": 1,
+      "control_median_ms": [212.814625, 209.490875, 0.667979, 0.382313, 211.7093335],
+      "dense_median_ms": [106.0882915, 102.7216455, 0.629792, 0.0787915, 105.344375],
+      "greedy_ids": [198, 198, 198, 198, 198, 198, 198, 248046]
+    },
+    "b16-generic": {
+      "work": "generic append, not a verifier; one last greedy row, no taps",
+      "order": ["dense", "control"], "measured_per_side": 2, "tile_rows": 16, "tiles": 1, "command_buffers": 1, "gpu_host_waits": 1,
+      "control_median_ms": [309.946875, 308.995187, 0.464292, 0.197854, 309.2083755],
+      "dense_median_ms": [151.4224585, 150.4677285, 0.449791, 0.195271, 150.698958],
+      "greedy_ids": [3874]
+    },
+    "s256": {
+      "work": "256 prompt tokens, one last greedy row after eight physical tiles",
+      "order": ["control", "dense"], "measured_per_side": 1, "tile_rows": 32, "tiles": 8, "command_buffers": 8, "gpu_host_waits": 8,
+      "control_median_ms": [4854.787000, 4784.062080, 4.418960, 60.235082, 4789.445293],
+      "dense_median_ms": [2265.492458, 2256.101913, 3.586458, 2.919709, 2258.380125],
+      "greedy_ids": [198]
+    },
+    "s512": {
+      "work": "512 prompt tokens, one last greedy row after sixteen physical tiles",
+      "order": ["dense", "control"], "measured_per_side": 1, "tile_rows": 32, "tiles": 16, "command_buffers": 16, "gpu_host_waits": 16,
+      "control_median_ms": [11150.857208, 10770.670659, 7.285795, 364.704332, 10777.653333],
+      "dense_median_ms": [5288.238542, 4967.837573, 8.333790, 302.395876, 4976.086336],
+      "greedy_ids": [17]
+    }
+  },
+  "b8_ratios_of_measured_host_wall_medians": {
+    "scalar_b8_over_dense_b8": 2.006014,
+    "dense_b8_over_dense_b1": 2.204939,
+    "scalar_b8_over_scalar_b1": 4.840232
+  },
+  "correctness": {
+    "greedy_outputs_match_between_modes": true,
+    "verifier_argmax_matches_sequential_B1": true,
+    "reject_all_checks_passed": 12,
+    "reject_all_scope": "Each mode restores the prior tap tile and matches its own clean follow logits bit-for-bit; not a cross-mode logit equivalence check. Each separate rollback uses one buffer and one host GPU wait.",
+    "full_model_split_exercised": false
+  },
+  "raw_receipt_layout": "resident[-dense]-<scenario>.jsonl",
+  "raw_receipt_sha256": {
+    "resident-b1.jsonl": "dabca42dfecea3e1f43810767fbf341febfc9e36ed5e8d0fc8175ada025b95cb",
+    "resident-b16-generic.jsonl": "8e395733365df2feb68a0a06673c611fdf8e24bac543540cea7bd88d2d8f4af0",
+    "resident-b4-k3-target-verify.jsonl": "de3968d6f0a27345120b8fe90063aec83ee58fffddb5a72f235e9429cf54ea19",
+    "resident-b8-k7-target-verify.jsonl": "e77448cd26d886e53e309a2571d4d9f7db57565263a07298b6d6984ca8556aae",
+    "resident-dense-b1.jsonl": "51383e2d2141c83106b08f69d3515d80910eb2e50050535c88b8c1dc8ac83a7f",
+    "resident-dense-b16-generic.jsonl": "f7557a0bd8db57fe0b2c3448226d9be9cb466941a3a825829425307d40ae7083",
+    "resident-dense-b4-k3-target-verify.jsonl": "52585a81c89ac1224182bc8344fd1a0c0d21c5912cfa015180e9276e56816a8d",
+    "resident-dense-b8-k7-target-verify.jsonl": "634b8615e7296c2237b11f45a70fc7332d686e29d73e407286f409fcb0817813",
+    "resident-dense-s256.jsonl": "14a679f8454751517fa7829696c0487ca32751d2a82d5acf89d180d11487a7e4",
+    "resident-dense-s512.jsonl": "8f600f34a0b228679e00a1f8cb912af3f9c623e98ea1f5a50ddcc4b96b782edc",
+    "resident-s256.jsonl": "afb073142287a4f95791af40a128541b283351d6f74b98f2ac110a8335096f86",
+    "resident-s512.jsonl": "2b9a468beb907fdf25f045ae10efa92aa6a7127c249bf353d07bdb5fc4ac2dcb"
+  }
+}
