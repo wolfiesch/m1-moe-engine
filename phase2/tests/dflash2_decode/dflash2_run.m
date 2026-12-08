@@ -362,6 +362,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         @"target_options":@{@"batched_affine":@(targetOptions.batchedAffine), @"deferred_engram":@(targetOptions.deferredEngram),
                             @"prefix_commit":@(targetOptions.prefixCommit), @"b1_affine":@(targetOptions.b1Affine),
                             @"legacy_midpoint_gain":@(targetOptions.legacyMidpointGain),
+                            @"midpoint_gain_mode":dec.usesCalibratedMidpointGain ? @"calibrated" :
+                                (targetOptions.expertMode == Q4DecoderExpertSplitResearchMidpoint ? @"unity" : @"not_applicable"),
                             @"step_profile":@(profileTarget), @"expert_mode":expertMode,
                             @"budget_bytes":@(targetOptions.splitMemoryBudgetBytes), @"base_state_bytes":@(baseReserve),
                             @"state_plus_draft_payload_bytes":@(targetOptions.splitStateReserveBytes)},

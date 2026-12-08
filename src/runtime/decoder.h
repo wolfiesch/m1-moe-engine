@@ -110,6 +110,7 @@ typedef struct {
 - (BOOL)getMemoryFootprint:(q4_decoder_memory *)out;
 /* Startup only, not cleared with the per-step profile. NO if no seed was supplied. */
 - (BOOL)getLo2SeedStartup:(q4_decoder_seed_startup *)out;
+@property(nonatomic, readonly) BOOL usesCalibratedMidpointGain;
 /* Split modes only. Read before the next decode mutation. A verification
  * trace is tentative until keep-all; keep-zero invalidates a pending trace. */
 - (BOOL)getSplitRouteTrace:(q4_decoder_route_trace *)out;
