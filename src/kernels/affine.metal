@@ -29,6 +29,9 @@ kernel void q4_affine_project(device const uchar *w [[buffer(0)]], device const 
     }
 }
 
+#ifdef M1MOE_PACKED_AFFINE
+#include "affine_packed.inc"
+#else
 // Group-64 layout gives each SIMD32 lane two consecutive baseline steps,
 // separated by 32 columns. Hoist scale/bias across those steps and keep the
 // lane's FMA chain and SIMD reduction in the original order.
@@ -140,3 +143,4 @@ kernel void q4_affine_project_tile(device const uchar *w [[buffer(0)]], device c
         }
     }
 }
+#endif
