@@ -410,6 +410,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     };
     return YES;
 }
+- (BOOL)usesCalibratedMidpointGain { return _calibratedMidpoint; }
 - (BOOL)getLo2SeedStartup:(q4_decoder_seed_startup *)out {
     if (!out) return NO;
     *out = _lo2SeedStartup;
