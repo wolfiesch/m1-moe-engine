@@ -1,10 +1,17 @@
 #import "affine.h"
 
 static _Thread_local BOOL batch_enabled = YES;
+static _Thread_local const q4_affine_b1_scope *b1_scope;
 
 BOOL q4_affine_set_batch_enabled(BOOL enabled) {
     const BOOL previous = batch_enabled;
     batch_enabled = enabled;
+    return previous;
+}
+
+const q4_affine_b1_scope *q4_affine_set_b1_scope(const q4_affine_b1_scope *scope) {
+    const q4_affine_b1_scope *previous = b1_scope;
+    b1_scope = scope;
     return previous;
 }
 
@@ -99,6 +106,12 @@ BOOL q4_affine_encode_batched(id<MTLComputeCommandEncoder> enc,
                               id<MTLBuffer> weights, q4_affine_view v,
                               id<MTLBuffer> input, NSUInteger inputOffset, id<MTLBuffer> output, NSUInteger outputOffset,
                               uint32_t tokens, uint32_t inputDtype, uint32_t outputDtype) {
+    if (tokens == 1 && b1_scope && inputDtype == Q4_DTYPE_F32 && outputDtype == Q4_DTYPE_F32) {
+        if (baseline.threadExecutionWidth != b1_scope->pipeline.threadExecutionWidth ||
+            !q4_affine_encode_b1_f32(enc, b1_scope->pipeline, weights, v, input, inputOffset, output, outputOffset)) return NO;
+        if (b1_scope->dispatches) ++*b1_scope->dispatches;
+        return YES;
+    }
     const BOOL tiled = batch_enabled && tokens >= 4;
     if (tiled && (!baseline || !batch || batch.threadExecutionWidth != baseline.threadExecutionWidth)) return NO;
     return encode(enc, tiled ? batch : baseline, tiled ? BatchDispatch : BaselineDispatch, weights, v, input, inputOffset, output, outputOffset,

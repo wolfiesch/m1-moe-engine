@@ -44,6 +44,16 @@ BOOL q4_affine_encode_b1_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipe
                              id<MTLBuffer> weights, q4_affine_view v,
                              id<MTLBuffer> input, NSUInteger inputOffset,
                              id<MTLBuffer> output, NSUInteger outputOffset);
+
+/* Borrowed on the calling thread until restored. This only selects B1 for
+ * q4_affine_encode_batched calls with exactly one FP32 input/output row.
+ * The owner keeps the pipeline and optional dispatch counter alive. NULL
+ * disables the scope; the previous scope is returned for nested use. */
+typedef struct {
+    __unsafe_unretained id<MTLComputePipelineState> pipeline;
+    uint64_t *dispatches;
+} q4_affine_b1_scope;
+const q4_affine_b1_scope *q4_affine_set_b1_scope(const q4_affine_b1_scope *scope);
 #ifdef __cplusplus
 }
 #endif

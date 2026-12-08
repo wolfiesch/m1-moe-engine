@@ -133,6 +133,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     BOOL _profileEnabled;
     q4_decoder_profile _profile;
     id<MTLCounterSampleBuffer> _gpuSamples;
+    id<MTLComputePipelineState> _b1Affine;
 }
 - (instancetype)initWithPackDirectory:(NSString *)path config:(NSDictionary *)cfg
                                device:(id<MTLDevice>)device library:(id<MTLLibrary>)lib error:(NSError **)error {
@@ -166,6 +167,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     }
     _device = device; _queue = [_device newCommandQueue];
     if (!_queue) { reject(error,@"Could not create Metal command queue"); return nil; }
+    if (options.b1Affine && !(_b1Affine = q4_affine_b1_pipeline(device,lib,error))) return nil;
     _layers = [[Q4NativeLayers alloc] initWithPack:_pack config:cfg device:device library:lib
                                      splitExperts:split batchedMoE:options.batchedMoE error:error];
     if (!_layers) return nil;
@@ -607,8 +609,10 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             cur ^= 1;
         }
         result->residual = cur;
+        const uint64_t affineBeforeHead = _profile.b1_affine_dispatches;
         if (![self encodeHead:cb tokens:tile.tokens logits:logits greedy:greedy verify:verify
                        result:result timing:&timing error:error]) return NO;
+        _profile.b1_affine_head_range_dispatches += _profile.b1_affine_dispatches-affineBeforeHead;
         const BOOL ok = recovery ? [self finishRecoveryCommand:cb snapshot:snapshot timing:timing error:error] :
                                      [self finishCommand:cb snapshot:snapshot deferred:_options.deferredEngram ? chunk : nil
                                                   timing:timing error:error];
@@ -651,6 +655,8 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                                            deferredRows:_options.deferredEngram error:error];
     if (!chunk) return NO; /* Engram I/O starts before any encoder. */
     const BOOL previousBatch = q4_affine_set_batch_enabled(_options.batchedAffine);
+    const q4_affine_b1_scope b1 = {_b1Affine, _profileEnabled ? &_profile.b1_affine_dispatches : NULL};
+    const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope(n == 1 && _b1Affine ? &b1 : NULL);
     @try {
         const BOOL transaction = targets || (_options.expertMode == Q4DecoderExpertSplitExact && _cursor);
         id<MTLBuffer> taps = _taps.enabled ? tap_prepare(&_taps,_device,targets != NULL,_tileLimit,_edges.hiddenSize) : nil;
@@ -698,6 +704,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         return YES;
     } @finally {
         q4_affine_set_batch_enabled(previousBatch);
+        q4_affine_set_b1_scope(previousB1);
         if (chunk) [_edges finishChunk:chunk success:NO error:NULL];
     }
 }

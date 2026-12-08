@@ -1,6 +1,7 @@
 #import "../../../src/runtime/decoder.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +55,8 @@ static NSDictionary *profile(const q4_decoder_profile *p) {
         @"cpu_encode_ns":@(p->cpu_encode_ns), @"cpu_ple_join_ns":@(p->ple_join_ns),
         @"cpu_low_io_join_ns":@(p->cache_join_ns), @"gpu_done_host_wait_ns":@(p->gpu_host_wait_ns),
         @"deferred_buffers":@(p->deferred_buffers), @"deferred_submit_delay_ns":@(p->deferred_submit_delay_ns),
+        @"b1_affine_dispatches":@(p->b1_affine_dispatches),
+        @"b1_affine_head_range_dispatches":@(p->b1_affine_head_range_dispatches),
         @"gpu_elapsed_ns":@(p->gpu_elapsed_ns), @"gpu_timestamped_buffers":@(p->gpu_timestamped_buffers),
         @"command_buffers":@(p->command_buffers), @"gpu_done_host_waits":@(p->gpu_host_waits),
         @"fast_split_tiles":@(p->fast_split_tiles), @"split_replays":@(p->split_replays),
@@ -115,6 +118,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     NSString *mode = text(argv[2]), *scenario = text(argv[4]), *key = text(argv[6]);
     const BOOL deferred = [mode hasSuffix:@"-deferred"];
     NSString *schedulingMode = deferred ? [mode substringToIndex:mode.length-9] : mode;
+    const BOOL b1Affine = [schedulingMode hasSuffix:@"-b1-affine"];
+    if (b1Affine) schedulingMode = [schedulingMode substringToIndex:schedulingMode.length-10];
     const BOOL grouped = [schedulingMode hasSuffix:@"-grouped"];
     const BOOL dense = [schedulingMode hasSuffix:@"-dense"];
     NSString *backend = grouped || dense ? [schedulingMode substringToIndex:schedulingMode.length-(grouped ? 8 : 6)] : schedulingMode;
@@ -126,17 +131,18 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     const BOOL verify = verify4 || verify8;
     const BOOL prefill = [scenario isEqualToString:@"s256"] || [scenario isEqualToString:@"s512"];
     const BOOL first = [scenario isEqualToString:@"b1-first-token"];
+    const BOOL contextB1 = [scenario isEqualToString:@"b1-prefix24"];
     const uint32_t n = verify4 ? 4 : verify8 ? 8 : [scenario isEqualToString:@"b16-generic"] ? 16 :
-                       (first || [scenario isEqualToString:@"b1"]) ? 1 : [scenario isEqualToString:@"s256"] ? 256 :
+                       (first || contextB1 || [scenario isEqualToString:@"b1"]) ? 1 : [scenario isEqualToString:@"s256"] ? 256 :
                        [scenario isEqualToString:@"s512"] ? 512 : 0;
     need(n && (prefill || !tile || tile>=n),@"Bad scenario or B-width physical tile limit");
-    const uint32_t prefix = prefill || first ? 0u : 4u;
+    const uint32_t prefix = prefill || first ? 0u : contextB1 ? 24u : 4u;
     const unsigned repeats = (unsigned)number(argv[7],100), warmups = (unsigned)number(argv[8],100);
     const BOOL ranges = (BOOL)number(argv[9],1);
     need(repeats>0,@"At least one observed sample is required");
     const q4_decoder_options options = {.expertMode=research ? Q4DecoderExpertSplitResearchMidpoint :
                                                    exact ? Q4DecoderExpertSplitExact : Q4DecoderExpertResident,
-        .batchedMoE=grouped, .batchedAffine=dense || grouped, .deferredEngram=deferred, .tileLimit=tile,
+        .batchedMoE=grouped, .batchedAffine=dense || grouped, .deferredEngram=deferred, .b1Affine=b1Affine, .tileLimit=tile,
         .splitMemoryBudgetBytes=argc==13 ? number(argv[11],UINT64_MAX>>20)<<20 : 0,
         .splitStateReserveBytes=argc==13 ? number(argv[12],UINT64_MAX>>20)<<20 : 0};
     NSURL *dir = NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent;
@@ -166,12 +172,14 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             @"device":gpu.name, @"os":NSProcessInfo.processInfo.operatingSystemVersionString,
             @"mode":mode, @"scenario":scenario, @"prompt_key":key, @"prompt_ids_sha256_u32le":sha256(input),
             @"batched_affine":@(options.batchedAffine), @"batched_moe":@(options.batchedMoE),
+            @"b1_affine":@(options.b1Affine),
             @"deferred_engram":@(deferred),
             @"prefix_tokens":@(prefix), @"measured_tokens":@(n), @"requested_tile_limit":@(tile), @"gpu_ranges":@(ranges),
             @"warmups":@(warmups), @"repeats":@(repeats), @"load_ns_cold_process":@(loadNS), @"memory_after_load":memory(d),
             @"split_budget_bytes":@(options.splitMemoryBudgetBytes), @"split_state_reserve_bytes":@(options.splitStateReserveBytes),
             @"verdict_schema":@"layer-major u32le slots: layer, token, missing, midpoint, replay, ids[8]"});
     uint32_t sequential[8] = {0};
+    uint32_t b1Greedy = 0;
     NSData *cleanFollow = nil;
     if (verify && !research) {
         need([d resetWithCapacity:prefix+n+1 error:&err] && [d append:ids count:prefix logits:NULL greedy:NULL error:&err],err.localizedDescription);
@@ -206,6 +214,14 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         q4_decoder_profile p;
         need([d getStepProfile:&p],@"Missing target profile");
         check_cadence(&p,options.expertMode,n);
+        if (n==1 && options.expertMode==Q4DecoderExpertResident) {
+            // Short native context: 30*5 DeltaNet, 10*5 dense attention,
+            // 40*6 HC, 2 PLE, and 2 final HC + 1 full native LM head.
+            need(p.b1_affine_dispatches==(b1Affine ? 445u : 0) &&
+                 p.b1_affine_head_range_dispatches==(b1Affine ? 3u : 0),@"Wrong native B1 affine dispatch counts");
+            if (i) need(out[0]==b1Greedy,@"Repeated native B1 step changed greedy ID");
+            b1Greedy = out[0];
+        }
         need(p.deferred_buffers==(deferred ? p.tiles : 0),@"Deferred Engram submit count differs from tile count");
         if (deferred && !p.split_replays) need(!p.ple_join_ns,@"Unexpected mid-tile Engram join");
         NSMutableArray *greedy = [NSMutableArray arrayWithCapacity:verify ? n : 1];
@@ -226,6 +242,20 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             emit(@{@"kind":@"reject-all", @"iteration":@(i), @"profile":profile(&p),
                     @"tap_tile_restored":@YES, @"exact_follow_logits_bitwise":@(cleanFollow!=nil)});
         }
+    }
+    if (n==1 && options.expertMode==Q4DecoderExpertResident) {
+        // Check every native LM-head logit without charging the CPU copy/hash
+        // to the matched greedy-only timings.
+        need([d resetWithCapacity:prefix+1 error:&err],err.localizedDescription);
+        if (prefix) need([d append:ids count:prefix logits:NULL greedy:NULL error:&err],err.localizedDescription);
+        NSMutableData *logits = [NSMutableData dataWithLength:(NSUInteger)d.vocabSize*sizeof(float)];
+        uint32_t greedy = UINT32_MAX;
+        need([d append:ids+prefix count:1 logits:logits.mutableBytes greedy:&greedy error:&err],err.localizedDescription);
+        const float *values = logits.bytes;
+        for (uint32_t j=0; j<d.vocabSize; ++j) need(isfinite(values[j]),@"Native B1 produced nonfinite logits");
+        need(greedy==b1Greedy,@"Greedy-only and greedy-with-logits disagree");
+        emit(@{@"kind":@"b1-output", @"greedy_id":@(greedy), @"logit_count":@(d.vocabSize),
+                @"logits_sha256_f32le":sha256(logits)});
     }
     return 0;
 } }
