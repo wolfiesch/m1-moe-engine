@@ -418,6 +418,20 @@ static int prefetch(const packfmt *pack, id<MTLDevice> device, Q4EdgePLE *p, Q4E
     return YES;
 }
 
+- (BOOL)embeddingBuffer:(id<MTLBuffer> *)buffer view:(q4_affine_view *)view {
+    if (!buffer || !view) return NO;
+    *buffer = _embedding.buffer;
+    *view = _embedding.layout.affine;
+    return YES;
+}
+
+- (BOOL)lmHeadBuffer:(id<MTLBuffer> *)buffer view:(q4_affine_view *)view {
+    if (!buffer || !view) return NO;
+    *buffer = _head.buffer;
+    *view = _head.layout.affine;
+    return YES;
+}
+
 - (id<MTLBuffer>)encodeFinalMixer:(id<MTLComputeCommandEncoder>)enc hidden:(hc_slice)hidden
                              count:(uint32_t)count error:(NSError **)error {
     const hc_tile tile = {count,_hiddenSize,_rmsEpsilon};

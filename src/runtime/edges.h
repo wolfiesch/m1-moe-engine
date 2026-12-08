@@ -49,6 +49,12 @@ NS_ASSUME_NONNULL_BEGIN
  * prefetch/encode failure); previous token and convolution history survives. */
 - (BOOL)finishChunk:(Q4EdgeChunk *)chunk success:(BOOL)success error:(NSError **)error;
 - (BOOL)resetSequence;
+/* The native token-embedding / LM-head matrices this object bound and validated at init
+ * (group-64 Q4/Q8 [vocab,hidden], planes inside `buffer`). Read-only borrow of the resident
+ * buffer, so a consumer shares the target's verified pack instead of reopening one. NO when an
+ * argument is NULL. */
+- (BOOL)embeddingBuffer:(id<MTLBuffer> _Nullable *_Nonnull)buffer view:(q4_affine_view *_Nonnull)view;
+- (BOOL)lmHeadBuffer:(id<MTLBuffer> _Nullable *_Nonnull)buffer view:(q4_affine_view *_Nonnull)view;
 
 /* Select tile-local row indices, in caller order (duplicates allowed). No
  * full-vocabulary projection for unrequested rows except the last row if

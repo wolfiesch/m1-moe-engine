@@ -439,7 +439,8 @@ static BOOL native_matrix(q4_affine_view v, uint32_t rows, uint32_t cols, NSUInt
     ((uint32_t *)_ids.contents)[0] = token;
     id<MTLCommandBuffer> cmd = [_queue commandBuffer];
     _broken = YES;
-    if (!_chainCount && !q4_sparse_attn_speculation_begin(_cache, cmd, kChainMax, error)) return NO;
+    if (!_chainCount && !q4_sparse_attn_speculation_begin(_cache, cmd, MIN((uint32_t)kChainMax, _capacity - _length), error))
+        return NO;
     if (![self encode:cmd count:1 idsOffset:0 first:_length hidden:(hc_slice){_hist, (NSUInteger)_chainCount * kRowBytes}
               histRow:_chainCount + 1 head:YES error:error] ||
         ![self run:cmd error:error] || ![self collect:1 argmax:argmax logits:logits error:error])
@@ -482,32 +483,21 @@ static BOOL native_matrix(q4_affine_view v, uint32_t rows, uint32_t cols, NSUInt
 }
 
 - (nullable instancetype)initWithDecoder:(Q4Decoder *)decoder
-                           packDirectory:(NSString *)packDirectory
                             mtpDirectory:(NSString *)mtpDirectory
                                  library:(id<MTLLibrary>)library
                                   config:(NSDictionary *)textConfig
                                    error:(NSError **)error {
-    id<MTLBuffer> lm = nil;
-    q4_affine_view lmView = {0};
-    if (![decoder lmHeadBuffer:&lm view:&lmView]) {
-        mtp_fail(error, @"MTP: the decoder exposes no lm_head");
-        return nil;
-    }
-    packfmt *pack = NULL;
-    char msg[256] = "";
-    if (packfmt_open(packDirectory.fileSystemRepresentation, &pack, msg, sizeof(msg)) != PACKFMT_OK) {
-        mtp_fail(error, [NSString stringWithFormat:@"MTP: cannot open pack: %s", msg]);
-        return nil;
-    }
-    packfmt_resident_view embed;
-    const int status = packfmt_resident(pack, "model.language_model.embed_tokens.weight", &embed);
-    packfmt_close(pack);
-    if (status != PACKFMT_OK || !embed.is_affine) {
-        mtp_fail(error, @"MTP: the pack has no native embed_tokens matrix");
+    /* embed_tokens and lm_head are the matrices the decoder's edges bound against its own resident
+     * pack, not re-resolved from a separately supplied pack path. */
+    id<MTLBuffer> embed = nil, lm = nil;
+    q4_affine_view embedView = {0}, lmView = {0};
+    Q4NativeEdges *edges = decoder.edges;
+    if (!edges || ![edges embeddingBuffer:&embed view:&embedView] || ![edges lmHeadBuffer:&lm view:&lmView] || !embed || !lm) {
+        mtp_fail(error, @"MTP: the decoder exposes no native embedding / lm_head");
         return nil;
     }
     return [self initWithDevice:decoder.queue.device queue:decoder.queue library:library mtpDirectory:mtpDirectory
-                         config:textConfig embedding:lm embedView:embed.affine lmHead:lm lmHeadView:lmView
+                         config:textConfig embedding:embed embedView:embedView lmHead:lm lmHeadView:lmView
                           error:error];
 }
 @end

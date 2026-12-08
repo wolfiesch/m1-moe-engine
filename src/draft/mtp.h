@@ -33,9 +33,9 @@ NS_ASSUME_NONNULL_BEGIN
                              lmHeadView:(q4_affine_view)lmHeadView
                                   error:(NSError *_Nullable *_Nullable)error NS_DESIGNATED_INITIALIZER;
 
-/* Target-decoder entry: queue and lm_head from the decoder, embed_tokens from the pack index. */
+/* Target-decoder entry: queue, embed_tokens and lm_head from the decoder's edges (the target's
+ * own validated resident pack). */
 - (nullable instancetype)initWithDecoder:(Q4Decoder *)decoder
-                           packDirectory:(NSString *)packDirectory
                             mtpDirectory:(NSString *)mtpDirectory
                                  library:(id<MTLLibrary>)library
                                   config:(NSDictionary *)textConfig
