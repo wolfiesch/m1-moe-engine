@@ -1,0 +1,879 @@
+{
+ "achieved": {
+  "q4": {
+   "eval_miss_slots": 0,
+   "eval_slot_miss_rate": 0.0,
+   "eval_slots": 781440,
+   "layer_slot_miss_rate_max": 0.0,
+   "layer_slot_miss_rate_min": 0.0,
+   "layers": 40,
+   "miss_positions": 0,
+   "miss_slots": 0,
+   "position_miss_rate": 0.0,
+   "slot_miss_rate": 0.0,
+   "slots": 2691520,
+   "token_layer_positions": 336440
+  }
+ },
+ "embedding_rel_l2_vs_golden": {
+  "chat_kyoto": 0.09776808029185789,
+  "chat_sky": 0.09969577931608614,
+  "chat_status": 0.09840268621458291,
+  "code_debounce": 0.09982875029644679,
+  "code_lru": 0.09832424070318727,
+  "code_merge": 0.10098038009079381,
+  "code_sql": 0.09828799209016742,
+  "long_ledger": 0.10342329460217495,
+  "long_registry": 0.1011593781763067,
+  "math_arrangements": 0.10692283044761286,
+  "math_quadratic": 0.11282225214662173,
+  "math_trains": 0.1088976618688183,
+  "ml_ar": 0.09382945521643381,
+  "ml_es": 0.09629159894671051,
+  "ml_ja": 0.0955035515367802,
+  "ml_zh": 0.10192083741907433,
+  "tool_event": 0.09921960056463312,
+  "tool_json_extract": 0.10051866916536084,
+  "tool_roundtrip": 0.10024385169913083,
+  "tool_weather": 0.09840111800634097
+ },
+ "format": "m1-bitplane-kl-v1",
+ "gate": {},
+ "gate_spec": {
+  "added_kl_ci95_upper_max": 0.01,
+  "macro_top1_drop_pp_max": 1.0,
+  "worst_prompt_added_kl_max": 0.05
+ },
+ "identity": {
+  "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+  "elapsed_s": 690.9,
+  "key": {
+   "format": "m1-bitplane-run-v1",
+   "golden_manifest_sha256": "928f85860bcad723011eb5ac590943d06a55f3e9707cc34416f86b8c8525c12a",
+   "pack_id": "3260c91aa768d3951a5575ac23521b88",
+   "prompts": [
+    "chat_sky",
+    "chat_kyoto",
+    "chat_status",
+    "code_merge",
+    "code_sql",
+    "code_lru",
+    "code_debounce",
+    "tool_weather",
+    "tool_event",
+    "tool_roundtrip",
+    "tool_json_extract",
+    "math_trains",
+    "math_quadratic",
+    "math_arrangements",
+    "ml_zh",
+    "ml_es",
+    "ml_ja",
+    "ml_ar",
+    "long_ledger",
+    "long_registry"
+   ],
+   "prompts_sha256": "f325294622f6142b5e4f56d00ef06828a26a4c88e790bd0e47f619735f2660a9",
+   "resident_sha256": "9badd0cc5321464e38ecd70fb242fa506704050b4db06490663bce1dd74cdd33",
+   "seed": 0,
+   "variants": [
+    "q4"
+   ]
+  },
+  "layer_seconds": {
+   "0": 5.05,
+   "1": 479.55,
+   "10": 4.35,
+   "11": 4.35,
+   "12": 4.59,
+   "13": 4.63,
+   "14": 5.05,
+   "15": 4.29,
+   "16": 4.32,
+   "17": 4.71,
+   "18": 5.43,
+   "19": 4.26,
+   "2": 5.2,
+   "20": 4.49,
+   "21": 4.64,
+   "22": 4.66,
+   "23": 4.56,
+   "24": 4.39,
+   "25": 4.65,
+   "26": 4.67,
+   "27": 4.56,
+   "28": 4.47,
+   "29": 4.88,
+   "3": 4.37,
+   "30": 4.55,
+   "31": 4.89,
+   "32": 4.67,
+   "33": 4.74,
+   "34": 4.75,
+   "35": 4.46,
+   "36": 4.65,
+   "37": 4.65,
+   "38": 4.79,
+   "39": 4.46,
+   "4": 4.99,
+   "5": 4.89,
+   "6": 6.92,
+   "7": 4.5,
+   "8": 4.61,
+   "9": 4.65
+  },
+  "model": {
+   "experts": 256,
+   "hc_count": 4,
+   "hidden": 2048,
+   "layers": 40,
+   "top_k": 8
+  },
+  "peak_rss_gib": 5.413715362548828,
+  "threads": 16,
+  "torch": "2.15.0+cpu"
+ },
+ "kl": {
+  "q4": {
+   "delta_vs_q4": {
+    "bootstrap_macro": {},
+    "domains": {
+     "chat": 0.0,
+     "code": 0.0,
+     "long": 0.0,
+     "math": 0.0,
+     "multilingual": 0.0,
+     "tool": 0.0
+    },
+    "macro": 0.0,
+    "max": 0.0,
+    "n_positions": 2442,
+    "p50": 0.0,
+    "p90": 0.0,
+    "p99": 0.0,
+    "per_prompt": {
+     "chat_kyoto": 0.0,
+     "chat_sky": 0.0,
+     "chat_status": 0.0,
+     "code_debounce": 0.0,
+     "code_lru": 0.0,
+     "code_merge": 0.0,
+     "code_sql": 0.0,
+     "long_ledger": 0.0,
+     "long_registry": 0.0,
+     "math_arrangements": 0.0,
+     "math_quadratic": 0.0,
+     "math_trains": 0.0,
+     "ml_ar": 0.0,
+     "ml_es": 0.0,
+     "ml_ja": 0.0,
+     "ml_zh": 0.0,
+     "tool_event": 0.0,
+     "tool_json_extract": 0.0,
+     "tool_roundtrip": 0.0,
+     "tool_weather": 0.0
+    },
+    "pooled": 0.0
+   },
+   "kl_golden_to_variant": {
+    "domains": {
+     "chat": 0.0721721512185895,
+     "code": 0.016394510601300816,
+     "long": 0.03893601554395294,
+     "math": 0.02127717354205529,
+     "multilingual": 0.101973255562644,
+     "tool": 0.039031311116255116
+    },
+    "macro": 0.049390815724532,
+    "max": 4.276733319726282,
+    "n_positions": 2442,
+    "p50": 0.0007050984455914205,
+    "p90": 0.12668389073985967,
+    "p99": 0.6301733386565588,
+    "per_prompt": {
+     "chat_kyoto": 0.13489968720756704,
+     "chat_sky": 0.06283814960577408,
+     "chat_status": 0.01877861684242739,
+     "code_debounce": 0.014632363194661921,
+     "code_lru": 0.019786045830392562,
+     "code_merge": 0.016672234332442304,
+     "code_sql": 0.014487399047706472,
+     "long_ledger": 0.045630957049259485,
+     "long_registry": 0.03224107403864641,
+     "math_arrangements": 0.02606422813475171,
+     "math_quadratic": 0.025122776157889725,
+     "math_trains": 0.012644516333524428,
+     "ml_ar": 0.09380436548900363,
+     "ml_es": 0.08307824665803093,
+     "ml_ja": 0.18337562657848877,
+     "ml_zh": 0.04763478352505266,
+     "tool_event": 0.0009451735587348066,
+     "tool_json_extract": 0.094458228958017,
+     "tool_roundtrip": 0.018884903346383413,
+     "tool_weather": 0.041836938601885254
+    },
+    "pooled": 0.049106198803012924
+   },
+   "kl_q4_to_variant": {
+    "domains": {
+     "chat": 0.0,
+     "code": 0.0,
+     "long": 0.0,
+     "math": 0.0,
+     "multilingual": 0.0,
+     "tool": 0.0
+    },
+    "macro": 0.0,
+    "max": 0.0,
+    "n_positions": 2442,
+    "p50": 0.0,
+    "p90": 0.0,
+    "p99": 0.0,
+    "per_prompt": {
+     "chat_kyoto": 0.0,
+     "chat_sky": 0.0,
+     "chat_status": 0.0,
+     "code_debounce": 0.0,
+     "code_lru": 0.0,
+     "code_merge": 0.0,
+     "code_sql": 0.0,
+     "long_ledger": 0.0,
+     "long_registry": 0.0,
+     "math_arrangements": 0.0,
+     "math_quadratic": 0.0,
+     "math_trains": 0.0,
+     "ml_ar": 0.0,
+     "ml_es": 0.0,
+     "ml_ja": 0.0,
+     "ml_zh": 0.0,
+     "tool_event": 0.0,
+     "tool_json_extract": 0.0,
+     "tool_roundtrip": 0.0,
+     "tool_weather": 0.0
+    },
+    "pooled": 0.0
+   },
+   "top1_vs_golden": {
+    "macro": 0.9428938355701245,
+    "pooled": 0.9398034398034398
+   },
+   "top1_vs_q4": {
+    "macro": 1.0,
+    "pooled": 1.0
+   }
+  }
+ },
+ "layers": {
+  "q4": [
+   {
+    "layer": 0,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.0459960799827594,
+    "rel_l2_vs_golden_eval": 0.044507461945900176,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.5618832481274522,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.939454286053977,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 1,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.04937146521346063,
+    "rel_l2_vs_golden_eval": 0.04623774567810222,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.5625965996908809,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.939454286053977,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 2,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.05576947390780557,
+    "rel_l2_vs_golden_eval": 0.05057068637265559,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.5590298418737367,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.938235643799786,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 3,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.06129153684530923,
+    "rel_l2_vs_golden_eval": 0.054405832264285955,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.5162287480680062,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.9314439424563072,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 4,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.06446924819029567,
+    "rel_l2_vs_golden_eval": 0.05705172411931062,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.5643799785994531,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.9383545357270241,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 5,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.06680822553360065,
+    "rel_l2_vs_golden_eval": 0.05938293143472766,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.5002972298180953,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.9288877660206872,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 6,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.06860601497786556,
+    "rel_l2_vs_golden_eval": 0.06028459844091593,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.5245511829746761,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.9310278207109737,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 7,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.07039547294024502,
+    "rel_l2_vs_golden_eval": 0.06137633380605367,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.45606943288550705,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.9182023540601593,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 8,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.07351873053963817,
+    "rel_l2_vs_golden_eval": 0.06376365334366169,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.5082629889430508,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.9269557722030675,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 9,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.0781917294025817,
+    "rel_l2_vs_golden_eval": 0.06826188652312475,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.5045773391986684,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.9281595529663536,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 10,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.08164519289834604,
+    "rel_l2_vs_golden_eval": 0.07120719454681229,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.4467958625609321,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.9147842111520628,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 11,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.08919288964546714,
+    "rel_l2_vs_golden_eval": 0.08375781747914487,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.4394245630721674,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.9112323148258233,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 12,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.10193415641268894,
+    "rel_l2_vs_golden_eval": 0.09980684813545615,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.4794911425514208,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.9192277969325883,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 13,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.12602678627969954,
+    "rel_l2_vs_golden_eval": 0.1230179678291772,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.42028296278682675,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.9030436333372964,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 14,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.10383019396350149,
+    "rel_l2_vs_golden_eval": 0.09061024470650161,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.5578409226013553,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.9336137201284033,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 15,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.1168157653145413,
+    "rel_l2_vs_golden_eval": 0.09610214435468328,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.38449649268814645,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.8864879324693853,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 16,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.13682625777374363,
+    "rel_l2_vs_golden_eval": 0.11123607672199816,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.3063844964926882,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.8620110569492332,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 17,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.18535438363308043,
+    "rel_l2_vs_golden_eval": 0.15346577414612383,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.31470693139935796,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.8625014861490905,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 18,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.191662148475616,
+    "rel_l2_vs_golden_eval": 0.1568298245509446,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.37308286767328497,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.8706604446558078,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 19,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.20262126335056768,
+    "rel_l2_vs_golden_eval": 0.16439174802405976,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.2613244560694329,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.8281417191772679,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 20,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.22223205211704436,
+    "rel_l2_vs_golden_eval": 0.17934626045316718,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.23100701462370704,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.8204731898704078,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 21,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.2685659779242568,
+    "rel_l2_vs_golden_eval": 0.22169664780020962,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.20901200808465106,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.802044941148496,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 22,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.30611309936372916,
+    "rel_l2_vs_golden_eval": 0.2627204371526809,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.28296278682677445,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.8319462608488883,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 23,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.3559099436929751,
+    "rel_l2_vs_golden_eval": 0.2989277881861336,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.20675306146712638,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7907056235881583,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 24,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.3599266916273393,
+    "rel_l2_vs_golden_eval": 0.3013638169180935,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.21804779455474974,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7945547497324932,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 25,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.3278240217170094,
+    "rel_l2_vs_golden_eval": 0.2693953449280412,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.1959338960884556,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7830816787540126,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 26,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.38255450599820734,
+    "rel_l2_vs_golden_eval": 0.2836562102853576,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.2241112828438949,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7891154440613483,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 27,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.38356728929638495,
+    "rel_l2_vs_golden_eval": 0.2852803081277686,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.16656759006063487,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7602692902151944,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 28,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.3844844745659955,
+    "rel_l2_vs_golden_eval": 0.2846300022509674,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.15919629057187018,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7541909404351445,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 29,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.3677451958513687,
+    "rel_l2_vs_golden_eval": 0.26760282052560885,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.1540839377006301,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7512037807632862,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 30,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.37041675782292854,
+    "rel_l2_vs_golden_eval": 0.26928718648991795,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.15360836999167757,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7397307097848056,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 31,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.37772023959546797,
+    "rel_l2_vs_golden_eval": 0.27490603699346866,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.1445725835215789,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7439959576744739,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 32,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.38173258914262476,
+    "rel_l2_vs_golden_eval": 0.2784621435500836,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.1257876590179527,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7389133277850434,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 33,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.32713283783526237,
+    "rel_l2_vs_golden_eval": 0.23311565484927046,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.12982998454404945,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7253299250980858,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 34,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.335149838960731,
+    "rel_l2_vs_golden_eval": 0.23806841089016367,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.14968493639281893,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7360301985495185,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 35,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.3402822162797188,
+    "rel_l2_vs_golden_eval": 0.24073527124946695,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.14718820592081797,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7235168232077042,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 36,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.3503316965676063,
+    "rel_l2_vs_golden_eval": 0.2539559372988832,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.13411009392462253,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7187908690999881,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 37,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.3477256018734132,
+    "rel_l2_vs_golden_eval": 0.2525030290513874,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.16846986089644514,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7403697538937106,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 38,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.341776918083797,
+    "rel_l2_vs_golden_eval": 0.2519126060301864,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.1956961122339793,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7664813934133873,
+    "routing_slot_overlap_vs_q4": null
+   },
+   {
+    "layer": 39,
+    "miss_slot_rate": 0.0,
+    "rel_l2_vs_golden_all": 0.3611860437540839,
+    "rel_l2_vs_golden_eval": 0.2532288609406889,
+    "rel_l2_vs_q4_all": null,
+    "rel_l2_vs_q4_eval": null,
+    "routing_same_set_vs_golden": 0.1789323504934015,
+    "routing_same_set_vs_q4": null,
+    "routing_slot_overlap_vs_golden": 0.7541017714897158,
+    "routing_slot_overlap_vs_q4": null
+   }
+  ]
+ },
+ "method": {
+  "baseline": "q4 = whole pack plan, exact decode q*s+b everywhere",
+  "compute": "float32 CPU; unmodified HF Qwen4MoeText* modules; every tensor decoded from the Phase 1 pack",
+  "eval_positions": "prompts.json eval positions, identical for every variant and equal to the golden positions",
+  "independence": "each variant routes, mixes and carries its own residual stream through all layers",
+  "kl": "KL(P||Q)=sum P(log P-log Q) in float64 at the eval positions; golden = BF16 reference logits",
+  "miss_decode": "hi2: (4*(q>>2)+1.5)*s+b on the missed expert slot (gate_up and down), routing and weights unchanged"
+ },
+ "mixer_rel_l2_vs_golden": {
+  "q4": {
+   "per_prompt": {
+    "chat_kyoto": 0.3254414426357138,
+    "chat_sky": 0.23853627713147602,
+    "chat_status": 0.22894977329910104,
+    "code_debounce": 0.31041428323202536,
+    "code_lru": 0.3170200348706915,
+    "code_merge": 0.2611354315119436,
+    "code_sql": 0.3009865424713558,
+    "long_ledger": 0.6277187886676486,
+    "long_registry": 0.5579675622371576,
+    "math_arrangements": 0.24827469808950453,
+    "math_quadratic": 0.24839048674583497,
+    "math_trains": 0.2583907336823235,
+    "ml_ar": 0.24103079359116145,
+    "ml_es": 0.2561092427141753,
+    "ml_ja": 0.26879488143048813,
+    "ml_zh": 0.2287143142995476,
+    "tool_event": 0.5170672355599871,
+    "tool_json_extract": 0.3598570895152234,
+    "tool_roundtrip": 0.5027782506372158,
+    "tool_weather": 0.5298428049479386
+   },
+   "pooled": 0.47029685704179025
+  }
+ },
+ "policies": {
+  "q4": {
+   "id": "q4",
+   "kind": "exact",
+   "miss_decode": null
+  }
+ },
+ "prompts": {
+  "chat_kyoto": {
+   "domain": "chat",
+   "n_eval": 189
+  },
+  "chat_sky": {
+   "domain": "chat",
+   "n_eval": 158
+  },
+  "chat_status": {
+   "domain": "chat",
+   "n_eval": 49
+  },
+  "code_debounce": {
+   "domain": "code",
+   "n_eval": 92
+  },
+  "code_lru": {
+   "domain": "code",
+   "n_eval": 192
+  },
+  "code_merge": {
+   "domain": "code",
+   "n_eval": 155
+  },
+  "code_sql": {
+   "domain": "code",
+   "n_eval": 161
+  },
+  "long_ledger": {
+   "domain": "long",
+   "n_eval": 71
+  },
+  "long_registry": {
+   "domain": "long",
+   "n_eval": 85
+  },
+  "math_arrangements": {
+   "domain": "math",
+   "n_eval": 135
+  },
+  "math_quadratic": {
+   "domain": "math",
+   "n_eval": 109
+  },
+  "math_trains": {
+   "domain": "math",
+   "n_eval": 167
+  },
+  "ml_ar": {
+   "domain": "multilingual",
+   "n_eval": 99
+  },
+  "ml_es": {
+   "domain": "multilingual",
+   "n_eval": 125
+  },
+  "ml_ja": {
+   "domain": "multilingual",
+   "n_eval": 122
+  },
+  "ml_zh": {
+   "domain": "multilingual",
+   "n_eval": 138
+  },
+  "tool_event": {
+   "domain": "tool",
+   "n_eval": 109
+  },
+  "tool_json_extract": {
+   "domain": "tool",
+   "n_eval": 50
+  },
+  "tool_roundtrip": {
+   "domain": "tool",
+   "n_eval": 181
+  },
+  "tool_weather": {
+   "domain": "tool",
+   "n_eval": 55
+  }
+ },
+ "q4_logit_rows": {
+  "dir": "q4_logit_rows",
+  "payload_sha256": "5d97e4d8c5968eabe6177e854871ffbdcc16d7ca38abb866349f812609b98b63",
+  "rows": 20
+ }
+}
