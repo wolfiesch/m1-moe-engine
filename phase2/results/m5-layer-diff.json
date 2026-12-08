@@ -1,0 +1,18 @@
+{
+  "format": "m1moe-composed-layer-diff-v1",
+  "source_commit": "68cd4ea2ad8247955f11479cebe67ccfa5283de0",
+  "device": "Apple M5 Pro",
+  "metal_api_validation": true,
+  "command": "bash phase2/tests/layer/run.sh",
+  "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+  "scope": "Four independent real decoder-layer gates, each starting from the source BF16 layer input for the first eight chat_sky tokens. Intermediate activations remain on GPU. Not four chained layers, a 40-layer forward, token generation, or a speed benchmark.",
+  "packed_reference": "phase2/oracle/results/L*/index.json, layer.out and moe.router.out.2",
+  "bf16_reference": "phase2/fixtures/L*/index.json, ref.hidden",
+  "limits": {"packed_relative_l2_lt": 0.0002, "packed_max_abs_lt": 0.001, "exact_top8_sets_required_per_layer": 8},
+  "layers": [
+    {"layer":0,"packed_relative_l2":1.42237897e-6,"packed_max_abs":2.32458115e-6,"bf16_relative_l2":0.069257226,"exact_top8_sets":8},
+    {"layer":1,"packed_relative_l2":7.15031372e-7,"packed_max_abs":9.983778e-7,"bf16_relative_l2":0.030819943,"exact_top8_sets":8},
+    {"layer":2,"packed_relative_l2":7.53738721e-7,"packed_max_abs":2.50339508e-6,"bf16_relative_l2":0.036776501,"exact_top8_sets":8},
+    {"layer":3,"packed_relative_l2":4.93562682e-7,"packed_max_abs":1.28149986e-6,"bf16_relative_l2":0.034559389,"exact_top8_sets":8}
+  ]
+}

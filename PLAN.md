@@ -200,11 +200,16 @@ The bit plan remains provisional until the KL study and joint evaluation.
 
 ### Phase 2: correct engine, everything resident
 
-Built on the workstation (M5 Pro, 64 GB), where the packed model fits in RAM.
-Every kernel is diff-tested against golden activations layer by layer:
-embedding, Engram hash + fuse, four-stream hyper-connection mixer, RMSNorm, DeltaNet,
-indexer + sparse attention, router, fused expert SwiGLU, shared expert,
-lm_head, sampler. C BPE tokenizer and chat template.
+On the 64 GB M5 Pro, [four one-layer GPU checks](phase2/results/m5-layer-diff.json)
+passed against the independent packed FP32 oracle. Each starts from its own
+real BF16 layer-entry state and token IDs. `q4_layer_encode` composes Engram
+where present, both four-stream mixers, DeltaNet or sparse attention, strict
+top-8 MoE and both residuals. No intermediate golden is fed back into the GPU.
+Run `bash phase2/tests/layer/run.sh` with the local [fixtures](phase2/fixtures/)
+and [packed targets](phase2/oracle/results/) present.
+
+The four independent checks do not establish 40-layer decoding, LM head or
+sampler parity, memory fit, or the model-level quality gate below.
 
 **Gate:** greedy decoding matches the reference for 256 tokens on all 20
 prompts; KL is within the Phase 1 budget; the tool-call suite parses.
