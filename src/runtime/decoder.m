@@ -5,6 +5,7 @@
 #import "../kernels/affine.h"
 #include <errno.h>
 #include <mach/mach.h>
+#include <stdio.h>
 #include <time.h>
 #include <string.h>
 
@@ -29,7 +30,101 @@ static BOOL validate_sidecar(NSString *base, NSString *split, NSError **error) {
     return valid || reject(error,@"Target split mode requires an exact-bound ALL_LAYERS sidecar");
 }
 
-enum { ExpertCount = 256, RouteKeysPerToken = Q4_DECODER_LAYERS*Q4_ROUTER_K };
+enum {
+    ExpertCount = 256, SeedKeyCount = Q4_DECODER_LAYERS*ExpertCount,
+    RouteKeysPerToken = Q4_DECODER_LAYERS*Q4_ROUTER_K, HeavyMisses = 3
+};
+_Static_assert(Q4_ROUTER_K == 8, "Heavy exact policy is defined on eight routes");
+
+static BOOL heavy_token_layer(uint32_t missing) { return __builtin_popcount(missing) >= HeavyMisses; }
+
+typedef struct {
+    uint8_t selected[SeedKeyCount/8];
+    size_t ranked, slots;
+} lo2_seed;
+
+static BOOL has_seed_key(const uint8_t *keys, unsigned key) {
+    return keys[key/8] & (1u << (key%8));
+}
+static void add_seed_key(uint8_t *keys, unsigned key) {
+    keys[key/8] |= 1u << (key%8);
+}
+static int seed_next(FILE *file) {
+    int ch;
+    do { ch = fgetc(file); } while (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r');
+    return ch;
+}
+
+/* The wire contract is a plain JSON array of distinct decimal integer keys.
+ * Parse the entire file even when the tail won't fit; rank controls selection,
+ * not read order. Reject floats/exponents, bools, overflow and trailing data. */
+static BOOL read_lo2_seed(FILE *file, size_t capacity, lo2_seed *out) {
+    *out = (lo2_seed){0};
+    uint8_t seen[SeedKeyCount/8] = {0};
+    if (seed_next(file) != '[') return NO;
+    int ch = seed_next(file);
+    if (ch != ']') for (;;) {
+        unsigned key = 0;
+        if (ch < '0' || ch > '9') return NO;
+        if (ch == '0') ch = fgetc(file); /* leading zero cannot be followed by another digit */
+        else do {
+            key = key*10+(unsigned)(ch-'0');
+            if (key >= SeedKeyCount) return NO;
+            ch = fgetc(file);
+        } while (ch >= '0' && ch <= '9');
+        while (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') ch = fgetc(file);
+        if (has_seed_key(seen,key)) return NO;
+        add_seed_key(seen,key);
+        if (out->ranked++ < capacity) {
+            add_seed_key(out->selected,key);
+            ++out->slots;
+        }
+        if (ch == ']') break;
+        if (ch != ',') return NO;
+        ch = seed_next(file);
+    }
+    return seed_next(file) == EOF && !ferror(file);
+}
+
+static BOOL prewarm_lo2(q4_bitcache *cache, const char *path, const uint32_t *layerSlots,
+                        q4_decoder_seed_startup *out, NSError **error) {
+    const uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    FILE *file = fopen(path,"rb");
+    if (!file) return cache_error(error,@"Opening low-plane seed",errno);
+    const q4_bitcache_sizes sizes = q4_bitcache_get_sizes(cache);
+    lo2_seed seed;
+    const BOOL valid = read_lo2_seed(file,sizes.low.slots,&seed);
+    fclose(file);
+    if (!valid) return reject(error,@"Invalid low-plane seed: expected distinct integer keys 0...10239");
+    q4_bitcache_stats stats = {0};
+    if (seed.slots) {
+        q4_bitcache_command *cmd = NULL;
+        int status = q4_bitcache_begin(cache,&cmd);
+        /* ALL_LAYERS is dense. The low files are separate per layer, with
+         * ascending experts at ascending offsets. Enqueue one file at a
+         * time, in offset order, then drain its FIFO reads before the next.
+         * On this empty slab the distinct selected set fits without eviction. */
+        for (unsigned layer=0; !status && layer<Q4_DECODER_LAYERS; ++layer) {
+            q4_bitcache_key keys[ExpertCount];
+            size_t count = 0;
+            for (unsigned e=0; e<ExpertCount; ++e)
+                if (has_seed_key(seed.selected,layer*ExpertCount+e))
+                    keys[count++] = (q4_bitcache_key){layerSlots[layer],e};
+            if (!count) continue;
+            status = q4_bitcache_prefetch(cmd,keys,count);
+            if (!status) status = q4_bitcache_wait_reads(cmd);
+        }
+        if (cmd) stats = q4_bitcache_get_stats(cmd);
+        q4_bitcache_release(cmd);
+        if (status) return cache_error(error,@"Reading ranked low-plane seed",status);
+        if (stats.queued != seed.slots || stats.reads_completed != seed.slots ||
+            stats.pread_bytes != seed.slots*sizes.low.slot_bytes)
+            return reject(error,@"Low-plane seed did not fill each selected slot exactly once");
+    }
+    *out = (q4_decoder_seed_startup){seed.ranked,seed.slots,stats.pread_calls,stats.pread_bytes,
+                                    clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-begin};
+    return YES;
+}
 typedef struct {
     uint64_t start, prior_ple_ns, ranges;
 } step_encode_timing;
@@ -119,6 +214,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     uint32_t _ids[Q4_SPARSE_ATTN_SPECULATION_MAX];
     id<MTLBuffer> _lastBuffer, _priorRow;
     uint32_t _lastTileCount;
+    BOOL _pendingHeavyReplay;
     tap_store _taps;
     q4_decoder_options _options;
     uint32_t _configuredTileLimit, _cacheSlots[Q4_DECODER_LAYERS];
@@ -132,6 +228,9 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     BOOL _profileEnabled;
     q4_decoder_profile _profile;
     id<MTLCounterSampleBuffer> _gpuSamples;
+    q4_decoder_seed_startup _lo2SeedStartup;
+    BOOL _lo2Seeded;
+    uint64_t _heavyRollbackBytes;
     id<MTLComputePipelineState> _b1Affine;
 }
 - (instancetype)initWithPackDirectory:(NSString *)path config:(NSDictionary *)cfg
@@ -153,11 +252,17 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     _options = options;
     const BOOL split = options.expertMode != Q4DecoderExpertResident;
     const BOOL exact = options.expertMode == Q4DecoderExpertSplitExact;
-    const uint32_t maxTile = exact ? Q4_NATIVE_TRANSACTION_MAX : Q4_DECODER_MAX_TILE;
-    _configuredTileLimit = options.tileLimit ?: (exact ? Q4_NATIVE_TRANSACTION_MAX : 32);
+    const char *seedFile = options.lo2SeedFile;
+    _options.lo2SeedFile = NULL;
+    const uint32_t maxTile = exact || options.heavyExact ? Q4_NATIVE_TRANSACTION_MAX : Q4_DECODER_MAX_TILE;
+    _configuredTileLimit = options.tileLimit ?: (exact || options.heavyExact ? Q4_NATIVE_TRANSACTION_MAX : 32);
     if (options.expertMode > Q4DecoderExpertSplitResearchMidpoint || _configuredTileLimit > maxTile ||
         split != (splitPath.length != 0) || (split && !options.splitMemoryBudgetBytes)) {
         reject(error,@"Invalid expert mode, split directory/budget or physical tile limit"); return nil;
+    }
+    if ((seedFile && (!split || !seedFile[0])) ||
+        (options.heavyExact && options.expertMode != Q4DecoderExpertSplitResearchMidpoint)) {
+        reject(error,@"Low-plane seed requires split mode; heavy exact requires research split"); return nil;
     }
     if (split && !validate_sidecar(path,splitPath,error)) return nil;
     char why[512] = {0};
@@ -180,6 +285,15 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             prefixBytes > UINT64_MAX - options.splitStateReserveBytes) {
             reject(error,@"Invalid split prefix checkpoint memory requirement"); return nil;
         }
+        /* Width two has one state per Delta layer, exactly the ordinary
+         * rollback snapshot. Heavy append and verify reuse that same arena
+         * and the existing sparse scratch; the base state reserve covers it. */
+        if (options.heavyExact) {
+            _heavyRollbackBytes = [Q4NativeTransaction prefixCapacityBytesForLayers:_layers tokens:2];
+            if (!_heavyRollbackBytes || _heavyRollbackBytes > options.splitStateReserveBytes) {
+                reject(error,@"Split state reserve must cover the heavy-exact rollback snapshot"); return nil;
+            }
+        }
         const q4_bitcache_options cacheOptions = {.slab = {
             .mem_budget_bytes = options.splitMemoryBudgetBytes, .resident_bytes = _layers.residentBuffer.length,
             .state_bytes = options.splitStateReserveBytes + prefixBytes,
@@ -190,7 +304,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         const q4bp_info *f = q4_bitcache_get_format(_cache);
         if (!f->base_verified || f->scope != Q4BP_SCOPE_ALL_LAYERS || f->base_main_layers != _layerCount ||
             _cacheSize.experts_per_layer != ExpertCount || f->geometry.hidden != _edges.hiddenSize ||
-            (exact && _cacheSize.low.slots < (uint64_t)_configuredTileLimit*Q4_ROUTER_K)) {
+            ((exact || options.heavyExact) && _cacheSize.low.slots < (uint64_t)_configuredTileLimit*Q4_ROUTER_K)) {
             reject(error,@"Split target geometry or low budget cannot hold one exact layer tile"); return nil;
         }
         if (!exact) {
@@ -206,6 +320,10 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                 for (uint32_t e=0; e<ExpertCount; ++e)
                     ((uint32_t *)_highPresent.contents)[_cacheSlots[layer]*ExpertCount+e] =
                         q4_bitcache_has_expert(_cache,(q4_bitcache_key){_cacheSlots[layer],e});
+        }
+        if (seedFile) {
+            if (!prewarm_lo2(_cache,seedFile,_cacheSlots,&_lo2SeedStartup,error)) return nil;
+            _lo2Seeded = YES;
         }
     }
     return self;
@@ -273,12 +391,18 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         .metal_allocated_bytes = _device.currentAllocatedSize,
         .process_phys_footprint_bytes = valid ? info.phys_footprint : 0,
         .prefix_checkpoint_bytes = _txn.prefixCheckpointBytes,
+        .heavy_rollback_bytes = _heavyRollbackBytes,
         .process_phys_footprint_available = valid,
         .split_high_bytes = _cacheSize.hi_bytes,
         .split_low_bytes = _cacheSize.low.slab_bytes, .split_low_slots = _cacheSize.low.slots,
         .split_cache_charged_bytes = _cacheSize.low.reserved_bytes + _cacheSize.low.metadata_bytes + _cacheSize.low.slab_bytes,
     };
     return YES;
+}
+- (BOOL)getLo2SeedStartup:(q4_decoder_seed_startup *)out {
+    if (!out) return NO;
+    *out = _lo2SeedStartup;
+    return _lo2Seeded;
 }
 - (BOOL)getSplitRouteTrace:(q4_decoder_route_trace *)out {
     if (!out) return NO;
@@ -385,6 +509,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     _txn = nil; _lastBuffer = nil; _lastTileCount = 0;
     tap_clear(&_taps);
     if (!capacity || capacity > _maxPositions) return reject(error,@"Sequence capacity outside model position limit");
+    _pendingHeavyReplay = NO;
     _tileLimit = MIN(_configuredTileLimit,capacity);
     if (![_edges resetSequence]) return reject(error,@"Previous Engram tile still active");
     if (![_layers resetWithCapacity:capacity tileLimit:_tileLimit error:error]) return NO;
@@ -491,9 +616,11 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     if (![self cacheHealthy:error]) return NO;
     const moe_split_verdict *verdicts = _verdictBuffer.contents;
     q4_bitcache_key keys[Q4_DECODER_MAX_TILE*Q4_ROUTER_K];
+    BOOL heavyTile = NO;
     for (unsigned layer=0; layer<_layerCount; ++layer) {
         uint64_t misses = 0;
         BOOL replay = NO;
+        uint64_t heavyRows = 0;
         for (unsigned t=0; t<n; ++t) {
             const moe_split_verdict *v = verdicts+layer*_tileLimit+t;
             const uint32_t missing = v->missing_mask, midpoint = v->midpoint_mask, retry = v->replay_mask;
@@ -502,6 +629,8 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                 (retry && midpoint) || (recovery && missing))
                 return reject(error,@"Invalid split policy verdict");
             replay |= retry != 0;
+            if (_highPresent && !recovery && (_options.heavyExact || _profileEnabled))
+                heavyRows += heavy_token_layer(missing);
             for (unsigned k=0; k<Q4_ROUTER_K; ++k) {
                 if (v->ids[k] >= _cacheSize.experts_per_layer) return reject(error,@"Split route outside checked geometry");
                 keys[t*Q4_ROUTER_K+k] = (q4_bitcache_key){_cacheSlots[layer],v->ids[k]};
@@ -525,7 +654,16 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             *guarded = YES;
             break; /* Downstream route IDs were computed from invalid output. */
         }
+        if (_profileEnabled && _highPresent && !recovery) {
+            ++_profile.split_layer_steps;
+            _profile.split_token_layer_steps += n;
+            _profile.heavy_layer_steps += heavyRows != 0;
+            _profile.heavy_token_layer_steps += heavyRows;
+        }
+        heavyTile |= heavyRows != 0;
     }
+    if (_profileEnabled && heavyTile) ++_profile.heavy_candidate_tiles;
+    if (_options.heavyExact && heavyTile) *guarded = YES;
     return YES;
 }
 - (BOOL)sealRecoveryLayer:(unsigned)layer frame:(const q4_layer_frame *)frame tokens:(uint32_t)n
@@ -578,6 +716,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         const BOOL prefix = verify && _options.prefixCommit && chunk.tokenCount>1;
         if (![self beginTile:chunk command:cb transaction:transaction checkpoint:verify && !recovery
                     deferred:_options.deferredEngram && !recovery prefix:prefix timing:&timing error:error]) return NO;
+        if (_profileEnabled && recovery) ++_profile.exact_recovery_tiles;
         unsigned tapSlot = 0, cur = 0;
         for (unsigned layer=0; layer<_layerCount; ++layer) {
             q4_layer_model model;
@@ -595,6 +734,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                     ![self finishRecoveryCommand:cb snapshot:NULL timing:timing error:error] ||
                     ![self sealRecoveryLayer:layer frame:&frame tokens:tile.tokens snapshot:&snapshot error:error]) return NO;
                 timing = [self beginEncodeTiming];
+                if (_profileEnabled) ++_profile.exact_recovery_layer_steps;
                 cb = [_queue commandBuffer];
                 if (!cb) return reject(error,@"Could not create exact expert command buffer");
                 const int status = q4_bitcache_encode_wait(cb,snapshot);
@@ -659,25 +799,28 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     return ok;
 }
 - (BOOL)tile:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits greedy:(uint32_t *)greedy
-    verifying:(uint32_t *)targets error:(NSError **)error {
+    verifying:(uint32_t *)targets forceExact:(BOOL)forceExact error:(NSError **)error {
     _trace.verdicts = NULL; _trace.committed = NO;
     if (![self cacheHealthy:error]) return NO;
     Q4EdgeChunk *chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL
-                                           deferredRows:_options.deferredEngram error:error];
+                                           deferredRows:_options.deferredEngram && !forceExact error:error];
     if (!chunk) return NO; /* Engram I/O starts before any encoder. */
     const BOOL previousBatch = q4_affine_set_batch_enabled(_options.batchedAffine);
     const q4_affine_b1_scope b1 = {_b1Affine, _profileEnabled ? &_profile.b1_affine_dispatches : NULL};
     const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope(n == 1 && _b1Affine ? &b1 : NULL);
     @try {
-        const BOOL transaction = targets || (_options.expertMode == Q4DecoderExpertSplitExact && _cursor);
+        const BOOL recoveringMode = _options.expertMode == Q4DecoderExpertSplitExact || _options.heavyExact;
+        const BOOL transaction = targets || (recoveringMode && _cursor);
         id<MTLBuffer> taps = _taps.enabled ? tap_prepare(&_taps,_device,targets != NULL,_tileLimit,_edges.hiddenSize) : nil;
         if (_taps.enabled && !taps) return reject(error,@"Could not allocate DFlash2 attention reads");
         tile_result result = {0};
         BOOL guarded = NO;
         if (![self runTile:chunk taps:taps logits:logits != NULL greedy:greedy != NULL verify:targets != NULL
-               transaction:transaction recovery:NO result:&result guarded:&guarded error:error]) return NO;
+               transaction:transaction recovery:forceExact result:&result guarded:&guarded error:error]) return NO;
+        const BOOL heavyReplay = guarded && _options.heavyExact;
         if (guarded) {
             if (_profileEnabled) ++_profile.split_replays;
+            if (_profileEnabled && heavyReplay) ++_profile.heavy_replay_tiles;
             if (![_edges finishChunk:chunk success:NO error:error]) return NO;
             chunk = nil;
             if (transaction) {
@@ -693,10 +836,11 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             if (![self runTile:chunk taps:taps logits:logits != NULL greedy:greedy != NULL verify:targets != NULL
                    transaction:transaction recovery:YES result:&result guarded:&guarded error:error]) return NO;
             if (guarded) return reject(error,@"Exact split recovery still needs replay");
-        } else if (_cache && _profileEnabled) ++_profile.fast_split_tiles;
+        } else if (_cache && _profileEnabled && !forceExact) ++_profile.fast_split_tiles;
         if (targets) {
             memcpy(targets,result.decisions.contents,n*sizeof(*targets));
             if (!_options.prefixCommit) memcpy(_ids,ids,n*sizeof(*ids));
+            _pendingHeavyReplay = heavyReplay;
             _pending = chunk;
         } else {
             if (transaction && ![_txn commit:error]) return NO;
@@ -720,11 +864,13 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         if (chunk) [_edges finishChunk:chunk success:NO error:NULL];
     }
 }
-- (BOOL)appendTiles:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits greedy:(uint32_t *)greedy error:(NSError **)error {
+- (BOOL)appendTiles:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits greedy:(uint32_t *)greedy
+          forceExact:(BOOL)forceExact error:(NSError **)error {
     if (_pending || !ids || !n || !_capacity || n > _capacity-_cursor) return reject(error,@"Invalid append, pending verification or insufficient sequence capacity");
     for (uint32_t start=0; start<n;) @autoreleasepool {
         uint32_t count = MIN(_tileLimit,n-start); BOOL last = count==n-start;
-        if (![self tile:ids+start count:count logits:last ? logits : NULL greedy:last ? greedy : NULL verifying:NULL error:error]) {
+        if (![self tile:ids+start count:count logits:last ? logits : NULL greedy:last ? greedy : NULL
+               verifying:NULL forceExact:forceExact error:error]) {
             [_txn invalidate];
             _capacity = 0; return NO; /* Some layer state may have advanced; force reset. */
         }
@@ -734,14 +880,14 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
 }
 - (BOOL)append:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits greedy:(uint32_t *)greedy error:(NSError **)error {
     const uint64_t begin = [self profileClock];
-    @try { return [self appendTiles:ids count:n logits:logits greedy:greedy error:error]; }
+    @try { return [self appendTiles:ids count:n logits:logits greedy:greedy forceExact:NO error:error]; }
     @finally { if (begin) _profile.host_wall_ns += [self profileClock]-begin; }
 }
 - (BOOL)verifyInputs:(const uint32_t *)ids count:(uint32_t)n argmax:(uint32_t *)rows error:(NSError **)error {
     if (!_cursor || !_capacity || _pending || !rows || !ids || !n || n > Q4_SPARSE_ATTN_SPECULATION_MAX ||
         n > _tileLimit || n > _capacity-_cursor) return reject(error,@"Verify requires a committed prefix and room for 1–8 inputs");
     const uint64_t begin = [self profileClock];
-    const BOOL ok = [self tile:ids count:n logits:NULL greedy:NULL verifying:rows error:error];
+    const BOOL ok = [self tile:ids count:n logits:NULL greedy:NULL verifying:rows forceExact:NO error:error];
     if (!ok) { [_txn invalidate]; _capacity = 0; }
     if (begin) _profile.host_wall_ns += [self profileClock]-begin;
     return ok;
@@ -751,6 +897,8 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     if (!n || !_capacity || keep>n) return reject(error,@"No such pending target prefix");
     Q4EdgeChunk *chunk = _pending; _pending = nil;
     _lastResolveReplayed = NO;
+    const BOOL replayExactPrefix = _pendingHeavyReplay;
+    _pendingHeavyReplay = NO;
     if (![self cacheHealthy:error]) {
         [_edges finishChunk:chunk success:NO error:NULL];
         [_txn invalidate]; _capacity = 0; return NO;
@@ -791,10 +939,13 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     _lastBuffer = _priorRow; _lastTileCount = 1;
     tap_resolve(&_taps,0);
     _trace.verdicts = NULL; _trace.committed = NO;
-    [self enqueueCausalPrediction];
+    if (!keep || !replayExactPrefix) [self enqueueCausalPrediction];
     if (!keep) return YES;
-    if (![self appendTiles:_ids count:keep logits:NULL greedy:NULL error:error]) return NO;
+    /* The exact verify already drained all pending low IO. Do not prefetch
+     * another approximate snapshot or replace the accepted exact prefix. */
+    if (![self appendTiles:_ids count:keep logits:NULL greedy:NULL forceExact:replayExactPrefix error:error]) return NO;
     _lastResolveReplayed = YES;
+    if (_profileEnabled && replayExactPrefix) ++_profile.exact_prefix_replay_tiles;
     if (_profileEnabled) ++_profile.prefix_replay_tiles; /* keep < verified width <= physical tile limit */
     return YES;
 }
