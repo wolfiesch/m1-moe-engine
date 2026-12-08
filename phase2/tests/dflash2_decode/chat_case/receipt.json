@@ -1,0 +1,112 @@
+{
+ "case": "chat_templated_capital",
+ "purpose": "one genuinely chat-templated prompt: ChatML rendering of one short user message with the assistant generation prefix",
+ "command": "m1moe chat --messages phase2/tests/dflash2_decode/chat_case/messages.json --gen-prompt --format json (options not given = renderer defaults: thinking None, effort None -> 'high', preserve None)",
+ "messages_sha256": "2c56ab89a9fd6e8acde0bc937143f4b560f31835b8e11cec6a3cb64fa256ddbd",
+ "messages": [
+  {
+   "role": "user",
+   "content": "What is the capital of France? Answer in one short sentence."
+  }
+ ],
+ "rendered_text": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is the capital of France? Answer in one short sentence.<|im_end|>\n<|im_start|>assistant\n<think>",
+ "n_tokens": 35,
+ "input_ids": [
+  248045,
+  8678,
+  198,
+  24342,
+  286,
+  4879,
+  369,
+  716,
+  310,
+  1496,
+  13,
+  248046,
+  198,
+  248045,
+  846,
+  198,
+  3710,
+  369,
+  279,
+  6511,
+  314,
+  9338,
+  30,
+  21134,
+  303,
+  799,
+  2716,
+  11316,
+  13,
+  248046,
+  198,
+  248045,
+  74455,
+  198,
+  248068
+ ],
+ "trainable": "00000000000000000000000000000000000",
+ "generation_prefix": "ends with <|im_start|>assistant\\n<think> (token 248068 is the last id); the model's first generated token is the first token of its thinking text",
+ "eos_for_run": "generation_config.json eos_token_id [248046, 248044] (--eos config)",
+ "m1moe_sha256": "9e99bfe2d537a34a0b47f0628e5d76468dc0a4155610da9ba6416d76968751c5",
+ "source_files": [
+  {
+   "path": "src/main.c",
+   "sha256": "1f479bbb4bc14ac3327d666ac2689ee2c427148cd21a32620499e643decfe8e4"
+  },
+  {
+   "path": "src/tok/chat.c",
+   "sha256": "e74aed074f7cfd3f3d7837f80965336f572aa419c7b28f721226b90d03e585d6"
+  },
+  {
+   "path": "src/tok/chat.h",
+   "sha256": "a6d83480997ff746b3d29f1d1b9086c632d0fad96a9fa54cd76995daec4ee146"
+  },
+  {
+   "path": "src/tok/bpe.c",
+   "sha256": "4c1439d11076144c621814866fbe4cbf7a78695e1c3180ae6a97f04a4508dca6"
+  },
+  {
+   "path": "src/tok/bpe.h",
+   "sha256": "31d8e6176a357629e0813e1761cc012af8ecea47603527c274a02f9c3a866d64"
+  },
+  {
+   "path": "src/tok/json.c",
+   "sha256": "23b56a74ef92795f231228c7c60766a9b061b1beeea8bca214b69d0a2d9e6a64"
+  },
+  {
+   "path": "src/tok/util.c",
+   "sha256": "95f97d064c74fa5ca2294994ccea305dbf3d52c52796b21671b8debb89f667bc"
+  },
+  {
+   "path": "src/tok/utf8.c",
+   "sha256": "8911c3966a7ddf4ab8424abffd3abfdb2b611e48c4f13f69f47f006fb978e2d0"
+  },
+  {
+   "path": "src/tok/ucd.c",
+   "sha256": "7caad629389ee583e4a0d3d422629ee6a9b828eaf2d5016bfa43bb97e2b29f93"
+  },
+  {
+   "path": "phase2/fixtures/common/tokenizer/tiktoken.model",
+   "sha256": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+  },
+  {
+   "path": "phase2/fixtures/common/tokenizer/tokenizer_config.json",
+   "sha256": "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+  },
+  {
+   "path": "phase2/fixtures/common/tokenizer/encoding_qwen4.py",
+   "sha256": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7"
+  }
+ ],
+ "git_head": "f2d832bb95a34329d762c4421117d57d2a528922",
+ "reference_check": {
+  "reference": "phase2/fixtures/common/tokenizer/encoding_qwen4.py Qwen4ChatEncoder over phase1 Qwen4Tokenizer (tiktoken)",
+  "ids_equal": true,
+  "text_equal": true,
+  "n_tokens": 35
+ }
+}

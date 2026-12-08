@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 here = Path(sys.argv[1]).resolve()
-root = here.parents[3]
+root = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(root))
 sys.path.insert(0, str(root / "phase2/tests/tok"))
 import common  # noqa: E402

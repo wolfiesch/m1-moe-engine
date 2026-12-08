@@ -4,7 +4,7 @@
   "decoder_metallib_sha256": "2a92b93cd005dd4e628a993b6b77a1a0fc8566e96adc9f137159dff2f82e7b32",
   "dflash2_run_sha256": "3994fd1e03fba413730aa994c532555c26a2633105b0890c81c79aa77f9ddb2f",
   "git_head": "2f9a2f8ce2f946af04e0209a017064f8107dec48",
-  "note": "binary built after the last edit of every listed source (binary mtime newer than all sources); working tree has uncommitted edits",
+  "note": "TESTED snapshot = the working tree on git_head with uncommitted edits (binary mtime newer than every listed source when it was built); sources_sha256 is the identity of what was compiled. The sources' later tracked/committed state and which of them changed since the test are in final_source_state (computed at checked_at_git_head); the results apply to the tested bytes only.",
   "sources_sha256": {
    "phase2/tests/dflash2_decode/build_full.sh": "73db5872bf64294378879a172cce12c31fd6a8bd095b87eb8375ccbb28da0fc5",
    "phase2/tests/dflash2_decode/dflash2_run.m": "0d5a5d525bdb4c0fcd44e757042ef931f6de48eece9120303a62c9347e3814d6",
@@ -23,6 +23,162 @@
    "src/runtime/edges.metal": "bfae9b3a71a9a846894a9c0e1d7c802f009cc25c75330afaca04fedf39fe0984",
    "src/runtime/mtp_decode.h": "6f5ba63aabdf8719bf1299e6980b1f66e910f5d441fa6c8baa3261d30b6244d8",
    "src/runtime/mtp_decode.m": "09dd5221dfdd77d6fcfdbc5c9fee35946800dc750cb490a4b4aca60a3461a9b7"
+  },
+  "final_source_state": {
+   "tool": "phase2/tests/dflash2_decode/final_source_state.py",
+   "checked_on": "2026-12-08",
+   "checked_at_git_head": "b6e68e794e15e0fa61106eeb6282c52f62560211",
+   "tested_snapshot": {
+    "git_head": "2f9a2f8ce2f946af04e0209a017064f8107dec48",
+    "dirty_list_at_build": "not recorded; see build.note"
+   },
+   "meaning": "tested_sha256 = bytes compiled into the tested binary (identity of the TESTED snapshot, a dirty tree on tested_snapshot.git_head); current_sha256 = the file now; head_blob_equals_tested = the committed blob at checked_at_git_head is byte-identical to the tested file. The receipt's results apply to the tested bytes only.",
+   "counts": {
+    "same_as_tested": 16,
+    "changed_since_tested": 1,
+    "missing": 0,
+    "tracked": 17,
+    "untracked": 0,
+    "worktree_differs_from_head": 0
+   },
+   "files": {
+    "phase2/tests/dflash2_decode/build_full.sh": {
+     "tested_sha256": "73db5872bf64294378879a172cce12c31fd6a8bd095b87eb8375ccbb28da0fc5",
+     "current_sha256": "73db5872bf64294378879a172cce12c31fd6a8bd095b87eb8375ccbb28da0fc5",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "phase2/tests/dflash2_decode/dflash2_run.m": {
+     "tested_sha256": "0d5a5d525bdb4c0fcd44e757042ef931f6de48eece9120303a62c9347e3814d6",
+     "current_sha256": "fef36fdf4239355640e07494202ff1bf589e8eeda3e3cf76bf9ce6f678382200",
+     "git": "tracked",
+     "state": "changed_since_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": false
+    },
+    "src/draft/dflash2.h": {
+     "tested_sha256": "6b883b55ebee5cc0216738f72141ce68ac696d4955ebe01dcc09660f9e115409",
+     "current_sha256": "6b883b55ebee5cc0216738f72141ce68ac696d4955ebe01dcc09660f9e115409",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/dflash2.m": {
+     "tested_sha256": "d74cc421233763204a545d66ef27301e48608909c95280b6f7edc9e9df2f7086",
+     "current_sha256": "d74cc421233763204a545d66ef27301e48608909c95280b6f7edc9e9df2f7086",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/dflash2.metal": {
+     "tested_sha256": "91274a520f244babf1fa5424ce3fb6472f1f9276a6de8ccb2b0dfcf2ab7e1bf3",
+     "current_sha256": "91274a520f244babf1fa5424ce3fb6472f1f9276a6de8ccb2b0dfcf2ab7e1bf3",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/dflash2_weights.h": {
+     "tested_sha256": "464de4b5c5d33b8822945149bdc28669fed3162639eedf0c9357f705e8edecef",
+     "current_sha256": "464de4b5c5d33b8822945149bdc28669fed3162639eedf0c9357f705e8edecef",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/dflash2_weights.m": {
+     "tested_sha256": "a8c5c09c1c38a19396b2b1554b1bd73ccf79803b88ece3181290c0a2a2985f03",
+     "current_sha256": "a8c5c09c1c38a19396b2b1554b1bd73ccf79803b88ece3181290c0a2a2985f03",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/spec_loop.c": {
+     "tested_sha256": "9dc001d1827c955aa868563e3048a62947c9565e2ef194cc5462671d1a255bc6",
+     "current_sha256": "9dc001d1827c955aa868563e3048a62947c9565e2ef194cc5462671d1a255bc6",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/spec_state.c": {
+     "tested_sha256": "e796c63f7c2e7d6ee8ea7153373423c6bd16f8b90f7606041642a9e10ae73c99",
+     "current_sha256": "e796c63f7c2e7d6ee8ea7153373423c6bd16f8b90f7606041642a9e10ae73c99",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/spec_verify.c": {
+     "tested_sha256": "2859aac0c04192839c99ac16695cbc18a7f421298ff982f8e4c31ade0a4f3f85",
+     "current_sha256": "2859aac0c04192839c99ac16695cbc18a7f421298ff982f8e4c31ade0a4f3f85",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/decoder.m": {
+     "tested_sha256": "993fd1b53f582b52684656e919c2de9b3c3eb9c1759e35cf9a1b737caff5b37a",
+     "current_sha256": "993fd1b53f582b52684656e919c2de9b3c3eb9c1759e35cf9a1b737caff5b37a",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/dflash2_decode.h": {
+     "tested_sha256": "0dc2f555fb0f51643080256ef5e885dc2f9c26ed4403e16789b2e34716f09e11",
+     "current_sha256": "0dc2f555fb0f51643080256ef5e885dc2f9c26ed4403e16789b2e34716f09e11",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/dflash2_decode.m": {
+     "tested_sha256": "f7cb1c9818ad63ca510f01ffe1cbac344f392b1f1fad5590f596e575edcce2c9",
+     "current_sha256": "f7cb1c9818ad63ca510f01ffe1cbac344f392b1f1fad5590f596e575edcce2c9",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/edges.m": {
+     "tested_sha256": "b573bf493833d5a3db05643bc3c0679040596adc77611bfd3499cc82287df475",
+     "current_sha256": "b573bf493833d5a3db05643bc3c0679040596adc77611bfd3499cc82287df475",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/edges.metal": {
+     "tested_sha256": "bfae9b3a71a9a846894a9c0e1d7c802f009cc25c75330afaca04fedf39fe0984",
+     "current_sha256": "bfae9b3a71a9a846894a9c0e1d7c802f009cc25c75330afaca04fedf39fe0984",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/mtp_decode.h": {
+     "tested_sha256": "6f5ba63aabdf8719bf1299e6980b1f66e910f5d441fa6c8baa3261d30b6244d8",
+     "current_sha256": "6f5ba63aabdf8719bf1299e6980b1f66e910f5d441fa6c8baa3261d30b6244d8",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/mtp_decode.m": {
+     "tested_sha256": "09dd5221dfdd77d6fcfdbc5c9fee35946800dc750cb490a4b4aca60a3461a9b7",
+     "current_sha256": "09dd5221dfdd77d6fcfdbc5c9fee35946800dc750cb490a4b4aca60a3461a9b7",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    }
+   }
   }
  },
  "clock": "CLOCK_UPTIME_RAW wall per generation; plain = single-token appends on the same decoder (tap capture off); DFlash2 shares the decoder queue/embedding/lm_head and reads committed target taps",

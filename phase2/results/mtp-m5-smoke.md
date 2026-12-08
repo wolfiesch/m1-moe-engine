@@ -15,8 +15,9 @@ Host-only logic tests: `bash phase2/tests/mtp_decode/build.sh NEW_DIR && NEW_DIR
 
 ## Identity
 
-- git HEAD `ab3a3f9161cb0a47ac40e12b16163b353b672b42`; the tree is dirty and most MTP/spec sources are **untracked** (`src/draft/{spec_verify,spec_state,spec_loop}.c`, `mtp_weights.c`,
-  `src/runtime/mtp_decode.*`, `phase2/tests/mtp_decode/*`, `include/q4_bitplanes.h`); `src/draft/mtp.m` and `src/kernels/moe.*` are modified. Per-file sha256 of every compiled source: `build.source_sha256` in the JSON.
+- **Tested snapshot** (what the numbers apply to): git HEAD `ab3a3f9161cb0a47ac40e12b16163b353b672b42` plus a dirty working tree. At build time the MTP/spec sources were untracked or modified on top of that HEAD; the exact list is `build.git_status_of_listed_sources` and the compiled bytes are `build.source_sha256` (per-file sha256) in the JSON.
+- **Final source state** (not what was tested): `build.final_source_state` in the JSON compares each tested hash with the file now, plus its tracked/untracked state and whether the work tree differs from HEAD, at the `checked_at_git_head` recorded there (`python3 phase2/tests/dflash2_decode/final_source_state.py phase2/results/mtp-m5-smoke.json` refreshes it). As of that check every listed source is tracked and committed (work tree equals HEAD); 5 of them differ from the tested bytes: `phase2/tests/mtp_decode/mtp_run.m`, `src/draft/mtp.h`, `src/draft/mtp.m`, `src/kernels/moe.h`, `src/runtime/edges.m`
+  (including the `Q4MTP` constructor `initWithDecoder:mtpDirectory:library:config:error:` no longer taking `packDirectory`, with `mtp_run.m` updated to match). Those later edits were not re-run on the GPU for this receipt; the results above apply to the tested bytes only.
 - Toolchain: Apple clang 21.0.0 (clang-2100.1.1.101), Apple metal 32023.883, `-std=c11 -fobjc-arc -O2 -Wall -Wextra -Werror`, `metal -std=metal3.0 -O3 -fno-fast-math`.
 - Pack `8efc6d133ee4afebcfb5b526ab2cf6c7`, MTP dir `mtp-e45bb952` (draft revision `e45bb952...`); `mtp.safetensors` sha256 `75fe392e...` (full value in JSON `mtp_artifact_sha256`).
 - Smoke binary `mtp_run` sha256 `6b0ec448...ac14`, metallib `395e86ce...151b`. **Pre-fix note:** it was built before the `Q4MTP` chain-speculation-window fix

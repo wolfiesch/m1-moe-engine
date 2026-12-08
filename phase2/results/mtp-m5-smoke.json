@@ -20,7 +20,7 @@
    "?? src/runtime/mtp_decode.h",
    "?? src/runtime/mtp_decode.m"
   ],
-  "note": "Listed sources are mostly untracked/modified in the working tree on top of git_head; source_sha256 is the identity of what was compiled for the verification binary (no listed source was modified after that binary was built).",
+  "note": "TESTED snapshot = a dirty working tree on git_head (git_status_of_listed_sources lists what was untracked/modified at build time); source_sha256 is the identity of what was compiled for the verification binary, and no listed source was modified after that binary was built. The sources' later tracked/committed state and which of them changed since the test are in final_source_state (computed at checked_at_git_head); the results apply to the tested bytes only.",
   "smoke_binary": {
    "decoder_metallib_sha256": "395e86ceca3c1963a4467151637d579cc685d1ac7fab47dff07a2f807103151b",
    "mtp_run_sha256": "6b0ec44866507bbf297f466ac10b9375fa3cbd4f83785de47a02faebf941ac14",
@@ -84,6 +84,419 @@
    "decoder_metallib_sha256": "ad8896506126c45484a7160c497fe80e82b4261c62dd474834a837d8e5da24af",
    "mtp_run_sha256": "6cfaa9c58a9b068eb0646bf4901268ae5d2159888236bceeda539cc657f228ee",
    "note": "Built 01:13:16 from the source_sha256 set above: no draft capacity slack, Q4MTP chainToken begins speculation with MIN(8, capacity - length)."
+  },
+  "final_source_state": {
+   "tool": "phase2/tests/dflash2_decode/final_source_state.py",
+   "checked_on": "2026-12-08",
+   "checked_at_git_head": "b6e68e794e15e0fa61106eeb6282c52f62560211",
+   "tested_snapshot": {
+    "git_head": "ab3a3f9161cb0a47ac40e12b16163b353b672b42",
+    "dirty_list_at_build": [
+     "M src/draft/mtp.m",
+     " M src/kernels/moe.h",
+     " M src/kernels/moe.m",
+     " M src/kernels/moe.metal",
+     "?? include/q4_bitplanes.h",
+     "?? phase2/tests/mtp_decode/build_full.sh",
+     "?? phase2/tests/mtp_decode/mtp_run.m",
+     "?? phase2/tests/mtp_decode/test_runner.m",
+     "?? src/draft/spec_loop.c",
+     "?? src/draft/spec_loop.h",
+     "?? src/draft/spec_state.c",
+     "?? src/draft/spec_state.h",
+     "?? src/draft/spec_verify.c",
+     "?? src/draft/spec_verify.h",
+     "?? src/runtime/mtp_decode.h",
+     "?? src/runtime/mtp_decode.m"
+    ]
+   },
+   "meaning": "tested_sha256 = bytes compiled into the tested binary (identity of the TESTED snapshot, a dirty tree on tested_snapshot.git_head); current_sha256 = the file now; head_blob_equals_tested = the committed blob at checked_at_git_head is byte-identical to the tested file. The receipt's results apply to the tested bytes only.",
+   "counts": {
+    "same_as_tested": 42,
+    "changed_since_tested": 5,
+    "missing": 0,
+    "tracked": 47,
+    "untracked": 0,
+    "worktree_differs_from_head": 0
+   },
+   "files": {
+    "include/q4_bitplanes.h": {
+     "tested_sha256": "8532666a9e05cfea47f808752a7547132acab3530ee206d507cf71d0e8af490c",
+     "current_sha256": "8532666a9e05cfea47f808752a7547132acab3530ee206d507cf71d0e8af490c",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "include/q4_contract.h": {
+     "tested_sha256": "9e66e23e2778aa8cea78628bdb6eee023e0e452c6cf1ee6a0d17126163326cd6",
+     "current_sha256": "9e66e23e2778aa8cea78628bdb6eee023e0e452c6cf1ee6a0d17126163326cd6",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "phase2/tests/mtp_decode/build_full.sh": {
+     "tested_sha256": "697cde5b784bb1115c78b47c14bc079009d42ad9b855ba7beb30fcb1bd671f2f",
+     "current_sha256": "697cde5b784bb1115c78b47c14bc079009d42ad9b855ba7beb30fcb1bd671f2f",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "phase2/tests/mtp_decode/mtp_run.m": {
+     "tested_sha256": "9f4aa92f1f7b0fff64ff54739be9ca56a1b01ffb719a8b680276d6415b33d95b",
+     "current_sha256": "017dd5b0c665e66b9ef6127254addb9c94076376b423d6ed7b384e11333aed7f",
+     "git": "tracked",
+     "state": "changed_since_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": false
+    },
+    "phase2/tests/mtp_decode/test_runner.m": {
+     "tested_sha256": "dc4016c3b00c3c9378b066a018d5a6e5345b59db41dfabd19ac25d26e3bfc784",
+     "current_sha256": "dc4016c3b00c3c9378b066a018d5a6e5345b59db41dfabd19ac25d26e3bfc784",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/cache/budget.c": {
+     "tested_sha256": "d039d1fd161017bfa6be182f195156417ad0dfd5fb1162657a2bf62502444f76",
+     "current_sha256": "d039d1fd161017bfa6be182f195156417ad0dfd5fb1162657a2bf62502444f76",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/mtp.h": {
+     "tested_sha256": "3e8f2ed636b45fd6e3008023d4401be7e06155ee4a0f447554cd7392853483f3",
+     "current_sha256": "94d335fba33a45c5782a712c493cce4f9ae85c0f4e7f4641dd786c4a83188bd0",
+     "git": "tracked",
+     "state": "changed_since_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": false
+    },
+    "src/draft/mtp.m": {
+     "tested_sha256": "e77d3ee13ccf6c34c29168c3d496ea9d1212baf860e7ab5a9e7b14f85e731635",
+     "current_sha256": "66015baa9d5de1aa5191cc920228e77ccd71ec7def790097537cabbe987bc6e9",
+     "git": "tracked",
+     "state": "changed_since_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": false
+    },
+    "src/draft/mtp.metal": {
+     "tested_sha256": "ac249a65b9fca04903e51c218e29706e1c58c6460f293983d406895af3b29fae",
+     "current_sha256": "ac249a65b9fca04903e51c218e29706e1c58c6460f293983d406895af3b29fae",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/mtp_draft.h": {
+     "tested_sha256": "75aaf46fd7765dbd9e5fede6615fa27df33ded4d4a6c245b7f0735abfedf075e",
+     "current_sha256": "75aaf46fd7765dbd9e5fede6615fa27df33ded4d4a6c245b7f0735abfedf075e",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/mtp_weights.c": {
+     "tested_sha256": "f56e651b975c9448431d605e1f2219ff4b4f9575c36e21c03c81473862693ebd",
+     "current_sha256": "f56e651b975c9448431d605e1f2219ff4b4f9575c36e21c03c81473862693ebd",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/mtp_weights.h": {
+     "tested_sha256": "cb831de7f4821bf0efe0f13deaf166bb8680719cc8a1965f265706c998cfd62c",
+     "current_sha256": "cb831de7f4821bf0efe0f13deaf166bb8680719cc8a1965f265706c998cfd62c",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/spec_loop.c": {
+     "tested_sha256": "9dc001d1827c955aa868563e3048a62947c9565e2ef194cc5462671d1a255bc6",
+     "current_sha256": "9dc001d1827c955aa868563e3048a62947c9565e2ef194cc5462671d1a255bc6",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/spec_loop.h": {
+     "tested_sha256": "cff254066448ffcf3da3846f26c26c9128a36ce7444346ec43a54fb981edeb84",
+     "current_sha256": "cff254066448ffcf3da3846f26c26c9128a36ce7444346ec43a54fb981edeb84",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/spec_state.c": {
+     "tested_sha256": "e796c63f7c2e7d6ee8ea7153373423c6bd16f8b90f7606041642a9e10ae73c99",
+     "current_sha256": "e796c63f7c2e7d6ee8ea7153373423c6bd16f8b90f7606041642a9e10ae73c99",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/spec_state.h": {
+     "tested_sha256": "12c776721f83e4ddd8679dd2e91b212f9dbc5a9086c79b0a839f55d32f96c47a",
+     "current_sha256": "12c776721f83e4ddd8679dd2e91b212f9dbc5a9086c79b0a839f55d32f96c47a",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/spec_verify.c": {
+     "tested_sha256": "2859aac0c04192839c99ac16695cbc18a7f421298ff982f8e4c31ade0a4f3f85",
+     "current_sha256": "2859aac0c04192839c99ac16695cbc18a7f421298ff982f8e4c31ade0a4f3f85",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/draft/spec_verify.h": {
+     "tested_sha256": "e95c4e6e8d3c5db7fe75bd78a850b12266b59eb705069a7be8f6af64de8c6d54",
+     "current_sha256": "e95c4e6e8d3c5db7fe75bd78a850b12266b59eb705069a7be8f6af64de8c6d54",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/engram.c": {
+     "tested_sha256": "751d696e33312134a0c9aa4471fdca1f37610d2b6a9482062510fbc3698ef6df",
+     "current_sha256": "751d696e33312134a0c9aa4471fdca1f37610d2b6a9482062510fbc3698ef6df",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/affine.h": {
+     "tested_sha256": "3d9c3e07ad0b2059d9bdac35a9ecc77251fb582da7f730740d797c76f49ac3f4",
+     "current_sha256": "3d9c3e07ad0b2059d9bdac35a9ecc77251fb582da7f730740d797c76f49ac3f4",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/affine.m": {
+     "tested_sha256": "b6960a6ba2b9d5bab10270edf603e4fc86ac3a44ec7f77d5b987cd7f22e91de5",
+     "current_sha256": "b6960a6ba2b9d5bab10270edf603e4fc86ac3a44ec7f77d5b987cd7f22e91de5",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/affine.metal": {
+     "tested_sha256": "7f0c0ef03f891dcf1dad38ee1ec053679619c5ad6d8c160e44c8f94dd822e2ef",
+     "current_sha256": "7f0c0ef03f891dcf1dad38ee1ec053679619c5ad6d8c160e44c8f94dd822e2ef",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/deltanet.h": {
+     "tested_sha256": "8b1842e865086328564688aa73ba76c4c2a39dfe2b386519bc7e4c19b153e598",
+     "current_sha256": "8b1842e865086328564688aa73ba76c4c2a39dfe2b386519bc7e4c19b153e598",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/deltanet.m": {
+     "tested_sha256": "e7608d293c88071d21ce03cd1096bc75c74e78062f377ddbb973f6ab303e6a5d",
+     "current_sha256": "e7608d293c88071d21ce03cd1096bc75c74e78062f377ddbb973f6ab303e6a5d",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/deltanet.metal": {
+     "tested_sha256": "20208d137d645d7f6359826a7319920ea1a1d0d59dc6e5b43367373d5b5b7cc7",
+     "current_sha256": "20208d137d645d7f6359826a7319920ea1a1d0d59dc6e5b43367373d5b5b7cc7",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/hc_engram.h": {
+     "tested_sha256": "8d49766b3ec952f274f88980cc63c4e0e0a350d8b306cb6de23365c7df921ccc",
+     "current_sha256": "8d49766b3ec952f274f88980cc63c4e0e0a350d8b306cb6de23365c7df921ccc",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/hc_engram.m": {
+     "tested_sha256": "d3179819a5aafff644b7e8568ad0dee72424d98d6ecfb71f9be44244d5743695",
+     "current_sha256": "d3179819a5aafff644b7e8568ad0dee72424d98d6ecfb71f9be44244d5743695",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/hc_engram.metal": {
+     "tested_sha256": "f6729f92105eaaff982ddab299389a1baca91d5bd3059685a829fcf680a328d9",
+     "current_sha256": "f6729f92105eaaff982ddab299389a1baca91d5bd3059685a829fcf680a328d9",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/moe.h": {
+     "tested_sha256": "e96d17bc2801348f79c31427bb8ceb7b303e304eabafbc270550f21ad9cc89d9",
+     "current_sha256": "39d5ed2c4feeab5e39cc193d35587e0c0750343aff7c152d752d0513d41c6f9d",
+     "git": "tracked",
+     "state": "changed_since_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": false
+    },
+    "src/kernels/moe.m": {
+     "tested_sha256": "deec3dd4d6e8c1172e2d8878313bbe40c016ed495d35713face3e89949e50039",
+     "current_sha256": "deec3dd4d6e8c1172e2d8878313bbe40c016ed495d35713face3e89949e50039",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/moe.metal": {
+     "tested_sha256": "41bd9c4eca8372f261757384ac85c502016ab0321d287b9589240f9e22a56ad1",
+     "current_sha256": "41bd9c4eca8372f261757384ac85c502016ab0321d287b9589240f9e22a56ad1",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/sparse_attn.h": {
+     "tested_sha256": "2790b47a0c9adea07ea5b5e94303cb2155753c3f22d58a86fc778ab83956638c",
+     "current_sha256": "2790b47a0c9adea07ea5b5e94303cb2155753c3f22d58a86fc778ab83956638c",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/sparse_attn.m": {
+     "tested_sha256": "94c08b035f3f8b1986a8d7735aa6e4691d25f00be244b9264e7afab67d88c959",
+     "current_sha256": "94c08b035f3f8b1986a8d7735aa6e4691d25f00be244b9264e7afab67d88c959",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/kernels/sparse_attn.metal": {
+     "tested_sha256": "d909d2abb8f4b88e1e610397e9569e1a11d5b9a740c742b6729fa6e38fa068d9",
+     "current_sha256": "d909d2abb8f4b88e1e610397e9569e1a11d5b9a740c742b6729fa6e38fa068d9",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/layer.m": {
+     "tested_sha256": "84780e8067bd1acbb794ee858f919221f4a190d78c663be7a7d527f9c528fdcd",
+     "current_sha256": "84780e8067bd1acbb794ee858f919221f4a190d78c663be7a7d527f9c528fdcd",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/packfmt/internal.c": {
+     "tested_sha256": "069762152875d22e26b621bf7cab9cae99f0388b16634502efb75fc0cf9fe68c",
+     "current_sha256": "069762152875d22e26b621bf7cab9cae99f0388b16634502efb75fc0cf9fe68c",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/packfmt/packfmt.c": {
+     "tested_sha256": "fb6bfe3cb65112155a53bbb251e9b17c1554f199833d9c711bda63862d9bb735",
+     "current_sha256": "fb6bfe3cb65112155a53bbb251e9b17c1554f199833d9c711bda63862d9bb735",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/bind.m": {
+     "tested_sha256": "53d6943b12e2d88c2ce85c742bf245a6ca06824a0a072ab21defe8cf3b600e55",
+     "current_sha256": "53d6943b12e2d88c2ce85c742bf245a6ca06824a0a072ab21defe8cf3b600e55",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/decoder.h": {
+     "tested_sha256": "62ede47512c0f2dc85a18e087112a790468181418cc68e3f4c39fa7469d6dc58",
+     "current_sha256": "62ede47512c0f2dc85a18e087112a790468181418cc68e3f4c39fa7469d6dc58",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/decoder.m": {
+     "tested_sha256": "993fd1b53f582b52684656e919c2de9b3c3eb9c1759e35cf9a1b737caff5b37a",
+     "current_sha256": "993fd1b53f582b52684656e919c2de9b3c3eb9c1759e35cf9a1b737caff5b37a",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/edges.m": {
+     "tested_sha256": "7e55951838ba6bcf188f9120dca9f4b7206ad86640c5555302be350fe154d317",
+     "current_sha256": "b573bf493833d5a3db05643bc3c0679040596adc77611bfd3499cc82287df475",
+     "git": "tracked",
+     "state": "changed_since_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": false
+    },
+    "src/runtime/edges.metal": {
+     "tested_sha256": "bfae9b3a71a9a846894a9c0e1d7c802f009cc25c75330afaca04fedf39fe0984",
+     "current_sha256": "bfae9b3a71a9a846894a9c0e1d7c802f009cc25c75330afaca04fedf39fe0984",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/engine.m": {
+     "tested_sha256": "7e11bab997f797113ce3f8575915a1d0f5d5dded9bc0698711a9764d2ff76f76",
+     "current_sha256": "7e11bab997f797113ce3f8575915a1d0f5d5dded9bc0698711a9764d2ff76f76",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/mtp_decode.h": {
+     "tested_sha256": "6f5ba63aabdf8719bf1299e6980b1f66e910f5d441fa6c8baa3261d30b6244d8",
+     "current_sha256": "6f5ba63aabdf8719bf1299e6980b1f66e910f5d441fa6c8baa3261d30b6244d8",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/mtp_decode.m": {
+     "tested_sha256": "09dd5221dfdd77d6fcfdbc5c9fee35946800dc750cb490a4b4aca60a3461a9b7",
+     "current_sha256": "09dd5221dfdd77d6fcfdbc5c9fee35946800dc750cb490a4b4aca60a3461a9b7",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/txn.h": {
+     "tested_sha256": "c9d9e939434b3f9c97d996ebd98f2685dfa69c814324b4ccfb54e4788ce106a5",
+     "current_sha256": "c9d9e939434b3f9c97d996ebd98f2685dfa69c814324b4ccfb54e4788ce106a5",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    },
+    "src/runtime/txn.m": {
+     "tested_sha256": "e1cfe93c9bdb447ca93dd025761416daf1946a21f88c826d516b554c5eb55858",
+     "current_sha256": "e1cfe93c9bdb447ca93dd025761416daf1946a21f88c826d516b554c5eb55858",
+     "git": "tracked",
+     "state": "same_as_tested",
+     "worktree_vs_head": "clean",
+     "head_blob_equals_tested": true
+    }
+   }
   }
  },
  "capacity_edge_verification_receipt": {
