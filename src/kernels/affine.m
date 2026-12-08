@@ -58,7 +58,8 @@ BOOL q4_affine_tail_mma_shape(q4_affine_view v) {
 }
 
 id<MTLComputePipelineState> q4_affine_tail_mma_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, q4_affine_view v) {
-    if (!q4_affine_tail_mma_shape(v) || ![device.name isEqualToString:@"Apple M4 Pro"]) return nil;
+    if (!q4_affine_tail_mma_shape(v) ||
+        (![device.name isEqualToString:@"Apple M4 Pro"] && ![device.name isEqualToString:@"Apple M5 Pro"])) return nil;
     if (@available(macOS 14.0, *)) {
         if (![device supportsFamily:MTLGPUFamilyApple9]) return nil;
         id<MTLComputePipelineState> p = pipeline(device,lib,v.bits == 4 ? @"affine_mma_q4" : @"affine_mma_q8",NULL);

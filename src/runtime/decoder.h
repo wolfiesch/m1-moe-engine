@@ -47,7 +47,7 @@ typedef struct {
     uint32_t tileLimit;              /* 0: resident/research 32, split exact 8 */
     uint64_t splitMemoryBudgetBytes; /* includes resident/high/low/cache metadata */
     uint64_t splitStateReserveBytes; /* base state/scratch charge; opt-in prefix arena is charged separately */
-    BOOL finalTailMMA;              /* off by default; M4 Pro, full-row B4–8 verify, selected HC-up and head only */
+    BOOL finalTailMMA;              /* opt-in on M4/M5 Pro; full-row B4–8 verify, selected HC-up and head only */
     BOOL forceExactSplit;           /* split-exact only: lockstep per-layer exact fetch, no causal prefetch */
 } q4_decoder_options;
 
