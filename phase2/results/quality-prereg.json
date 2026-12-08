@@ -1,0 +1,218 @@
+{
+ "absolute_gaps": [
+  "PLAN.md Phase 0 gate: top-1 and KL against llama.cpp UD-Q4_K_XL needs matched full-vocabulary baseline logits; the M4 baseline receipt holds throughput only, and the pinned worker llama.cpp build has no llama-perplexity binary (build/bin: llama-cli, llama-server only)",
+  "PLAN.md Phase 2 gate: greedy decoding matches the reference for 256 tokens on all 20 prompts; no 256-token CPU candidate decode exists (the native 40-layer receipt records 3 sampled first-position top-1 mismatches only)",
+  "PLAN.md Phase 2 gate: KL within the Phase 1 budget; the frontier summary has kl_budget = null (no configured budget)",
+  "PLAN.md Phase 2 gate: the tool-call suite parses; no suite or JSON-validity artifact exists (the four tool_* prompts are scored by KL only)"
+ ],
+ "base": {
+  "base_rows_index_sha256": "f2f6714978040f0f391ec169cb307e11bf2774c4504c1aa967664fb6f481273d",
+  "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+  "final_npz_sha256": "246cb6dc5f868ba18c13e419f3de52c57cf5d31d824380f2b802c2e91ec0c4b8",
+  "first_position_rows_max_abs_kl_error": 1.6964207816272392e-13,
+  "manifest_file_sha256": "36afc51eb18afdd57b96a5323cf33dc03e51a6fe72793c3ff66349f7a9b711c8",
+  "measured": {
+   "heldout_macro_kl": 0.09604204418686033,
+   "macro_kl": 0.0800487703265808,
+   "macro_top1": 0.9243641361425429,
+   "max": 4.6502203974575425,
+   "p99": 1.0320923129898432,
+   "pooled_kl": 0.08195748943564267,
+   "pooled_top1": 0.9221949221949222,
+   "search_macro_kl": 0.06938658775306111
+  },
+  "oracle_rows_index_sha256": "97b194ef9e4936c001847e45aaa1fbf091b9924a577b7dba1b36bbd4631f24b2",
+  "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+  "population": {
+   "eval_positions": 2442,
+   "prompts": 20,
+   "search": 12
+  },
+  "prompt_lock_sha256": "b5e3d644c4003b50d2fe2f871043fcfbc10476d76919f370e7ecff66e2d03418",
+  "quant": {
+   "classes": {
+    "attn_proj": 4,
+    "deltanet_ab": 8,
+    "deltanet_proj": 4,
+    "embedding": 4,
+    "engram_fusion": 8,
+    "engram_table": 4,
+    "hyper_connections": 8,
+    "indexer": 8,
+    "lm_head": 4,
+    "mtp_fc": 8,
+    "router": 8,
+    "shared_expert": 4
+   },
+   "expert_bits": 4,
+   "group": 64,
+   "plan_provisional": true,
+   "plan_source": "default",
+   "rule": "affine-u-g64-f16sb-rne-v1",
+   "scale_bias_dtype": "float16"
+  },
+  "resident_sha256": "5ba4a902ae297f0245d9eb5df169f2612a974f47116e2e414058592256aaefcc",
+  "results_sha256": "01b44a40506e8111ae2fb3203fb11147b1e3d474ef798a2d9fbf3386d00a3441",
+  "run_key": {
+   "format": "m1-bitplane-run-v1",
+   "golden_manifest_sha256": "928f85860bcad723011eb5ac590943d06a55f3e9707cc34416f86b8c8525c12a",
+   "pack_id": "8efc6d133ee4afebcfb5b526ab2cf6c7",
+   "prompts": [
+    "chat_sky",
+    "chat_kyoto",
+    "chat_status",
+    "code_merge",
+    "code_sql",
+    "code_lru",
+    "code_debounce",
+    "tool_weather",
+    "tool_event",
+    "tool_roundtrip",
+    "tool_json_extract",
+    "math_trains",
+    "math_quadratic",
+    "math_arrangements",
+    "ml_zh",
+    "ml_es",
+    "ml_ja",
+    "ml_ar",
+    "long_ledger",
+    "long_registry"
+   ],
+   "prompts_sha256": "f325294622f6142b5e4f56d00ef06828a26a4c88e790bd0e47f619735f2660a9",
+   "resident_sha256": "5ba4a902ae297f0245d9eb5df169f2612a974f47116e2e414058592256aaefcc",
+   "seed": 0,
+   "variants": [
+    "q4",
+    "rank_0.25",
+    "rank_0.96",
+    "rank_1",
+    "uniform_0.03125",
+    "uniform_0.12"
+   ]
+  },
+  "source": {
+   "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+   "index_sha256": "0e83dee470bca51ebfd44394ac57cd7136e3ce497660af7c47c171348242e947",
+   "index_total_size": 113646523896,
+   "repo": "Qwen/Qwen4-35B-A3B",
+   "revision": "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
+  }
+ },
+ "created_utc": "2026-12-08T09:42:17Z",
+ "criteria": {
+  "absolute": "unproven by construction: see ABSOLUTE_GAPS; the receipt prints reference points, never a pass/fail",
+  "bootstrap": {
+   "interval": "percentile 95, prompts resampled with their own base values",
+   "resamples": 10000,
+   "seed": 0
+  },
+  "checks": {
+   "added_kl_ci95_upper_max": 0.01,
+   "data_complete_finite": "population matches, finite arrays, 40 layers done, same golden/prompts/config hashes as base, same BF16 source, first-position rows consistent with the arrays",
+   "macro_top1_drop_pp_max": 1.0,
+   "position_kl_p99_ratio_max": 1.1,
+   "worst_prompt_added_kl_max": 0.05,
+   "worst_prompt_kl_ratio_max": 1.1
+  },
+  "metric": "forward KL(BF16 golden || candidate) in nats at the locked eval positions; macro = mean over prompts of per-prompt means; prompts weigh equally; top-1 = arg-max agreement with the BF16 golden",
+  "pairing": "every candidate position is paired with the base pack at the same prompt and eval position",
+  "population": {
+   "eval_positions": 2442,
+   "heldout_prompts": 8,
+   "prompts": 20,
+   "search_prompts": 12
+  },
+  "report_only": [
+   "search-prompt vs held-out split",
+   "domains",
+   "paired top-1 flips with exact sign test",
+   "position-level tails and worst positions",
+   "first-position logits vs golden and base",
+   "routing agreement with golden",
+   "size and plan-table slot arithmetic"
+  ],
+  "size": {
+   "low_plane_bytes": 786432,
+   "plan_table_slots_after_resident": {
+    "12GB": 176,
+    "16GB": 5263
+   },
+   "rule": "report only: delta resident bytes, low slots lost = ceil(delta / low_plane_bytes); a candidate whose extra resident bytes exceed the 12GB row slots*low_plane_bytes is flagged"
+  },
+  "tier": {
+   "improves": "every check passes, upper bound of the macro added-KL interval < 0, held-out (non-search) prompts macro added KL < 0, and macro top-1 drop <= 0 pp",
+   "non_regressing": "every check passes",
+   "regresses": "any check fails"
+  }
+ },
+ "format": "m1-quality-prereg-v1",
+ "frontier_context": {
+  "base_search_excess_over_floor": 0.057051261163135795,
+  "base_search_macro": 0.06938658775306111,
+  "basis": "frontier = 12 search prompts, one class quantised alone with every other weight exact (incl. routed experts); not additive, so the residual is an unidentified mix of routed-expert Q4 and interaction",
+  "classes": {
+   "attn_proj": {
+    "bits": 4,
+    "excess_over_floor": 0.022428912580035557,
+    "kl_golden_macro": 0.034764239169960874
+   },
+   "deltanet_ab": {
+    "bits": 8,
+    "excess_over_floor": -0.0011459775278006238,
+    "kl_golden_macro": 0.011189349062124694
+   },
+   "deltanet_proj": {
+    "bits": 4,
+    "excess_over_floor": 0.015096652205415197,
+    "kl_golden_macro": 0.027431978795340515
+   },
+   "embedding": {
+    "bits": 4,
+    "excess_over_floor": 0.0017314630435912564,
+    "kl_golden_macro": 0.014066789633516574
+   },
+   "engram_fusion": {
+    "bits": 8,
+    "excess_over_floor": -0.0009271830727437518,
+    "kl_golden_macro": 0.011408143517181566
+   },
+   "engram_table": {
+    "bits": 4,
+    "excess_over_floor": 0.0002985422882621023,
+    "kl_golden_macro": 0.01263386887818742
+   },
+   "hyper_connections": {
+    "bits": 8,
+    "excess_over_floor": -6.346550686444491e-05,
+    "kl_golden_macro": 0.012271861083060873
+   },
+   "indexer": {
+    "bits": 8,
+    "excess_over_floor": 2.5060681531352547e-05,
+    "kl_golden_macro": 0.01236038727145667
+   },
+   "lm_head": {
+    "bits": 4,
+    "excess_over_floor": 0.005446456336465507,
+    "kl_golden_macro": 0.017781782926390825
+   },
+   "router": {
+    "bits": 8,
+    "excess_over_floor": 6.939612695233167e-05,
+    "kl_golden_macro": 0.01240472271687765
+   },
+   "shared_expert": {
+    "bits": 4,
+    "excess_over_floor": 0.007865936311688873,
+    "kl_golden_macro": 0.02020126290161419
+   }
+  },
+  "fp32_noise_floor_macro": 0.012335326589925318,
+  "fp32_noise_floor_top1": 0.974291806946066,
+  "residual_experts_and_interaction": 0.006225467696602441,
+  "sum_class_excess_at_base_bits": 0.050825793466533355
+ },
+ "frontier_summary_sha256": "daaf9a136aebc4d379d2b4a541a6eee92c7f1f3545e5efe7424e18261e8f895d",
+ "statement": "Frozen before any candidate score exists. A pass licenses only: the candidate pack scores no worse (or better) than the base pack in paired KL/top-1 against the BF16 golden on these 20 prompts. It does not license an absolute quality claim, 256-token greedy parity, JSON/tool validity, or throughput."
+}
