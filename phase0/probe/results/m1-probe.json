@@ -1,0 +1,30 @@
+{
+  "host": "m1-worker", "date": "2026-12-08T01:21:28Z", "macos": "15.7.7", "chip": "Apple M1", "ram_gb": 8,
+  "load_avg_at_start": [1.01, 1.40, 1.71],
+  "notes": [
+    "test file 1499987968 bytes, created with F_NOCACHE writes + F_FULLFSYNC; all timed preads use F_NOCACHE on a fresh fd, 16 KiB-aligned page-aligned buffers, random 16 KiB-aligned offsets (xorshift64, per-thread seeds)",
+    "cold check (F_NOCACHE, same 300 offsets read twice, QD1, 1.77 MB): pass1 p50 828 us, pass2 p50 806 us (equal => not served from page cache)",
+    "matvec data: 640 matrices of 2048 x 512 Q4 (32-weight blocks, 16 B nibbles + fp16 scale = 4.5 bit/weight, 589824 B/matrix) = 377.5 MB of weights, device: Apple M1; one expert (3 such matrices) = 1.77 MB",
+    "matvec correctness: GPU output matches fp64 CPU reference on 6 rows (max rel err 1.83e-07)",
+    "matvec variants (median of 40 after 10 warmups, wall time commit->waitUntilCompleted of one dispatch over all 640 matrices): A (simdgroup per row, 8 B/lane) 58.9 GB/s; B (uint4/lane, 2 rows/simdgroup) 55.3 GB/s; headline = better one (A)",
+    "sync (2000 iters each after 200 warmups, serial dependent iterations, wall time from before commandBuffer creation): shared_event = trivial 1-thread kernel then encodeSignalEvent, CPU spins on signaledValue; empty_cb = empty commandBuffer commit+waitUntilCompleted",
+    "sync extras (us p50/p90/p99): shared_event with blocking waitUntilSignaledValue 171.1/224.8/257.7; trivial-kernel cb commit+waitUntilCompleted 146.6/178.7/223.1",
+    "gpu_under_io: 3 alternating rounds of (60 matvec reps idle) vs (8 pread threads, 1.77 MB F_NOCACHE, 0.5 s ramp, then 60 matvec reps); values are medians over rounds; slowdown_ratio = idle/loaded (>1 means GPU slower under IO); per-round idle 55.8/57.5/60.0 loaded 55.8/56.2/56.7 GB/s",
+    "control WITHOUT F_NOCACHE (same offsets, QD1): pass1 p50 822 us, pass2 p50 108 us => page-cache hits are visibly faster, so the F_NOCACHE numbers above are device reads"
+  ],
+  "pread_expert": {"bytes": 1855979, "rows": [
+    {"qd": 1, "reads": 3598, "lat_us_p50": 810.2, "lat_us_p90": 916.7, "lat_us_p99": 1269.4, "lat_us_mean": 833.9, "gbps": 2.2256},
+    {"qd": 2, "reads": 4294, "lat_us_p50": 1379.5, "lat_us_p90": 1535.5, "lat_us_p99": 2090.4, "lat_us_mean": 1397.8, "gbps": 2.6552},
+    {"qd": 4, "reads": 4639, "lat_us_p50": 2530.0, "lat_us_p90": 3231.1, "lat_us_p99": 4127.1, "lat_us_mean": 2587.7, "gbps": 2.8685},
+    {"qd": 8, "reads": 4719, "lat_us_p50": 4999.0, "lat_us_p90": 5834.8, "lat_us_p99": 6994.6, "lat_us_mean": 5088.9, "gbps": 2.9166},
+    {"qd": 16, "reads": 4698, "lat_us_p50": 10127.8, "lat_us_p90": 11099.7, "lat_us_p99": 12432.2, "lat_us_mean": 10225.9, "gbps": 2.9023}
+  ]},
+  "pread_4k": {"bytes": 4096, "rows": [
+    {"qd": 1, "reads": 50701, "lat_us_p50": 56.9, "lat_us_p90": 63.7, "lat_us_p99": 78.3, "lat_us_mean": 59.1, "gbps": 0.0692},
+    {"qd": 4, "reads": 173108, "lat_us_p50": 64.4, "lat_us_p90": 85.6, "lat_us_p99": 137.9, "lat_us_mean": 69.3, "gbps": 0.2363},
+    {"qd": 8, "reads": 314892, "lat_us_p50": 73.0, "lat_us_p90": 98.0, "lat_us_p99": 133.0, "lat_us_mean": 76.2, "gbps": 0.4299}
+  ]},
+  "metal_q4_matvec": {"gbps_effective": 58.93, "matrix_bytes": 589824, "method": "640 matrices of 2048x512 Q4 (32-weight blocks: 16 B nibbles + fp16 scale), 377 MB total, one dispatch, median of 40 wall-clock commit+waitUntilCompleted after 10 warmups; variant A 58.9 GB/s, variant B 55.3 GB/s, best reported"},
+  "gpu_cpu_sync": {"us_p50": 138.0, "us_p90": 179.3, "us_p99": 219.3, "method": "MTLSharedEvent: trivial kernel + encodeSignalEvent, CPU spins on signaledValue, 2000 iters; headline numbers = shared_event", "shared_event": {"us_p50": 138.0, "us_p90": 179.3, "us_p99": 219.3}, "empty_cb": {"us_p50": 11.8, "us_p90": 16.5, "us_p99": 20.9}},
+  "gpu_under_io": {"matvec_gbps_idle": 57.48, "matvec_gbps_with_pread_qd8": 56.24, "slowdown_ratio": 1.022, "pread_gbps_concurrent": 2.799}
+}

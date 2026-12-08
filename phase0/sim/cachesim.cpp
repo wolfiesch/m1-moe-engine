@@ -96,15 +96,36 @@ struct Result {
     uint64_t hits = 0, accesses = 0;
     std::vector<uint64_t> dom_hits, dom_acc;
     std::vector<uint16_t> miss_per_token;
+    // layer_hist[m]: (token, layer) steps with exactly m expert misses; per domain too
+    std::vector<uint64_t> layer_hist;
+    std::vector<std::vector<uint64_t>> dom_layer_hist;
 };
 
-void finish_token(Result & r, uint32_t misses) { r.miss_per_token.push_back((uint16_t) std::min<uint32_t>(misses, 65535)); }
+Result make_result(const Stream & s) {
+    Result r;
+    r.dom_hits.assign(s.domains.size(), 0);
+    r.dom_acc.assign(s.domains.size(), 0);
+    r.layer_hist.assign(K + 1, 0);
+    r.dom_layer_hist.assign(s.domains.size(), std::vector<uint64_t>(K + 1, 0));
+    return r;
+}
+
+void finish_token(Result & r, uint32_t misses, std::vector<uint8_t> & lmiss, int dom) {
+    r.miss_per_token.push_back((uint16_t) std::min<uint32_t>(misses, 65535));
+    for (auto & m : lmiss) {
+        const int b = std::min<int>(m, K);
+        r.layer_hist[b]++;
+        r.dom_layer_hist[dom][b]++;
+        m = 0;
+    }
+}
 
 // ---- policies -------------------------------------------------------------------
 
 Result run_lru(const Stream & s, int cap, const std::vector<char> * pinned, int per_layer) {
     const int N = L * E;
-    Result r; r.dom_hits.assign(s.domains.size(), 0); r.dom_acc.assign(s.domains.size(), 0);
+    Result r = make_result(s);
+    std::vector<uint8_t> lmiss(L, 0);
     // per_layer > 0: separate LRU per layer with that capacity
     const int lists = per_layer > 0 ? L : 1;
     std::vector<int> prev(N, -1), next(N, -1), head(lists, -1), tail(lists, -1), size(lists, 0);
@@ -130,21 +151,22 @@ Result run_lru(const Stream & s, int cap, const std::vector<char> * pinned, int 
             r.accesses++; r.dom_acc[dom]++;
             if (pinned && (*pinned)[id]) { r.hits++; r.dom_hits[dom]++; continue; }
             if (in[id]) { r.hits++; r.dom_hits[dom]++; unlink(id); push_front(id); continue; }
-            misses++;
+            misses++; lmiss[id / E]++;
             if (cap <= 0) continue;
             const int li = list_of(id);
             const int lcap = per_layer > 0 ? per_layer : cap;
             if (size[li] >= lcap) { const int v = tail[li]; unlink(v); in[v] = 0; size[li]--; }
             in[id] = 1; push_front(id); size[li]++;
         }
-        finish_token(r, misses);
+        finish_token(r, misses, lmiss, dom);
     }
     return r;
 }
 
 Result run_lfu_decay(const Stream & s, int cap, double half_life_tokens) {
     const int N = L * E;
-    Result r; r.dom_hits.assign(s.domains.size(), 0); r.dom_acc.assign(s.domains.size(), 0);
+    Result r = make_result(s);
+    std::vector<uint8_t> lmiss(L, 0);
     // score_i = sum over accesses of 2^((t_access - t_now)/h); kept in a time-inflated
     // domain (score * 2^(t_now/h)) so it only grows; rebased when it gets large.
     std::vector<double> score(N, 0.0);
@@ -169,7 +191,7 @@ Result run_lfu_decay(const Stream & s, int cap, double half_life_tokens) {
             r.accesses++; r.dom_acc[dom]++;
             score[id] += inflate;
             if (in[id]) { r.hits++; r.dom_hits[dom]++; heap.push({score[id], id}); continue; }
-            misses++;
+            misses++; lmiss[id / E]++;
             if (size >= cap) {
                 while (true) {
                     const P top = heap.top(); heap.pop();
@@ -178,14 +200,15 @@ Result run_lfu_decay(const Stream & s, int cap, double half_life_tokens) {
             }
             in[id] = 1; size++; heap.push({score[id], id});
         }
-        finish_token(r, misses);
+        finish_token(r, misses, lmiss, dom);
     }
     return r;
 }
 
 Result run_belady(const Stream & s, int cap) {
     const int N = L * E;
-    Result r; r.dom_hits.assign(s.domains.size(), 0); r.dom_acc.assign(s.domains.size(), 0);
+    Result r = make_result(s);
+    std::vector<uint8_t> lmiss(L, 0);
     const uint32_t M = (uint32_t) s.ids.size();
     std::vector<uint32_t> next_use(M);
     std::vector<uint32_t> last(N, UINT32_MAX);
@@ -203,7 +226,7 @@ Result run_belady(const Stream & s, int cap) {
             if (in[id]) {
                 r.hits++; r.dom_hits[dom]++;
             } else {
-                misses++;
+                misses++; lmiss[id / E]++;
                 if (size >= cap) {
                     while (true) {
                         auto top = heap.top(); heap.pop();
@@ -215,7 +238,7 @@ Result run_belady(const Stream & s, int cap) {
             cur_next[id] = next_use[i];
             heap.push({next_use[i], id});
         }
-        finish_token(r, misses);
+        finish_token(r, misses, lmiss, dom);
     }
     return r;
 }
@@ -242,6 +265,18 @@ void print_result(const char * policy, int cap, double param, const Result & r, 
            pct(0.5), pct(0.9), pct(0.99));
     for (size_t d = 0; d < s.domains.size(); ++d)
         printf("%s\"%s\": %.5f", d ? ", " : "", s.domains[d].c_str(), (double) r.dom_hits[d] / std::max<uint64_t>(1, r.dom_acc[d]));
+    auto hist = [](const std::vector<uint64_t> & h) {
+        printf("[");
+        for (size_t m = 0; m < h.size(); ++m) printf("%s%llu", m ? ", " : "", (unsigned long long) h[m]);
+        printf("]");
+    };
+    printf("}, \"layer_miss_hist\": ");
+    hist(r.layer_hist);
+    printf(", \"by_domain_layer_miss_hist\": {");
+    for (size_t d = 0; d < s.domains.size(); ++d) {
+        printf("%s\"%s\": ", d ? ", " : "", s.domains[d].c_str());
+        hist(r.dom_layer_hist[d]);
+    }
     printf("}}");
     first = false;
 }

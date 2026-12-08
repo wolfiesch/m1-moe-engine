@@ -316,6 +316,16 @@ int main(int argc, char ** argv) {
     }
     fclose(index);
 
+    // Router weights, k and d are captured during decode; a resumed run that skipped
+    // every document has none of them, so it keeps the files the earlier run wrote.
+    if (total_tokens == 0) {
+        const bool have_meta = std::ifstream(out_dir + "/meta.json").good();
+        fprintf(stderr, "nothing decoded this run; %s\n", have_meta ? "keeping existing meta.json" : "no meta.json either");
+        llama_free(ctx);
+        llama_model_free(model);
+        return have_meta ? 0 : 1;
+    }
+
     if (dump_router) {
         for (int il = 0; il < cap.n_layer; ++il) {
             if (!cap.router_done[il]) { fprintf(stderr, "router %d not captured\n", il); return 1; }

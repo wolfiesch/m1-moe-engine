@@ -34,7 +34,8 @@ stage_smoke() {
   rm -rf "$ROOT/traces/smoke" && mkdir -p "$ROOT/traces/smoke"
   "$BIN/trace_router" -m "$MODEL" --manifest "$ROOT/corpus/smoke.tsv" --out "$ROOT/traces/smoke" \
     --threads "$THREADS" --ctx 32768 --ubatch 2048 --dump-router --x-docs "$(head -n1 "$ROOT/corpus/smoke.tsv" | cut -f1)"
-  PYTHONPATH=$LLAMA/gguf-py uv run --script "$SRC/analysis/analyze.py" pregate --trace "$ROOT/traces/smoke" --out "$ROOT/traces/smoke/pregate.json"
+  PYTHONPATH=$LLAMA/gguf-py uv run --script "$SRC/analysis/analyze.py" pregate --trace "$ROOT/traces/smoke" --gguf "$MODEL" \
+    --out "$ROOT/traces/smoke/pregate.json"
 }
 
 stage_wait_model() {
@@ -46,14 +47,15 @@ stage_self() {
   # The model's own reasoning output: decode-time routing is mostly self-generated tokens.
   if grep -q $'\tself\t' "$ROOT/corpus/manifest.tsv"; then echo "self docs already in manifest"; return; fi
   "$LLAMA/build/bin/llama-server" -m "$MODEL" --jinja --host 127.0.0.1 --port 18080 \
-    -t "$THREADS" -c 32768 --parallel 4 > "$ROOT/logs/self-server.log" 2>&1 &
+    -t "$THREADS" -c 8192 --parallel 2 > "$ROOT/logs/self-server.log" 2>&1 &
   local pid=$!
   trap 'kill $pid 2>/dev/null || true' RETURN
   until curl -sf http://127.0.0.1:18080/health > /dev/null; do
     kill -0 $pid || { tail -20 "$ROOT/logs/self-server.log"; return 1; }
     sleep 5
   done
-  uv run --script "$SRC/corpus/gen_self.py" --corpus "$ROOT/corpus" --max-tokens 2048
+  # 8192 / 2 slots = 4096 tokens per slot: prompt plus 2048 generated tokens fit
+  uv run --script "$SRC/corpus/gen_self.py" --corpus "$ROOT/corpus" --max-tokens 2048 --parallel 2
   cat "$ROOT/corpus/manifest_self.tsv" >> "$ROOT/corpus/manifest.tsv"
 }
 
@@ -76,10 +78,12 @@ stage_sim() {
 stage_analyze() {
   export PYTHONPATH=$LLAMA/gguf-py
   uv run --script "$SRC/analysis/analyze.py" params --gguf "$MODEL" --gguf "$MODEL2" --out "$RESULTS/params.json"
-  uv run --script "$SRC/analysis/analyze.py" pregate --trace "$TRACE" --out "$RESULTS/pregate.json"
+  uv run --script "$SRC/analysis/analyze.py" pregate --trace "$TRACE" --gguf "$MODEL" --out "$RESULTS/pregate.json"
+  local probe=()
+  [[ -f $SRC/probe/results/m1-probe.json ]] && probe=(--probe "$SRC/probe/results/m1-probe.json")
   uv run --script "$SRC/analysis/analyze.py" speed --params "$RESULTS/params.json" \
     --sim "$RESULTS/sim-minw0.json" --sim "$RESULTS/sim-minw0.02.json" --sim "$RESULTS/sim-minw0.05.json" \
-    --out "$RESULTS/speed.json"
+    --out "$RESULTS/speed.json" "${probe[@]}"
 }
 
 for s in "$@"; do "stage_$s"; done

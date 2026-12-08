@@ -31,6 +31,18 @@ PROMPTS = [
     "Design a rate limiter for an API gateway that handles 50k requests per second. Discuss trade-offs.",
     "Translate into German and French, then explain any idioms: 'It is raining cats and dogs, so let's call it a day.'",
     "You have tools: get_weather(city), search_flights(from, to, date). A user asks: 'Find me a flight from Boston to Denver next Friday and tell me if I need a jacket.' Show the tool calls you would make and the final reply.",
+    "Implement an LRU cache in C++ with O(1) get and put, and explain the invariants.",
+    "Why does my React component re-render on every keystroke even though I used useMemo? Give likely causes and fixes.",
+    "Write a bash script that finds the 10 largest files under a directory, skipping .git, and prints human-readable sizes.",
+    "A bag has 5 red and 7 blue balls. I draw 3 without replacement. What is the probability that at least two are red? Show the work.",
+    "Explain the difference between TCP congestion control algorithms Reno, CUBIC and BBR.",
+    "Draft a polite email to a landlord asking to fix a broken heater before the weekend.",
+    "Compare the economic policies of Keynesian and monetarist schools with one historical example each.",
+    "Écris un court poème sur la mer en hiver, puis explique les images que tu as choisies.",
+    "用简单的语言解释什么是区块链，并举一个日常生活中的例子。",
+    "Debug this Python: `def avg(xs): return sum(xs) / len(xs)` crashes in production sometimes. What inputs break it and how should it behave?",
+    "Design the database schema for a small library lending app, with tables, keys and two example queries.",
+    "You can call search_docs(query) and run_sql(query). A user asks: 'Which customers churned last quarter and what did they complain about?' Plan the calls, show them, then answer with placeholder results.",
 ]
 
 
@@ -51,7 +63,7 @@ def main() -> None:
     ap.add_argument("--server", default="http://127.0.0.1:18080")
     ap.add_argument("--corpus", type=Path, required=True)
     ap.add_argument("--max-tokens", type=int, default=1200)
-    ap.add_argument("--parallel", type=int, default=4)
+    ap.add_argument("--parallel", type=int, default=2)
     args = ap.parse_args()
 
     docs = args.corpus / "docs"

@@ -7,8 +7,8 @@
 Run with PYTHONPATH pointing at llama.cpp/gguf-py (the checkout that knows qwen4exp).
 
   analyze.py params   --gguf PART1.gguf [--gguf PART2.gguf]      -> params.json
-  analyze.py pregate  --trace DIR                                -> pregate.json
-  analyze.py speed    --params params.json --sim sim.json [...]  -> speed.json
+  analyze.py pregate  --trace DIR [--gguf PART1.gguf]           -> pregate.json
+  analyze.py speed    --params params.json --sim sim.json [...] [--probe m1-probe.json] -> speed.json
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
-import math
 from pathlib import Path
 
 import numpy as np
@@ -57,6 +56,8 @@ def cmd_params(args: argparse.Namespace) -> None:
     for path in args.gguf:
         r = GGUFReader(path)
         for f in r.fields.values():
+            if f.name == "general.architecture":
+                meta[f.name] = f.contents()
             if f.name.startswith(("general.", "tokenizer.")):
                 continue
             try:
@@ -96,11 +97,31 @@ def cmd_pregate(args: argparse.Namespace) -> None:
     x_docs = [r for r in rows if r[3].strip() == "1"]
     if not x_docs:
         raise SystemExit("no documents with router inputs (.x.f16)")
+    # Router input is the hyper-connection mix of streams normalized with layer l's
+    # hc_ffn_norm gammas; the rescaled predictor swaps in layer l+1's (stream-mean) gammas.
+    ratio = None
+    if args.gguf:
+        from gguf import GGUFReader
+
+        g = {}
+        for t in GGUFReader(args.gguf).tensors:
+            parts = t.name.split(".")
+            if len(parts) == 4 and parts[0] == "blk" and parts[2] == "hc_ffn_norm":
+                g[int(parts[1])] = np.asarray(t.data, dtype=np.float32).reshape(-1, D).mean(axis=0)
+        if len(g) == L:
+            ratio = np.ones((L, D), dtype=np.float32)
+            for l in range(L - 1):
+                den = np.where(np.abs(g[l]) < 1e-6, 1.0, g[l])
+                ratio[l] = g[l + 1] / den
+        else:
+            print(f"warning: found hc_ffn_norm for {len(g)}/{L} layers; skipping rescaled predictor")
     same_hit = np.zeros(L)
     next_hit8 = np.zeros(L)
     next_hit16 = np.zeros(L)
+    next_hit8_rs = np.zeros(L)
+    next_hit16_rs = np.zeros(L)
     n_tok = 0
-    for doc_id, domain, T, _ in x_docs:
+    for doc_id, _domain, T, _ in x_docs:
         T = int(T)
         x = np.fromfile(d / f"{doc_id}.x.f16", dtype=np.float16).reshape(T, L, D).astype(np.float32)
         topk = np.fromfile(d / f"{doc_id}.topk.u8", dtype=np.uint8).reshape(T, L, K)
@@ -115,6 +136,10 @@ def cmd_pregate(args: argparse.Namespace) -> None:
                 actual_next = topk[:, l + 1, :]
                 next_hit8[l + 1] += _overlap(order[:, :K], actual_next)
                 next_hit16[l + 1] += _overlap(order[:, :16], actual_next)
+                if ratio is not None:
+                    order = np.argpartition(-((x[:, l, :] * ratio[l]) @ W[l + 1].T), 16, axis=1)
+                    next_hit8_rs[l + 1] += _overlap(order[:, :K], actual_next)
+                    next_hit16_rs[l + 1] += _overlap(order[:, :16], actual_next)
         n_tok += T
     denom = n_tok * K
     out = {
@@ -125,6 +150,9 @@ def cmd_pregate(args: argparse.Namespace) -> None:
         "next_layer_recall@16": float(next_hit16[1:].sum() / (denom * (L - 1))),
         "next_layer_recall@8_by_layer": [float(v / denom) for v in next_hit8],
     }
+    if ratio is not None:
+        out["next_layer_recall@8_rescaled"] = float(next_hit8_rs[1:].sum() / (denom * (L - 1)))
+        out["next_layer_recall@16_rescaled"] = float(next_hit16_rs[1:].sum() / (denom * (L - 1)))
     Path(args.out).write_text(json.dumps(out, indent=2))
     print(json.dumps({k: v for k, v in out.items() if not k.endswith("by_layer")}, indent=2))
 
@@ -132,13 +160,19 @@ def cmd_pregate(args: argparse.Namespace) -> None:
 def _overlap(pred: np.ndarray, actual: np.ndarray) -> int:
     """Count actual experts present in pred, row by row."""
     hits = 0
-    for p, a in zip(pred, actual):
+    for p, a in zip(pred, actual, strict=True):
         hits += len(set(p.tolist()) & set(a.tolist()))
     return hits
 
 
 # ---------------------------------------------------------------------------
-# speed: combine byte accounting, simulated hit rates and M1 hardware constants
+# speed: combine byte accounting, simulated misses and M1 I/O + sync costs
+#
+# Decode is modelled layer by layer. A layer whose routed experts all hit the cache
+# costs only its share of DRAM-bound compute. A layer with m >= 1 misses also pays a
+# GPU->CPU->GPU round trip (the CPU must see top-k before it can issue reads) plus the
+# completion time of m concurrent expert reads (queue depth m). The per-layer miss
+# histogram from cachesim gives how often each m occurs.
 
 M1_BW_GBPS = 68.25  # LPDDR4X-4266, 128-bit
 M1_GPU_TFLOPS = 2.6  # 8-core GPU, fp16/fp32 peak
@@ -150,20 +184,91 @@ MACHINES = {
 }
 KV_AND_STATE = 0.8e9  # 32K context KV + indexer keys + DeltaNet state
 SCRATCH = 0.3e9
+# Used only without a probe: assumed per-layer sync round trip and SSD read floor.
+ASSUMED_SYNC_US = 150.0
+ASSUMED_READ_FLOOR_US = 80.0
+
+
 def policy_key(run: dict) -> str:
     return f"static_lru_{run['param']:g}" if run["policy"] == "static_lru" else run["policy"]
 
 
-def interp_hit(runs: list[dict], policy: str, cap: float) -> float:
-    pts = sorted((r["capacity"], r["hit_rate"]) for r in runs if policy_key(r) == policy)
-    if not pts:
-        return float("nan")
-    if cap <= pts[0][0]:
-        return pts[0][1] * cap / pts[0][0]
-    for (c0, h0), (c1, h1) in itertools.pairwise(pts):
-        if c0 <= cap <= c1:
-            return h0 + (h1 - h0) * (cap - c0) / (c1 - c0)
-    return pts[-1][1]
+def interp_runs(runs: list[dict], policy: str, cap: float, get):
+    """Linear interpolation of get(run) over capacity; clamps outside the sweep."""
+    rs = sorted((r for r in runs if policy_key(r) == policy), key=lambda r: r["capacity"])
+    if not rs:
+        return None
+    if cap <= rs[0]["capacity"]:
+        return get(rs[0])
+    for a, b in itertools.pairwise(rs):
+        if a["capacity"] <= cap <= b["capacity"]:
+            f = (cap - a["capacity"]) / (b["capacity"] - a["capacity"])
+            return get(a) * (1 - f) + get(b) * f
+    return get(rs[-1])
+
+
+def _norm_hist(h: list[int]) -> np.ndarray:
+    a = np.asarray(h, dtype=np.float64)
+    return a / max(1.0, a.sum())
+
+
+class IoModel:
+    """Batch completion time for m concurrent reads, either measured or assumed."""
+
+    def __init__(self, name: str, expert_rows: list[dict], expert_probe_bytes: float, k4_rows: list[dict],
+                 sync_s: float, gpu_slowdown: float, stat: str):
+        self.name, self.stat = name, stat
+        self.expert = sorted(expert_rows, key=lambda r: r["qd"])
+        self.k4 = sorted(k4_rows, key=lambda r: r["qd"])
+        self.probe_bytes = expert_probe_bytes
+        self.sync_s = sync_s
+        self.gpu_slowdown = gpu_slowdown
+
+    @staticmethod
+    def _batch(rows: list[dict], m: int, stat: str) -> float:
+        if m <= 0:
+            return 0.0
+        qmax = rows[-1]["qd"]
+        waves, rem = divmod(m, qmax)
+        t = waves * rows[-1][stat] * 1e-6
+        if rem:
+            lo = max((r for r in rows if r["qd"] <= rem), key=lambda r: r["qd"], default=rows[0])
+            hi = min((r for r in rows if r["qd"] >= rem), key=lambda r: r["qd"], default=rows[-1])
+            f = 0.0 if hi["qd"] == lo["qd"] else (rem - lo["qd"]) / (hi["qd"] - lo["qd"])
+            t += (lo[stat] * (1 - f) + hi[stat] * f) * 1e-6
+        return t
+
+    def expert_batch(self, m: int, expert_bytes: float) -> float:
+        return self._batch(self.expert, m, self.stat) * expert_bytes / self.probe_bytes
+
+    def k4_batch(self, m: int) -> float:
+        return self._batch(self.k4, m, self.stat)
+
+    def peak_gbps(self) -> float:
+        return max(r["gbps"] for r in self.expert)
+
+
+def io_models(probe_path: str | None, expert_bytes: float) -> list[IoModel]:
+    if probe_path:
+        pr = json.loads(Path(probe_path).read_text())
+        sync = pr["gpu_cpu_sync"]
+        sync_us = sync.get("us_p50") or sync.get("shared_event", {}).get("us_p50")
+        slow = (pr.get("gpu_under_io") or {}).get("slowdown_ratio") or 1.0
+        out = []
+        for stat in ("lat_us_mean", "lat_us_p90"):
+            out.append(IoModel(f"m1-probe/{stat.removeprefix('lat_us_')}", pr["pread_expert"]["rows"],
+                               pr["pread_expert"]["bytes"], pr["pread_4k"]["rows"], sync_us * 1e-6, slow, stat))
+        return out
+    out = []
+    for gbps in (2.0, 2.8, 3.5):
+        def rows(nbytes: float, gbps: float = gbps) -> list[dict]:
+            return [{"qd": q, "lat_us_model": ASSUMED_READ_FLOOR_US + q * nbytes / (gbps * 1e9) * 1e6, "gbps": gbps}
+                    for q in (1, 2, 4, 8, 16)]
+        out.append(IoModel(f"assumed/{gbps}GBps", rows(expert_bytes), expert_bytes, rows(4096),
+                           ASSUMED_SYNC_US * 1e-6, 1.0, "lat_us_model"))
+    return out
+
+
 def cmd_speed(args: argparse.Namespace) -> None:
     params = json.loads(Path(args.params).read_text())
     cls = params["classes"]
@@ -181,64 +286,105 @@ def cmd_speed(args: argparse.Namespace) -> None:
     # norms, routers and hyper-connection mixers stay at higher precision; treat the
     # resident set at a blended 5 bits per parameter
     resident_bytes = resident_params * 5.0 / 8
-    per_token_expert_bytes = L * K * expert_bytes
-    per_token_bytes = resident_bytes + per_token_expert_bytes
     active_params = resident_params + L * K * expert_params
     flops_per_token = 2 * active_params
 
+    # Engram: (ngram_size - 1) * heads_per_ngram table rows per token, gathered once at
+    # the input; each row is far below a page, so each costs one 4 KiB random read.
+    ngram = meta.get(f"{arch}.ple.ngram_size")
+    heads = meta.get(f"{arch}.ple.heads_per_ngram")
+    engram_rows = int((int(ngram) - 1) * int(heads)) if ngram and heads else 0
+    ple_layers = meta.get(f"{arch}.ple.layers")
+    first_ple = min(ple_layers) if isinstance(ple_layers, list) and ple_layers else 0
+
     sims = [json.loads(Path(p).read_text()) for p in args.sim]
     base = next(s for s in sims if s["min_weight"] == 0)
-    policies = ["lru", "lru_per_layer", "lfu_decay", "static", "static_lru_0.5", "static_lru_0.75", "belady"]
+    policies = ["lru", "lru_per_layer", "lfu_decay", "static", "static_lru_0.5", "static_lru_0.75"]
+    ios = io_models(args.probe, expert_bytes)
+    # DRAM efficiency of decode compute: assumed 0.6/0.7, plus the probe's measured
+    # 4-bit matvec efficiency (an upper bound: mixers and attention run below it)
+    etas = [0.6, 0.7]
+    if args.probe:
+        mv = json.loads(Path(args.probe).read_text())["metal_q4_matvec"]["gbps_effective"]
+        if mv:
+            etas.append(round(mv / M1_BW_GBPS, 3))
 
     rows = []
     for machine, budget in MACHINES.items():
         cache_bytes = budget - resident_bytes - KV_AND_STATE - SCRATCH
         cap = max(0, int(cache_bytes // expert_bytes))
         for sim in sims:
-            hits = {p: interp_hit(sim["runs"], p, cap) for p in policies}
-            real = {p: h for p, h in hits.items() if p != "belady" and not math.isnan(h)}
-            best_policy = max(real, key=real.get)
-            hit = real[best_policy]
+            runs = sim["runs"]
+            hits = {p: interp_runs(runs, p, cap, lambda r: r["hit_rate"]) for p in policies}
+            hits = {p: h for p, h in hits.items() if h is not None}
+            policy = max(hits, key=hits.get)
+            belady = interp_runs(runs, "belady", cap, lambda r: r["hit_rate"])
             k_eff = sim["avg_k"]
-            exp_bytes_tok = L * k_eff * expert_bytes
-            for eta in (0.6, 0.7):
-                t_compute = (resident_bytes + exp_bytes_tok) / (eta * M1_BW_GBPS * 1e9)
-                for ssd in (2.0, 2.8, 3.5):
-                    misses = L * k_eff * (1 - hit)
-                    t_io = misses * expert_bytes / (ssd * 1e9)
-                    rows.append({
-                        "machine": machine, "cache_experts": cap, "cache_share": cap / (L * E),
-                        "min_weight": sim["min_weight"], "avg_k": k_eff, "policy": best_policy, "hit_rate": hit,
-                        "belady_hit_rate": hits["belady"], "eta": eta, "ssd_gbps": ssd,
-                        "misses_per_token": misses, "t_compute_ms": t_compute * 1e3, "t_io_ms": t_io * 1e3,
-                        "tok_s_serial": 1 / (t_compute + t_io), "tok_s_overlap": 1 / max(t_compute, t_io),
-                    })
+            domains = ["all"] + sorted(runs[0]["by_domain"])
+            for dom in domains:
+                if dom == "all":
+                    hit = hits[policy]
+                    hist = interp_runs(runs, policy, cap, lambda r: _norm_hist(r["layer_miss_hist"]))
+                else:
+                    hit = interp_runs(runs, policy, cap, lambda r, d=dom: r["by_domain"][d])
+                    hist = interp_runs(runs, policy, cap, lambda r, d=dom: _norm_hist(r["by_domain_layer_miss_hist"][d]))
+                ms = np.arange(len(hist))
+                for io in ios:
+                    for eta in etas:
+                        t_compute = (resident_bytes + L * k_eff * expert_bytes) / (eta * M1_BW_GBPS * 1e9)
+                        t_layer = t_compute / L
+                        batch = np.array([io.expert_batch(int(m), expert_bytes) for m in ms])
+                        stall = np.where(ms > 0, io.sync_s + batch, 0.0)
+                        t_io = L * float((hist * stall).sum())
+                        t_engram = io.k4_batch(engram_rows) if engram_rows else 0.0
+                        t_engram_stall = max(0.0, t_engram - first_ple * t_layer)
+                        t_tok = t_compute + t_io + t_engram_stall
+                        # upper bound for perfect next-layer prediction: reads for layer l+1
+                        # overlap layer l compute (slowed by concurrent I/O) and need no sync
+                        t_ideal = L * float((hist * np.maximum(t_layer * io.gpu_slowdown, batch)).sum())
+                        misses = L * float((hist * ms).sum())
+                        rows.append({
+                            "machine": machine, "cache_experts": cap, "cache_share": cap / (L * E),
+                            "min_weight": sim["min_weight"], "avg_k": k_eff, "policy": policy, "domain": dom,
+                            "hit_rate": hit, "belady_hit_rate": belady, "io_model": io.name, "eta": eta,
+                            "miss_layers_per_token": L * float(1 - hist[0]), "misses_per_token": misses,
+                            "t_compute_ms": t_compute * 1e3, "t_io_ms": t_io * 1e3,
+                            "t_sync_ms": L * float(hist[1:].sum()) * io.sync_s * 1e3,
+                            "t_engram_ms": t_engram * 1e3, "t_engram_stall_ms": t_engram_stall * 1e3,
+                            "tok_s": 1 / t_tok, "tok_s_pregate_ideal": 1 / t_ideal,
+                            "tok_s_bandwidth_only": 1 / (t_compute + misses * expert_bytes / (io.peak_gbps() * 1e9)),
+                        })
 
-    # prefill: loads per chunk at the 16 GB pinned set, 2,048-token chunks
+    # prefill: expert loads per token at the pinned set, read in bulk at peak bandwidth
     pf = []
     for p in base["prefill"]:
-        for ssd in (2.0, 2.8, 3.5):
-            t_io = p["loads_per_token"] * expert_bytes / (ssd * 1e9)
+        for io in ios:
+            if io.stat == "lat_us_p90":
+                continue
+            t_io = p["loads_per_token"] * expert_bytes / (io.peak_gbps() * 1e9)
             t_cmp = flops_per_token / (0.5 * M1_GPU_TFLOPS * 1e12)
-            pf.append({**p, "ssd_gbps": ssd, "t_io_ms_per_token": t_io * 1e3, "t_compute_ms_per_token": t_cmp * 1e3,
-                       "tok_s_serial": 1 / (t_io + t_cmp)})
+            pf.append({**p, "io_model": io.name, "t_io_ms_per_token": t_io * 1e3,
+                       "t_compute_ms_per_token": t_cmp * 1e3, "tok_s_serial": 1 / (t_io + t_cmp)})
 
     out = {
         "constants": {"m1_bw_gbps": M1_BW_GBPS, "m1_gpu_tflops": M1_GPU_TFLOPS, "bits_expert": BITS_EXPERT,
-                      "resident_bits": 5.0, "machines": MACHINES, "kv_and_state": KV_AND_STATE, "scratch": SCRATCH},
+                      "resident_bits": 5.0, "machines": MACHINES, "kv_and_state": KV_AND_STATE, "scratch": SCRATCH,
+                      "probe": args.probe, "assumed_sync_us": None if args.probe else ASSUMED_SYNC_US},
         "model": {"layers": L, "experts": E, "k": K, "n_embd": n_embd, "expert_params": expert_params,
                   "expert_bytes": expert_bytes, "resident_params": resident_params, "resident_bytes": resident_bytes,
-                  "per_token_bytes": per_token_bytes, "active_params": active_params},
+                  "active_params": active_params, "engram_rows_per_token": engram_rows, "first_ple_layer": first_ple},
         "decode": rows,
         "prefill": pf,
     }
     Path(args.out).write_text(json.dumps(out, indent=2))
     print(json.dumps(out["model"], indent=2))
+    first_io = ios[0].name
     for r in rows:
-        if r["eta"] == 0.7 and r["ssd_gbps"] == 2.8:
-            print(f"{r['machine']:9s} minw={r['min_weight']:<5} K={r['avg_k']:.2f} cache={r['cache_experts']} ({r['cache_share']:.0%}) "
-                  f"{r['policy']:13s} hit={r['hit_rate']:.3f} (opt {r['belady_hit_rate']:.3f}) "
-                  f"io={r['t_io_ms']:.0f}ms cmp={r['t_compute_ms']:.0f}ms -> {r['tok_s_serial']:.1f} tok/s serial, {r['tok_s_overlap']:.1f} overlap")
+        if r["eta"] == 0.7 and r["io_model"] == first_io and r["domain"] in ("all", "self"):
+            print(f"{r['machine']:9s} {r['domain']:4s} minw={r['min_weight']:<5} K={r['avg_k']:.2f} cache={r['cache_experts']} "
+                  f"({r['cache_share']:.0%}) {r['policy']:13s} hit={r['hit_rate']:.3f} (opt {r['belady_hit_rate']:.3f}) "
+                  f"miss-layers={r['miss_layers_per_token']:.1f} io={r['t_io_ms']:.0f}ms (sync {r['t_sync_ms']:.1f}) "
+                  f"cmp={r['t_compute_ms']:.0f}ms -> {r['tok_s']:.1f} tok/s, ideal pregate {r['tok_s_pregate_ideal']:.1f}")
 
 
 def main() -> None:
@@ -246,7 +392,9 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("params"); p.add_argument("--gguf", action="append", required=True); p.add_argument("--out", required=True)
     p = sub.add_parser("pregate"); p.add_argument("--trace", required=True); p.add_argument("--out", required=True)
+    p.add_argument("--gguf", help="model GGUF (part 1) to read hc_ffn_norm gammas for the rescaled predictor")
     p = sub.add_parser("speed"); p.add_argument("--params", required=True); p.add_argument("--sim", action="append", required=True); p.add_argument("--out", required=True)
+    p.add_argument("--probe", help="m1-probe.json from phase0/probe; without it the I/O model uses assumed constants")
     args = ap.parse_args()
     {"params": cmd_params, "pregate": cmd_pregate, "speed": cmd_speed}[args.cmd](args)
 
