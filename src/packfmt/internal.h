@@ -1,7 +1,7 @@
 #ifndef M1MOE_PACKFMT_INTERNAL_H
 #define M1MOE_PACKFMT_INTERNAL_H
 
-#include "packfmt.h"
+#include "../../include/q4_contract.h"
 #include <sys/stat.h>
 
 /* Internal helpers shared by the native pack and Phase 2 fixture readers. */

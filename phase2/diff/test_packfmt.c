@@ -1,4 +1,4 @@
-#include "../../src/packfmt/packfmt.h"
+#include "../../include/q4_contract.h"
 
 #include <assert.h>
 #include <stdio.h>

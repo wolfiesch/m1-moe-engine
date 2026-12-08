@@ -3,7 +3,7 @@ CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Werror
 OUT ?= layer-diff
 ROWS_OUT ?= fixture-row-check
 CORE = ../../src/packfmt/internal.c
-HEADERS = fixture.h diff.h ../../src/packfmt/internal.h ../../src/packfmt/packfmt.h ../../include/q4_contract.h
+HEADERS = fixture.h diff.h ../../src/packfmt/internal.h ../../include/q4_contract.h
 
 .PHONY: all test
 all: $(OUT)
