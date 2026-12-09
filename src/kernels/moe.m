@@ -15,6 +15,8 @@ _Static_assert(sizeof(moe_batch_tile) == 12, "MoE tile ABI");
     NSUInteger resident_bytes, simd_threads;
     id<MTLComputePipelineState> router_project, router_project_tokens, router_topk, gate_up, down, combine;
     id<MTLComputePipelineState> router_shared, topk_gate_up_shared_down, down_combine;
+    /* moe_router_shared_gate_up's per-token last-router-row counters; zero between dispatches. */
+    id<MTLBuffer> router_done;
     id<MTLComputePipelineState> split_classify, split_gate_up, split_down, split_combine;
     id<MTLComputePipelineState> batch_lists, batch_plan, batch_split_gate_up, batch_split_down;
     id<MTLComputePipelineState> group_router_shared_gate_up, group_topk_shared_down, group_route, group_gate_up, group_down;
@@ -514,8 +516,21 @@ static void encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuf
     encode_combine(moe, e, b, tokens, w, NULL);
 }
 
+/* Grows the counter buffer encode_dense's router election needs. Fresh counters start at
+ * zero; every completed dispatch leaves them at zero again. */
+static BOOL ensure_router_done(M1MoE *moe, id<MTLDevice> device, q4_u32 tokens) {
+    NSUInteger bytes = (NSUInteger)tokens * sizeof(uint32_t);
+    if (moe->router_done.length >= bytes) return YES;
+    id<MTLBuffer> buffer = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!buffer) return NO;
+    memset(buffer.contents, 0, bytes);
+    buffer.label = @"MoE router counters";
+    moe->router_done = buffer;
+    return YES;
+}
+
 // moe_encode's schedule (see moe_router_shared_gate_up): the shared expert's gate/up runs beside
-// the router, its down beside the routed gate/up (which re-derives top-k from the logits), and
+// the router (whose last-finishing row selects top-k), its down beside the routed gate/up, and
 // routed down folds into the combine. Outputs match encode_router + encode_experts bitwise,
 // including the per-slot `down` scratch.
 static void encode_dense(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
@@ -534,6 +549,8 @@ static void encode_dense(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffe
     WORK(5, shared_gate);
     WORK(6, activated);
     BYTES(7, moe->shape);
+    WORK(8, topk);
+    BUFFER(9, moe->router_done);
     NSUInteger router_groups = ((NSUInteger)s.experts + simds) / simds;
     NSUInteger shared_groups = (s.shared_intermediate + simds - 1) / simds;
     [e dispatchThreadgroups:MTLSizeMake(router_groups + shared_groups, tokens, 1) threadsPerThreadgroup:group];
@@ -546,9 +563,8 @@ static void encode_dense(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffe
     WORK(5, activated);
     BYTES(6, moe->views);
     BYTES(7, moe->shape);
-    WORK(8, logits);
-    WORK(9, shared);
-    WORK(10, missing);
+    WORK(8, shared);
+    WORK(9, missing);
     NSUInteger routed_groups = Q4_ROUTER_K * ((s.intermediate + simds - 1) / simds);
     NSUInteger down_groups = (s.hidden / MOE_DOWN_ROWS_PER_SIMD + simds - 1) / simds;
     [e dispatchThreadgroups:MTLSizeMake(routed_groups + down_groups, tokens, 1) threadsPerThreadgroup:group];
@@ -839,7 +855,7 @@ BOOL moe_encode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> 
                 id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b, q4_u32 tokens) {
     moe_workspace w;
     if (!check_buffers(moe, encoder, resident, b, tokens, &w, YES) ||
-        !check_expert_buffers(moe, slab, experts)) return NO;
+        !check_expert_buffers(moe, slab, experts) || !ensure_router_done(moe, encoder.device, tokens)) return NO;
     encode_dense(moe, encoder, resident, slab, experts, b, tokens, &w, 7u);
     return YES;
 }
@@ -953,7 +969,8 @@ BOOL moe_encode_dense_phases(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLB
                              id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b,
                              q4_u32 tokens, unsigned phases) {
     moe_workspace w;
-    if (!check_buffers(moe, e, resident, b, tokens, &w, YES) || !check_expert_buffers(moe, slab, experts)) return NO;
+    if (!check_buffers(moe, e, resident, b, tokens, &w, YES) || !check_expert_buffers(moe, slab, experts) ||
+        !ensure_router_done(moe, e.device, tokens)) return NO;
     encode_dense(moe, e, resident, slab, experts, b, tokens, &w, phases);
     return YES;
 }

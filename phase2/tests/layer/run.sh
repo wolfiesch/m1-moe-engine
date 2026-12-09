@@ -5,7 +5,7 @@ d=$(mktemp -d); trap 'rm -rf -- "$d"' EXIT
 kernels=(affine deltanet sparse_attn hc_engram moe)
 air=(); host=()
 for k in "${kernels[@]}"; do
-  xcrun -sdk macosx metal -std=metal3.0 -fno-fast-math -Wall -Wextra -Werror -c "src/kernels/$k.metal" -o "$d/$k.air"
+  xcrun -sdk macosx metal -std=metal3.2 -fno-fast-math -Wall -Wextra -Werror -c "src/kernels/$k.metal" -o "$d/$k.air"
   air+=("$d/$k.air"); host+=("src/kernels/$k.m")
 done
 xcrun -sdk macosx metallib "${air[@]}" -o "$d/layer.metallib"

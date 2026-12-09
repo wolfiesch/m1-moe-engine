@@ -16,8 +16,8 @@ printf 'workdir %s\n' "$work"
 py() { uv run --no-project --with numpy python "$@"; }
 
 build() {
-    xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c src/kernels/affine.metal -o "$work/affine.air"
-    xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c src/draft/dflash2.metal -o "$work/dflash2.air"
+    xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -c src/kernels/affine.metal -o "$work/affine.air"
+    xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -c src/draft/dflash2.metal -o "$work/dflash2.air"
     xcrun -sdk macosx metallib "$work/affine.air" "$work/dflash2.air" -o "$work/df2.metallib"
     local objects=() src obj
     for src in src/kernels/affine.m src/draft/dflash2.m src/draft/dflash2_weights.m src/packfmt/{internal,packfmt,bitplanes}.c; do

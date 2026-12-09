@@ -9,10 +9,10 @@ kernels=(affine deltanet sparse_attn hc_engram moe)
 air=(); host=()
 for k in "${kernels[@]}"; do
     host+=("src/kernels/$k.m")
-    xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c "src/kernels/$k.metal" -o "$d/$k.air"
+    xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -c "src/kernels/$k.metal" -o "$d/$k.air"
     air+=("$d/$k.air")
 done
-xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c src/runtime/edges.metal -o "$d/edges.air"
+xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -c src/runtime/edges.metal -o "$d/edges.air"
 xcrun -sdk macosx metallib "${air[@]}" "$d/edges.air" -o "$out/decoder.metallib"
 cp phase2/fixtures/common/config.json "$out/config.json"
 sources=("${host[@]}" src/runtime/{decoder,bind,edges,txn,engine}.m src/layer.m src/engram.c src/packfmt/{internal,packfmt,bitplanes}.c src/cache/{slab.m,bitcache.m,budget.c} src/tok/{util,sha256,utf8,ucd,json,bpe,chat,prompts,golden,goldrun}.c)

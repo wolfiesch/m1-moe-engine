@@ -234,10 +234,11 @@ kernel void moe_router_project_tokens(device const uchar *resident [[buffer(0)]]
 // Break ties by increasing original expert ID.
 // Softmax top-k over one token's router logits, kept in registers: every lane ends with the
 // same ids and normalized weights.
-static inline void router_select(device const float *logits, uint experts, uint token, uint lane,
+template <typename Logits>
+static inline void router_select(Logits logits, uint experts, uint token, uint lane,
                                  thread uint *ids, thread float *weights) {
     constexpr uint per_lane = MOE_MAX_EXPERTS / 32;
-    device const float *x = logits + ulong(token) * experts;
+    Logits x = logits + ulong(token) * experts;
     float p[per_lane];
     float maximum = -INFINITY;
     #pragma unroll
@@ -436,38 +437,71 @@ kernel void moe_combine(device const q4_router_topk *topk [[buffer(0)]],
 // Dense (moe_encode) schedule: three dispatches instead of five, with the shared expert's
 // projections overlapping the latency-bound router stages. Every output value keeps the
 // scalar kernels' per-row FP32 reduction order, so results are bitwise unchanged.
-//   1. router rows (moe_router_project) + shared gate/up rows (moe_gate_up slot K)
-//   2. shared down rows, then routed gate/up (moe_gate_up slots 0..K-1) with top-k
-//      re-derived per threadgroup (moe_router_topk's selection, also records native misses)
+//   1. router rows (moe_router_project) + shared gate/up rows (moe_gate_up slot K); the SIMD
+//      that finishes a token's last router row selects its top-k (moe_router_topk's selection)
+//   2. shared down rows (the first also records native misses), then routed gate/up
+//      (moe_gate_up slots 0..K-1)
 //   3. routed down for all K slots of a row pair, folded straight into moe_combine's sum
+// Router rows publish their logits, then count themselves on a per-token device counter; the
+// SIMD that counts the token's final row has every logit visible and runs router_select once,
+// so moe_topk_gate_up_shared_down reads finished topk instead of re-deriving it per threadgroup.
+// That SIMD resets the counter. `router_done` is owned by the M1MoE (see ensure_router_done),
+// never by caller workspace, and needs MSL 3.2 for device-scope fences and coherent(device).
 kernel void moe_router_shared_gate_up(device const uchar *resident [[buffer(0)]],
                                       device const float *input [[buffer(1)]],
-                                      device float *logits [[buffer(2)]],
+                                      coherent(device) device float *logits [[buffer(2)]],
                                       device float *shared_logit [[buffer(3)]],
                                       constant moe_resident_views &views [[buffer(4)]],
                                       device float *shared_gate [[buffer(5)]],
                                       device float *activated [[buffer(6)]],
                                       constant moe_shape &shape [[buffer(7)]],
+                                      device q4_router_topk *topk [[buffer(8)]],
+                                      device atomic_uint *router_done [[buffer(9)]],
                                       uint3 group [[threadgroup_position_in_grid]],
                                       uint3 threads [[threads_per_threadgroup]],
                                       uint simd [[simdgroup_index_in_threadgroup]],
                                       uint lane [[thread_index_in_simdgroup]]) {
-    uint simds = threads.x / 32, experts = views.router.rows;
-    uint router_groups = (experts + simds) / simds;
-    device const float *x = input + ulong(group.y) * shape.hidden;
+    uint simds = threads.x / 32, rows = views.router.rows, token = group.y;
+    uint router_groups = (rows + simds) / simds;
+    device const float *x = input + ulong(token) * shape.hidden;
+    threadgroup uint elected[1];
     if (group.x < router_groups) {
         uint row = group.x * simds + simd;
-        if (row > experts) return;
-        AffineRow a = row == experts ? affine_row(resident, views.shared_router, 0)
-                                     : affine_row(resident, views.router, row);
-        float out = affine_dot<false>(a, a, x, lane).x;
-        if (lane == 0) {
-            if (row == experts) {
-                shared_logit[group.y] = out;
-                shared_gate[group.y] = sigmoid(out);
-            } else {
-                logits[ulong(group.y) * experts + row] = out;
+        if (row <= rows) {
+            AffineRow a = row == rows ? affine_row(resident, views.shared_router, 0)
+                                      : affine_row(resident, views.router, row);
+            float out = affine_dot<false>(a, a, x, lane).x;
+            if (lane == 0) {
+                if (row == rows) {
+                    shared_logit[token] = out;
+                    shared_gate[token] = sigmoid(out);
+                } else {
+                    logits[ulong(token) * rows + row] = out;
+                }
             }
+        }
+        // One count per threadgroup: the barrier gathers its rows' logits behind thread 0's release.
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        if (simd == 0 && lane == 0) {
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            elected[0] = atomic_fetch_add_explicit(&router_done[token], 1u, memory_order_relaxed) == router_groups - 1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!elected[0] || simd != 0) return;
+        // Each lane acquires through its own read of the finished count (thread 0's RMW alone
+        // orders only thread 0's logit reads after the other threadgroups' release fences).
+        if (atomic_load_explicit(&router_done[token], memory_order_relaxed) != router_groups) return;
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        uint ids[Q4_ROUTER_K];
+        float weights[Q4_ROUTER_K];
+        router_select(logits, rows, token, lane, ids, weights);
+        if (lane == 0) {
+            #pragma unroll
+            for (uint k = 0; k < Q4_ROUTER_K; ++k) {
+                topk[token].ids[k] = ids[k];
+                topk[token].weights[k] = weights[k];
+            }
+            atomic_store_explicit(&router_done[token], 0u, memory_order_relaxed);
         }
         return;
     }
@@ -479,31 +513,33 @@ kernel void moe_router_shared_gate_up(device const uchar *resident [[buffer(0)]]
     if (lane == 0) activated[activated_offset(shape, group.y, Q4_ROUTER_K) + row] = (gu.x * sigmoid(gu.x)) * gu.y;
 }
 
-// Shared down rows, then routed gate/up for every top-k slot. SIMD 0 of each routed threadgroup
-// re-derives its token's top-k from the router logits with router_topk's exact selection and
-// shares the slot's expert through threadgroup memory, so no dispatch or barrier separates
-// the router from the routed weight stream. The first routed threadgroup publishes topk and
-// missing for moe_down_combine and the workspace contract.
+// Shared down rows first (they need no top-k), then routed gate/up for every top-k slot from
+// the topk moe_router_shared_gate_up published.
 kernel void moe_topk_gate_up_shared_down(device const uchar *resident [[buffer(0)]],
                                          device const uchar *slab [[buffer(1)]],
                                          constant moe_expert_view *experts [[buffer(2)]],
-                                         device q4_router_topk *topk [[buffer(3)]],
+                                         device const q4_router_topk *topk [[buffer(3)]],
                                          device const float *input [[buffer(4)]],
                                          device float *activated [[buffer(5)]],
                                          constant moe_resident_views &views [[buffer(6)]],
                                          constant moe_shape &shape [[buffer(7)]],
-                                         device const float *logits [[buffer(8)]],
-                                         device float *shared [[buffer(9)]],
-                                         device uint *missing [[buffer(10)]],
+                                         device float *shared [[buffer(8)]],
+                                         device uint *missing [[buffer(9)]],
                                          uint3 group [[threadgroup_position_in_grid]],
                                          uint3 threads [[threads_per_threadgroup]],
                                          uint simd [[simdgroup_index_in_threadgroup]],
                                          uint lane [[thread_index_in_simdgroup]]) {
     uint simds = threads.x / 32, token = group.y;
     uint slot_groups = (shape.intermediate + simds - 1) / simds;
-    // Shared down first: it needs no top-k, so it streams while routed groups select.
+    // Shared down first: its rows need no top-k.
     uint down_groups = (shape.hidden / MOE_DOWN_ROWS_PER_SIMD + simds - 1) / simds;
     if (group.x < down_groups) {
+        // Native misses for the workspace contract (moe_down_combine checks presence itself).
+        if (group.x == 0 && simd == 0) {
+            uint id = lane < Q4_ROUTER_K ? topk[token].ids[lane] : 0;
+            uint mask = uint(static_cast<simd_vote::vote_t>(simd_ballot(lane < Q4_ROUTER_K && !present(experts[id]))));
+            if (lane == 0) missing[token] = mask;
+        }
         uint row = output_row(group.x, simd, threads.x) * MOE_DOWN_ROWS_PER_SIMD;
         if (row >= shape.hidden) return;
         device const float *x = activated + activated_offset(shape, token, Q4_ROUTER_K);
@@ -519,28 +555,8 @@ kernel void moe_topk_gate_up_shared_down(device const uchar *resident [[buffer(0
     }
     uint routed = group.x - down_groups, slot = routed / slot_groups;
     uint row = (routed - slot * slot_groups) * simds + simd;
-    threadgroup uint expert_id;
-    if (simd == 0) {
-        uint ids[Q4_ROUTER_K];
-        float weights[Q4_ROUTER_K];
-        router_select(logits, shape.experts, token, lane, ids, weights);
-        if (lane == 0) {
-            expert_id = ids[slot];
-            if (routed == 0) {
-                uint mask = 0;
-                #pragma unroll
-                for (uint k = 0; k < Q4_ROUTER_K; ++k) {
-                    topk[token].ids[k] = ids[k];
-                    topk[token].weights[k] = weights[k];
-                    if (!present(experts[ids[k]])) mask |= 1u << k;
-                }
-                missing[token] = mask;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (row >= shape.intermediate) return;
-    constant moe_expert_view &e = experts[expert_id];
+    constant moe_expert_view &e = experts[topk[token].ids[slot]];
     if (!present(e)) return;
     AffineRow gate = affine_row(slab, e.gate_up, 2 * row);
     AffineRow up = affine_row(slab, e.gate_up, 2 * row + 1);
