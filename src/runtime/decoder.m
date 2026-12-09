@@ -669,11 +669,12 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     return verify ? result->decisions != nil : result->output != nil;
 }
 - (moe_split_buffers)splitAtLayer:(unsigned)layer ready:(id<MTLBuffer>)ready {
-    const NSUInteger slot = _cacheSlots[layer], offset = slot*_cacheSize.experts_per_layer*sizeof(uint32_t);
+    const uint32_t slot = _cacheSlots[layer];
+    const NSUInteger offset = (NSUInteger)slot*_cacheSize.experts_per_layer*sizeof(uint32_t);
     return (moe_split_buffers){
-        .high = q4_bitcache_hi_buffer(_cache), .low = q4_bitcache_lo_buffer(_cache),
+        .high = q4_bitcache_hi_layer_buffer(_cache, slot), .low = q4_bitcache_lo_buffer(_cache),
         .ready = ready, .verdicts = _verdictBuffer,
-        .high_offset = slot*_cacheSize.hi_layer_bytes, .ready_offset = offset,
+        .high_offset = 0, .ready_offset = offset,
         .verdicts_offset = (NSUInteger)layer*_tileLimit*sizeof(moe_split_verdict),
         .layer = layer, .low_slots = (q4_u32)_cacheSize.low.slots, .geometry = &q4_bitcache_get_format(_cache)->geometry,
         .policy = _highPresent ? MOE_SPLIT_RESEARCH_ACTUAL_MISSES : MOE_SPLIT_BOUNDED_BOTTOM,

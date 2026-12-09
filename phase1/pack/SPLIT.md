@@ -127,6 +127,15 @@ blob, matrix offsets, stored CRC32s), `q4bp_expert_by_key` / `q4bp_key` (dense k
 `PACKFMT_*`; `Q4BP_BASE_MISMATCH` (6) means the split was not derived from the given base pack. The inline
 helpers `q4bp_code`, `q4bp_spread2` and `q4bp_merge4` define the bit order for shader and CPU ports.
 
+The Metal bitcache maps each validated `hi_experts` region read-only as one
+buffer per dense sidecar slot, with expert 0 at buffer offset 0. It does not
+read or check high payloads at startup; use `verify` or `q4bp_verify_expert`
+to check payload integrity explicitly. Keep the mapped files unmodified while
+the cache is in use. The memory budget still charges the full mapped span,
+including sparse holes, as high weights are part of the decode working set.
+An absent expert remains ineligible for decode; a hole is not a weight.
+The low slab still uses uncached reads and verifies each loaded blob's CRC32.
+
 ## Tests
 
 `phase1/pack/tests/test_split.py` (synthetic scaled checkpoint, element-wise reference codec, scope

@@ -20,7 +20,8 @@ typedef struct { uint32_t layer, expert; } q4_bitcache_key;  /* layer is dense s
 
 typedef struct {
     uint32_t layers, experts_per_layer;
-    uint64_t hi_bytes, hi_layer_bytes, command_metadata_bytes; /* includes retained sidecar metadata */
+    uint64_t hi_bytes, hi_layer_bytes; /* full mapped expert spans, including sparse holes */
+    uint64_t command_metadata_bytes;  /* also includes layer handles and retained sidecar metadata */
     q4_slab_sizes low;         /* reserved_bytes includes hi and command_metadata_bytes */
 } q4_bitcache_sizes;
 
@@ -94,13 +95,18 @@ void q4_bitcache_release(q4_bitcache_command *command);
 int q4_bitcache_destroy(q4_bitcache *cache); /* quiesce callers; EBUSY if CPU holds a record */
 
 #ifdef __OBJC__
-/* All high planes are resident. The shared low slab reads one validated
- * contiguous expert stride asynchronously. No approximation policy here:
- * any missing low plane requires guarded exact recovery by default. */
-/* base_directory is required for the sidecar reader's exact base binding. */
+/* High planes are mapped read-only, one Metal buffer per sidecar layer.
+ * Open validates the manifest and headers but does not scan high payloads;
+ * use q4bp_verify_expert for explicit payload verification. The sidecar files
+ * must remain unmodified while in use. The low slab still reads and verifies
+ * one contiguous expert stride asynchronously. Missing low planes require
+ * guarded exact recovery by default. Base directory is required for binding. */
 int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, id<MTLDevice> device,
                      const q4_bitcache_options *options, q4_bitcache **out);
-id<MTLBuffer> q4_bitcache_hi_buffer(q4_bitcache *cache);
+/* Dense sidecar slot, not model layer ID. Byte 0 is expert 0; absent
+ * experts in sparse layers are holes, not usable weights. Returns nil for
+ * a null cache or an out-of-range slot. Do not write to this buffer. */
+id<MTLBuffer> q4_bitcache_hi_layer_buffer(q4_bitcache *cache, uint32_t slot);
 id<MTLBuffer> q4_bitcache_lo_buffer(q4_bitcache *cache);
 id<MTLBuffer> q4_bitcache_ready_buffer(q4_bitcache_command *command);
 
