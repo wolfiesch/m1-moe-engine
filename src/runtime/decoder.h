@@ -57,6 +57,7 @@ typedef struct {
     BOOL commitOnlyLo2;             /* split only: append canonical tokens and fence prior low reads before snapshots */
     uint32_t exactRecoveryCBLayers;    /* 0 = legacy, 10–40 = layers per event-gated CB */
     uint32_t exactRecoveryCBWidthMask; /* 0 uses Q4_DECODER_EXACT_EVENT_WIDTH_MASK when enabled; otherwise subset */
+    BOOL fusedVerifyLayers;         /* opt in outside the resident batched-affine route, which enables this automatically */
 } q4_decoder_options;
 
 typedef struct {

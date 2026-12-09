@@ -28,7 +28,8 @@ static id<MTLComputeCommandEncoder> encode_attention(id<MTLCommandBuffer> comman
         invalid(@"Incomplete decoder bindings", error);
         return nil;
     }
-    id<MTLComputeCommandEncoder> e = q4_layer_compute_encoder(command, range, YES, !m->sparse);
+    const BOOL singleSparse = m->sparse && q4_sparse_attn_fuses_encoder(m->sparse);
+    id<MTLComputeCommandEncoder> e = q4_layer_compute_encoder(command, range, YES, !m->sparse || singleSparse);
     if (!e) {
         invalid(@"Could not begin attention encoder", error);
         return nil;
@@ -57,6 +58,14 @@ static id<MTLComputeCommandEncoder> encode_attention(id<MTLCommandBuffer> comman
                  prefixOffset:f->delta_prefix_offset
                        tokens:tile.tokens])
             bad = @"DeltaNet";
+    } else if (!bad && singleSparse) {
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        if (!q4_sparse_attn_encode_in_encoder(m->sparse, f->sparse_cache, command, e, first_token, tile.tokens,
+                                              attn_read.buffer, attn_read.offset, f->block, 0, nil, 0, error)) {
+            [e endEncoding];
+            return nil;
+        }
+        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     } else if (!bad) {
         [e endEncoding];
         if (!q4_sparse_attn_encode(m->sparse, f->sparse_cache, command, first_token, tile.tokens, attn_read.buffer, attn_read.offset,
