@@ -69,8 +69,9 @@ static inline float code_dot_8(device const uchar *codes, uint word, float4 x, f
          + dot(float4(q.y & 255u, (q.y >> 8) & 255u, (q.y >> 16) & 255u, q.y >> 24), y);
 }
 
+// Lane-local part of affine_dot: each lane's FP32 partial, before the SIMD reduction.
 template <bool Pair, bool Q4Only = false>
-static inline float2 affine_dot(AffineRow a, AffineRow b, device const float *input, uint lane) {
+static inline float2 affine_partial(AffineRow a, AffineRow b, device const float *input, uint lane) {
     device const float4 *vectors = reinterpret_cast<device const float4 *>(input);
     uint subgroup = lane >> 3;
     uint g = subgroup;
@@ -90,6 +91,36 @@ static inline float2 affine_dot(AffineRow a, AffineRow b, device const float *in
             }
         }
     }
+    return sum;
+}
+
+// R consecutive Q4 rows of one matrix sharing each lane's activation loads; every row's
+// lane partial follows affine_partial's order exactly.
+template <uint R>
+static inline void q4_rows_partial(device const uchar *codes, device const half *scale, device const half *bias,
+                                   uint groups, device const float *input, uint lane, thread float *sum) {
+    device const float4 *vectors = reinterpret_cast<device const float4 *>(input);
+    device const uint *words = reinterpret_cast<device const uint *>(codes);
+    uint g = lane >> 3;
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) sum[r] = 0.0f;
+    for (uint base = 0; base < groups; base += 4, g += 4) {
+        if (g < groups) {
+            uint word = g * 8 + (lane & 7);
+            float4 x = vectors[2 * word], y = vectors[2 * word + 1];
+            float xs = dot(x + y, float4(1.0f));
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+                float q = code_dot_4_word(words[r * groups * 8 + word], x, y);
+                sum[r] = fma(float(scale[r * groups + g]), q, fma(float(bias[r * groups + g]), xs, sum[r]));
+            }
+        }
+    }
+}
+
+template <bool Pair, bool Q4Only = false>
+static inline float2 affine_dot(AffineRow a, AffineRow b, device const float *input, uint lane) {
+    float2 sum = affine_partial<Pair, Q4Only>(a, b, input, lane);
     float first = simd_sum(sum.x);
     return float2(first, Pair ? simd_sum(sum.y) : 0.0f);
 }
@@ -128,14 +159,81 @@ kernel void moe_router_project(device const uchar *resident [[buffer(0)]],
     }
 }
 
+// affine_partial's lane partials for up to MOE_ROUTER_TOKENS tokens of one row:
+// the row streams from memory once per block instead of once per token.
+template <uint Bits>
+static inline void router_partials(AffineRow a, device const float *input, uint cols, uint n, uint lane,
+                                   thread float (&sum)[MOE_ROUTER_TOKENS]) {
+    uint g = lane >> 3;
+    #pragma unroll
+    for (uint t = 0; t < MOE_ROUTER_TOKENS; ++t) sum[t] = 0.0f;
+    for (uint base = 0; base < a.groups; base += 4, g += 4) {
+        if (g < a.groups) {
+            uint word = g * 8 + (lane & 7);
+            float scale = float(a.scale[g]), bias = float(a.bias[g]);
+            #pragma unroll
+            for (uint t = 0; t < MOE_ROUTER_TOKENS; ++t) {
+                if (t < n) {
+                    device const float4 *vectors = reinterpret_cast<device const float4 *>(input + ulong(t) * cols);
+                    float4 x = vectors[2 * word], y = vectors[2 * word + 1];
+                    float xs = dot(x + y, float4(1.0f));
+                    float q = Bits == 4 ? code_dot_4(a.codes, word, x, y) : code_dot_8(a.codes, word, x, y);
+                    sum[t] = fma(scale, q, fma(bias, xs, sum[t]));
+                }
+            }
+        }
+    }
+}
+
+// Logits of router row `row` (experts: the shared router) for tokens
+// first .. first + n - 1, n <= MOE_ROUTER_TOKENS; bitwise moe_router_project's.
+static inline void router_rows(device const uchar *resident, device const float *input, device float *logits,
+                               device float *shared_logit, constant moe_resident_views &views,
+                               device float *shared_gate, uint row, uint first, uint n, uint lane) {
+    uint experts = views.router.rows, cols = views.router.cols;
+    AffineRow a = row == experts ? affine_row(resident, views.shared_router, 0)
+                                 : affine_row(resident, views.router, row);
+    device const float *x = input + ulong(first) * cols;
+    float sum[MOE_ROUTER_TOKENS];
+    if (a.bits == 4) router_partials<4>(a, x, cols, n, lane, sum);
+    else router_partials<8>(a, x, cols, n, lane, sum);
+    #pragma unroll
+    for (uint t = 0; t < MOE_ROUTER_TOKENS; ++t) {
+        float out = simd_sum(sum[t]);
+        if (lane != 0 || t >= n) continue;
+        uint token = first + t;
+        if (row == experts) {
+            shared_logit[token] = out;
+            shared_gate[token] = sigmoid(out);
+        } else {
+            logits[ulong(token) * experts + row] = out;
+        }
+    }
+}
+
+// moe_router_project for MOE_ROUTER_TOKENS tokens per SIMD (grid y covers token blocks).
+kernel void moe_router_project_tokens(device const uchar *resident [[buffer(0)]],
+                                      device const float *input [[buffer(1)]],
+                                      device float *logits [[buffer(2)]],
+                                      device float *shared_logit [[buffer(3)]],
+                                      constant moe_resident_views &views [[buffer(4)]],
+                                      device float *shared_gate [[buffer(5)]],
+                                      constant uint &tokens [[buffer(6)]],
+                                      uint3 group [[threadgroup_position_in_grid]],
+                                      uint3 threads [[threads_per_threadgroup]],
+                                      uint simd [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    uint row = output_row(group.x, simd, threads.x), first = group.y * MOE_ROUTER_TOKENS;
+    if (row > views.router.rows) return;
+    router_rows(resident, input, logits, shared_logit, views, shared_gate, row, first,
+                min(uint(MOE_ROUTER_TOKENS), tokens - first), lane);
+}
+
 // One SIMD32 per token. The whole router distribution is normalized in FP32
 // before selecting, then selected probabilities are normalized a second time.
 // Break ties by increasing original expert ID.
-kernel void moe_router_topk(device const float *logits [[buffer(0)]],
-                            device q4_router_topk *topk [[buffer(1)]],
-                            constant uint &experts [[buffer(2)]],
-                            uint token [[threadgroup_position_in_grid]],
-                            uint lane [[thread_index_in_simdgroup]]) {
+static inline void router_topk(device const float *logits, device q4_router_topk *topk,
+                               uint experts, uint token, uint lane) {
     constexpr uint per_lane = MOE_MAX_EXPERTS / 32;
     device const float *x = logits + ulong(token) * experts;
     float p[per_lane];
@@ -184,6 +282,14 @@ kernel void moe_router_topk(device const float *logits [[buffer(0)]],
         for (uint k = 0; k < Q4_ROUTER_K; ++k)
             topk[token].weights[k] = precise::divide(picked[k], selected_sum);
     }
+}
+
+kernel void moe_router_topk(device const float *logits [[buffer(0)]],
+                            device q4_router_topk *topk [[buffer(1)]],
+                            constant uint &experts [[buffer(2)]],
+                            uint token [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    router_topk(logits, topk, experts, token, lane);
 }
 
 static inline ulong activated_offset(moe_shape shape, uint token, uint slot) {
@@ -312,6 +418,131 @@ kernel void moe_combine(device const q4_router_topk *topk [[buffer(0)]],
         sum = fma(topk[token].weights[k], down[(ulong(token) * Q4_ROUTER_K + k) * hidden + row], sum);
     routed[i] = sum;
     out[i] = fma(shared_gate[token], shared[i], sum);
+}
+
+// Dense (moe_encode) schedule: four dispatches instead of five, with the shared expert's
+// projections overlapping the latency-bound router stages. Every output value keeps the
+// scalar kernels' per-row FP32 reduction order, so results are bitwise unchanged.
+//   1. router rows (moe_router_project) + shared gate/up rows (moe_gate_up slot K)
+//   2. top-k (one SIMD per token, also records native misses) + shared down rows
+//   3. routed gate/up (moe_gate_up slots 0..K-1)
+//   4. routed down for all K slots of a row pair, folded straight into moe_combine's sum
+kernel void moe_router_shared_gate_up(device const uchar *resident [[buffer(0)]],
+                                      device const float *input [[buffer(1)]],
+                                      device float *logits [[buffer(2)]],
+                                      device float *shared_logit [[buffer(3)]],
+                                      constant moe_resident_views &views [[buffer(4)]],
+                                      device float *shared_gate [[buffer(5)]],
+                                      device float *activated [[buffer(6)]],
+                                      constant moe_shape &shape [[buffer(7)]],
+                                      uint3 group [[threadgroup_position_in_grid]],
+                                      uint3 threads [[threads_per_threadgroup]],
+                                      uint simd [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    uint simds = threads.x / 32, experts = views.router.rows;
+    uint router_groups = (experts + simds) / simds;
+    device const float *x = input + ulong(group.y) * shape.hidden;
+    if (group.x < router_groups) {
+        uint row = group.x * simds + simd;
+        if (row > experts) return;
+        AffineRow a = row == experts ? affine_row(resident, views.shared_router, 0)
+                                     : affine_row(resident, views.router, row);
+        float out = affine_dot<false>(a, a, x, lane).x;
+        if (lane == 0) {
+            if (row == experts) {
+                shared_logit[group.y] = out;
+                shared_gate[group.y] = sigmoid(out);
+            } else {
+                logits[ulong(group.y) * experts + row] = out;
+            }
+        }
+        return;
+    }
+    uint row = (group.x - router_groups) * simds + simd;
+    if (row >= shape.shared_intermediate) return;
+    AffineRow gate = affine_row(resident, views.shared_gate, row);
+    AffineRow up = affine_row(resident, views.shared_up, row);
+    float2 gu = affine_dot<true>(gate, up, x, lane);
+    if (lane == 0) activated[activated_offset(shape, group.y, Q4_ROUTER_K) + row] = (gu.x * sigmoid(gu.x)) * gu.y;
+}
+
+kernel void moe_topk_shared_down(device const uchar *resident [[buffer(0)]],
+                                 device const float *logits [[buffer(1)]],
+                                 device q4_router_topk *topk [[buffer(2)]],
+                                 constant moe_expert_view *experts [[buffer(3)]],
+                                 device const float *activated [[buffer(4)]],
+                                 device float *shared [[buffer(5)]],
+                                 constant q4_affine_view &shared_view [[buffer(6)]],
+                                 constant moe_shape &shape [[buffer(7)]],
+                                 device uint *missing [[buffer(8)]],
+                                 uint3 group [[threadgroup_position_in_grid]],
+                                 uint3 threads [[threads_per_threadgroup]],
+                                 uint simd [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]]) {
+    if (group.x == 0) {
+        if (simd != 0) return;
+        router_topk(logits, topk, shape.experts, group.y, lane);
+        if (lane == 0) missing[group.y] = native_missing(experts, topk[group.y]);
+        return;
+    }
+    uint row = output_row(group.x - 1, simd, threads.x) * MOE_DOWN_ROWS_PER_SIMD;
+    if (row >= shape.hidden) return;
+    device const float *x = activated + activated_offset(shape, group.y, Q4_ROUTER_K);
+    AffineRow a = affine_row(resident, shared_view, row);
+    AffineRow b = affine_row(resident, shared_view, row + 1);
+    float2 result = affine_dot<true>(a, b, x, lane);
+    if (lane == 0) {
+        ulong y = ulong(group.y) * shape.hidden + row;
+        shared[y] = result.x;
+        shared[y + 1] = result.y;
+    }
+}
+
+// One threadgroup per MOE_DOWN_COMBINE_ROWS rows and token, one SIMD per routed slot (as many SIMDs in
+// flight as moe_down); slot results meet in threadgroup memory for moe_combine's
+// slot-ordered FMA chain. Present slots also store the per-slot `down` scratch, as moe_down does.
+kernel void moe_down_combine(device const uchar *slab [[buffer(0)]],
+                             constant moe_expert_view *experts [[buffer(1)]],
+                             device const q4_router_topk *topk [[buffer(2)]],
+                             device const float *activated [[buffer(3)]],
+                             device const float *shared [[buffer(4)]],
+                             device const float *shared_gate [[buffer(5)]],
+                             device float *routed [[buffer(6)]],
+                             device float *out [[buffer(7)]],
+                             constant moe_shape &shape [[buffer(8)]],
+                             device float *down [[buffer(9)]],
+                             uint3 group [[threadgroup_position_in_grid]],
+                             uint simd [[simdgroup_index_in_threadgroup]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float slots[Q4_ROUTER_K][MOE_DOWN_COMBINE_ROWS];
+    uint row = group.x * MOE_DOWN_COMBINE_ROWS, token = group.y;
+    device const q4_router_topk &route = topk[token];
+    ulong i = ulong(token) * shape.hidden + row;
+    constant moe_expert_view &e = experts[route.ids[simd]];
+    if (present(e)) {
+        AffineRow a = affine_row(slab, e.down, row);
+        float part[MOE_DOWN_COMBINE_ROWS];
+        q4_rows_partial<MOE_DOWN_COMBINE_ROWS>(a.codes, a.scale, a.bias, a.groups,
+                                               activated + activated_offset(shape, token, simd), lane, part);
+        device float *d = down + (ulong(token) * Q4_ROUTER_K + simd) * shape.hidden + row;
+        #pragma unroll
+        for (uint r = 0; r < MOE_DOWN_COMBINE_ROWS; ++r) {
+            float v = simd_sum(part[r]);
+            if (lane == 0) slots[simd][r] = d[r] = v;
+        }
+    }
+    // Uniform per threadgroup, so the early return cannot strand the barrier below.
+    if (native_missing(experts, route)) {
+        if (simd == 0 && lane < MOE_DOWN_COMBINE_ROWS) routed[i + lane] = out[i + lane] = NAN;
+        return;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd != 0 || lane >= MOE_DOWN_COMBINE_ROWS) return;
+    float sum = 0.0f;
+    #pragma unroll
+    for (uint k = 0; k < Q4_ROUTER_K; ++k) sum = fma(route.weights[k], slots[k][lane], sum);
+    routed[i + lane] = sum;
+    out[i + lane] = fma(shared_gate[token], shared[i + lane], sum);
 }
 
 kernel void moe_split_classify(device const q4_router_topk *topk [[buffer(0)]],
@@ -922,68 +1153,6 @@ static inline void group_decode(uint2 c, thread float4 &lo, thread float4 &hi) {
 // cost occupancy; later passes re-read the tile's codes from cache, so DRAM
 // still sees them once per tile.
 constant constexpr uint GROUP_CHUNK = 2;
-typedef float GroupSums[GROUP_CHUNK];
-
-// Full sums of rows a and b for C tile rows in every lane of the pair;
-// offset[t] is row t's input start in float4 units. Entries past C hold zeros.
-template <uint BitsA, uint BitsB, uint C>
-static inline void group_rows(AffineRow a, AffineRow b, uint lanes, uint lane, device const float4 *x,
-                              thread const uint (&offset)[GROUP_CHUNK],
-                              thread GroupSums &ra, thread GroupSums &rb) {
-    #pragma unroll
-    for (uint t = 0; t < GROUP_CHUNK; ++t) ra[t] = rb[t] = 0.0f;
-    for (uint w = lane % lanes, words = a.groups * (Q4_GROUP_SIZE / 8); w < words; w += lanes) {
-        float4 a0, a1, b0, b1;
-        group_decode<BitsA>(group_load<BitsA>(a.codes, w), a0, a1);
-        group_decode<BitsB>(group_load<BitsB>(b.codes, w), b0, b1);
-        uint g = w / (Q4_GROUP_SIZE / 8);
-        float sa = a.scale[g], ba = a.bias[g], sb = b.scale[g], bb = b.bias[g];
-        #pragma unroll
-        for (uint t = 0; t < C; ++t) {
-            uint i = offset[t] + 2 * w;
-            float4 x0 = x[i], x1 = x[i + 1];
-            float xs = dot(x0 + x1, float4(1.0f));
-            ra[t] = fma(sa, dot(a0, x0) + dot(a1, x1), fma(ba, xs, ra[t]));
-            rb[t] = fma(sb, dot(b0, x0) + dot(b1, x1), fma(bb, xs, rb[t]));
-        }
-    }
-    #pragma unroll
-    for (uint t = 0; t < C; ++t) {
-        if (lanes == 32) {
-            ra[t] = simd_sum(ra[t]);
-            rb[t] = simd_sum(rb[t]);
-        } else {
-            for (uint o = lanes / 2; o; o /= 2) {
-                ra[t] += simd_shuffle_xor(ra[t], o);
-                rb[t] += simd_shuffle_xor(rb[t], o);
-            }
-        }
-    }
-}
-
-template <uint BitsA, uint BitsB>
-static inline void group_rows(AffineRow a, AffineRow b, uint count, uint lanes, uint lane, device const float4 *x,
-                              thread const uint (&offset)[GROUP_CHUNK],
-                              thread GroupSums &ra, thread GroupSums &rb) {
-    #define GROUP_ROWS(c) group_rows<BitsA, BitsB, (c < GROUP_CHUNK ? c : GROUP_CHUNK)>( \
-        a, b, lanes, lane, x, offset, ra, rb)
-    switch (count) {
-        case 1: GROUP_ROWS(1); break;
-        case 2: GROUP_ROWS(2); break;
-        case 3: GROUP_ROWS(3); break;
-        default: GROUP_ROWS(4); break;
-    }
-    #undef GROUP_ROWS
-}
-
-static inline void group_rows(AffineRow a, AffineRow b, uint count, uint lanes, uint lane, device const float4 *x,
-                              thread const uint (&offset)[GROUP_CHUNK],
-                              thread GroupSums &ra, thread GroupSums &rb) {
-    if (a.bits == 4 && b.bits == 4) group_rows<4, 4>(a, b, count, lanes, lane, x, offset, ra, rb);
-    else if (a.bits == 4) group_rows<4, 8>(a, b, count, lanes, lane, x, offset, ra, rb);
-    else if (b.bits == 4) group_rows<8, 4>(a, b, count, lanes, lane, x, offset, ra, rb);
-    else group_rows<8, 8>(a, b, count, lanes, lane, x, offset, ra, rb);
-}
 
 // Tile row i: (token, slot). Rows past the count repeat the last row.
 static inline uint2 group_route(device const uint *lists, moe_batch_tile tile, uint experts, uint tokens, uint i) {
@@ -993,21 +1162,13 @@ static inline uint2 group_route(device const uint *lists, moe_batch_tile tile, u
     return uint2(route / Q4_ROUTER_K, route % Q4_ROUTER_K);
 }
 
-// Tile row t's sums without dynamic register indexing.
-static inline float2 group_pick(thread const GroupSums &ra, thread const GroupSums &rb, uint t) {
-    float2 v = 0.0f;
-    #pragma unroll
-    for (uint i = 0; i < GROUP_CHUNK; ++i)
-        if (i == t) v = float2(ra[i], rb[i]);
-    return v;
-}
-
 // One SIMD per expert, then one for the shared expert. Each counts the
 // routes of lower experts to place its first tile, so misses, lists and the
 // plan take one dispatch. A token with a non-resident expert takes no routed
-// row; the shared SIMD records every token's miss mask for combine. Routed
-// tiles hold up to MOE_GROUP_TILE_TOKENS rows of an expert list in list
-// order; shared tiles cover all token positions.
+// row; the shared SIMD records every token's miss mask for combine and the
+// grids. Routed tiles hold up to MOE_GROUP_TILE_TOKENS rows of an expert list
+// in list order; the shared expert runs beside the router instead (see
+// moe_group_router_shared_gate_up), so the plan holds no shared tile.
 kernel void moe_group_route(device const q4_router_topk *topk [[buffer(0)]],
                             constant moe_expert_view *experts [[buffer(1)]],
                             device uint *missing [[buffer(2)]],
@@ -1048,15 +1209,190 @@ kernel void moe_group_route(device const q4_router_topk *topk [[buffer(0)]],
     for (uint i = lane; i < expert; i += 32)
         offset += (atomic_load_explicit(&counts[i], memory_order_relaxed) + size - 1) / size;
     offset = simd_sum(offset);
-    uint rows = expert == expert_count ? tokens : count;
-    for (uint j = lane; j * size < rows; j += 32) tiles[offset + j] = {expert, j * size, min(size, rows - j * size)};
+    for (uint j = lane; j * size < count; j += 32) tiles[offset + j] = {expert, j * size, min(size, count - j * size)};
     if (expert == expert_count && lane == 0) {
-        uint total = offset + (tokens + size - 1) / size;
+        uint total = offset;
         grids[0] = {row_groups.x, total, 1};
         grids[1] = {row_groups.y, total, 1};
     }
 }
 
+// Rows per lane group in the grouped projections: MOE_GROUP_GATE_UP_ROWS
+// intermediate rows (gate and up each) and MOE_GROUP_DOWN_PAIRS hidden row
+// pairs. Each input load feeds every row of the block, so cached input
+// traffic falls by the block size; a row's lane partials and reduction do
+// not depend on the block, so its sums are exact either way.
+constant constexpr uint GROUP_GATE_UP_ROWS = MOE_GROUP_GATE_UP_ROWS;
+constant constexpr uint GROUP_DOWN_ROWS = 2 * MOE_GROUP_DOWN_PAIRS;
+
+// Full sums of rows first .. first + R - 1 (clamped to last) of the matrix
+// whose row 0 is m, for C tile rows, in every lane of the lane group;
+// offset[t] is row t's input start in float4 units. Entries past C are zero.
+template <uint Bits, uint C, uint R>
+static inline void group_block(AffineRow m, uint first, uint last, uint lanes, uint lane, device const float4 *x,
+                               thread const uint (&offset)[GROUP_CHUNK], thread float (&acc)[R][GROUP_CHUNK]) {
+    const uint words = m.groups * (Q4_GROUP_SIZE / 8);
+    device const uchar *codes[R];
+    uint meta[R];
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        uint row = min(first + r, last);
+        meta[r] = row * m.groups;
+        codes[r] = m.codes + ulong(meta[r]) * (8 * Bits);
+        #pragma unroll
+        for (uint t = 0; t < GROUP_CHUNK; ++t) acc[r][t] = 0.0f;
+    }
+    for (uint w = lane % lanes; w < words; w += lanes) {
+        uint g = w / (Q4_GROUP_SIZE / 8);
+        float4 x0[C], x1[C];
+        float xs[C];
+        #pragma unroll
+        for (uint t = 0; t < C; ++t) {
+            uint i = offset[t] + 2 * w;
+            x0[t] = x[i];
+            x1[t] = x[i + 1];
+            xs[t] = dot(x0[t] + x1[t], float4(1.0f));
+        }
+        #pragma unroll
+        for (uint r = 0; r < R; ++r) {
+            float4 c0, c1;
+            group_decode<Bits>(group_load<Bits>(codes[r], w), c0, c1);
+            float s = m.scale[meta[r] + g], b = m.bias[meta[r] + g];
+            #pragma unroll
+            for (uint t = 0; t < C; ++t)
+                acc[r][t] = fma(s, dot(c0, x0[t]) + dot(c1, x1[t]), fma(b, xs[t], acc[r][t]));
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < R; ++r)
+        #pragma unroll
+        for (uint t = 0; t < C; ++t) {
+            if (lanes == 32) {
+                acc[r][t] = simd_sum(acc[r][t]);
+            } else {
+                for (uint o = lanes / 2; o; o /= 2) acc[r][t] += simd_shuffle_xor(acc[r][t], o);
+            }
+        }
+}
+
+template <uint Bits, uint R>
+static inline void group_block(AffineRow m, uint count, uint first, uint last, uint lanes, uint lane,
+                               device const float4 *x, thread const uint (&offset)[GROUP_CHUNK],
+                               thread float (&acc)[R][GROUP_CHUNK]) {
+    if (count == 1) group_block<Bits, 1, R>(m, first, last, lanes, lane, x, offset, acc);
+    else group_block<Bits, GROUP_CHUNK, R>(m, first, last, lanes, lane, x, offset, acc);
+}
+
+template <uint R>
+static inline void group_block_any(AffineRow m, uint count, uint first, uint last, uint lanes, uint lane,
+                               device const float4 *x, thread const uint (&offset)[GROUP_CHUNK],
+                               thread float (&acc)[R][GROUP_CHUNK]) {
+    if (m.bits == 4) group_block<4, R>(m, count, first, last, lanes, lane, x, offset, acc);
+    else group_block<8, R>(m, count, first, last, lanes, lane, x, offset, acc);
+}
+
+// Tile row t's sum of block row r without dynamic register indexing.
+template <uint R>
+static inline float group_pick(thread const float (&acc)[R][GROUP_CHUNK], uint r, uint t) {
+    float v = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < GROUP_CHUNK; ++i)
+        if (i == t) v = acc[r][i];
+    return v;
+}
+
+// Gate/up rows of one tile for lane-group block s (MOE_GROUP_GATE_UP_ROWS
+// intermediate rows per lane group). The shared tile reads the resident
+// gate and up matrices, a routed tile its expert's interleaved gate_up.
+static inline void group_gate_up_tile(device const uchar *resident, device const uchar *slab,
+                                      constant moe_expert_view *experts, device const uint *lists,
+                                      device const float *input, device float *activated,
+                                      constant moe_resident_views &views, constant moe_shape &shape,
+                                      moe_batch_tile tile, uint tokens, uint s, uint lane) {
+    constexpr uint P = GROUP_GATE_UP_ROWS;
+    bool shared = tile.expert == shape.experts;
+    uint lanes = group_lanes(shape.hidden), blocks = 32 / lanes;
+    uint total = shared ? shape.shared_intermediate : shape.intermediate;
+    uint row = (s * blocks + lane / lanes) * P;
+    if (row - (lane / lanes) * P >= total) return;
+    uint first = min(row, total - 1);
+    device const float4 *x = reinterpret_cast<device const float4 *>(input);
+    for (uint base = 0; base < tile.count; base += GROUP_CHUNK) {
+        uint n = min(GROUP_CHUNK, tile.count - base), offset[GROUP_CHUNK];
+        #pragma unroll
+        for (uint t = 0; t < GROUP_CHUNK; ++t)
+            offset[t] = group_route(lists, tile, shape.experts, tokens, base + t).x * shape.hidden / 4;
+        // Block row 2p is gate row first + p, 2p + 1 its up row (the routed interleave).
+        float acc[2 * P][GROUP_CHUNK];
+        if (shared) {
+            float g[P][GROUP_CHUNK], u[P][GROUP_CHUNK];
+            group_block_any(affine_row(resident, views.shared_gate, 0), n, first, total - 1, lanes, lane, x, offset, g);
+            group_block_any(affine_row(resident, views.shared_up, 0), n, first, total - 1, lanes, lane, x, offset, u);
+            #pragma unroll
+            for (uint p = 0; p < P; ++p)
+                #pragma unroll
+                for (uint t = 0; t < GROUP_CHUNK; ++t) {
+                    acc[2 * p][t] = g[p][t];
+                    acc[2 * p + 1][t] = u[p][t];
+                }
+        } else {
+            group_block<4, 2 * P>(affine_row(slab, experts[tile.expert].gate_up, 0), n, 2 * first, 2 * total - 1,
+                                  lanes, lane, x, offset, acc);
+        }
+        uint t = lane % lanes;
+        if (t < n) {
+            uint2 to = group_route(lists, tile, shape.experts, tokens, base + t);
+            device float *out = activated + activated_offset(shape, to.x, to.y);
+            #pragma unroll
+            for (uint p = 0; p < P; ++p) {
+                float vg = group_pick(acc, 2 * p, t), vu = group_pick(acc, 2 * p + 1, t);
+                if (row + p < total) out[row + p] = (vg * sigmoid(vg)) * vu;
+            }
+        }
+    }
+}
+
+// Down rows of one tile for lane-group block s (MOE_GROUP_DOWN_PAIRS hidden
+// row pairs per lane group): routed tiles write per-slot `down`, the shared
+// tile `shared_out`.
+static inline void group_down_tile(device const uchar *resident, device const uchar *slab,
+                                   constant moe_expert_view *experts, device const uint *lists,
+                                   device const float *activated, device float *down, device float *shared_out,
+                                   constant moe_shape &shape, constant q4_affine_view &shared_view,
+                                   moe_batch_tile tile, uint tokens, uint s, uint lane) {
+    bool shared = tile.expert == shape.experts;
+    uint lanes = group_lanes(shared ? shape.shared_intermediate : shape.intermediate), blocks = 32 / lanes;
+    uint total = shape.hidden / 2;
+    uint pair = (s * blocks + lane / lanes) * MOE_GROUP_DOWN_PAIRS;
+    if (pair - (lane / lanes) * MOE_GROUP_DOWN_PAIRS >= total) return;
+    AffineRow m = shared ? affine_row(resident, shared_view, 0) : affine_row(slab, experts[tile.expert].down, 0);
+    uint first = min(pair, total - 1) * 2, last = shape.hidden - 1;
+    device const float4 *x = reinterpret_cast<device const float4 *>(activated);
+    for (uint base = 0; base < tile.count; base += GROUP_CHUNK) {
+        uint n = min(GROUP_CHUNK, tile.count - base), offset[GROUP_CHUNK];
+        #pragma unroll
+        for (uint t = 0; t < GROUP_CHUNK; ++t) {
+            uint2 to = group_route(lists, tile, shape.experts, tokens, base + t);
+            offset[t] = uint(activated_offset(shape, to.x, to.y) / 4);
+        }
+        float acc[GROUP_DOWN_ROWS][GROUP_CHUNK];
+        if (shared && m.bits == 8) group_block<8, GROUP_DOWN_ROWS>(m, n, first, last, lanes, lane, x, offset, acc);
+        else group_block<4, GROUP_DOWN_ROWS>(m, n, first, last, lanes, lane, x, offset, acc);
+        uint t = lane % lanes;
+        if (t < n) {
+            uint2 to = group_route(lists, tile, shape.experts, tokens, base + t);
+            device float *out = shared ? shared_out + ulong(to.x) * shape.hidden
+                                       : down + (ulong(to.x) * Q4_ROUTER_K + to.y) * shape.hidden;
+            #pragma unroll
+            for (uint p = 0; p < MOE_GROUP_DOWN_PAIRS; ++p) {
+                float2 v = float2(group_pick(acc, 2 * p, t), group_pick(acc, 2 * p + 1, t));
+                if (pair + p < total) reinterpret_cast<device float2 *>(out + 2 * (pair + p))[0] = v;
+            }
+        }
+    }
+}
+
+// Routed tiles only (moe_group_route plans no shared tile).
 kernel void moe_group_gate_up(device const uchar *resident [[buffer(0)]],
                               device const uchar *slab [[buffer(1)]],
                               constant moe_expert_view *experts [[buffer(2)]],
@@ -1071,39 +1407,8 @@ kernel void moe_group_gate_up(device const uchar *resident [[buffer(0)]],
                               uint3 threads [[threads_per_threadgroup]],
                               uint simd [[simdgroup_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]]) {
-    moe_batch_tile tile = tiles[group.y];
-    bool shared = tile.expert == shape.experts;
-    uint lanes = group_lanes(shape.hidden), pairs = 32 / lanes;
-    uint total = shared ? shape.shared_intermediate : shape.intermediate;
-    uint first = output_row(group.x, simd, threads.x) * pairs;
-    if (first >= total) return;
-    uint row = min(first + lane / lanes, total - 1);
-    bool writer = first + lane / lanes < total;
-    AffineRow g, u;
-    if (shared) {
-        g = affine_row(resident, views.shared_gate, row);
-        u = affine_row(resident, views.shared_up, row);
-    } else {
-        constant moe_expert_view &e = experts[tile.expert];
-        g = affine_row(slab, e.gate_up, 2 * row);
-        u = affine_row(slab, e.gate_up, 2 * row + 1);
-    }
-    device const float4 *x = reinterpret_cast<device const float4 *>(input);
-    for (uint base = 0; base < tile.count; base += GROUP_CHUNK) {
-        uint n = min(GROUP_CHUNK, tile.count - base), offset[GROUP_CHUNK];
-        #pragma unroll
-        for (uint t = 0; t < GROUP_CHUNK; ++t)
-            offset[t] = group_route(lists, tile, shape.experts, tokens, base + t).x * shape.hidden / 4;
-        GroupSums vg, vu;
-        if (shared) group_rows(g, u, n, lanes, lane, x, offset, vg, vu);
-        else group_rows<4, 4>(g, u, n, lanes, lane, x, offset, vg, vu);
-        uint t = lane % lanes;
-        if (t < n && writer) {
-            float2 v = group_pick(vg, vu, t);
-            uint2 to = group_route(lists, tile, shape.experts, tokens, base + t);
-            activated[activated_offset(shape, to.x, to.y) + row] = (v.x * sigmoid(v.x)) * v.y;
-        }
-    }
+    group_gate_up_tile(resident, slab, experts, lists, input, activated, views, shape, tiles[group.y], tokens,
+                       output_row(group.x, simd, threads.x), lane);
 }
 
 kernel void moe_group_down(device const uchar *resident [[buffer(0)]],
@@ -1121,39 +1426,70 @@ kernel void moe_group_down(device const uchar *resident [[buffer(0)]],
                            uint3 threads [[threads_per_threadgroup]],
                            uint simd [[simdgroup_index_in_threadgroup]],
                            uint lane [[thread_index_in_simdgroup]]) {
-    moe_batch_tile tile = tiles[group.y];
-    bool shared = tile.expert == shape.experts;
-    uint lanes = group_lanes(shared ? shape.shared_intermediate : shape.intermediate), pairs = 32 / lanes;
-    uint total = shape.hidden / 2, first = output_row(group.x, simd, threads.x) * pairs;
-    if (first >= total) return;
-    uint pair = min(first + lane / lanes, total - 1);
-    bool writer = first + lane / lanes < total;
-    AffineRow a, b;
-    if (shared) {
-        a = affine_row(resident, shared_view, 2 * pair);
-        b = affine_row(resident, shared_view, 2 * pair + 1);
-    } else {
-        constant moe_expert_view &e = experts[tile.expert];
-        a = affine_row(slab, e.down, 2 * pair);
-        b = affine_row(slab, e.down, 2 * pair + 1);
+    group_down_tile(resident, slab, experts, lists, activated, down, shared_out, shape, shared_view, tiles[group.y],
+                    tokens, output_row(group.x, simd, threads.x), lane);
+}
+
+// The shared expert of the grouped path runs beside the router: grid y is the
+// MOE_GROUP_SHARED_TOKENS token tile. The first router_groups threadgroups
+// project the router (one SIMD per router row and block of MOE_ROUTER_TOKENS
+// tokens), the rest compute the shared gate/up rows; both match the scalar
+// path bitwise.
+static inline uint group_router_simds() {
+    return (MOE_GROUP_SHARED_TOKENS + MOE_ROUTER_TOKENS - 1) / MOE_ROUTER_TOKENS;
+}
+
+kernel void moe_group_router_shared_gate_up(device const uchar *resident [[buffer(0)]],
+                                            device const float *input [[buffer(1)]],
+                                            device float *logits [[buffer(2)]],
+                                            device float *shared_logit [[buffer(3)]],
+                                            constant moe_resident_views &views [[buffer(4)]],
+                                            device float *shared_gate [[buffer(5)]],
+                                            device float *activated [[buffer(6)]],
+                                            constant moe_shape &shape [[buffer(7)]],
+                                            constant uint &tokens [[buffer(8)]],
+                                            uint3 group [[threadgroup_position_in_grid]],
+                                            uint3 threads [[threads_per_threadgroup]],
+                                            uint simd [[simdgroup_index_in_threadgroup]],
+                                            uint lane [[thread_index_in_simdgroup]]) {
+    uint simds = threads.x / 32, s = output_row(group.x, simd, threads.x);
+    uint rows = shape.experts + 1, router = rows * group_router_simds();
+    uint router_groups = (router + simds - 1) / simds;
+    moe_batch_tile tile = {shape.experts, group.y * MOE_GROUP_SHARED_TOKENS,
+                           min(uint(MOE_GROUP_SHARED_TOKENS), tokens - group.y * MOE_GROUP_SHARED_TOKENS)};
+    if (group.x >= router_groups) {
+        group_gate_up_tile(resident, resident, nullptr, nullptr, input, activated, views, shape, tile, tokens,
+                           s - router_groups * simds, lane);
+        return;
     }
-    device const float4 *x = reinterpret_cast<device const float4 *>(activated);
-    for (uint base = 0; base < tile.count; base += GROUP_CHUNK) {
-        uint n = min(GROUP_CHUNK, tile.count - base), offset[GROUP_CHUNK];
-        #pragma unroll
-        for (uint t = 0; t < GROUP_CHUNK; ++t) {
-            uint2 to = group_route(lists, tile, shape.experts, tokens, base + t);
-            offset[t] = uint(activated_offset(shape, to.x, to.y) / 4);
-        }
-        GroupSums va, vb;
-        if (shared && a.bits == 8) group_rows<8, 8>(a, b, n, lanes, lane, x, offset, va, vb);
-        else group_rows<4, 4>(a, b, n, lanes, lane, x, offset, va, vb);
-        uint t = lane % lanes;
-        if (t < n && writer) {
-            uint2 to = group_route(lists, tile, shape.experts, tokens, base + t);
-            device float *out = shared ? shared_out + ulong(to.x) * shape.hidden
-                                       : down + (ulong(to.x) * Q4_ROUTER_K + to.y) * shape.hidden;
-            reinterpret_cast<device float2 *>(out + 2 * pair)[0] = group_pick(va, vb, t);
-        }
+    if (s >= router) return;
+    uint first = (s / rows) * MOE_ROUTER_TOKENS;
+    if (first >= tile.count) return;
+    router_rows(resident, input, logits, shared_logit, views, shared_gate, s % rows, tile.first + first,
+                min(uint(MOE_ROUTER_TOKENS), tile.count - first), lane);
+}
+
+// Top-k (one SIMD per token of the tile) beside the shared expert's down rows.
+kernel void moe_group_topk_shared_down(device const uchar *resident [[buffer(0)]],
+                                       device const float *logits [[buffer(1)]],
+                                       device q4_router_topk *topk [[buffer(2)]],
+                                       device const float *activated [[buffer(3)]],
+                                       device float *shared_out [[buffer(4)]],
+                                       constant q4_affine_view &shared_view [[buffer(5)]],
+                                       constant moe_shape &shape [[buffer(6)]],
+                                       constant uint &tokens [[buffer(7)]],
+                                       uint3 group [[threadgroup_position_in_grid]],
+                                       uint3 threads [[threads_per_threadgroup]],
+                                       uint simd [[simdgroup_index_in_threadgroup]],
+                                       uint lane [[thread_index_in_simdgroup]]) {
+    uint simds = threads.x / 32, s = output_row(group.x, simd, threads.x);
+    uint topk_groups = (MOE_GROUP_SHARED_TOKENS + simds - 1) / simds;
+    moe_batch_tile tile = {shape.experts, group.y * MOE_GROUP_SHARED_TOKENS,
+                           min(uint(MOE_GROUP_SHARED_TOKENS), tokens - group.y * MOE_GROUP_SHARED_TOKENS)};
+    if (group.x >= topk_groups) {
+        group_down_tile(resident, resident, nullptr, nullptr, activated, nullptr, shared_out, shape, shared_view, tile,
+                        tokens, s - topk_groups * simds, lane);
+        return;
     }
+    if (s < tile.count) router_topk(logits, topk, shape.experts, tile.first + s, lane);
 }

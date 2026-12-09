@@ -20,11 +20,15 @@ typedef struct {
 } moe_shape;
 
 enum { MOE_BATCH_MAX_TOKENS = 512, MOE_BATCH_TILE_TOKENS = 4 };
-enum { MOE_MAX_EXPERTS = 256, MOE_DOWN_ROWS_PER_SIMD = 2 };
+/* Multi-token router projection: one SIMD per router row and block of up to
+ * MOE_ROUTER_TOKENS tokens. */
+enum { MOE_MAX_EXPERTS = 256, MOE_DOWN_ROWS_PER_SIMD = 2, MOE_DOWN_COMBINE_ROWS = 8, MOE_ROUTER_TOKENS = 2 };
 /* Grouped native Q4 reads each routed expert's weights once per tile of up
  * to MOE_GROUP_TILE_TOKENS rows of that expert, and the shared expert's once
- * per tile of rows. Per-token sums keep the scalar path's FP32 order. */
-enum { MOE_GROUP_TILE_TOKENS = 8 };
+ * per tile of rows. Per-token sums keep the scalar path's FP32 order. Each
+ * gate/up lane group owns MOE_GROUP_GATE_UP_ROWS adjacent intermediate rows,
+ * each down lane group MOE_GROUP_DOWN_PAIRS adjacent output row pairs. */
+enum { MOE_GROUP_TILE_TOKENS = 8, MOE_GROUP_SHARED_TOKENS = 2, MOE_GROUP_GATE_UP_ROWS = 1, MOE_GROUP_DOWN_PAIRS = 2 };
 
 // Pointer-free arguments shared by the grouped dispatch planner and projections.
 typedef struct { q4_u32 expert, first, count; } moe_batch_tile;
@@ -195,6 +199,15 @@ typedef enum {
 BOOL moe_encode_stage(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
                       id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers,
                       q4_u32 tokens, moe_stage stage);
+/* Attribution only: encode the moe_encode phases selected by bit mask (1 router + shared
+ * gate/up, 2 top-k + shared down, 4 routed gate/up, 8 routed down + combine). */
+BOOL moe_encode_dense_phases(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                             id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers,
+                             q4_u32 tokens, unsigned phases);
+/* Grouped phases (tokens >= 2): 1 router + shared gate/up, 2 top-k + shared down, 4 route/plan, 8 gate_up, 16 down, 32 combine. */
+BOOL moe_encode_batched_phases(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                               id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers,
+                               q4_u32 tokens, unsigned phases);
 typedef enum {
     MOE_PROJECTION_ROUTED, MOE_PROJECTION_SCALAR_SHARED, MOE_PROJECTION_TILED_SHARED, MOE_PROJECTION_GROUP_PLAN
 } moe_projection_scope;
