@@ -1,8 +1,12 @@
 #include "engram.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 
 int engram_hash_rows(const engram_hash_spec *s, const int64_t *tokens, size_t count,
                      const int64_t *history, size_t history_count, const q4_u8 *valid,
@@ -102,6 +106,53 @@ int engram_row_batch_layout(q4_u32 count, q4_u32 width, q4_u32 bits,
     return PACKFMT_OK;
 }
 
+enum { ENGRAM_READ_MAX_WORKERS = 8 };
+
+typedef struct {
+    const packfmt *pack;
+    q4_u32 layer, count, width, bits;
+    const int64_t *ids;
+    q4_u8 *base;
+    size_t q, sb, q_total, sb_total, workers;
+    bool packed;
+    _Atomic int rc;
+} engram_read_ctx;
+
+static int read_row_range(const engram_read_ctx *c, _Atomic int *shared_rc, q4_u32 start, q4_u32 end) {
+    q4_u8 record[Q4_ENGRAM_PAGE_BYTES];
+    for (q4_u32 i = start; i < end; ++i) {
+        if (shared_rc && atomic_load_explicit(shared_rc, memory_order_relaxed) != PACKFMT_OK) return PACKFMT_OK;
+        if (c->ids[i] < 0) return PACKFMT_INVALID;
+        packfmt_engram_view view;
+        int rc = packfmt_engram_row(c->pack, c->layer, (uint64_t)c->ids[i], &view);
+        if (rc) return rc;
+        if (view.is_affine != c->packed || view.tensor.shape[0] != c->width ||
+            (c->packed && view.affine.bits != c->bits)) return PACKFMT_INVALID;
+        rc = read_row(&view, c->packed ? record : c->base+i*c->q);
+        if (rc) return rc;
+        if (c->packed) {
+            memcpy(c->base+i*c->q, record+(view.affine.q.offset-view.row.offset), c->q);
+            memcpy(c->base+c->q_total+i*c->sb, record+(view.affine.scale.offset-view.row.offset), c->sb);
+            memcpy(c->base+c->q_total+c->sb_total+i*c->sb, record+(view.affine.bias.offset-view.row.offset), c->sb);
+        }
+    }
+    return PACKFMT_OK;
+}
+
+#ifdef __APPLE__
+static void engram_read_worker(void *context, size_t worker) {
+    engram_read_ctx *c = context;
+    const q4_u32 start = (q4_u32)((uint64_t)worker * c->count / c->workers);
+    const q4_u32 end = (q4_u32)((uint64_t)(worker + 1) * c->count / c->workers);
+    const int rc = read_row_range(c, &c->rc, start, end);
+    if (rc != PACKFMT_OK) {
+        int expected = PACKFMT_OK;
+        atomic_compare_exchange_strong_explicit(&c->rc, &expected, rc,
+                                                memory_order_release, memory_order_relaxed);
+    }
+}
+#endif
+
 int engram_read_pack_rows(const packfmt *pack, q4_u32 layer, const int64_t *ids, q4_u32 count,
                           q4_u32 width, q4_u32 bits, void *dst, size_t bytes,
                           q4_affine_view *affine, q4_tensor_view *raw) {
@@ -110,23 +161,24 @@ int engram_read_pack_rows(const packfmt *pack, q4_u32 layer, const int64_t *ids,
     const bool packed = bits != 16;
     const size_t q = (size_t)width*bits/8;
     const size_t sb = (width/Q4_GROUP_SIZE)*sizeof(q4_f16_bits);
-    const size_t q_total = q*count, sb_total = sb*count;
-    q4_u8 record[Q4_ENGRAM_PAGE_BYTES];
-    q4_u8 *base = dst;
-    for (q4_u32 i = 0; i < count; ++i) {
-        if (ids[i] < 0) return PACKFMT_INVALID;
-        packfmt_engram_view view;
-        int rc = packfmt_engram_row(pack, layer, (uint64_t)ids[i], &view);
-        if (rc) return rc;
-        if (view.is_affine != packed || view.tensor.shape[0] != width ||
-            (packed && view.affine.bits != bits)) return PACKFMT_INVALID;
-        rc = read_row(&view, packed ? record : base+i*q);
-        if (rc) return rc;
-        if (packed) {
-            memcpy(base+i*q, record+(view.affine.q.offset-view.row.offset), q);
-            memcpy(base+q_total+i*sb, record+(view.affine.scale.offset-view.row.offset), sb);
-            memcpy(base+q_total+sb_total+i*sb, record+(view.affine.bias.offset-view.row.offset), sb);
-        }
+    const size_t workers = count < ENGRAM_READ_MAX_WORKERS ? count : ENGRAM_READ_MAX_WORKERS;
+    engram_read_ctx ctx = {
+        .pack = pack, .layer = layer, .count = count, .width = width, .bits = bits,
+        .ids = ids, .base = dst, .q = q, .sb = sb, .q_total = q*count, .sb_total = sb*count,
+        .workers = workers, .packed = packed,
+    };
+    atomic_init(&ctx.rc, PACKFMT_OK);
+    int rc = PACKFMT_OK;
+#ifdef __APPLE__
+    if (workers > 1) {
+        dispatch_apply_f(workers, DISPATCH_APPLY_AUTO, &ctx, engram_read_worker);
+        rc = atomic_load_explicit(&ctx.rc, memory_order_acquire);
+    } else {
+        rc = read_row_range(&ctx, NULL, 0, count);
     }
+#else
+    rc = read_row_range(&ctx, NULL, 0, count);
+#endif
+    if (rc) return rc;
     return engram_row_batch_layout(count,width,bits,affine,raw);
 }
