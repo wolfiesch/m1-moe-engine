@@ -1,4 +1,21 @@
 #import "affine.h"
+#import <objc/runtime.h>
+
+@interface Q4AffineQ8Pipelines : NSObject {
+@public
+    id<MTLComputePipelineState> mmaSk4R32;
+    id<MTLComputePipelineState> mmaSk2R32;
+    id<MTLComputePipelineState> mmaSk4R16;
+    id<MTLComputePipelineState> mmaSk8R16;
+    id<MTLComputePipelineState> mmaSk8R8;
+    id<MTLComputePipelineState> dir8SG;
+    id<MTLComputePipelineState> dir16SG;
+}
+@end
+@implementation Q4AffineQ8Pipelines
+@end
+
+static char kQ8PipelinesKey;
 
 static _Thread_local BOOL batch_enabled = YES;
 static _Thread_local BOOL dense_mma_enabled;
@@ -36,6 +53,20 @@ static id<MTLComputePipelineState> pipeline(id<MTLDevice> device, id<MTLLibrary>
     return [device newComputePipelineStateWithFunction:f error:error];
 }
 
+static id<MTLComputePipelineState> labeled_pipeline(id<MTLDevice> device, id<MTLLibrary> lib,
+                                                    NSString *name, NSUInteger requiredThreads) {
+    if (!name || lib.device != device) return nil;
+    id<MTLFunction> f = [lib newFunctionWithName:name];
+    if (!f) return nil;
+    MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+    desc.computeFunction = f;
+    desc.label = name;
+    id<MTLComputePipelineState> p = [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone
+                                                                      reflection:NULL error:NULL];
+    return p && p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= requiredThreads &&
+           p.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength ? p : nil;
+}
+
 id<MTLComputePipelineState> q4_affine_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, NSError **error) {
     return pipeline(device, lib, @"q4_affine_project", error);
 }
@@ -47,6 +78,20 @@ id<MTLComputePipelineState> q4_affine_batch_pipeline(id<MTLDevice> device, id<MT
         if (error) *error = [NSError errorWithDomain:@"m1moe.affine" code:2
                                            userInfo:@{NSLocalizedDescriptionKey:@"Metal affine tile cannot fit four SIMD-groups"}];
         return nil;
+    }
+    if (p.threadExecutionWidth == 32 && [device supportsFamily:MTLGPUFamilyApple7]) {
+        Q4AffineQ8Pipelines *q8 = [Q4AffineQ8Pipelines new];
+        q8->mmaSk4R32 = labeled_pipeline(device, lib, @"q4_affine_q8_mma_sk4_r32", 128);
+        q8->mmaSk2R32 = labeled_pipeline(device, lib, @"q4_affine_q8_mma_sk2_r32",  64);
+        q8->mmaSk4R16 = labeled_pipeline(device, lib, @"q4_affine_q8_mma_sk4_r16", 128);
+        q8->mmaSk8R16 = labeled_pipeline(device, lib, @"q4_affine_q8_mma_sk8_r16", 256);
+        q8->mmaSk8R8  = labeled_pipeline(device, lib, @"q4_affine_q8_mma_sk8_r8",  256);
+        q8->dir8SG    = labeled_pipeline(device, lib, @"q4_affine_q8_dir_8sg",     256);
+        q8->dir16SG   = labeled_pipeline(device, lib, @"q4_affine_q8_dir_16sg",    512);
+        if (q8->mmaSk4R32 || q8->mmaSk2R32 || q8->mmaSk4R16 || q8->mmaSk8R16 ||
+            q8->mmaSk8R8 || q8->dir8SG || q8->dir16SG) {
+            objc_setAssociatedObject(p, &kQ8PipelinesKey, q8, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
     }
     return p;
 }
@@ -64,7 +109,7 @@ id<MTLComputePipelineState> q4_affine_b1_pipeline(id<MTLDevice> device, id<MTLLi
 
 BOOL q4_affine_tail_mma_shape(q4_affine_view v) {
     return v.group == Q4_GROUP_SIZE &&
-           ((v.bits == 4 && v.rows == 248320 && v.cols == 2048) ||
+           (((v.bits == 4 || v.bits == 8) && v.rows == 248320 && v.cols == 2048) ||
             (v.bits == 8 && v.rows == 8192 && v.cols == 256));
 }
 
@@ -80,8 +125,15 @@ static BOOL mma_pipeline_shape(id<MTLComputePipelineState> p) {
 
 id<MTLComputePipelineState> q4_affine_tail_mma_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, q4_affine_view v) {
     if (!q4_affine_tail_mma_shape(v) || !mma_device(device)) return nil;
-    id<MTLComputePipelineState> p = pipeline(device,lib,v.bits == 4 ? @"affine_mma_q4" : @"affine_mma_q8",NULL);
-    return mma_pipeline_shape(p) ? p : nil;
+    if (v.bits == 4) {
+        return labeled_pipeline(device, lib, @"affine_mma_q4", Q4_AFFINE_MMA_THREADS);
+    }
+    if (v.rows == 248320 && v.cols == 2048) {
+        return labeled_pipeline(device, lib, @"affine_mma_q8_fp32_head", 128);
+    }
+    id<MTLComputePipelineState> fp32Up = labeled_pipeline(device, lib, @"affine_mma_q8_fp32_up", 64);
+    if (fp32Up) return fp32Up;
+    return labeled_pipeline(device, lib, @"affine_mma_q8", Q4_AFFINE_MMA_THREADS);
 }
 
 static NSString *dense_mma_function(uint32_t bits) {
@@ -123,6 +175,44 @@ static BOOL view_valid(NSUInteger total, q4_affine_view v) {
 }
 typedef enum { BaselineDispatch, BatchDispatch, B1Dispatch, TailMMADispatch, DenseMMADispatch } AffineDispatch;
 
+static BOOL encode_q8_fast(id<MTLComputeCommandEncoder> enc, Q4AffineQ8Pipelines *q8,
+                           id<MTLBuffer> weights, q4_affine_view v,
+                           id<MTLBuffer> input, NSUInteger inputOffset, id<MTLBuffer> output, NSUInteger outputOffset,
+                           uint32_t tokens) {
+    id<MTLComputePipelineState> p = nil;
+    NSUInteger rowsPerTG = 0, threadsPerTG = 0;
+    if (v.rows <= 16 && v.cols >= 1024 && q8->dir16SG) {
+        p = q8->dir16SG; rowsPerTG = 1; threadsPerTG = 512;
+    } else if (v.rows <= 64 && v.cols >= 512 && q8->dir8SG) {
+        p = q8->dir8SG; rowsPerTG = 1; threadsPerTG = 256;
+    } else if (v.rows <= 256 && v.cols >= 1024 && q8->mmaSk8R8) {
+        p = q8->mmaSk8R8; rowsPerTG = 8; threadsPerTG = 256;
+    } else if (v.rows <= 512 && v.cols >= 1024 && q8->mmaSk8R16) {
+        p = q8->mmaSk8R16; rowsPerTG = 16; threadsPerTG = 256;
+    } else if (v.rows >= 32768 && q8->mmaSk4R32) {
+        p = q8->mmaSk4R32; rowsPerTG = 32; threadsPerTG = 128;
+    } else if (v.rows >= 8192 && q8->mmaSk2R32) {
+        p = q8->mmaSk2R32; rowsPerTG = 32; threadsPerTG = 64;
+    } else if (q8->mmaSk4R16) {
+        p = q8->mmaSk4R16; rowsPerTG = 16; threadsPerTG = 128;
+    } else {
+        return NO;
+    }
+    const uint64_t offsets[] = {inputOffset, outputOffset};
+    [enc setComputePipelineState:p];
+    [enc setBuffer:weights offset:0 atIndex:0];
+    [enc setBuffer:input offset:0 atIndex:1];
+    [enc setBuffer:output offset:0 atIndex:2];
+    [enc setBytes:&v length:sizeof v atIndex:3];
+    [enc setBytes:offsets length:sizeof offsets atIndex:4];
+    [enc setBytes:&tokens length:sizeof tokens atIndex:5];
+    const NSUInteger rowGroups = ((NSUInteger)v.rows + rowsPerTG - 1) / rowsPerTG;
+    const NSUInteger tokenTiles = ((NSUInteger)tokens + Q4_AFFINE_BATCH_TOKENS - 1) / Q4_AFFINE_BATCH_TOKENS;
+    [enc dispatchThreadgroups:MTLSizeMake(rowGroups, tokenTiles, 1)
+         threadsPerThreadgroup:MTLSizeMake(threadsPerTG, 1, 1)];
+    return YES;
+}
+
 static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p, AffineDispatch dispatch,
                    id<MTLBuffer> weights, q4_affine_view v,
                    id<MTLBuffer> input, NSUInteger inputOffset, id<MTLBuffer> output, NSUInteger outputOffset,
@@ -130,6 +220,10 @@ static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState>
     if (!enc || !p || !weights || !input || !output || !tokens || !view_valid(weights.length, v) ||
         !activation(input.length, inputOffset, width(inputDtype), (uint64_t)tokens * v.cols) ||
         !activation(output.length, outputOffset, width(outputDtype), (uint64_t)tokens * v.rows)) return NO;
+    if (dispatch == BatchDispatch && v.bits == 8 && inputDtype == Q4_DTYPE_F32 && outputDtype == Q4_DTYPE_F32) {
+        Q4AffineQ8Pipelines *q8 = objc_getAssociatedObject(p, &kQ8PipelinesKey);
+        if (q8 && encode_q8_fast(enc, q8, weights, v, input, inputOffset, output, outputOffset, tokens)) return YES;
+    }
     uint64_t offsets[] = {inputOffset, outputOffset}; uint32_t types[] = {inputDtype, outputDtype};
     [enc setComputePipelineState:p];
     [enc setBuffer:weights offset:0 atIndex:0]; [enc setBuffer:input offset:0 atIndex:1]; [enc setBuffer:output offset:0 atIndex:2];
@@ -145,11 +239,19 @@ static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState>
         const NSUInteger rows = ((NSUInteger)v.rows + Q4_AFFINE_B1_ROWS - 1) / Q4_AFFINE_B1_ROWS;
         [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(Q4_AFFINE_B1_ROWS * p.threadExecutionWidth, 1, 1)];
-    } else if (dispatch == TailMMADispatch || dispatch == DenseMMADispatch) {
+    } else if (dispatch == TailMMADispatch) {
         [enc setBytes:&tokens length:sizeof tokens atIndex:5];
-        const NSUInteger rows = dispatch == DenseMMADispatch
-            ? ((NSUInteger)v.rows + Q4_AFFINE_MMA_ROWS - 1) / Q4_AFFINE_MMA_ROWS
-            : v.rows / Q4_AFFINE_MMA_ROWS;
+        NSUInteger rowsPerTG = Q4_AFFINE_MMA_ROWS, threads = Q4_AFFINE_MMA_THREADS;
+        if ([p.label isEqualToString:@"affine_mma_q8_fp32_head"]) {
+            rowsPerTG = 32; threads = 128;
+        } else if ([p.label isEqualToString:@"affine_mma_q8_fp32_up"]) {
+            rowsPerTG = 32; threads = 64;
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(v.rows / rowsPerTG, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+    } else if (dispatch == DenseMMADispatch) {
+        [enc setBytes:&tokens length:sizeof tokens atIndex:5];
+        const NSUInteger rows = ((NSUInteger)v.rows + Q4_AFFINE_MMA_ROWS - 1) / Q4_AFFINE_MMA_ROWS;
         [enc dispatchThreadgroups:MTLSizeMake(rows,1,1)
              threadsPerThreadgroup:MTLSizeMake(Q4_AFFINE_MMA_THREADS,1,1)];
     } else {
@@ -176,7 +278,10 @@ BOOL q4_affine_encode_batched(id<MTLComputeCommandEncoder> enc,
         if (b1_scope->dispatches) ++*b1_scope->dispatches;
         return YES;
     }
-    const BOOL tiled = batch_enabled && tokens >= 4;
+    const BOOL q8Fast = batch_enabled && v.bits == 8 && tokens >= 2 && tokens < 4 &&
+                        inputDtype == Q4_DTYPE_F32 && outputDtype == Q4_DTYPE_F32 &&
+                        batch && objc_getAssociatedObject(batch, &kQ8PipelinesKey) != nil;
+    const BOOL tiled = (batch_enabled && tokens >= 4) || q8Fast;
     if (tiled && (!baseline || !batch || batch.threadExecutionWidth != baseline.threadExecutionWidth)) return NO;
     return encode(enc, tiled ? batch : baseline, tiled ? BatchDispatch : BaselineDispatch, weights, v, input, inputOffset, output, outputOffset,
                   tokens, inputDtype, outputDtype);

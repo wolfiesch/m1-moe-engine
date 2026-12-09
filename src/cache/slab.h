@@ -18,6 +18,7 @@ typedef struct {
     uint64_t resident_bytes, state_bytes, scratch_bytes;
     unsigned io_workers;   /* 0 selects 4; maximum 32 */
     uint32_t gpu_pins;      /* total outstanding submitted leases; 0 selects 128 */
+    bool pressure_adapt;    /* paired whole-expert slots only: active slot count may be changed at safe points */
 } q4_slab_options;
 
 typedef struct {
@@ -26,9 +27,54 @@ typedef struct {
     uint64_t metadata_bytes; /* cache control, slot/lookup/pin tables, worker stacks+guards */
 } q4_slab_sizes;
 
+/* Whole-expert prefetch accounting; all zero unless a prefetcher queued reads.
+ * A prefetched slot is "live" until a demand request consumes it, it is
+ * evicted, or the forward that issued it ends. */
+typedef struct {
+    uint64_t issued;           /* background fills queued by the prefetcher */
+    uint64_t resident_hits;    /* predicted key already READY: touched, no IO */
+    uint64_t inflight_hits;    /* predicted key already loading: nothing queued */
+    uint64_t skipped_cap;      /* refused: maximum live prefetched slots reached */
+    uint64_t skipped_nospace;  /* refused: no evictable slot outside the current forward */
+    uint64_t rejected;         /* refused: key absent from the sidecar or geometry mismatch */
+    uint64_t completed;        /* background reads that finished */
+    uint64_t useful_ready;     /* a demand request found the prefetched slot READY */
+    uint64_t useful_late;      /* a demand request found it loading and promoted it */
+    uint64_t wasted;           /* evicted or expired before any demand request */
+    uint64_t evictions;        /* resident experts evicted to make room for a prefetch */
+    uint64_t urgent_over_bg;   /* a worker took an urgent read while a background read waited */
+    uint64_t live, live_peak;
+    uint64_t unit_bytes;       /* bytes read per fill (low plus high plane) */
+    uint64_t pf_cap, bg_cap;   /* configured live-prefetch cap and concurrent background reads */
+} q4_slab_prefetch_stats;
+
 typedef struct {
     uint64_t slots, reserved_total, free_for_cache, metadata_bytes, slab_bytes;
 } q4_slab_plan_info;
+
+/* Pressure-adaptive capacity accounting (all zero unless pressure_adapt).
+ * Bytes count lo and hi regions together. */
+typedef struct {
+    size_t capacity_slots, active_slots, live_slots;
+    uint64_t resizes, evicted_slots, relocated_slots, relocated_bytes;
+    uint64_t reclaim_passes, reclaim_retries;
+    uint64_t reclaimed_bytes;   /* handed to MADV_FREE_REUSABLE and verified clean (cumulative) */
+    uint64_t restored_bytes;    /* returned to service with MADV_FREE_REUSE (cumulative) */
+    uint64_t pending_bytes;     /* shrunk away, not yet verified returned to the OS */
+    uint64_t tail_dirty_bytes;  /* dirty bytes still in the unused tail at the last pass */
+} q4_slab_capacity_stats;
+
+typedef struct {
+    size_t from_slots, to_slots, evicted, relocated;
+    uint64_t relocated_bytes, relocate_ns;
+} q4_slab_resize_report;
+
+typedef struct {
+    uint64_t bytes;       /* range handed to madvise by this pass */
+    uint64_t dirty_bytes; /* dirty bytes left in that range afterwards */
+    unsigned attempts;    /* passes since the last shrink, including this one */
+    bool verified;        /* dirty_bytes is within tolerance: the OS has the pages back */
+} q4_slab_reclaim_report;
 
 /* Offsets are relative to q4_slab_buffer(), not the on-disk expert blob.
  * A successful acquire owns one CPU pin. Do not copy a live lease or refer

@@ -104,6 +104,8 @@ typedef struct {
 /* One dictionary per speculative round of the last -generate when options.trace was set:
  * committed, pending, drafts[], target[], matched. */
 @property(nonatomic, readonly) NSArray<NSDictionary *> *roundTrace;
+@property(nonatomic, copy, nullable) NSString *trellisDumpPath;
+@property(nonatomic, assign) uint32_t trellisPromptIndex;
 /* Use the draft's combined append+propose for round syncs (default YES). NO keeps the two separate calls. */
 @property(nonatomic) BOOL combinedRoundAppend;
 @end

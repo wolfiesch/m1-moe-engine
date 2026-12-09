@@ -47,7 +47,7 @@ if ((timing)); then
     driver_flags=(-DM1MOE_ORDERED_TIMING)
 fi
 sources=("${host[@]}" src/runtime/{decoder,bind,edges,txn,mtp_decode,dflash2_decode}.m src/draft/dflash2.m src/draft/dflash2_weights.m src/draft/spec_{verify,state,loop}.c
-         src/layer.m src/engram.c src/packfmt/{internal,packfmt,bitplanes}.c src/cache/{slab.m,bitcache.m,budget.c})
+         src/layer.m src/engram.c src/packfmt/{internal,packfmt,bitplanes}.c src/cache/{slab.m,bitcache.m,budget.c,pressure.m,pressure_policy.c,xtrace.c})
 objects=()
 for src in "${sources[@]}"; do
     obj="$d/${src//\//_}.o"; objects+=("$obj")

@@ -23,6 +23,7 @@
 #import "../../../src/draft/spec_verify.h"
 #include <errno.h>
 #import <CommonCrypto/CommonDigest.h>
+#include <libproc.h>
 #include <mach/mach.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -170,6 +171,20 @@ static NSString *sha256_file(NSString *path) {
     return s;
 }
 
+typedef struct {
+    struct rusage_info_v4 ri;
+    struct rusage ru;
+    BOOL ok;
+} KernelIOSnap;
+
+static KernelIOSnap snap_kernel_io(void) {
+    KernelIOSnap s;
+    memset(&s, 0, sizeof s);
+    s.ok = (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&s.ri) == 0);
+    getrusage(RUSAGE_SELF, &s.ru);
+    return s;
+}
+
 static NSDictionary *mem(id<MTLDevice> dev, NSString *label) {
     struct rusage ru; getrusage(RUSAGE_SELF, &ru);
     task_vm_info_data_t vm; mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
@@ -230,6 +245,38 @@ static double median(NSArray<NSNumber *> *v) {
     return s.count % 2 ? [s[s.count / 2] doubleValue] : ([s[s.count / 2 - 1] doubleValue] + [s[s.count / 2] doubleValue]) / 2;
 }
 
+/* Whole-expert prefetch counters. Bytes are counts times the per-fill unit; "demand_misses_avoided" are
+ * demand requests that found a prefetched expert ready or already loading. demand_wait_ns is the host wait
+ * inside the exact demand join while prefetch was on (same domain as target_profile.low_io_join_ns). */
+static NSDictionary *whole_prefetch_json(const q4_decoder_whole_prefetch *w, uint64_t joinNs) {
+    static const char *const modes[] = {"off","lookahead","lookahead-remix"};
+    const q4_slab_prefetch_stats *s = &w->slab;
+    NSMutableArray *dist = [NSMutableArray array];
+    for (unsigned d=0; d<w->depth && d<Q4_WHOLE_PREFETCH_MAX_DEPTH; ++d)
+        [dist addObject:@{@"distance":@(d+1), @"layers_scored":@(w->pred_layers[d]), @"predicted_keys":@(w->pred_keys[d]),
+                          @"predicted_hits":@(w->pred_hits[d]), @"actual_keys":@(w->actual_keys[d]),
+                          @"precision":@(w->pred_keys[d] ? (double)w->pred_hits[d]/w->pred_keys[d] : 0.0),
+                          @"recall":@(w->actual_keys[d] ? (double)w->pred_hits[d]/w->actual_keys[d] : 0.0)}];
+    const uint64_t avoided = s->useful_ready + s->useful_late;
+    return @{@"mode":@(modes[MIN(w->mode,2u)]), @"depth":@(w->depth), @"max_rows":@(w->max_rows), @"top_k":@(w->top_k),
+             @"max_live":@(s->pf_cap), @"bg_workers":@(s->bg_cap), @"unit_bytes":@(s->unit_bytes),
+             @"tiles":@(w->tiles), @"tiles_skipped_rows":@(w->tiles_skipped_rows),
+             @"lookahead_encodes":@(w->lookahead_encodes), @"issue_calls":@(w->issue_calls),
+             @"issue_errors":@(w->issue_errors), @"issue_ns":@(w->issue_ns),
+             @"prefetch_issued":@(s->issued), @"prefetch_issued_bytes":@(s->issued*s->unit_bytes),
+             @"prefetch_completed":@(s->completed), @"prefetch_completed_bytes":@(s->completed*s->unit_bytes),
+             @"prefetch_useful":@(avoided), @"prefetch_useful_bytes":@(avoided*s->unit_bytes),
+             @"prefetch_useful_ready":@(s->useful_ready), @"prefetch_useful_late":@(s->useful_late),
+             @"prefetch_wasted":@(s->wasted), @"prefetch_wasted_bytes":@(s->wasted*s->unit_bytes),
+             @"demand_misses_avoided":@(avoided),
+             @"resident_hits":@(s->resident_hits), @"inflight_hits":@(s->inflight_hits),
+             @"skipped_cap":@(s->skipped_cap), @"skipped_nospace":@(s->skipped_nospace), @"rejected":@(s->rejected),
+             @"evictions_for_prefetch":@(s->evictions), @"live_end":@(s->live), @"live_peak":@(s->live_peak),
+             @"priority_preemptions":@(s->urgent_over_bg),
+             @"demand_wait_ns":@(w->demand_wait_ns), @"low_io_join_ns":@(joinNs),
+             @"prediction":dist};
+}
+
 /* Includes prefill, verify, and any rollback/replay. Drafter CBs are outside
  * this counter domain. Keep the physical histogram rather than assigning
  * a rejected proposal the latency of an emitted token. */
@@ -251,7 +298,7 @@ static id target_profile(Q4Decoder *decoder, BOOL enabled) {
         [hcDispatches addObject:@(p.b1_hc_fusion_dispatches[i])];
         [hcReplayDispatches addObject:@(p.b1_hc_heavy_replay_dispatches[i])];
     }
-    return @{@"tile_rows":hist, @"command_buffers":@(p.command_buffers),
+    NSMutableDictionary *root = [@{@"tile_rows":hist, @"command_buffers":@(p.command_buffers),
              @"final_hc_up_mma_dispatches":@(p.final_hc_up_mma_dispatches),
              @"lm_head_mma_dispatches":@(p.lm_head_mma_dispatches),
              @"b1_hc_fusion_dispatches":hcDispatches, @"b1_hc_heavy_replay_dispatches":hcReplayDispatches,
@@ -265,6 +312,8 @@ static id target_profile(Q4Decoder *decoder, BOOL enabled) {
              @"exact_route_stage_host_wait_ns":@(p.exact_route_wait_ns),
              @"exact_low_publication_ns":@(p.exact_low_publication_ns),
              @"exact_pread_calls":@(p.exact_pread_calls), @"exact_pread_bytes":@(p.exact_pread_bytes),
+             @"exact_ready_hits":@(p.exact_ready_hits), @"exact_demand_fills":@(p.exact_demand_fills),
+             @"exact_promoted":@(p.exact_promoted),
              @"exact_recovery_tiles":@(p.exact_recovery_tiles), @"exact_recovery_layer_steps":@(p.exact_recovery_layer_steps),
              @"exact_prefix_replay_tiles":@(p.exact_prefix_replay_tiles),
              @"split_layer_steps":@(p.split_layer_steps), @"split_token_layer_steps":@(p.split_token_layer_steps),
@@ -278,12 +327,47 @@ static id target_profile(Q4Decoder *decoder, BOOL enabled) {
              @"split_low_slots":@(memory.split_low_slots), @"split_charged_bytes":@(memory.split_cache_charged_bytes),
              @"low_io_join_ns":@(p.cache_join_ns),
              @"deferred_forward_buffers":@(p.deferred_buffers), @"cpu_ple_join_ns":@(p.ple_join_ns),
-             @"encoded_to_rows_ready_ns":@(p.deferred_submit_delay_ns)};
+             @"gpu_elapsed_ns":@(p.gpu_elapsed_ns), @"gpu_host_wait_ns":@(p.gpu_host_wait_ns),
+             @"cpu_encode_ns":@(p.cpu_encode_ns),
+             @"encoded_to_rows_ready_ns":@(p.deferred_submit_delay_ns)} mutableCopy];
+    q4_decoder_whole_prefetch wp;
+    if ([decoder getWholePrefetchStats:&wp]) root[@"whole_prefetch"] = whole_prefetch_json(&wp,p.cache_join_ns);
+    return root;
 }
 
 static BOOL write_json(NSDictionary *root, NSString *path) {
     NSData *j = [NSJSONSerialization dataWithJSONObject:root options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
     return j && [j writeToFile:path atomically:YES];
+}
+
+/* Opt-in --expert-trace bookkeeping: counters are the writer's own, so JSON and trace always agree. */
+static NSDictionary *trace_counts(q4_xtrace_stats now, q4_xtrace_stats before) {
+    return @{@"raw_bytes":@(now.raw_bytes-before.raw_bytes), @"turns":@(now.turns-before.turns),
+             @"tiles":@(now.tiles-before.tiles), @"layer_records":@(now.layer_records-before.layer_records),
+             @"resolves":@(now.resolves-before.resolves), @"keys":@(now.keys-before.keys),
+             @"hits":@(now.hits-before.hits), @"pending":@(now.pending-before.pending),
+             @"misses":@(now.misses-before.misses), @"promoted":@(now.promoted-before.promoted),
+             @"dups":@(now.dups-before.dups), @"evictions":@(now.evictions-before.evictions)};
+}
+
+static void trace_progress(NSMutableDictionary *root, q4_xtrace *trace, NSString *path) {
+    if (!trace) return;
+    NSMutableDictionary *d = [trace_counts(q4_xtrace_get_stats(trace), (q4_xtrace_stats){0}) mutableCopy];
+    d[@"path"] = path; d[@"closed"] = @NO;
+    root[@"expert_trace"] = d;
+}
+
+/* Detaches the trace from the decoder, closes it, and records totals, file size and the first write error (0 = none). */
+static void trace_finish(NSMutableDictionary *root, Q4Decoder *decoder, q4_xtrace *trace, NSString *path) {
+    if (!trace) return;
+    [decoder setExpertTrace:NULL];
+    const q4_xtrace_stats totals = q4_xtrace_get_stats(trace);
+    const int closeError = q4_xtrace_close(trace);
+    NSMutableDictionary *d = [trace_counts(totals, (q4_xtrace_stats){0}) mutableCopy];
+    d[@"path"] = path; d[@"closed"] = @YES; d[@"format"] = @"M1XTRC01 gzip";
+    d[@"file_bytes"] = @([NSFileManager.defaultManager attributesOfItemAtPath:path error:nil].fileSize);
+    d[@"write_error"] = @(totals.error ?: closeError);
+    root[@"expert_trace"] = d;
 }
 
 static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4SpecOptions o,
@@ -311,10 +395,12 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
         timing_active = &ready;
     }
 #endif
+    KernelIOSnap k0 = snap_kernel_io();
     const uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     const BOOL ok = speculative ? [spec generate:prompt count:count options:o output:tokens stats:&ss error:error]
                                 : [plain generatePlain:prompt count:count options:o output:tokens stats:&ps error:error];
     const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    KernelIOSnap k1 = snap_kernel_io();
 #ifdef M1MOE_ORDERED_TIMING
     if (timed) timing_active = NULL;
 #endif
@@ -329,6 +415,17 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
         @"target_profile":target_profile(decoder,profile), @"tokens":u32_array(tokens,n),
         @"stats":speculative ? stats_dict(&ss) : plain_stats_dict(&ps),
         @"eos_token_id":stop == SD_STOP_EOS && n ? @(tokens[n-1]) : NSNull.null} mutableCopy];
+    if (k0.ok && k1.ok) {
+        record[@"kernel_io"] = @{
+            @"diskio_bytesread_delta": @(k1.ri.ri_diskio_bytesread >= k0.ri.ri_diskio_bytesread ? k1.ri.ri_diskio_bytesread - k0.ri.ri_diskio_bytesread : 0),
+            @"diskio_byteswritten_delta": @(k1.ri.ri_diskio_byteswritten >= k0.ri.ri_diskio_byteswritten ? k1.ri.ri_diskio_byteswritten - k0.ri.ri_diskio_byteswritten : 0),
+            @"pageins_delta": @(k1.ri.ri_pageins >= k0.ri.ri_pageins ? k1.ri.ri_pageins - k0.ri.ri_pageins : 0),
+            @"majflt_delta": @(k1.ru.ru_majflt >= k0.ru.ru_majflt ? (uint64_t)(k1.ru.ru_majflt - k0.ru.ru_majflt) : 0),
+            @"minflt_delta": @(k1.ru.ru_minflt >= k0.ru.ru_minflt ? (uint64_t)(k1.ru.ru_minflt - k0.ru.ru_minflt) : 0),
+            @"phys_footprint_mib": @((double)k1.ri.ri_phys_footprint / 1048576.0),
+            @"max_phys_footprint_mib": @((double)k1.ri.ri_lifetime_max_phys_footprint / 1048576.0),
+        };
+    }
 #ifdef M1MOE_ORDERED_TIMING
     if (timed) {
         const uint64_t cycles = speculative ?
@@ -360,12 +457,13 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma | --target-trunk-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma | --target-trunk-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-no-app-lru | --target-whole-expert-lru [--target-whole-prefetch off|lookahead|lookahead-remix [--target-whole-prefetch-depth 1..4] [--target-whole-prefetch-max-live N] [--target-whole-prefetch-bg-workers N] [--target-whole-prefetch-max-rows N] [--target-whole-prefetch-topk 1..8]]] [--target-allow-os-cache] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--target-pressure-adapt [--target-pressure-warn-fraction F] [--target-pressure-floor-slots N] [--target-pressure-regrow-step F] [--target-pressure-regrow-interval S] [--target-pressure-script SEC:LEVEL,#TILE:LEVEL,..]] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
     NSString *splitDir = nil, *expertMode = @"resident";
     NSString *coldMode = nil;
+    BOOL pressureSub = NO;
     NSString *arm = nil, *turnFile = nil;
     BOOL maxNewSet = NO;
     BOOL profileTarget = NO;
@@ -374,12 +472,17 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     NSString *draftPacked = nil;
     unsigned draftBits = 0;
     BOOL draftBatchHead = NO;
+    uint32_t explicitTileLimit = 0;
+    NSString *dumpTrellis = nil;
+    NSString *expertTracePath = nil;
     BOOL draftScalarHead = NO;
     BOOL draftHeadAudit = NO;
     BOOL draftSerial = NO, draftNoFusedGate = NO, draftNoFusedRound = NO;
     for (int i = 4; i < argc; ++i) {
         const char *a = argv[i]; BOOL more = i + 1 < argc;
         if (!strcmp(a, "--trace")) trace = YES;
+        else if (!strcmp(a, "--expert-trace") && more && !expertTracePath) expertTracePath = [NSString stringWithUTF8String:argv[++i]];
+        else if (!strcmp(a, "--dump-trellis") && more) dumpTrellis = [NSString stringWithUTF8String:argv[++i]];
         else if (!strcmp(a, "--target-dense")) targetOptions.batchedAffine = YES;
         else if (!strcmp(a, "--target-dense-mma") || !strcmp(a, "--target-trunk-mma")) targetOptions.denseMMA = YES;
         else if (!strcmp(a, "--target-batched-moe")) targetOptions.batchedMoE = YES;
@@ -397,6 +500,18 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         }
         else if (!strcmp(a, "--target-lo2-seed") && more && !targetOptions.lo2SeedFile) targetOptions.lo2SeedFile = argv[++i];
         else if (!strcmp(a, "--target-heavy-exact")) targetOptions.heavyExact = YES;
+        else if (!strcmp(a, "--final-tail-mma")) targetOptions.finalTailMMA = YES;
+        else if (!strcmp(a, "--target-force-exact-split")) targetOptions.forceExactSplit = YES;
+        else if (!strcmp(a, "--target-tile-limit") && more) {
+            long tl = strtol(argv[++i], NULL, 10);
+            if (tl < 1 || tl > Q4_DECODER_MAX_TILE) return die(@"--target-tile-limit must be 1..512");
+            explicitTileLimit = (uint32_t)tl;
+        }
+        else if (!strcmp(a, "--target-io-workers") && more) {
+            long workers = strtol(argv[++i], NULL, 10);
+            if (workers < 1 || workers > 32) return die(@"--target-io-workers must be 1..32");
+            targetOptions.splitIoWorkers = (uint32_t)workers;
+        }
         else if (!strcmp(a, "--target-exact-event-cb")) targetOptions.exactRecoveryCBLayers = Q4_DECODER_LAYERS;
         else if (!strcmp(a, "--target-exact-event-width-mask") && more && !targetOptions.exactRecoveryCBWidthMask) {
             const char *arg = argv[++i];
@@ -409,7 +524,6 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--target-commit-only-lo2")) targetOptions.commitOnlyLo2 = YES;
         else if (!strcmp(a, "--checkpoint-proof") && more && !proofDir) proofDir = @(argv[++i]);
         else if (!strcmp(a, "--adaptive-k")) adaptiveK = YES;
-        else if (!strcmp(a, "--final-tail-mma")) targetOptions.finalTailMMA = YES;
         else if (!strcmp(a, "--arm") && more && !arm) {
             arm = @(argv[++i]);
             if (!([arm isEqualToString:@"plain"] || [arm isEqualToString:@"spec"]))
@@ -426,6 +540,64 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--target-deferred")) targetOptions.deferredEngram = YES;
         else if (!strcmp(a, "--prefix-commit")) targetOptions.prefixCommit = YES;
         else if (!strcmp(a, "--target-b1-affine")) targetOptions.b1Affine = YES;
+        else if (!strcmp(a, "--target-mmap-experts")) targetOptions.mmapExperts = YES;
+        else if (!strcmp(a, "--target-allow-os-cache")) targetOptions.allowOSCache = YES;
+        else if (!strcmp(a, "--target-no-app-lru")) targetOptions.noAppLRU = YES;
+        else if (!strcmp(a, "--target-whole-expert-lru")) targetOptions.wholeExpertLRU = YES;
+        else if (!strcmp(a, "--target-whole-prefetch") && more) {
+            const char *mode = argv[++i];
+            if (!strcmp(mode, "off")) targetOptions.wholePrefetch = Q4DecoderWholePrefetchOff;
+            else if (!strcmp(mode, "lookahead")) targetOptions.wholePrefetch = Q4DecoderWholePrefetchLookahead;
+            else if (!strcmp(mode, "lookahead-remix")) targetOptions.wholePrefetch = Q4DecoderWholePrefetchLookaheadRemix;
+            else return die(@"--target-whole-prefetch must be off, lookahead or lookahead-remix");
+        }
+        else if (!strcmp(a, "--target-whole-prefetch-depth") && more) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v < 1 || v > Q4_WHOLE_PREFETCH_MAX_DEPTH) return die(@"--target-whole-prefetch-depth must be 1..4");
+            targetOptions.wholePrefetchDepth = (uint32_t)v;
+        }
+        else if (!strcmp(a, "--target-whole-prefetch-max-live") && more) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v < 1 || v > 4096) return die(@"--target-whole-prefetch-max-live must be 1..4096");
+            targetOptions.wholePrefetchMaxLive = (uint32_t)v;
+        }
+        else if (!strcmp(a, "--target-whole-prefetch-bg-workers") && more) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v < 1 || v > 32) return die(@"--target-whole-prefetch-bg-workers must be 1..32");
+            targetOptions.wholePrefetchBgWorkers = (uint32_t)v;
+        }
+        else if (!strcmp(a, "--target-whole-prefetch-max-rows") && more) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v < 1 || v > Q4_DECODER_MAX_TILE) return die(@"--target-whole-prefetch-max-rows must be 1..512 (the decoder bounds it by the transaction limit)");
+            targetOptions.wholePrefetchMaxRows = (uint32_t)v;
+        }
+        else if (!strcmp(a, "--target-whole-prefetch-topk") && more) {
+            long v = strtol(argv[++i], NULL, 10);
+            if (v < 1 || v > Q4_ROUTER_K) return die(@"--target-whole-prefetch-topk must be 1..8");
+            targetOptions.wholePrefetchTopK = (uint32_t)v;
+        }
+        else if (!strcmp(a, "--target-pressure-adapt")) targetOptions.pressureAdapt = YES;
+        else if (!strcmp(a, "--target-pressure-warn-fraction") && more) {
+            const double f = strtod(argv[++i], NULL);
+            if (!(f > 0 && f < 1)) return die(@"--target-pressure-warn-fraction must be in (0,1)");
+            targetOptions.pressureWarnFraction = (float)f; pressureSub = YES;
+        }
+        else if (!strcmp(a, "--target-pressure-floor-slots") && more) {
+            const long n = strtol(argv[++i], NULL, 10);
+            if (n < 1 || n > UINT32_MAX) return die(@"--target-pressure-floor-slots must be a positive slot count");
+            targetOptions.pressureFloorSlots = (uint32_t)n; pressureSub = YES;
+        }
+        else if (!strcmp(a, "--target-pressure-regrow-step") && more) {
+            const double f = strtod(argv[++i], NULL);
+            if (!(f > 0 && f <= 1)) return die(@"--target-pressure-regrow-step must be in (0,1]");
+            targetOptions.pressureRegrowStep = (float)f; pressureSub = YES;
+        }
+        else if (!strcmp(a, "--target-pressure-regrow-interval") && more) {
+            const double s = strtod(argv[++i], NULL);
+            if (!(s > 0)) return die(@"--target-pressure-regrow-interval must be positive seconds");
+            targetOptions.pressureRegrowIntervalS = (float)s; pressureSub = YES;
+        }
+        else if (!strcmp(a, "--target-pressure-script") && more) { targetOptions.pressureScript = argv[++i]; pressureSub = YES; }
         else if (!strcmp(a, "--target-b1-hc") && more) {
             const char *mask = argv[++i];
             if (*mask < '0' || *mask > '7' || mask[1]) return die(@"--target-b1-hc requires mask 0–7");
@@ -458,11 +630,27 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
 #endif
     if ((arm && (coldMode || trace || repeats != 1)) || (turnFile && !arm))
         return die(@"--arm uses one process, no warmup, no --trace or --cold-first-turn, and --repeats 1");
+    if (explicitTileLimit) targetOptions.tileLimit = explicitTileLimit;
+    if (targetOptions.wholePrefetch && !targetOptions.wholeExpertLRU)
+        return die(@"--target-whole-prefetch requires --target-whole-expert-lru");
+    if (targetOptions.noAppLRU || targetOptions.wholeExpertLRU) {
+        if (targetOptions.expertMode != Q4DecoderExpertSplitExact || targetOptions.lo2SeedFile ||
+            targetOptions.mmapExperts || (targetOptions.noAppLRU && targetOptions.wholeExpertLRU))
+            return die(@"Choose one of --target-no-app-lru and --target-whole-expert-lru with --target-split exact, no seed or mmap");
+        targetOptions.forceExactSplit = YES; /* No causal nominations or midpoint execution in demand-only controls. */
+    }
+    if (expertTracePath && (!arm || !targetOptions.wholeExpertLRU || !expertTracePath.length))
+        return die(@"--expert-trace PATH requires --arm and --target-whole-expert-lru");
+    if (pressureSub && !targetOptions.pressureAdapt) return die(@"--target-pressure-* options need --target-pressure-adapt");
+    if (targetOptions.pressureAdapt && !(targetOptions.wholeExpertLRU && arm))
+        return die(@"--target-pressure-adapt needs --target-whole-expert-lru and --arm");
     if (turnFile) {
+        const BOOL allowedMode = (targetOptions.expertMode == Q4DecoderExpertResident ||
+                                  targetOptions.expertMode == Q4DecoderExpertSplitResearchMidpoint ||
+                                  targetOptions.expertMode == Q4DecoderExpertSplitExact);
         if (promptFile || ![promptsArg isEqualToString:@"all"] || (maxNewSet && maxNew != NativeReplayMaxNew) ||
-            targetOptions.expertMode != Q4DecoderExpertSplitResearchMidpoint || targetOptions.lo2SeedFile ||
-            targetOptions.legacyMidpointGain)
-            return die(@"--ordered-turns uses the pinned order, natural EOS, cap 160, and unseeded calibrated split-research");
+            !allowedMode || targetOptions.lo2SeedFile || targetOptions.legacyMidpointGain)
+            return die(@"--ordered-turns uses the pinned order, natural EOS, cap 160, and split-exact or unseeded calibrated split-research");
         if (targetOptions.heavyExact && !targetOptions.commitOnlyLo2)
             return die(@"--ordered-turns with heavy exact requires --target-commit-only-lo2 (canonical B1)");
         maxNew = NativeReplayMaxNew;
@@ -499,8 +687,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (arm && ks.count != 1) return die(@"--arm requires one k");
     const BOOL adaptivePlain = targetOptions.commitOnlyLo2 && adaptiveK;
     const BOOL loadDraft = ![arm isEqualToString:@"plain"] && !(adaptivePlain && (arm || coldMode));
-    if (turnFile && [arm isEqualToString:@"spec"] && ks.firstObject.unsignedIntValue != 4)
-        return die(@"--ordered-turns spec requires --k 4");
+    if (turnFile && loadDraft && (ks.firstObject.unsignedIntValue < 1 || ks.firstObject.unsignedIntValue > Q4_SPEC_MAX_DRAFT))
+        return die(@"--ordered-turns spec requires --k 1..7");
     NSDictionary *cfgRoot = json_file([dir stringByAppendingPathComponent:@"config.json"], &err), *cfg = cfgRoot[@"text_config"];
     NSDictionary *prompts = turnFile ? native_replay_prompts(turnFile, &err) :
         json_file(promptFile ?: [dir stringByAppendingPathComponent:@"prompt_tokens.json"], &err);
@@ -569,14 +757,31 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         proof.checkpointDirectory = proofDir;
     }
     if (targetOptions.finalTailMMA && !dec.finalTailMMAAvailable) return die(@"selected final-tail MMA is unavailable");
-    if (turnFile && !dec.usesCalibratedMidpointGain)
-        return die(@"--ordered-turns requires calibrated research midpoint gains for this pack");
+    if (turnFile && targetOptions.expertMode == Q4DecoderExpertSplitResearchMidpoint && !dec.usesCalibratedMidpointGain)
+        return die(@"--ordered-turns research requires calibrated midpoint gains for this pack");
     q4_decoder_memory initialTargetMemory;
     [dec getMemoryFootprint:&initialTargetMemory];
     if (initialTargetMemory.heavy_rollback_bytes > baseReserve)
         return die(@"Heavy-exact rollback snapshot must fit in STATE_MIB, excluding the draft payload");
     double decS = now_s() - t0; [memory addObject:mem(device, @"after trunk load")];
     [dec setStepProfilingEnabled:profileTarget gpuRanges:NO];
+    q4_xtrace *xtrace = NULL;
+    if (expertTracePath) {
+        NSDictionary *traceHeader = @{@"format":@"M1XTRC01", @"arm":arm, @"k":@(loadDraft ? ks.firstObject.unsignedIntValue : 0),
+            @"budget_bytes":@(targetOptions.splitMemoryBudgetBytes), @"slots":@(initialTargetMemory.split_low_slots),
+            @"io_workers":@(targetOptions.splitIoWorkers), @"layers":@(Q4_DECODER_LAYERS), @"experts_per_layer":@256,
+            @"router_k":@(Q4_ROUTER_K), @"whole_expert_lru":@YES, @"tile_limit":@(targetOptions.tileLimit),
+            /* Prefetch inserts and promotes slots outside the demand stream, so a trace taken with it on is not a plain-LRU trace. */
+            @"whole_prefetch":(@[@"off",@"lookahead",@"lookahead-remix"])[MIN(targetOptions.wholePrefetch,2u)],
+            /* Pressure adaptation resizes the cache between tiles and its shrink evictions are not in the trace. */
+            @"pressure_adapt":@(targetOptions.pressureAdapt)};
+        NSData *headerJSON = [NSJSONSerialization dataWithJSONObject:traceHeader options:NSJSONWritingSortedKeys error:nil];
+        int traceError = 0;
+        xtrace = headerJSON ? q4_xtrace_open(expertTracePath.fileSystemRepresentation,
+                                             [[NSString alloc] initWithData:headerJSON encoding:NSUTF8StringEncoding].UTF8String, &traceError) : NULL;
+        if (!xtrace) return die([NSString stringWithFormat:@"cannot create expert trace %@ (errno %d)", expertTracePath, traceError]);
+        [dec setExpertTrace:xtrace];
+    }
     Q4DFlash2 *df = loadDraft ? [[(draftHeadAudit ? Q4DFlash2HeadAudit.class : Q4DFlash2.class) alloc] initWithDecoder:dec weightsDirectory:dfDir library:lib
                                       packedDirectory:draftPacked bits:draftBits batchedHead:draftBatchHead error:&err] : nil;
     if (loadDraft && !df) return die(err.localizedDescription ?: @"DFlash2 init failed");
@@ -590,6 +795,13 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (loadDraft) [memory addObject:mem(device, @"after DFlash2 load")];
     Q4DFlash2Runner *runner = df ? [[Q4DFlash2Runner alloc] initWithTarget:dec draft:df targetIdentity:tid draftIdentity:did
         draftName:@"qwen4-dflash2-162f0a55" artifactSHA256:df.weightPayloadSHA256] : nil;
+    if (dumpTrellis.length) {
+        if (!runner) return die(@"--dump-trellis requires DFlash2 speculative run");
+        FILE *fp = fopen(dumpTrellis.UTF8String, "wb");
+        if (!fp) return die([NSString stringWithFormat:@"cannot create trellis dump %@", dumpTrellis]);
+        fclose(fp);
+        runner.trellisDumpPath = dumpTrellis;
+    }
     runner.combinedRoundAppend = !draftNoFusedRound;
     Q4SpecRunner *plainRunner = ![arm isEqualToString:@"spec"] || adaptivePlain ? [[Q4SpecRunner alloc] initWithTarget:dec draft:nil
         targetIdentity:tid draftIdentity:did draftName:@"none (plain greedy)" artifactSHA256:df.weightPayloadSHA256 ?: @DFLASH2_SOURCE_SHA256] : nil;
@@ -624,7 +836,16 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                             @"exact_recovery_cb_width_mask":@(targetOptions.exactRecoveryCBWidthMask),
                             @"midpoint_gain_mode":dec.usesCalibratedMidpointGain ? @"calibrated" :
                                 (targetOptions.expertMode == Q4DecoderExpertSplitResearchMidpoint ? @"unity" : @"not_applicable"),
-                            @"step_profile":@(profileTarget), @"expert_mode":expertMode,
+                            @"step_profile":@(profileTarget), @"expert_mode":(targetOptions.mmapExperts ? @"resident-mmap" : expertMode), @"mmap_experts":@(targetOptions.mmapExperts), @"allow_os_cache":@(targetOptions.allowOSCache),
+                            @"no_app_lru":@(targetOptions.noAppLRU), @"whole_expert_lru":@(targetOptions.wholeExpertLRU),
+                            @"whole_prefetch_mode":(@[@"off",@"lookahead",@"lookahead-remix"])[MIN(targetOptions.wholePrefetch,2u)],
+                            @"pressure_adapt":@(targetOptions.pressureAdapt),
+                            @"pressure_warn_fraction":@(targetOptions.pressureWarnFraction),
+                            @"pressure_floor_slots":@(targetOptions.pressureFloorSlots),
+                            @"pressure_regrow_step":@(targetOptions.pressureRegrowStep),
+                            @"pressure_regrow_interval_s":@(targetOptions.pressureRegrowIntervalS),
+                            @"pressure_script":targetOptions.pressureScript ? @(targetOptions.pressureScript) : (id)NSNull.null,
+                            @"force_exact_split":@(targetOptions.forceExactSplit),
                             @"budget_bytes":@(targetOptions.splitMemoryBudgetBytes), @"base_state_bytes":@(baseReserve),
                             @"state_plus_draft_payload_bytes":@(targetOptions.splitStateReserveBytes)},
         @"load_s": @{@"trunk": @(decS), @"dflash2": @(dfS)}, @"memory": memory,
@@ -645,6 +866,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         q4_decoder_seed_startup seed;
         const BOOL seeded = [dec getLo2SeedStartup:&seed];
         root[@"target_startup"] = @{@"low_slot_capacity":@(initialTargetMemory.split_low_slots),
+            @"high_buffer_bytes":@(initialTargetMemory.split_high_bytes), @"low_buffer_bytes":@(initialTargetMemory.split_low_bytes),
+            @"charged_bytes":@(initialTargetMemory.split_cache_charged_bytes),
             @"seeded":@(seeded), @"lo2_seed_ranked_keys":@(seed.ranked_keys), @"lo2_seed_slots_filled":@(seed.slots_filled),
             @"lo2_seed_pread_calls":@(seed.pread_calls), @"lo2_seed_pread_bytes":@(seed.pread_bytes),
             @"lo2_seed_wall_ns":@(seed.wall_ns), @"heavy_exact":@(targetOptions.heavyExact),
@@ -655,7 +878,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             @"ordered_replay":@(turnFile != nil),
             @"max_decode_batch":@(loadDraft && !targetOptions.commitOnlyLo2 ? 1 + ks.firstObject.unsignedIntValue : 1),
             @"sequence":@"fresh target sequence each request; DFlash2 resets context; no cross-request prompt prefix or KV reuse",
-            @"cache":@"one process across requests; exact slot budget shared by plain/spec; expert low-plane cache retained; OS file cache not purged"};
+            @"cache":targetOptions.noAppLRU ? @"resident hi2; lo2 retained only in flight; OS file cache not purged" :
+                     targetOptions.wholeExpertLRU ? @"one process across requests; whole hi2+lo2 expert LRU retained; OS file cache not purged" :
+                     @"one process across requests; exact slot budget shared by plain/spec; expert low-plane cache retained; OS file cache not purged"};
         root[@"clock"] = @"CLOCK_UPTIME_RAW: generation entry to first native ready ID and to return; plain/causal B1 after each output write, DFlash2 first ID after prefill/context ingest, batched verify cohorts after successful resolve and copy. No IPC, tokenization, SSE, metric reduction, or receipt I/O.";
         if (proof) {
             root[@"checkpoint_proof"] = @{@"diagnostic_only":@YES, @"format":@"FP32 little endian logits + complete MRU-first u32le keys",
@@ -665,14 +890,19 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         const Q4SpecOptions o = {.k=ks.firstObject.unsignedIntValue, .max_new=(uint32_t)maxNew,
             .eos=nEos ? eosIds : NULL, .n_eos=nEos,
             .adaptiveK=adaptiveK, .causalTarget=targetOptions.commitOnlyLo2};
+        [dec resetPressureClock];
         for (NSString *name in names) @autoreleasepool {
             NSDictionary *entry = prompts[name];
             NSArray *inputIDs = entry[@"input_ids"];
+            runner.trellisPromptIndex = (uint32_t)runs.count;
+            const q4_xtrace_stats traceBefore = q4_xtrace_get_stats(xtrace);
+            if (xtrace) q4_xtrace_turn(xtrace, (uint32_t)runs.count, (uint32_t)inputIDs.count);
             proof.checkpointTurn = runs.count;
             NSDictionary *record = arm_turn(arm,name,inputIDs,o,profileTarget,proof == nil,dec,plainRunner,runner,&err);
             if (!record) {
                 root[@"error"] = [NSString stringWithFormat:@"%@: %@", name, err.localizedDescription ?: @"generation failed"];
                 root[@"exit_code"] = @1;
+                trace_finish(root, dec, xtrace, expertTracePath);
                 if (!write_json(root,outPath)) return die(@"cannot write incomplete artifact");
                 return die(root[@"error"]);
             }
@@ -686,12 +916,32 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             indexed[@"input_ids"] = inputIDs;
             indexed[@"turn"] = @(runs.count);
             indexed[@"prompt_cached_tokens"] = @0;
-            indexed[@"expert_cache_state"] = runs.count ? @"same-process retained" : @"first request, no conditioning";
+            indexed[@"expert_cache_state"] = targetOptions.noAppLRU ? @"no persistent low-plane reuse" :
+                (runs.count ? @"same-process retained" : @"first request, no conditioning");
             if (entry[@"domain"]) indexed[@"domain"] = entry[@"domain"];
+            if (xtrace) {
+                indexed[@"expert_trace"] = trace_counts(q4_xtrace_get_stats(xtrace), traceBefore);
+                trace_progress(root, xtrace, expertTracePath);
+            }
             [runs addObject:indexed];
             [memory addObject:mem(device, [@"after turn " stringByAppendingString:name])];
+            if (targetOptions.pressureAdapt) root[@"pressure"] = [dec pressureReport];
             if (!write_json(root,outPath)) return die(@"cannot write partial artifact");
         }
+        if (targetOptions.pressureAdapt) { [dec flushPressure]; root[@"pressure"] = [dec pressureReport]; }
+        KernelIOSnap kf = snap_kernel_io();
+        if (kf.ok) {
+            root[@"process_kernel_io"] = @{
+                @"diskio_bytesread_total": @(kf.ri.ri_diskio_bytesread),
+                @"diskio_byteswritten_total": @(kf.ri.ri_diskio_byteswritten),
+                @"pageins_total": @(kf.ri.ri_pageins),
+                @"majflt_total": @((uint64_t)kf.ru.ru_majflt),
+                @"minflt_total": @((uint64_t)kf.ru.ru_minflt),
+                @"phys_footprint_mib": @((double)kf.ri.ri_phys_footprint / 1048576.0),
+                @"max_phys_footprint_mib": @((double)kf.ri.ri_lifetime_max_phys_footprint / 1048576.0),
+            };
+        }
+        trace_finish(root, dec, xtrace, expertTracePath);
         root[@"complete"] = @YES; root[@"exit_code"] = @0;
         if (!write_json(root,outPath)) return die(@"cannot write artifact");
         fprintf(stderr,"dflash2_run: wrote %s (%lu %s turns, one process, no warmup)\n",

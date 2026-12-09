@@ -86,14 +86,14 @@ static id<MTLComputePipelineState> df2_pipeline(id<MTLDevice> device, id<MTLLibr
     return p;
 }
 
-/* Draft-local FP32 tail-MMA lm_head (df2_head_mma_q4): same allowlist as the target's tail MMA (M4/M5 Pro, Apple9, the
- * 248320 x 2048 Q4 group-64 head); nil leaves the scalar head. */
+/* Draft-local FP32 tail-MMA lm_head (df2_head_mma_q4 / df2_head_mma_q8): same allowlist as the target's tail MMA
+ * (M4/M5 Pro, Apple9, the 248320 x 2048 Q4/Q8 group-64 head); nil leaves the scalar head. */
 static id<MTLComputePipelineState> df2_head_mma_pipeline(id<MTLDevice> device, id<MTLLibrary> library, q4_affine_view v) {
-    if (v.bits != 4 || !q4_affine_tail_mma_shape(v) || ((v.scale.offset | v.bias.offset) & 1) ||
+    if ((v.bits != 4 && v.bits != 8) || !q4_affine_tail_mma_shape(v) || ((v.scale.offset | v.bias.offset) & 1) ||
         (![device.name isEqualToString:@"Apple M4 Pro"] && ![device.name isEqualToString:@"Apple M5 Pro"])) return nil;
     if (@available(macOS 14.0, *)) {
         if (![device supportsFamily:MTLGPUFamilyApple9]) return nil;
-        id<MTLFunction> f = [library newFunctionWithName:@"df2_head_mma_q4"];
+        id<MTLFunction> f = [library newFunctionWithName:v.bits == 4 ? @"df2_head_mma_q4" : @"df2_head_mma_q8"];
         id<MTLComputePipelineState> p = f ? [device newComputePipelineStateWithFunction:f error:NULL] : nil;
         if (p && p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= Q4_AFFINE_MMA_THREADS) return p;
     }
@@ -112,7 +112,8 @@ static BOOL df2_encode_head_mma(id<MTLComputeCommandEncoder> e, id<MTLComputePip
     [e setBytes:&v length:sizeof v atIndex:3];
     [e setBytes:offsets length:sizeof offsets atIndex:4];
     [e setBytes:&tokens length:sizeof tokens atIndex:5];
-    [e dispatchThreadgroups:MTLSizeMake(v.rows / Q4_AFFINE_MMA_ROWS, 1, 1)
+    const NSUInteger rowsPerTG = v.bits == 8 ? 32 : Q4_AFFINE_MMA_ROWS;
+    [e dispatchThreadgroups:MTLSizeMake(v.rows / rowsPerTG, 1, 1)
       threadsPerThreadgroup:MTLSizeMake(Q4_AFFINE_MMA_THREADS, 1, 1)];
     return YES;
 }

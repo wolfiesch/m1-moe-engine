@@ -73,6 +73,8 @@ typedef NS_OPTIONS(uint32_t, Q4EdgeTailDispatches) {
 - (BOOL)encodePrefixHistory:(Q4EdgeChunk *)chunk keep:(uint32_t)keep
                     command:(id<MTLCommandBuffer>)cb error:(NSError **)error;
 - (BOOL)finishChunk:(Q4EdgeChunk *)chunk keepingPrefix:(uint32_t)keep error:(NSError **)error;
+- (BOOL)beginDraftSpeculationOnCommand:(id<MTLCommandBuffer>)cb error:(NSError **)error;
+- (BOOL)rollbackDraftSpeculationOnCommand:(id<MTLCommandBuffer>)cb error:(NSError **)error;
 - (BOOL)resetSequence;
 /* The native token-embedding / LM-head matrices this object bound and validated at init
  * (group-64 Q4/Q8 [vocab,hidden], planes inside `buffer`). Read-only borrow of the resident

@@ -499,3 +499,14 @@ kernel void df2_head_mma_q4(device const uchar *w [[buffer(0)]], device const uc
         if (t + 1 < tokens) out[(t + 1) * v.rows + row] = totals[j].thread_elements()[1];
     }
 }
+
+#include "../kernels/affine_q8_fast.inc"
+
+kernel void df2_head_mma_q8(device const uchar *w [[buffer(0)]], device const uchar *x [[buffer(1)]],
+                            device uchar *y [[buffer(2)]], constant q4_affine_view &v [[buffer(3)]],
+                            constant ulong2 &offsets [[buffer(4)]], constant uint &tokens [[buffer(5)]],
+                            uint2 pos [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[4u * 4u * 64u];
+    q8_mma_f32_splitk<4u, 4u>(w, x, y, v, offsets, tokens, scratch, pos, sg, lane);
+}

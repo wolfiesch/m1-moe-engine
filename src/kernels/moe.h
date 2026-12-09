@@ -48,6 +48,7 @@ typedef struct {
 
 #ifndef __METAL_VERSION__
 #import <Metal/Metal.h>
+#include <stdbool.h>
 
 @class M1MoE;
 
@@ -82,6 +83,8 @@ typedef struct {
     /* Multiplies the routing weight of admitted midpoint ranks only.
      * Zero selects 1 (legacy midpoint); negative or nonfinite rejects the encode. */
     float midpoint_gain;
+    q4_u32 active_k; /* 0 or >= Q4_ROUTER_K uses all Q4_ROUTER_K; 1..Q4_ROUTER_K-1 computes top active_k experts while classifying all Q4_ROUTER_K */
+    bool whole_expert_lru; /* high and low share the ready slot index */
 } moe_split_buffers;
 
 #ifdef __cplusplus
@@ -135,15 +138,20 @@ BOOL moe_encode_hybrid(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLB
  * views (v1 group64 FP16, or v2 U8/I8 with FP16 row superscales) and dense
  * low slots. A v1 low hit reconstructs base Q4; a v2 low hit uses a lossy
  * 3-bit midpoint. An admitted low miss uses the 2-bit midpoint in either format.
- * Pass checked geometry from q4bp_get_info; high_offset points to this
- * layer's first high record. The low buffer begins at dense slot zero
- * (no file header), and may be nil only when low_slots is zero.
+ * Pass checked geometry from q4bp_get_info. In low-only mode high_offset
+ * points to this layer's first high record, indexed by expert ID. In
+ * whole_expert_lru mode high_offset is zero and both buffers contain
+ * low_slots records indexed by the same ready slot. The low buffer
+ * begins at dense slot zero (no file header), and may be nil only when
+ * low_slots is zero.
  * ready_offset selects this layer's array of one q4_u32 slot per global
  * expert ID. UINT32_MAX marks non-ready; any other out-of-bounds slot
  * requires replay. Pin immutable readiness and weights through completion.
  *
- * High-record presence is a caller precondition, independent of low
- * readiness. Runtimes enabling normal full-model routing must require
+ * In whole-expert mode any miss requires replay: eligible is ignored
+ * and research midpoint policy is invalid. A ready slot must pin both
+ * records. In low-only mode high-record presence is a caller precondition
+ * independent of low readiness. Runtimes enabling normal full-model routing must require
  * a base-verified Q4BP_SCOPE_ALL_LAYERS sidecar. A partial fixture is
  * allowed only after resolving the natural top-k for the exact encoded
  * inputs and checking every selected high record (q4bp_has_expert),

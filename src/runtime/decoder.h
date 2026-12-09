@@ -1,5 +1,6 @@
 #import "edges.h"
 #import "../kernels/moe.h"
+#import "../cache/bitcache.h"
 
 enum {
     Q4_DFLASH2_TAP_COUNT = 5,
@@ -22,12 +23,21 @@ typedef NS_ENUM(uint32_t, Q4DecoderExpertMode) {
     Q4DecoderExpertSplitResearchMidpoint
 };
 
+/* Whole-expert prefetch policy (lockstep exact + wholeExpertLRU only). It changes
+ * which experts are resident and when, never which experts a layer computes. */
+typedef NS_ENUM(uint32_t, Q4DecoderWholePrefetch) {
+    Q4DecoderWholePrefetchOff = 0,
+    Q4DecoderWholePrefetchLookahead,      /* router of layer L+d on layer L's MoE input */
+    Q4DecoderWholePrefetchLookaheadRemix  /* router of layer L+d on layer L+d's own HC mix of layer L's residual */
+};
+
 enum {
+    Q4_WHOLE_PREFETCH_MAX_DEPTH = 4,
     Q4_DECODER_LAYERS = 40,
     Q4_DECODER_MAX_TILE = 512,
-    /* Exact event lane: bit N denotes a physical Bn tile (B1..B8 = 0x1FEu).
-     * Multirow admission applies only to verify; prefill and partial-resolve
-     * replay stay legacy. */
+    /* Exact event lane: bit N denotes a physical Bn tile; bits 1..8 cover every B1 decode and
+     * verify width up to Q4_NATIVE_TRANSACTION_MAX. Multirow admission applies only to verify;
+     * prefill and partial-resolve replay stay legacy. */
     Q4_DECODER_EXACT_EVENT_WIDTH_MASK = 0x1FEu,
     Q4_DECODER_EXACT_EVENT_WIDTH_COUNT = 9,
     Q4_DECODE_RANGE_INGRESS = 0,
@@ -56,13 +66,59 @@ typedef struct {
     uint32_t tileLimit;              /* 0: resident/research 32, split exact 8 */
     uint64_t splitMemoryBudgetBytes; /* includes resident/high/low/cache metadata */
     uint64_t splitStateReserveBytes; /* base state/scratch charge; opt-in prefix arena is charged separately */
+    uint32_t splitIoWorkers;         /* split only: low-plane read threads; 0 selects 4, maximum 32 */
     BOOL finalTailMMA;              /* opt-in on M4/M5 Pro; full-row B4–8 verify, selected HC-up and head only */
     BOOL forceExactSplit;           /* split-exact only: lockstep per-layer exact fetch, no causal prefetch */
+    BOOL enableSelfSpecDraft;       /* split-exact only: allocate high_present so 1-tok drafts can fall back to hi2 */
+    float selfSpecDraftMidpointGain; /* 0.0 -> 1.0f; nonzero overrides draft hi2 midpoint gain */
+    BOOL selfSpecInMemoryDraft;     /* self-spec draft: freeze(0, 40) to reuse all cached lo2 hits + hi2 misses */
+    uint32_t selfSpecDraftPrefetchLayers; /* 0=off, 1..40=async prefetch routed lo2 right after each draft step */
+    uint32_t selfSpecDraftTopK;          /* 0 or 8=all top-8; 1..7=compute top-k experts in draft while still classifying 8 */
+    BOOL mmapExperts;               /* resident mode only: mmap expert files instead of preading into shared buffers */
+    BOOL allowOSCache;              /* split mode: omit F_NOCACHE(1) so OS unified buffer cache participates */
+    BOOL noAppLRU;                  /* lockstep exact: retain low slots only while the routed tile uses them */
+    BOOL wholeExpertLRU;            /* lockstep exact: cache paired high/low slots rather than resident high */
+    /* Opt-in, requires wholeExpertLRU; zero fields select the default in parentheses. */
+    Q4DecoderWholePrefetch wholePrefetch;
+    uint32_t wholePrefetchDepth;      /* layers ahead, 1..4 (1) */
+    uint32_t wholePrefetchMaxLive;    /* prefetched slots not yet consumed, per forward (64) */
+    uint32_t wholePrefetchBgWorkers;  /* concurrent background reads (IO workers - 2, at least 1) */
+    uint32_t wholePrefetchMaxRows;    /* tiles with more rows skip prefetch (5) */
+    uint32_t wholePrefetchTopK;       /* predicted experts kept per row, 1..8 (8) */
+    /* Whole-expert LRU only, default off: let macOS memory pressure (or a script) resize the cache between
+     * tiles. Zero fields select: warn fraction 0.25, floor tileLimit*8 slots, regrow step 0.10 of capacity
+     * per 2.0 s. pressureScript (borrowed during init) replaces the OS source; see pressure_policy.h. */
+    BOOL pressureAdapt;
+    float pressureWarnFraction;
+    uint32_t pressureFloorSlots;
+    float pressureRegrowStep;
+    float pressureRegrowIntervalS;
+    const char *pressureScript;
     BOOL commitOnlyLo2;             /* split only: append canonical tokens and fence prior low reads before snapshots */
     uint32_t exactRecoveryCBLayers;    /* 0 = legacy, 10–40 = layers per event-gated CB */
     uint32_t exactRecoveryCBWidthMask; /* 0 uses Q4_DECODER_EXACT_EVENT_WIDTH_MASK when enabled; otherwise subset */
     BOOL fusedVerifyLayers;         /* opt in outside the resident batched-affine route, which enables this automatically */
 } q4_decoder_options;
+
+/* Prediction quality per lookahead distance d=1..depth (index d-1). pred_keys are
+ * the unique experts a target layer's prediction asked the cache for; pred_hits
+ * those the true router then selected; actual_keys the unique experts the true
+ * router selected at layers that had a prediction of that distance. */
+typedef struct {
+    uint32_t mode, depth, max_rows, top_k;    /* effective policy after defaults */
+    uint64_t tiles, tiles_skipped_rows;
+    uint64_t lookahead_encodes, issue_calls, issue_errors, issue_ns, demand_wait_ns;
+    uint64_t pred_layers[Q4_WHOLE_PREFETCH_MAX_DEPTH], pred_keys[Q4_WHOLE_PREFETCH_MAX_DEPTH];
+    uint64_t pred_hits[Q4_WHOLE_PREFETCH_MAX_DEPTH], actual_keys[Q4_WHOLE_PREFETCH_MAX_DEPTH];
+    q4_slab_prefetch_stats slab;
+} q4_decoder_whole_prefetch;
+
+typedef struct {
+    uint64_t bg_prefetch_pread_calls, bg_prefetch_pread_bytes;
+    uint64_t sync_miss_pread_calls, sync_miss_pread_bytes, sync_miss_promoted;
+    uint64_t sync_miss_wait_ns, bg_drain_wait_ns;
+    uint64_t draft_routes_submitted, draft_routes_ready_hits;
+} q4_selfspec_verify_stats;
 
 typedef struct {
     uint64_t host_wall_ns, cpu_encode_ns, ple_join_ns, gpu_host_wait_ns, cache_join_ns, gpu_elapsed_ns;
@@ -75,6 +131,8 @@ typedef struct {
     uint64_t prefix_restore_buffers, prefix_replay_tiles;
     uint64_t tiles, tile_rows[Q4_DECODER_MAX_TILE+1], fast_split_tiles, split_replays, rollback_buffers;
     uint64_t exact_recovery_buffers, exact_pread_calls, exact_pread_bytes;
+    uint64_t exact_ready_hits, exact_demand_fills; /* unique routed keys per layer tile */
+    uint64_t exact_promoted; /* exact reads that overtook an unstarted prefetch of the same expert */
     uint64_t exact_route_waits, exact_route_wait_ns, exact_low_publication_ns;
     uint64_t exact_event_width_tiles[Q4_DECODER_EXACT_EVENT_WIDTH_COUNT]; /* completed event tiles by physical width */
     uint64_t split_layer_steps, split_token_layer_steps; /* initial research verdicts inspected, before replay */
@@ -128,8 +186,17 @@ typedef struct {
 - (void)clearStepProfile;
 - (BOOL)getStepProfile:(q4_decoder_profile *)out;
 - (BOOL)getMemoryFootprint:(q4_decoder_memory *)out;
+/* NO unless wholePrefetch is on; counters are cleared with clearStepProfile. */
+- (BOOL)getWholePrefetchStats:(q4_decoder_whole_prefetch *)out;
 /* Startup only, not cleared with the per-step profile. NO if no seed was supplied. */
 - (BOOL)getLo2SeedStartup:(q4_decoder_seed_startup *)out;
+/* Opt-in expert access trace (borrowed, NULL clears). Exact-recovery tiles only; the default path is unchanged. */
+- (void)setExpertTrace:(q4_xtrace *)trace;
+/* Pressure adaptation (options.pressureAdapt). The cache is resized only at the top of a tile, where no
+ * command buffer is in flight and no slot is leased. nil / no-ops when adaptation is off. */
+- (void)resetPressureClock;
+- (void)flushPressure;
+- (NSDictionary *)pressureReport;
 @property(nonatomic, readonly) BOOL usesCalibratedMidpointGain;
 /* Split modes only. Read before the next decode mutation. A verification
  * trace is tentative until keep-all; keep-zero invalidates a pending trace. */
@@ -152,6 +219,16 @@ typedef struct {
 - (BOOL)verifyInputs:(const uint32_t *)ids count:(uint32_t)count argmax:(uint32_t *)rows
                logits:(float *)logits error:(NSError **)error;
 - (BOOL)resolveKeeping:(uint32_t)keep error:(NSError **)error;
+/* Self-speculation support (SplitExact + enableSelfSpecDraft). */
+- (BOOL)pinLayersExact:(uint32_t)firstLayer count:(uint32_t)count error:(NSError **)error;
+- (BOOL)selfSpecDraftBeginWithMaxK:(uint32_t)maxK error:(NSError **)error;
+- (BOOL)selfSpecDraftStep:(uint32_t)inputID greedy:(uint32_t *)outID
+                   routes:(q4_bitcache_key *)outRoutes40x8 error:(NSError **)error;
+- (BOOL)selfSpecDraftRollback:(NSError **)error;
+- (BOOL)selfSpecVerifyInputs:(const uint32_t *)ids count:(uint32_t)n argmax:(uint32_t *)rows
+            draftKeysByLayer:(const q4_bitcache_key *)keys stride:(uint32_t)stride
+                      counts:(const uint32_t *)counts lookahead:(uint32_t)lookahead
+                       stats:(q4_selfspec_verify_stats *)vstats error:(NSError **)error;
 @property(nonatomic, readonly) BOOL lastResolveReplayed; /* last successful resolve ran a nonempty prefix forward */
 /* Last completed tile, before head mixing, [lastTileCount,4,H]. Borrowed
  * until the next append/verify/reset. After a zero-keep only the prior

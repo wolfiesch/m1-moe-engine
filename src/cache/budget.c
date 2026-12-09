@@ -57,6 +57,10 @@ int q4_slab_parse_budget(const char *text, uint64_t *out, char *error, size_t er
 }
 
 int q4_slab_plan(const q4_slab_options *o, uint64_t stride, q4_slab_plan_info *out) {
+    return slab_plan(o, stride, 0, out);
+}
+
+int slab_plan(const q4_slab_options *o, uint64_t stride, uint64_t hi_stride, q4_slab_plan_info *out) {
     if (!out) return EINVAL;
     *out = (q4_slab_plan_info){0};
     if (!o || !o->mem_budget_bytes || o->io_workers > MAX_WORKERS || !stride) return EINVAL;
@@ -65,17 +69,21 @@ int q4_slab_plan(const q4_slab_options *o, uint64_t stride, q4_slab_plan_info *o
         __builtin_add_overflow(reserved, o->scratch_bytes, &reserved)) return EOVERFLOW;
     if (reserved >= o->mem_budget_bytes) return ENOSPC;
     size_t page = (size_t)getpagesize();
-    if (stride > SSIZE_MAX) return EOVERFLOW;
-    if (stride % page || stride % Q4_FILE_PAGE_BYTES) return EINVAL;
+    if (stride > SSIZE_MAX || hi_stride > SSIZE_MAX) return EOVERFLOW;
+    if (stride % page || stride % Q4_FILE_PAGE_BYTES ||
+        hi_stride % page || hi_stride % Q4_FILE_PAGE_BYTES) return EINVAL;
     uint64_t fixed = sizeof(q4_slab) + (uint64_t)slab_gpu_pins(o) * sizeof(struct gpu_pin) +
                      slab_workers(o) * (slab_stack_size(page) + page);
-    uint64_t per_slot = stride + slab_slot_metadata();
+    uint64_t slot_metadata = slab_slot_metadata(hi_stride != 0);
+    uint64_t per_slot;
+    if (__builtin_add_overflow(stride, hi_stride, &per_slot) ||
+        __builtin_add_overflow(per_slot, slot_metadata, &per_slot)) return EOVERFLOW;
     uint64_t available = o->mem_budget_bytes - reserved;
     if (available <= fixed || available - fixed < per_slot) return ENOSPC;
     uint64_t count = (available - fixed) / per_slot;
     if (count >= NONE) count = NONE - 1;
     *out = (q4_slab_plan_info){.slots = count, .reserved_total = reserved, .free_for_cache = available,
-                              .metadata_bytes = fixed + count * slab_slot_metadata(),
+                              .metadata_bytes = fixed + count * slot_metadata,
                               .slab_bytes = count * stride};
     return 0;
 }
