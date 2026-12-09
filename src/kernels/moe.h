@@ -21,6 +21,12 @@ typedef struct {
 
 enum { MOE_BATCH_MAX_TOKENS = 512, MOE_BATCH_TILE_TOKENS = 4 };
 enum { MOE_MAX_EXPERTS = 256, MOE_DOWN_ROWS_PER_SIMD = 2 };
+/* Grouped native Q4: experts routed to at least MOE_MMA_MIN_ROWS tokens, and
+ * the shared expert, run as MMA tiles of up to eight tokens; other routed
+ * slots keep the scalar per-token projection. A threadgroup of MOE_MMA_SLICES
+ * SIMDs owns MOE_MMA_ROW_BLOCKS blocks of eight weight rows, and each SIMD
+ * projects one slice of the input groups. */
+enum { MOE_MMA_TILE_TOKENS = 8, MOE_MMA_MIN_ROWS = 4, MOE_MMA_ROW_BLOCKS = 4, MOE_MMA_SLICES = 8 };
 
 // Pointer-free arguments shared by the grouped dispatch planner and projections.
 typedef struct { q4_u32 expert, first, count; } moe_batch_tile;
@@ -89,7 +95,9 @@ M1MoE *moe_create_split(id<MTLDevice> device, id<MTLLibrary> library,
                         const moe_resident_views *views, q4_u32 intermediate, NSError **error);
 moe_shape moe_get_shape(M1MoE *moe);
 /* Explicit grouped path. Set split only when using the bitplane cache API.
- * For one token the existing optimized scalar encoder is used unchanged. */
+ * For one token the existing optimized scalar encoder is used unchanged.
+ * Native Q4 runs the MMA tiles above: FP32 throughout, but its summation
+ * order differs from the scalar path, so outputs match within rounding. */
 M1MoE *moe_create_batched(id<MTLDevice> device, id<MTLLibrary> library,
                           const moe_resident_views *views, q4_u32 intermediate, BOOL split, NSError **error);
 /* Preserves every base workspace offset and adds bounded GPU routing/indirect
