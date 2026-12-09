@@ -29,6 +29,11 @@ BOOL q4_affine_encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineSta
  * without changing any PSOs, command buffers, or other threads. */
 BOOL q4_affine_set_batch_enabled(BOOL enabled);
 
+/* Opt-in for target callers on this thread, initially NO. The getter also
+ * honors the batch opt-out above. The setter returns the prior dense scope. */
+BOOL q4_affine_dense_mma_enabled(void);
+BOOL q4_affine_set_dense_mma_enabled(BOOL enabled);
+
 /* As above, but groups four or more token rows in a tiled FP32 projection.
  * Up to three tokens use the unchanged GEMV baseline. No scratch, padding,
  * or format conversion is required from the caller. */
@@ -63,6 +68,16 @@ BOOL q4_affine_encode_tail_mma_f32(id<MTLComputeCommandEncoder> enc, id<MTLCompu
                                    id<MTLBuffer> weights, q4_affine_view v,
                                    id<MTLBuffer> input, NSUInteger inputOffset,
                                    id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens);
+
+/* Optional dense group-64 Q4/Q8 candidate for 4–8 FP32 token rows. Uses
+ * half MMA operands and FP32 accumulation, preserving packed storage.
+ * Pass the pipeline returned for v.bits; NO leaves the encoder untouched.
+ * Explicit dispatch does not consult or change the thread-local batch mode. */
+id<MTLComputePipelineState> q4_affine_dense_mma_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, uint32_t bits);
+BOOL q4_affine_encode_dense_mma_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
+                                    id<MTLBuffer> weights, q4_affine_view v,
+                                    id<MTLBuffer> input, NSUInteger inputOffset,
+                                    id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens);
 
 /* Gate and up projections of one SwiGLU MLP in one dispatch: output[t, r] = silu(g) * u with
  * g = gate[r, :] . input[t, :] and u = up[r, :] . input[t, :], FP32 in and out. Bit-identical to

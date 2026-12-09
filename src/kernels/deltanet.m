@@ -47,9 +47,13 @@ static void rows(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineStat
 }
 
 static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineState> p,
-                    id<MTLComputePipelineState> batch,
+                    id<MTLComputePipelineState> batch, id<MTLComputePipelineState> const __strong *dense,
                     q4_deltanet_matrix w, id<MTLBuffer> in, NSUInteger inOffset,
                     id<MTLBuffer> out, NSUInteger outOffset, uint32_t tokens) {
+    const uint32_t bits = w.view.bits;
+    id<MTLComputePipelineState> mma = dense && (bits == 4 || bits == 8) ? dense[bits == 8] : nil;
+    if (mma && q4_affine_encode_dense_mma_f32(encoder, mma, w.buffer, w.view, in, inOffset, out, outOffset, tokens))
+        return YES;
     return q4_affine_encode_batched(encoder, p, batch, w.buffer, w.view, in, inOffset, out, outOffset, tokens,
                                     Q4_DTYPE_F32, Q4_DTYPE_F32);
 }
@@ -57,6 +61,7 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
 @implementation Q4DeltaNet {
     id<MTLDevice> _device;
     id<MTLComputePipelineState> _projector, _batchProjector, _kernels[KernelCount];
+    id<MTLComputePipelineState> _denseProjectors[2];
     q4_deltanet_shape _shape;
     uint32_t _channels, _valueWidth;
     NSUInteger _recurrentBytes;
@@ -90,6 +95,8 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     if (!_projector) return nil;
     _batchProjector = q4_affine_batch_pipeline(device, library, error);
     if (!_batchProjector) return nil;
+    _denseProjectors[0] = q4_affine_dense_mma_pipeline(device, library, 4);
+    _denseProjectors[1] = q4_affine_dense_mma_pipeline(device, library, 8);
     NSString *names[KernelCount] = {@"deltanet_conv", @"deltanet_gates", @"deltanet_qk_l2", @"deltanet_update",
         @"deltanet_norm", @"deltanet_conv_prefix", @"deltanet_update_prefix"};
     for (unsigned i = 0; i < KernelCount; ++i) {
@@ -172,10 +179,12 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     } else if (prefixOffset) return NO;
     const BOOL capture = prefixStates && tokens > 1;
 
-    if (!project(e, _projector, _batchProjector, w->qkv, input, inputOffset, scratch, r[Q4DeltaNetQKV].offset, tokens) ||
-        !project(e, _projector, _batchProjector, w->z, input, inputOffset, scratch, r[Q4DeltaNetZ].offset, tokens) ||
-        !project(e, _projector, _batchProjector, w->beta, input, inputOffset, scratch, r[Q4DeltaNetBetaLogits].offset, tokens) ||
-        !project(e, _projector, _batchProjector, w->alpha, input, inputOffset, scratch, r[Q4DeltaNetAlphaLogits].offset, tokens)) return NO;
+    id<MTLComputePipelineState> const __strong *dense =
+        tokens >= 4 && tokens <= 8 && q4_affine_dense_mma_enabled() ? _denseProjectors : NULL;
+    if (!project(e, _projector, _batchProjector, dense, w->qkv, input, inputOffset, scratch, r[Q4DeltaNetQKV].offset, tokens) ||
+        !project(e, _projector, _batchProjector, dense, w->z, input, inputOffset, scratch, r[Q4DeltaNetZ].offset, tokens) ||
+        !project(e, _projector, _batchProjector, dense, w->beta, input, inputOffset, scratch, r[Q4DeltaNetBetaLogits].offset, tokens) ||
+        !project(e, _projector, _batchProjector, dense, w->alpha, input, inputOffset, scratch, r[Q4DeltaNetAlphaLogits].offset, tokens)) return NO;
     barrier(e);
 
     const BOOL captureHistory = capture && s.conv_width > 1;
@@ -229,7 +238,7 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     rows(e, _kernels[NormKernel], s.value_heads, tokens);
     barrier(e);
 
-    if (!project(e, _projector, _batchProjector, w->out, scratch, r[Q4DeltaNetAfterNorm].offset, output, outputOffset, tokens)) return NO;
+    if (!project(e, _projector, _batchProjector, dense, w->out, scratch, r[Q4DeltaNetAfterNorm].offset, output, outputOffset, tokens)) return NO;
     barrier(e);
     return YES;
 }
