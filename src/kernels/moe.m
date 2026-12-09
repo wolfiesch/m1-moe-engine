@@ -15,8 +15,8 @@ _Static_assert(sizeof(moe_batch_tile) == 12, "MoE tile ABI");
     NSUInteger resident_bytes, simd_threads;
     id<MTLComputePipelineState> router_project, router_topk, gate_up, down, combine;
     id<MTLComputePipelineState> split_classify, split_gate_up, split_down, split_combine;
-    id<MTLComputePipelineState> batch_native_misses, batch_lists, batch_plan, batch_split_gate_up, batch_split_down;
-    id<MTLComputePipelineState> mma_plan, mma_gate_up, mma_down, rest_gate_up, rest_down;
+    id<MTLComputePipelineState> batch_lists, batch_plan, batch_split_gate_up, batch_split_down;
+    id<MTLComputePipelineState> group_route, group_gate_up, group_down;
     id<MTLComputePipelineState> hybrid_gate_up, hybrid_down;
     #ifdef M1MOE_MOE_BENCH_STAGES
     id<MTLComputePipelineState> scalar_shared_gate_up, scalar_shared_down;
@@ -152,34 +152,31 @@ M1MoE *moe_create_batched(id<MTLDevice> device, id<MTLLibrary> library,
     if (!moe) return nil;
     #define BATCH_PIPELINE(field) \
         do { moe->field = pipeline(device, library, @"moe_" #field, error); if (!moe->field) return nil; } while (0)
-    BATCH_PIPELINE(batch_native_misses);
-    BATCH_PIPELINE(batch_lists);
     if (split) {
+        BATCH_PIPELINE(batch_lists);
         BATCH_PIPELINE(batch_plan);
         BATCH_PIPELINE(batch_split_gate_up);
         BATCH_PIPELINE(batch_split_down);
     } else {
-        BATCH_PIPELINE(mma_plan);
-        BATCH_PIPELINE(mma_gate_up);
-        BATCH_PIPELINE(mma_down);
-        BATCH_PIPELINE(rest_gate_up);
-        BATCH_PIPELINE(rest_down);
+        BATCH_PIPELINE(group_route);
+        BATCH_PIPELINE(group_gate_up);
+        BATCH_PIPELINE(group_down);
     }
     #undef BATCH_PIPELINE
-    id<MTLComputePipelineState> projections[] = {split ? moe->batch_split_gate_up : moe->mma_gate_up,
-                                                split ? moe->batch_split_down : moe->mma_down,
-                                                moe->rest_gate_up, moe->rest_down};
-    for (unsigned i = 0; i < (split ? 2u : 4u); ++i) {
-        NSUInteger need = !split && i < 2 ? MOE_MMA_SLICES * 32 : moe->simd_threads;
-        if (projections[i].threadExecutionWidth != 32 || projections[i].maxTotalThreadsPerThreadgroup < need) {
+    // Projections run one SIMD-group row block per simd_threads threadgroup;
+    // routing runs one SIMD per expert (and the planner SIMD-wide).
+    id<MTLComputePipelineState> projections[] = {split ? moe->batch_split_gate_up : moe->group_gate_up,
+                                                split ? moe->batch_split_down : moe->group_down};
+    for (unsigned i = 0; i < 2; ++i) {
+        if (projections[i].threadExecutionWidth != 32 ||
+            projections[i].maxTotalThreadsPerThreadgroup < moe->simd_threads) {
             if (error) *error = moe_error(@"Grouped MoE requires SIMD32 and Apple-family threadgroup geometry");
             return nil;
         }
     }
-    id<MTLComputePipelineState> plan = split ? moe->batch_plan : moe->mma_plan;
-    if (moe->batch_lists.threadExecutionWidth != 32 || moe->batch_lists.maxTotalThreadsPerThreadgroup < 32 ||
-        moe->batch_native_misses.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
-        plan.maxTotalThreadsPerThreadgroup < moe->simd_threads) {
+    id<MTLComputePipelineState> route = split ? moe->batch_lists : moe->group_route;
+    if (route.threadExecutionWidth != 32 || route.maxTotalThreadsPerThreadgroup < 32 ||
+        (split && moe->batch_plan.maxTotalThreadsPerThreadgroup < moe->simd_threads)) {
         if (error) *error = moe_error(@"Unsupported grouped MoE routing geometry");
         return nil;
     }
@@ -248,13 +245,14 @@ typedef struct { NSUInteger lists, counts, tiles, grids; } batch_workspace;
 
 static BOOL batch_tail(moe_shape shape, q4_u32 tokens, moe_workspace *w, batch_workspace *bw) {
     if (tokens == 1) return YES;
-    NSUInteger experts = shape.experts, tile = MOE_BATCH_TILE_TOKENS, mma = MOE_MMA_TILE_TOKENS;
-    // Split tiles hold four rows of any expert; MMA tiles hold eight rows of an
-    // expert with at least MOE_MMA_MIN_ROWS rows. Both add the shared tiles.
+    NSUInteger experts = shape.experts, tile = MOE_BATCH_TILE_TOKENS, group = MOE_GROUP_TILE_TOKENS;
+    // Split tiles hold four rows of any expert, grouped tiles eight rows of one
+    // expert; each routed expert owns at most one partial tile. Both add the
+    // shared tiles.
     NSUInteger split_tiles = (tokens * Q4_ROUTER_K + (tile - 1) * experts) / tile + (tokens + tile - 1) / tile;
-    NSUInteger owners = MIN(experts, tokens * Q4_ROUTER_K / MOE_MMA_MIN_ROWS);
-    NSUInteger mma_tiles = (tokens * Q4_ROUTER_K + (mma - 1) * owners) / mma + (tokens + mma - 1) / mma;
-    NSUInteger max_tiles = MAX(split_tiles, mma_tiles);
+    NSUInteger routed = MIN(experts, tokens * Q4_ROUTER_K);
+    NSUInteger group_tiles = (tokens * Q4_ROUTER_K + (group - 1) * routed) / group + (tokens + group - 1) / group;
+    NSUInteger max_tiles = MAX(split_tiles, group_tiles);
     return append(&w->bytes, &bw->lists, experts * tokens, sizeof(q4_u32)) &&
            append(&w->bytes, &bw->counts, experts, sizeof(q4_u32)) &&
            append(&w->bytes, &bw->tiles, max_tiles, sizeof(moe_batch_tile)) &&
@@ -263,7 +261,7 @@ static BOOL batch_tail(moe_shape shape, q4_u32 tokens, moe_workspace *w, batch_w
 
 BOOL moe_batched_workspace_layout(M1MoE *moe, q4_u32 tokens, moe_workspace *out) {
     batch_workspace bw;
-    return moe && moe->batch_lists && tokens <= MOE_BATCH_MAX_TOKENS &&
+    return moe && (moe->batch_lists || moe->group_route) && tokens <= MOE_BATCH_MAX_TOKENS &&
            moe_workspace_layout(moe, tokens, out) && batch_tail(moe->shape, tokens, out, &bw);
 }
 
@@ -550,20 +548,10 @@ static void encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<
 }
 
 #define BATCH(arg, member) [e setBuffer:b->workspace offset:b->workspace_offset + bw->member atIndex:arg]
-static void encode_batch_plan(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> experts,
-                              const moe_split_buffers *split, const moe_buffers *b,
-                              q4_u32 tokens, const moe_workspace *w, const batch_workspace *bw) {
+static void encode_batch_plan(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe_split_buffers *split,
+                              const moe_buffers *b, q4_u32 tokens, const moe_workspace *w, const batch_workspace *bw) {
     MTLSize threads = MTLSizeMake(moe->simd_threads, 1, 1);
-    if (split) {
-        encode_split_classify(moe, e, split, b, tokens, w);
-    } else {
-        [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        [e setComputePipelineState:moe->batch_native_misses];
-        WORK(0, topk);
-        BUFFER(1, experts);
-        WORK(2, missing);
-        [e dispatchThreads:MTLSizeMake(tokens, 1, 1) threadsPerThreadgroup:threads];
-    }
+    encode_split_classify(moe, e, split, b, tokens, w);
 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     [e setComputePipelineState:moe->batch_lists];
@@ -575,7 +563,7 @@ static void encode_batch_plan(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTL
     [e dispatchThreadgroups:MTLSizeMake(moe->shape.experts, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    [e setComputePipelineState:split ? moe->batch_plan : moe->mma_plan];
+    [e setComputePipelineState:moe->batch_plan];
     BATCH(0, counts);
     BATCH(1, tiles);
     BATCH(2, grids);
@@ -583,41 +571,65 @@ static void encode_batch_plan(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTL
     BYTES(4, moe->shape.experts);
     q4_u32 simds = (q4_u32)moe->simd_threads / 32;
     q4_u32 gate_rows = MAX(moe->shape.intermediate, moe->shape.shared_intermediate);
-    // Split SIMDs own one gate or two down rows; an MMA threadgroup owns row
-    // blocks of four intermediate rows (gate and up) or eight hidden rows.
-    q4_u32 row_groups[] = {
-        split ? (gate_rows + simds - 1) / simds : (gate_rows / 4 + MOE_MMA_ROW_BLOCKS - 1) / MOE_MMA_ROW_BLOCKS,
-        split ? (moe->shape.hidden / MOE_DOWN_ROWS_PER_SIMD + simds - 1) / simds
-              : (moe->shape.hidden / 8 + MOE_MMA_ROW_BLOCKS - 1) / MOE_MMA_ROW_BLOCKS};
+    // Split SIMDs own one gate or two down rows.
+    q4_u32 row_groups[] = {(gate_rows + simds - 1) / simds,
+                           (moe->shape.hidden / MOE_DOWN_ROWS_PER_SIMD + simds - 1) / simds};
     BYTES(5, row_groups);
     [e dispatchThreads:MTLSizeMake(moe->shape.experts + 1, 1, 1) threadsPerThreadgroup:threads];
 }
 
-// Rest and MMA projections write disjoint (token, slot) rows of the same
-// workspace, so combine is unchanged.
-static void encode_mma_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
-                               id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b,
-                               q4_u32 tokens, const moe_workspace *w, const batch_workspace *bw) {
-    MTLSize threads = MTLSizeMake(MOE_MMA_SLICES * 32, 1, 1);
-    NSUInteger grids = b->workspace_offset + bw->grids;
+// One dispatch: native misses, per-expert token lists, tiles and the indirect
+// grids of both projections.
+static void encode_group_route(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> experts,
+                               const moe_buffers *b, q4_u32 tokens, const moe_workspace *w,
+                               const batch_workspace *bw) {
+    // A pair spans one lane per eight-column code word, up to 32. A gate/up
+    // SIMD owns 32 / lanes intermediate rows and a down SIMD as many pairs
+    // of hidden rows; the wider down input sets the grid.
+    q4_u32 simds = (q4_u32)moe->simd_threads / 32;
+    q4_u32 gate_rows = MAX(moe->shape.intermediate, moe->shape.shared_intermediate);
+    q4_u32 gate_pairs = 32 / MIN(moe->shape.hidden / 8, 32u) * simds;
+    q4_u32 down_pairs = 32 / MIN(gate_rows / 8, 32u) * simds;
+    q4_u32 row_groups[] = {(gate_rows + gate_pairs - 1) / gate_pairs,
+                           (moe->shape.hidden / 2 + down_pairs - 1) / down_pairs};
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    bind_experts(e, resident, slab, experts, b, w);
-    BATCH(10, counts);
-    encode_gate_up(moe, e, b, tokens, w, Q4_ROUTER_K, moe->rest_gate_up);
-    [e setComputePipelineState:moe->mma_gate_up];
+    [e setComputePipelineState:moe->group_route];
+    WORK(0, topk);
+    BUFFER(1, experts);
+    WORK(2, missing);
     BATCH(3, lists);
+    BATCH(4, tiles);
+    BATCH(5, grids);
+    BYTES(6, tokens);
+    BYTES(7, moe->shape.experts);
+    BYTES(8, row_groups);
+    [e dispatchThreadgroups:MTLSizeMake(moe->shape.experts + 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+static void encode_group_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
+                                 id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b,
+                                 q4_u32 tokens, const moe_workspace *w, const batch_workspace *bw) {
+    MTLSize threads = MTLSizeMake(moe->simd_threads, 1, 1);
+    NSUInteger grids = b->workspace_offset + bw->grids;
+    encode_group_route(moe, e, experts, b, tokens, w, bw);
+
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [e setComputePipelineState:moe->group_gate_up];
+    bind_experts(e, resident, slab, experts, b, w);
+    BATCH(3, lists);
+    [e setBuffer:b->input offset:b->input_offset atIndex:4];
+    WORK(5, activated);
+    BYTES(6, moe->views);
+    BYTES(7, moe->shape);
     BATCH(8, tiles);
     BYTES(9, tokens);
     [e dispatchThreadgroupsWithIndirectBuffer:b->workspace indirectBufferOffset:grids threadsPerThreadgroup:threads];
 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    WORK(3, topk);
-    encode_down(moe, e, b, tokens, w, Q4_ROUTER_K, moe->rest_down);
-    [e setComputePipelineState:moe->mma_down];
-    BATCH(3, lists);
-    BYTES(7, moe->shape);
-    BATCH(8, tiles);
-    BYTES(9, tokens);
+    [e setComputePipelineState:moe->group_down];
+    WORK(4, activated);
+    WORK(5, down);
+    WORK(6, shared);
     BYTES(10, moe->views.shared_down);
     [e dispatchThreadgroupsWithIndirectBuffer:b->workspace indirectBufferOffset:grids + sizeof(moe_batch_grid)
                        threadsPerThreadgroup:threads];
@@ -630,11 +642,11 @@ static void encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuf
                            id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_split_buffers *split,
                            const moe_buffers *b, q4_u32 tokens, const moe_workspace *w, const batch_workspace *bw) {
     encode_router(moe, e, resident, b, tokens, w);
-    encode_batch_plan(moe, e, experts, split, b, tokens, w, bw);
     if (!split) {
-        encode_mma_experts(moe, e, resident, slab, experts, b, tokens, w, bw);
+        encode_group_experts(moe, e, resident, slab, experts, b, tokens, w, bw);
         return;
     }
+    encode_batch_plan(moe, e, split, b, tokens, w, bw);
     MTLSize threads = MTLSizeMake(moe->simd_threads, 1, 1);
 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -745,7 +757,7 @@ BOOL moe_encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTL
                         id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b, q4_u32 tokens) {
     moe_workspace w;
     batch_workspace bw;
-    if (!moe || !moe->mma_plan || tokens > MOE_BATCH_MAX_TOKENS) return NO;
+    if (!moe || !moe->group_route || tokens > MOE_BATCH_MAX_TOKENS) return NO;
     if (tokens == 1) return moe_encode(moe, encoder, resident, slab, experts, b, tokens);
     if (!check_buffers(moe, encoder, resident, b, tokens, &w, YES) ||
         !check_expert_buffers(moe, slab, experts) ||
@@ -800,11 +812,10 @@ BOOL moe_encode_projection_scope(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<
     switch (scope) {
     case MOE_PROJECTION_GROUP_PLAN: {
         batch_workspace bw;
-        if (!moe->mma_plan || tokens <= 1 || tokens > MOE_BATCH_MAX_TOKENS ||
+        if (!moe->group_route || tokens <= 1 || tokens > MOE_BATCH_MAX_TOKENS ||
             !batch_tail(moe->shape, tokens, &w, &bw) ||
             !contains(b->workspace.length, b->workspace_offset, w.bytes)) return NO;
-        encode_batch_plan(moe, e, experts, NULL, b, tokens, &w, &bw);
-        return YES;
+        encode_group_route(moe, e, experts, b, tokens, &w, &bw);
     }
     case MOE_PROJECTION_TILED_SHARED:
         if (!moe->hybrid_gate_up) return NO;

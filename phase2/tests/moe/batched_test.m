@@ -155,29 +155,17 @@ static batch_time run_native(id<MTLCommandQueue> queue, BatchCase *c, M1MoE *m, 
     return finish_sample(cmd, e, c->name, begin, deadline);
 }
 
-static unsigned tiles(unsigned count) { return (count + MOE_BATCH_TILE_TOKENS - 1) / MOE_BATCH_TILE_TOKENS; }
+static unsigned tiles(unsigned count, unsigned tile) { return (count + tile - 1) / tile; }
 
+// Grouped and hybrid paths keep the scalar FP32 summation order, so scratch
+// and output must match the scalar control bit for bit.
 static void verify_native(BatchCase *c, unsigned rows, const moe_workspace *w, const moe_buffers *a,
-                           const moe_buffers *b, const int64_t *known, const float *oracle, bool overlap, bool exact) {
+                          const moe_buffers *b, const int64_t *known, const float *oracle, bool overlap, unsigned tile) {
     const uint8_t *wa = a->workspace.contents, *wb = b->workspace.contents;
     const float *ya = a->output.contents, *yb = b->output.contents;
     const size_t outputs = (size_t)rows * c->shape.hidden;
-    if (exact) {
-        require(!memcmp(wa, wb, w->bytes), "%s rows=%u candidate and native FP32 scratch differ", c->name, rows);
-        require(!memcmp(ya, yb, outputs * sizeof(float)), "%s rows=%u exact output differs", c->name, rows);
-    } else {
-        // MMA tiles sum in another FP32 order: routing must match exactly and
-        // the output within rounding of the scalar control.
-        require(!memcmp(wa, wb, w->activated) && !memcmp(wa + w->missing, wb + w->missing, rows * sizeof(q4_u32)),
-                "%s rows=%u grouped routing differs from scalar", c->name, rows);
-        double d2 = 0.0, n2 = 0.0;
-        for (size_t i = 0; i < outputs; ++i) {
-            double d = (double)yb[i] - ya[i];
-            d2 += d*d; n2 += (double)ya[i]*ya[i];
-        }
-        printf("grouped_vs_scalar scenario=%s rows=%u rel_l2=%.6g\n", c->name, rows, sqrt(d2/n2));
-        require(sqrt(d2/n2) < 1e-5, "%s rows=%u grouped output differs from scalar beyond FP32 rounding", c->name, rows);
-    }
+    require(!memcmp(wa, wb, w->bytes), "%s rows=%u candidate and native FP32 scratch differ", c->name, rows);
+    require(!memcmp(ya, yb, outputs * sizeof(float)), "%s rows=%u exact output differs", c->name, rows);
     const q4_router_topk *routes = (const void *)(wa + w->topk);
     const q4_u32 *missing = (const void *)(wa + w->missing);
     unsigned counts[MOE_MAX_EXPERTS] = {0};
@@ -210,14 +198,14 @@ static void verify_native(BatchCase *c, unsigned rows, const moe_workspace *w, c
     unsigned unique = 0, routed_tiles = 0, max_rows = 0;
     for (unsigned id = 0; id < experts; ++id) {
         unique += counts[id] != 0;
-        routed_tiles += tiles(counts[id]);
+        routed_tiles += tiles(counts[id], tile);
         max_rows = MAX(max_rows, counts[id]);
     }
     require(!oracle || sqrt(err/norm) < 3e-5, "real L00 output differs from packed FP32 oracle");
     if (oracle) printf("packed_vs_native_rel_l2=%.8g\n", sqrt(err/norm));
-    printf("routing scenario=%s rows=%u routed_rows=%u unique=%u mean_rows_per_expert=%.3f max_for_expert=%u routed_tiles=%u shared_tiles=%u tile_rows=%d exact=%s\n",
+    printf("routing scenario=%s rows=%u routed_rows=%u unique=%u mean_rows_per_expert=%.3f max_for_expert=%u routed_tiles=%u shared_tiles=%u tile_rows=%u exact=bitwise\n",
            c->name, rows, rows*Q4_ROUTER_K, unique, (double)rows*Q4_ROUTER_K/unique, max_rows,
-           routed_tiles, tiles(rows), MOE_BATCH_TILE_TOKENS, exact ? "bitwise" : "fp32-rounding");
+           routed_tiles, tiles(rows, tile), tile);
 }
 
 static void run_case(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> lib,
@@ -247,7 +235,8 @@ static void run_case(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibr
     uint64_t deadline = now_ns() + 25 * (uint64_t)NSEC_PER_SEC;
     run_native(queue, c, m, &b[0], rows, SCALAR, deadline);
     run_native(queue, c, m, &b[1], rows, path, deadline);
-    verify_native(c, rows, &w, &b[0], &b[1], ids, expected, overlap, path != GROUPED);
+    const unsigned tile = path == GROUPED ? MOE_GROUP_TILE_TOKENS : MOE_BATCH_TILE_TOKENS;
+    verify_native(c, rows, &w, &b[0], &b[1], ids, expected, overlap, tile);
     if (!timing) return;
     uint64_t bytes = rows * (c->expert_bytes * Q4_ROUTER_K + weight_bytes(c->views.router) +
                              weight_bytes(c->views.shared_router) + weight_bytes(c->views.shared_gate) +
@@ -265,7 +254,7 @@ static void run_case(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibr
                        (unsigned long long)bytes, bytes/t.gpu_ns);
             }
         }
-    verify_native(c, rows, &w, &b[0], &b[1], ids, expected, overlap, path != GROUPED);
+    verify_native(c, rows, &w, &b[0], &b[1], ids, expected, overlap, tile);
 }
 
 static void check_hybrid_miss(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> lib, BatchCase *c) {
