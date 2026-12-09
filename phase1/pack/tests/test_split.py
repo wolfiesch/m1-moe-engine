@@ -172,6 +172,70 @@ def test_geometry_is_the_frozen_layout_for_the_real_model_and_page_aligned_every
         split.split_geometry(2048, 500, 8)             # 500 columns is not a multiple of the 64-wide group
 
 
+def test_v2_geometry_matches_official_model_and_small_fallbacks():
+    cfg = synth.real_config()['text_config']
+    g = split.split_geometry(cfg['hidden_size'], cfg['moe_intermediate_size'], cfg['num_experts'], version=2)
+    assert (g['plane_bits'], g['hi_bits'], g['lo_bits'], g['scale_format'], g['expert_align']) == (
+        2, 2, 1, 'u8_superscale', 256)
+    assert g['hi'] == {'first': PAGE, 'record_bytes': 897024, 'stride': 897024, 'file_bytes': 229654528}
+    assert g['lo'] == {'first': PAGE, 'blob_bytes': 393216, 'stride': 393216, 'file_bytes': 100679680}
+    assert 40 * (g['hi']['file_bytes'] + g['lo']['file_bytes']) == 13213368320
+    keys = ('hi', 'scale', 'bias', 'scale_max', 'bias_max', 'lo')
+    gu, dn = g['tensors']['gate_up'], g['tensors']['down']
+    assert [gu[k] for k in keys] == [
+        [0, 524288], [524288, 32768], [557056, 32768], [589824, 2048], [591872, 2048], [0, 262144]]
+    assert [dn[k] for k in keys] == [
+        [593920, 262144], [856064, 16384], [872448, 16384], [888832, 4096], [892928, 4096], [262144, 131072]]
+    for experts, align, stride in ((1, PAGE, PAGE), (16, 256, 5120)):
+        tiny = split.split_geometry(64, 64, experts, version=2)
+        assert tiny['hi']['record_bytes'] == 5120
+        assert (tiny['expert_align'], tiny['hi']['stride'], tiny['lo']['stride']) == (align, stride, PAGE)
+        assert tiny['hi']['file_bytes'] == PAGE + experts * stride
+        assert tiny['lo']['blob_bytes'] == 1536 and tiny['tensors']['down']['lo'] == [1024, 512]
+
+
+def test_v2_codec_packs_lo1_and_signed_metadata_with_ties_and_zero_rows():
+    g = split.split_geometry(256, 128, 1, version=2)
+    blob = bytearray(g['base']['stride'])
+    for name, t in g['tensors'].items():
+        src = g['base']['tensors'][name]
+        qo, qn = src['q']
+        blob[qo:qo + qn] = bytes.fromhex('21 4f 60 9b') * (qn // 4)
+        groups = t['cols'] // 64
+        for plane, values in (('scale', (1, 3, 6, 0)), ('bias', (1, -3, -6, 0))):
+            off, _ = src[plane]
+            struct.pack_into(f'<{groups}e', blob, off, *values[:groups])
+            struct.pack_into(f'<{groups}e', blob, off + 2 * groups, *([-0.0] * groups))
+    with np.errstate(all='raise'):
+        hi, lo = split.split_blob(blob, g)
+    for name, t in g['tensors'].items():
+        groups = t['cols'] // 64
+        assert hi[t['hi'][0]:t['hi'][0] + 2] == b'\x70\xa4'
+        assert lo[t['lo'][0]:t['lo'][0] + 2] == b'\x66\x66'
+        want_scale, want_bias, max_value = ((42, 128, 255, 0), (21, -64, -127, 0), 6) if name == 'gate_up' else (
+            (85, 255), (42, -127), 3)
+        for plane, want in (('scale', want_scale), ('bias', want_bias)):
+            code = 'b' if plane == 'bias' else 'B'
+            assert struct.unpack_from(f'<{2 * groups}{code}', hi, t[plane][0]) == want + (0,) * groups
+            assert hi[t[f'{plane}_max'][0]:t[f'{plane}_max'][0] + 4] == struct.pack('<2e', max_value, 0.0)
+    with pytest.raises(PackError, match='lossy v2'):
+        split.merge_blob(hi, lo, g)
+
+
+@pytest.mark.parametrize('plane, value, error', [
+    ('scale', float('nan'), 'non-finite'), ('bias', float('inf'), 'non-finite'),
+    ('bias', float('-inf'), 'non-finite'), ('scale', -1.0, 'negative'),
+])
+def test_v2_refuses_unrepresentable_base_metadata_without_restricting_v1(plane, value, error):
+    v1 = split.split_geometry(64, 64, 1)
+    v2 = split.split_geometry(64, 64, 1, version=2)
+    blob = bytearray(v1['base']['stride'])
+    struct.pack_into('<e', blob, v1['base']['tensors']['down'][plane][0], value)
+    with pytest.raises(PackError, match=rf'down\.{plane}: {error}'):
+        split.split_blob(blob, v2)
+    assert split.merge_blob(*split.split_blob(blob, v1), v1) == blob
+
+
 # ------------------------------------------------------------------ build and verify
 
 def test_full_split_verifies_and_every_expert_rebuilds_the_base_blob(pack, full):
@@ -401,11 +465,122 @@ def test_cli_convert_and_verify_report_exit_codes(pack, tmp_path, capsys):
     out = tmp_path / 'cli'
     assert split.main(['convert', '--pack', str(pack), '--out', str(out), '--layers', '0,2', '--experts', '0,7', '--min-free-gib', '0']) == 0
     assert 'scope=expert_subset' in capsys.readouterr().out
+    m = manifest_of(out)
+    old_order = ('q4 code c (even element = low nibble, as the base pack); hi2 = c >> 2, lo2 = c & 3; '
+                 'both planes 2-bit packed LSB first in element order: element k = bits [2k%8, 2k%8+2) of byte k/4')
+    assert m['format_version'] == 1
+    assert set(m['geometry']) == {'plane_bits', 'group', 'hidden', 'inter', 'experts', 'hi', 'lo', 'tensors', 'base'}
+    identity = {'format': 'm1moe-bitplanes', 'version': 1, 'base_pack_id': m['base']['pack_id'],
+                'base_manifest_sha256': m['base']['manifest_sha256'], 'scope': 'expert_subset', 'bit_order': old_order,
+                'layers': [[0, False, [0, 7]], [2, False, [0, 7]]], 'geometry': m['geometry']}
+    wire_id = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).digest()[:16]
+    assert m['split_id'] == wire_id.hex()
+    with (out / m['layers'][0]['lo_file']).open('rb') as f:
+        assert fmt.PREFIX.unpack_from(f.read(PAGE))[:4] == (b'M1MOEBP\0', 1, 5, wire_id)
     report = tmp_path / 'r.json'
     assert split.main(['verify', '--pack', str(pack), '--split', str(out), '--report', str(report)]) == 0
     assert json.loads(report.read_text())['ok'] is True
     assert split.main(['convert', '--pack', str(pack), '--out', str(out), '--min-free-gib', '0']) == 2      # fresh dir required
     assert split.main(['convert', '--pack', str(pack), '--out', str(tmp_path / 'z'), '--layers', 'x']) == 2
+
+
+@pytest.fixture(scope='module')
+def v2_sparse(pack, tmp_path_factory):
+    out = tmp_path_factory.mktemp('v2-sparse') / 's'
+    split.build_split(pack, out, layers=[0, 2], mtp=True, experts=[1, 5], min_free_gib=0,
+                      scale_format='u8_superscale', lo_bits=1)
+    return out
+
+
+def test_v2_sparse_wire_binding_and_footprints(pack, v2_sparse):
+    m = manifest_of(v2_sparse)
+    base = split.Base(pack)
+    v1 = split.plan_split(base, layers=[0, 2], experts=[1, 5], mtp=True)
+    v2 = split.plan_split(base, layers=[0, 2], experts=[1, 5], mtp=True, version=2)
+    g = m['geometry']
+    assert m['format_version'] == 2 and m['split_id'] != v1['split_id']
+    assert m['scope'] == 'expert_subset' and not m['inventory']['complete_inventory']
+    assert 'exact' not in m['planes']['decode'] and '0.5' in m['planes']['decode']['refined']
+    assert split.planned_bytes(v2) == 245760
+    assert sum(f['bytes'] for f in m['files'].values()) == 688128
+    for e in m['layers']:
+        assert e['expert_ids'] == [1, 5]
+        for kind, k in ((4, 'hi'), (5, 'lo')):
+            with (v2_sparse / e[f'{k}_file']).open('rb') as f:
+                page = f.read(PAGE)
+                assert fmt.PREFIX.unpack_from(page)[:3] == (b'M1MOEBP\0', 2, kind)
+                meta, ident, size = split.parse_header(page, split.MAGIC, kind, version=2)
+                assert (ident, size) == (m['split_id'], g[k]['file_bytes'])
+                assert (meta['hi_bits'], meta['lo_bits'], meta['scale_format'], meta['expert_align']) == (
+                    2, 1, 'u8_superscale', 256)
+                expected_planes = {'hi', 'scale', 'bias', 'scale_max', 'bias_max'} if k == 'hi' else {'lo'}
+                assert set(meta['tensors']['down']) == {'rows', 'cols'} | expected_planes
+                for x in (0, 2, 3, 4, 6, 7):
+                    f.seek(PAGE + x * g[k]['stride'])
+                    assert f.read(g[k]['stride']) == bytes(g[k]['stride'])
+    rep = verify(pack, v2_sparse)
+    assert rep.ok, rep.checks
+    checks = {c['name'] for c in rep.checks}
+    assert 'source-correct v2 payload' in checks and 'byte-exact roundtrip' not in checks
+
+
+@pytest.mark.parametrize('field', ['hi', 'lo', 'scale', 'bias', 'scale_max', 'bias_max', 'record_gap'])
+def test_v2_rejects_checksum_consistent_payload_changes(pack, v2_sparse, tmp_path, field):
+    bad = clone(v2_sparse, tmp_path)
+    m = manifest_of(bad)
+    e, g = m['layers'][0], m['geometry']
+    k = 'lo' if field == 'lo' else 'hi'
+    side = g[k]
+    file = bad / e[f'{k}_file']
+    start = PAGE + e['expert_ids'][0] * side['stride']
+    t = g['tensors']['down']
+    offset = t[field][0] if field != 'record_gap' else t['scale'][0] + t['scale'][1]
+    flip(file, start + offset, 1)
+    raw = file.read_bytes()
+    size = side['blob_bytes' if k == 'lo' else 'record_bytes']
+    e[f'{k}_crc32'][0] = zlib.crc32(raw[start:start + size])
+    m['files'][e[f'{k}_file']]['sha256'] = hashlib.sha256(raw).hexdigest()
+    write_manifest(bad, m)
+    assert failed_checks(verify(pack, bad)) == {
+        'padding and holes zero' if field == 'record_gap' else 'source-correct v2 payload'}
+
+
+@pytest.mark.parametrize('field', ['version', 'lo_bits', 'expert_align', 'bias_max'])
+def test_v2_headers_are_bound_even_with_valid_header_crc(pack, v2_sparse, tmp_path, field):
+    bad = clone(v2_sparse, tmp_path)
+    m = manifest_of(bad)
+    side = bad / m['layers'][0]['hi_file']
+    with side.open('r+b') as f:
+        kind = split.KIND_HI
+        meta, ident, size = split.parse_header(f.read(PAGE), split.MAGIC, kind, version=2)
+        if field == 'lo_bits':
+            meta[field] = 2
+        elif field == 'expert_align':
+            meta[field] = PAGE
+        elif field == 'bias_max':
+            meta['tensors']['gate_up'][field][0] += 256
+        f.seek(0)
+        f.write(split.make_header(kind, ident, size, meta, version=1 if field == 'version' else 2))
+    assert 'split headers' in failed_checks(verify(pack, bad))
+
+
+def test_v2_manifest_cannot_be_relabeled_v1(pack, v2_sparse, tmp_path):
+    bad = clone(v2_sparse, tmp_path)
+    m = manifest_of(bad)
+    m['format_version'] = 1
+    write_manifest(bad, m)
+    assert {'geometry', 'split_id', 'split headers'} <= failed_checks(verify(pack, bad))
+
+
+def test_v2_cli_profile_selection_is_explicit_and_verifiable(pack, tmp_path, capsys):
+    out = tmp_path / 'v2'
+    args = ['convert', '--pack', str(pack), '--out', str(out), '--layers', '0', '--experts', '1', '--min-free-gib', '0']
+    assert split.main(args + ['--lo-bits', '1']) == 2
+    assert split.main(args + ['--scale-format', 'u8_superscale']) == 2
+    assert not out.exists()
+    assert split.main(args + ['--scale-format', 'u8_superscale', '--lo-bits', '1']) == 0
+    assert split.main(['verify', '--pack', str(pack), '--split', str(out)]) == 0
+    assert 'source-correct v2 payload' in capsys.readouterr().out
 
 
 # ------------------------------------------------------------------ the C reader

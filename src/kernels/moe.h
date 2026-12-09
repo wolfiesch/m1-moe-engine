@@ -123,7 +123,9 @@ BOOL moe_encode_hybrid(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLB
                        id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers, q4_u32 tokens);
 
 /* Split experts use the q4_bitplanes sidecar layout with expert-local high
- * views (including original group64 FP16 scale/bias) and dense low slots.
+ * views (v1 group64 FP16, or v2 U8/I8 with FP16 row superscales) and dense
+ * low slots. A v1 low hit reconstructs base Q4; a v2 low hit uses a lossy
+ * 3-bit midpoint. An admitted low miss uses the 2-bit midpoint in either format.
  * Pass checked geometry from q4bp_get_info; high_offset points to this
  * layer's first high record. The low buffer begins at dense slot zero
  * (no file header), and may be nil only when low_slots is zero.
@@ -140,21 +142,23 @@ BOOL moe_encode_hybrid(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLB
  * use the original Q4 path instead. A sparse file's zero-filled holes
  * are not resident experts. Buffer bounds alone cannot prove presence.
  *
- * eligible is optional. When present, only the q4_u32 value 1 explicitly
- * admits a missing rank K-1 for that token, never another rank or more
- * than one miss. The caller owns the admission budget and may pass nil
- * for exact-only operation. verdicts contains one moe_split_verdict per
- * token; the caller must keep verdicts separate from inputs/workspace/output.
+ * In v1 bounded mode, eligible is optional. When present, only the q4_u32
+ * value 1 admits a missing rank K-1 for that token, never another rank or
+ * more than one miss. The caller owns the admission budget and may pass nil
+ * to require low readiness for every rank. verdicts contains one
+ * moe_split_verdict per token, separate from inputs/workspace/output.
  *
  * MOE_SPLIT_RESEARCH_ACTUAL_MISSES ignores eligible and uses midpoint on
- * all actual low misses, not advertised hits. This is research-only; no
- * quality qualification or automatic replay is implied. Research requires
+ * all actual low misses, not advertised hits. V2 requires this explicit
+ * research policy even when every low slot is ready; bounded mode rejects
+ * v2 before encoding. This is not quality qualification or automatic replay.
+ * Research requires
  * high_present: a uint32 table from checked high inventory, exactly one
  * entry per global ID at high_present_offset (1 present; other values
- * cause exact replay for that rank). Bounded mode may also provide this
- * guard. Without it the high-record presence precondition still applies.
- * Invalid ready slot indices and absent/malformed high entries force
- * replay without midpoint; unknown policy values fail before encoding.
+ * cause replay for that rank). Bounded mode may also provide this guard.
+ * Without it the high-record presence precondition still applies. Invalid
+ * ready slot indices and absent/malformed high entries force replay without
+ * midpoint; unknown policy values fail before encoding.
  *
  * A replay record clears midpoint_mask, names the missing ranks/IDs and
  * marks that token's routed/output tensors invalid (zeroed); its activated,
@@ -169,7 +173,7 @@ BOOL moe_encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, 
 BOOL moe_encode_split(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
                       const moe_split_buffers *split, const moe_buffers *buffers, q4_u32 tokens);
 
-/* Same exact routes and readiness contracts as the scalar entrypoints.
+/* Same routes and readiness contracts as the scalar entrypoints.
  * No host route synchronization. Scratch uses moe_batched_workspace_layout;
  * activation/down/shared scratch is undefined for a replayed token. */
 BOOL moe_encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,

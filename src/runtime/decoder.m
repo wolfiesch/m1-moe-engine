@@ -20,14 +20,16 @@ static hc_slice whole(id<MTLBuffer> b) { return (hc_slice){b,0}; }
 static BOOL cache_error(NSError **error, NSString *action, int status) {
     return reject(error,[NSString stringWithFormat:@"%@: %s (%d)",action,strerror(status),status]);
 }
-static BOOL validate_sidecar(NSString *base, NSString *split, NSError **error) {
+static BOOL validate_sidecar(NSString *base, NSString *split, BOOL requireExact, NSError **error) {
     q4bp *reader = NULL;
     char why[256] = {0};
     int status = q4bp_open(split.fileSystemRepresentation,base.fileSystemRepresentation,&reader,why,sizeof why);
     if (status != Q4BP_OK) return reject(error,[NSString stringWithFormat:@"Invalid split sidecar: %s",why]);
     const q4bp_info *f = q4bp_get_info(reader);
     const BOOL valid = f->base_verified && f->scope == Q4BP_SCOPE_ALL_LAYERS && f->base_main_layers == Q4_DECODER_LAYERS;
+    const BOOL lossy = f->geometry.lo_bits == 1;
     q4bp_close(reader);
+    if (requireExact && lossy) return reject(error,@"A lo1 sidecar cannot recover original Q4 weights; use research midpoint without heavy exact");
     return valid || reject(error,@"Target split mode requires an exact-bound ALL_LAYERS sidecar");
 }
 
@@ -292,7 +294,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         (options.heavyExact && options.expertMode != Q4DecoderExpertSplitResearchMidpoint)) {
         reject(error,@"Low-plane seed requires split mode; heavy exact requires research split"); return nil;
     }
-    if (split && !validate_sidecar(path,splitPath,error)) return nil;
+    if (split && !validate_sidecar(path,splitPath,exact || options.heavyExact,error)) return nil;
     char why[512] = {0};
     if (packfmt_open(path.fileSystemRepresentation,&_pack,why,sizeof why)) {
         reject(error,[NSString stringWithFormat:@"Invalid pack: %s",why]); return nil;
@@ -348,11 +350,12 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         const q4bp_info *f = q4_bitcache_get_format(_cache);
         if (!f->base_verified || f->scope != Q4BP_SCOPE_ALL_LAYERS || f->base_main_layers != _layerCount ||
             _cacheSize.experts_per_layer != ExpertCount || f->geometry.hidden != _edges.hiddenSize ||
-            ((exact || options.heavyExact) && _cacheSize.low.slots < (uint64_t)_configuredTileLimit*Q4_ROUTER_K)) {
+            ((exact || options.heavyExact) && (f->geometry.lo_bits == 1 ||
+             _cacheSize.low.slots < (uint64_t)_configuredTileLimit*Q4_ROUTER_K))) {
             reject(error,@"Split target geometry or low budget cannot hold one exact layer tile"); return nil;
         }
         if (!exact) {
-            _calibratedMidpoint = !options.legacyMidpointGain &&
+            _calibratedMidpoint = !options.legacyMidpointGain && f->geometry.scale_format == Q4BP_SCALE_F16 &&
                 !memcmp(f->base_pack_id,calibrated_midpoint_pack_id,sizeof calibrated_midpoint_pack_id);
             _highPresent = [device newBufferWithLength:_cacheSize.layers*ExpertCount*sizeof(uint32_t)
                                                options:MTLResourceStorageModeShared];

@@ -21,14 +21,21 @@ static inline AffineRow affine_row(device const uchar *base, q4_affine_view v, u
             v.bits, groups};
 }
 
+enum DecodeMode { Exact, Mid3, Mid2 };
+
+template <DecodeMode Mode>
+static inline float code_midpoint() {
+    return Mode == Mid2 ? 1.5f : Mode == Mid3 ? 0.5f : 0.0f;
+}
+
 #ifdef M1MOE_MOE_CHAIN_SCALAR_CONTROL
-template <bool Midpoint = false>
+template <DecodeMode Mode = Exact>
 static inline float code_dot_4_word(uint q, float4 x, float4 y) {
     float4 a(q & 15u, (q >> 4) & 15u, (q >> 8) & 15u, (q >> 12) & 15u);
     float4 b((q >> 16) & 15u, (q >> 20) & 15u, (q >> 24) & 15u, q >> 28);
-    if (Midpoint) {
-        a += 1.5f;
-        b += 1.5f;
+    if (Mode != Exact) {
+        a += code_midpoint<Mode>();
+        b += code_midpoint<Mode>();
     }
     return dot(a, x) + dot(b, y);
 }
@@ -36,7 +43,7 @@ static inline float code_dot_4_word(uint q, float4 x, float4 y) {
 // The binary16 ULP at 1024 is 1 and at 64 it is 1/16. Inserting a
 // nibble into the mantissa at bit 0 or 4 respectively yields base + code
 // exactly. The subtraction and FP32 widening are exact; the dot stays FP32.
-template <bool Midpoint = false>
+template <DecodeMode Mode = Exact>
 static inline float code_dot_4_word(uint q, float4 x, float4 y) {
     uint q8 = q >> 8;
     half2 n04 = as_type<half2>((q  & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
@@ -44,9 +51,9 @@ static inline float code_dot_4_word(uint q, float4 x, float4 y) {
     half2 n26 = as_type<half2>((q8 & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
     half2 n37 = as_type<half2>((q8 & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
     float4 a(n04.x, n15.x, n26.x, n37.x), b(n04.y, n15.y, n26.y, n37.y);
-    if (Midpoint) {
-        a += 1.5f;
-        b += 1.5f;
+    if (Mode != Exact) {
+        a += code_midpoint<Mode>();
+        b += code_midpoint<Mode>();
     }
     return dot(a, x) + dot(b, y);
 }
@@ -383,29 +390,55 @@ kernel void moe_split_combine(device const q4_router_topk *topk [[buffer(0)]],
     out[i] = fma(shared_gate[token], shared[i], sum);
 }
 
-struct SplitAffineRow {
-    device const ushort *hi, *lo;
-    device const half *scale, *bias;
+struct RowMeta {
+    device const uchar *scale, *bias;
+    float scale_step, bias_step;
 };
 
+template <bool Superscale>
+static inline RowMeta split_meta(device const uchar *hi, constant q4bp_matrix &m, uint row) {
+    ulong meta = ulong(row) * (m.cols / Q4BP_GROUP_SIZE);
+    if (Superscale) {
+        float sa = reinterpret_cast<device const half *>(hi + m.scale_max.offset)[row];
+        float ba = reinterpret_cast<device const half *>(hi + m.bias_max.offset)[row];
+        return {hi + m.scale.offset + meta, hi + m.bias.offset + meta, sa * (1.0f / 255.0f), ba * (1.0f / 127.0f)};
+    }
+    return {hi + m.scale.offset + 2 * meta, hi + m.bias.offset + 2 * meta, 0.0f, 0.0f};
+}
+
+template <bool Superscale>
+static inline float2 group_meta(RowMeta m, uint group) {
+    if (Superscale)
+        return {float(m.scale[group]) * m.scale_step, float(as_type<char>(m.bias[group])) * m.bias_step};
+    return {reinterpret_cast<device const half *>(m.scale)[group],
+            reinterpret_cast<device const half *>(m.bias)[group]};
+}
+
+struct SplitAffineRow {
+    device const uchar *hi, *lo;
+    RowMeta meta;
+};
+
+template <bool Superscale>
 static inline SplitAffineRow split_affine_row(device const uchar *hi, device const uchar *lo,
                                                constant q4bp_matrix &m, uint row) {
     ulong codes = ulong(row) * (m.cols / 4);
-    ulong meta = ulong(row) * (m.cols / Q4BP_GROUP_SIZE);
-    return {reinterpret_cast<device const ushort *>(hi + m.hi.offset + codes),
-            lo ? reinterpret_cast<device const ushort *>(lo + m.lo.offset + codes) : nullptr,
-            reinterpret_cast<device const half *>(hi + m.scale.offset) + meta,
-            reinterpret_cast<device const half *>(hi + m.bias.offset) + meta};
+    return {hi + m.hi.offset + codes, lo ? lo + m.lo.offset + (Superscale ? codes / 2 : codes) : nullptr,
+            split_meta<Superscale>(hi, m, row)};
 }
 
-template <bool Midpoint>
-static inline float split_code_dot(SplitAffineRow r, uint word, float4 x, float4 y) {
-    uint hi = r.hi[word], lo = Midpoint ? 0u : r.lo[word];
-    uint q = q4bp_merge4(uchar(hi), uchar(lo)) | (q4bp_merge4(uchar(hi >> 8), uchar(lo >> 8)) << 16);
-    return code_dot_4_word<Midpoint>(q, x, y);
+template <DecodeMode Mode>
+static inline uint split_code_word(device const uchar *high, device const uchar *low, uint word) {
+    uint hi = reinterpret_cast<device const ushort *>(high)[word];
+    if (Mode == Mid3) {
+        uint lo = low[word];
+        return q4bp_merge3(uchar(hi), uchar(lo & 15u)) | (q4bp_merge3(uchar(hi >> 8), uchar(lo >> 4)) << 16);
+    }
+    uint lo = Mode == Mid2 ? 0u : reinterpret_cast<device const ushort *>(low)[word];
+    return q4bp_merge4(uchar(hi), uchar(lo)) | (q4bp_merge4(uchar(hi >> 8), uchar(lo >> 8)) << 16);
 }
 
-template <bool Midpoint>
+template <bool Superscale, DecodeMode Mode>
 static inline float2 split_affine_dot(SplitAffineRow a, SplitAffineRow b, uint groups,
                                       device const float *input, uint lane) {
     device const float4 *vectors = reinterpret_cast<device const float4 *>(input);
@@ -416,14 +449,25 @@ static inline float2 split_affine_dot(SplitAffineRow a, SplitAffineRow b, uint g
             uint word = g * 8 + (lane & 7);
             float4 x = vectors[2 * word], y = vectors[2 * word + 1];
             float xs = dot(x + y, float4(1.0f));
-            float qa = split_code_dot<Midpoint>(a, word, x, y);
-            sum.x = fma(float(a.scale[g]), qa, fma(float(a.bias[g]), xs, sum.x));
-            float qb = split_code_dot<Midpoint>(b, word, x, y);
-            sum.y = fma(float(b.scale[g]), qb, fma(float(b.bias[g]), xs, sum.y));
+            float2 ma = group_meta<Superscale>(a.meta, g), mb = group_meta<Superscale>(b.meta, g);
+            float qa = code_dot_4_word<Mode>(split_code_word<Mode>(a.hi, a.lo, word), x, y);
+            sum.x = fma(ma.x, qa, fma(ma.y, xs, sum.x));
+            float qb = code_dot_4_word<Mode>(split_code_word<Mode>(b.hi, b.lo, word), x, y);
+            sum.y = fma(mb.x, qb, fma(mb.y, xs, sum.y));
         }
     }
     float first = simd_sum(sum.x);
     return float2(first, simd_sum(sum.y));
+}
+
+template <bool Superscale>
+static inline float2 split_project_rows(device const uchar *hi, device const uchar *lo,
+                                        constant q4bp_matrix &m, uint row, device const float *input, uint lane) {
+    SplitAffineRow a = split_affine_row<Superscale>(hi, lo, m, row);
+    SplitAffineRow b = split_affine_row<Superscale>(hi, lo, m, row + 1);
+    uint groups = m.cols / Q4BP_GROUP_SIZE;
+    return lo ? split_affine_dot<Superscale, Superscale ? Mid3 : Exact>(a, b, groups, input, lane)
+              : split_affine_dot<Superscale, Mid2>(a, b, groups, input, lane);
 }
 
 static inline float2 split_rows(device const uchar *high, device const uchar *low,
@@ -434,11 +478,9 @@ static inline float2 split_rows(device const uchar *high, device const uchar *lo
     bool midpoint = (v.midpoint_mask & (1u << rank)) != 0;
     device const uchar *hi = high + ulong(id) * layout.hi_stride;
     device const uchar *lo = midpoint ? nullptr : low + ulong(ready[id]) * layout.lo_stride;
-    SplitAffineRow a = split_affine_row(hi, lo, m, row);
-    SplitAffineRow b = split_affine_row(hi, lo, m, row + 1);
-    uint groups = m.cols / Q4BP_GROUP_SIZE;
-    return midpoint ? split_affine_dot<true>(a, b, groups, input, lane)
-                    : split_affine_dot<false>(a, b, groups, input, lane);
+    return layout.scale_format == Q4BP_SCALE_U8_SUPERSCALE
+        ? split_project_rows<true>(hi, lo, m, row, input, lane)
+        : split_project_rows<false>(hi, lo, m, row, input, lane);
 }
 
 kernel void moe_split_gate_up(device const uchar *resident [[buffer(0)]],
@@ -577,48 +619,82 @@ kernel void moe_batch_plan(device const uint *counts [[buffer(0)]],
 
 struct BatchRow {
     device const uchar *q, *lo;
-    device const half *scale, *bias;
+    RowMeta meta;
     uint bits;
 };
 
 static inline BatchRow batch_row(device const uchar *base, q4_affine_view m, uint row) {
     AffineRow a = affine_row(base, m, row);
-    return {a.codes, nullptr, a.scale, a.bias, a.bits};
+    return {a.codes, nullptr, {reinterpret_cast<device const uchar *>(a.scale),
+                              reinterpret_cast<device const uchar *>(a.bias), 0.0f, 0.0f}, a.bits};
 }
 
+template <bool Superscale>
 static inline BatchRow batch_row(device const uchar *hi, device const uchar *lo,
                                  constant q4bp_matrix &m, uint row) {
-    SplitAffineRow a = split_affine_row(hi, lo, m, row);
-    return {reinterpret_cast<device const uchar *>(a.hi), reinterpret_cast<device const uchar *>(a.lo),
-            a.scale, a.bias, Q4BP_PLANE_BITS};
+    SplitAffineRow a = split_affine_row<Superscale>(hi, lo, m, row);
+    return {a.hi, a.lo, a.meta, Q4BP_PLANE_BITS};
 }
 
 struct Code8 { float4 x, y; };
 
+template <bool Superscale>
 static inline Code8 batch_codes(BatchRow r, uint word) {
-    if (r.bits == 8) {
+    if (!Superscale && r.bits == 8) {
         uint2 q = reinterpret_cast<device const uint2 *>(r.q)[word];
         return {float4(q.x & 255u, (q.x >> 8) & 255u, (q.x >> 16) & 255u, q.x >> 24),
                 float4(q.y & 255u, (q.y >> 8) & 255u, (q.y >> 16) & 255u, q.y >> 24)};
     }
     uint q;
     float midpoint = 0.0f;
-    if (r.bits == 4) {
+    if (!Superscale && r.bits == 4) {
         q = reinterpret_cast<device const uint *>(r.q)[word];
+    } else if (r.lo) {
+        constexpr DecodeMode mode = Superscale ? Mid3 : Exact;
+        q = split_code_word<mode>(r.q, r.lo, word);
+        midpoint = code_midpoint<mode>();
     } else {
-        uint hi = reinterpret_cast<device const ushort *>(r.q)[word];
-        uint lo = 0;
-        if (r.lo) lo = reinterpret_cast<device const ushort *>(r.lo)[word];
-        else midpoint = 1.5f;
-        q = q4bp_merge4(uchar(hi), uchar(lo)) | (q4bp_merge4(uchar(hi >> 8), uchar(lo >> 8)) << 16);
+        q = split_code_word<Mid2>(r.q, nullptr, word);
+        midpoint = code_midpoint<Mid2>();
     }
     return {float4(q & 15u, (q >> 4) & 15u, (q >> 8) & 15u, (q >> 12) & 15u) + midpoint,
             float4((q >> 16) & 15u, (q >> 20) & 15u, (q >> 24) & 15u, q >> 28) + midpoint};
 }
 
+#ifdef M1MOE_MOE_TEST_SPLIT
+// Basis vectors expose the exact code used by the scalar dot, including
+// mantissa insertion and the half-integer midpoint, without a reduction.
+template <bool Superscale, DecodeMode Mode>
+static inline void probe_split_codes(device const uchar *hi, device const uchar *lo, uint word, device float *out) {
+    uint q = split_code_word<Mode>(hi, lo, word);
+    Code8 batch = batch_codes<Superscale>({hi, lo, {}, Q4BP_PLANE_BITS}, word);
+    for (uint i = 0; i < 4; ++i) {
+        float4 basis = 0.0f;
+        basis[i] = 1.0f;
+        out[i] = code_dot_4_word<Mode>(q, basis, float4(0.0f));
+        out[i + 4] = code_dot_4_word<Mode>(q, float4(0.0f), basis);
+        out[i + 8] = batch.x[i];
+        out[i + 12] = batch.y[i];
+    }
+}
+
+kernel void moe_test_split_codes(device const uchar *hi [[buffer(0)]],
+                                 device const uchar *lo2 [[buffer(1)]],
+                                 device const uchar *lo1 [[buffer(2)]],
+                                 device float *out [[buffer(3)]],
+                                 uint word [[thread_position_in_grid]]) {
+    out += word * 64;
+    probe_split_codes<false, Exact>(hi, lo2, word, out);
+    probe_split_codes<true, Mid3>(hi, lo1, word, out + 16);
+    probe_split_codes<false, Mid2>(hi, nullptr, word, out + 32);
+    probe_split_codes<true, Mid2>(hi, nullptr, word, out + 48);
+}
+#endif
+
 // A SIMD owns two output rows and a tile of up to four input rows. Decode
 // each packed weight word and load its scale/bias once, then reuse across
 // the tile; each token retains the scalar kernel's per-lane FP32 reduction.
+template <bool Superscale = false>
 static inline void batch_affine_dot(BatchRow a, BatchRow b, uint cols, device const float *input,
                                     thread const ulong4 &offsets, uint valid, uint lane,
                                     thread float4 &sum_a, thread float4 &sum_b) {
@@ -629,16 +705,16 @@ static inline void batch_affine_dot(BatchRow a, BatchRow b, uint cols, device co
     for (uint base = 0; base < groups; base += 4, g += 4) {
         if (g >= groups) continue;
         uint word = g * 8 + (lane & 7);
-        Code8 qa = batch_codes(a, word), qb = batch_codes(b, word);
-        float sa = a.scale[g], sb = b.scale[g], ba = a.bias[g], bb = b.bias[g];
+        Code8 qa = batch_codes<Superscale>(a, word), qb = batch_codes<Superscale>(b, word);
+        float2 ma = group_meta<Superscale>(a.meta, g), mb = group_meta<Superscale>(b.meta, g);
         #pragma unroll
         for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
             if (!(valid & (1u << t))) continue;
             ulong start = offsets[t] / 4 + 2 * word;
             float4 x = vectors[start], y = vectors[start + 1];
             float xs = dot(x + y, float4(1.0f));
-            sum_a[t] = fma(sa, dot(qa.x, x) + dot(qa.y, y), fma(ba, xs, sum_a[t]));
-            sum_b[t] = fma(sb, dot(qb.x, x) + dot(qb.y, y), fma(bb, xs, sum_b[t]));
+            sum_a[t] = fma(ma.x, dot(qa.x, x) + dot(qa.y, y), fma(ma.y, xs, sum_a[t]));
+            sum_b[t] = fma(mb.x, dot(qb.x, x) + dot(qb.y, y), fma(mb.y, xs, sum_b[t]));
         }
     }
     #pragma unroll
@@ -682,10 +758,12 @@ static inline void batch_project(device const uchar *resident, device const ucha
         offsets[t] = Down ? activated_offset(shape, token[t], rank[t]) : ulong(token[t]) * shape.hidden;
     }
     if (!valid) return;
-    BatchRow a, b;
+    uint cols = Down ? (shared ? shape.shared_intermediate : shape.intermediate) : shape.hidden;
+    float4 result_a, result_b;
     if (shared) {
-        a = batch_row(resident, Down ? views.shared_down : views.shared_gate, row);
-        b = batch_row(resident, Down ? views.shared_down : views.shared_up, row + (Down ? 1 : 0));
+        BatchRow a = batch_row(resident, Down ? views.shared_down : views.shared_gate, row);
+        BatchRow b = batch_row(resident, Down ? views.shared_down : views.shared_up, row + (Down ? 1 : 0));
+        batch_affine_dot(a, b, cols, input, offsets, valid, lane, result_a, result_b);
     } else if (Split) {
         uint slot = reinterpret_cast<constant uint *>(lookup)[tile.expert];
         // The classifier excluded replay tokens. Any remaining sentinel was
@@ -694,18 +772,23 @@ static inline void batch_project(device const uchar *resident, device const ucha
         device const uchar *lo = slot == 0xffffffffu ? nullptr : low + ulong(slot) * layout.lo_stride;
         constant q4bp_matrix &m = Down ? layout.down : layout.gate_up;
         uint first = Down ? row : 2 * row;
-        a = batch_row(hi, lo, m, first);
-        b = batch_row(hi, lo, m, first + 1);
+        if (layout.scale_format == Q4BP_SCALE_U8_SUPERSCALE) {
+            BatchRow a = batch_row<true>(hi, lo, m, first);
+            BatchRow b = batch_row<true>(hi, lo, m, first + 1);
+            batch_affine_dot<true>(a, b, cols, input, offsets, valid, lane, result_a, result_b);
+        } else {
+            BatchRow a = batch_row<false>(hi, lo, m, first);
+            BatchRow b = batch_row<false>(hi, lo, m, first + 1);
+            batch_affine_dot(a, b, cols, input, offsets, valid, lane, result_a, result_b);
+        }
     } else {
         constant moe_expert_view &e = reinterpret_cast<constant moe_expert_view *>(lookup)[tile.expert];
         q4_affine_view m = Down ? e.down : e.gate_up;
         uint first = Down ? row : 2 * row;
-        a = batch_row(high, m, first);
-        b = batch_row(high, m, first + 1);
+        BatchRow a = batch_row(high, m, first);
+        BatchRow b = batch_row(high, m, first + 1);
+        batch_affine_dot(a, b, cols, input, offsets, valid, lane, result_a, result_b);
     }
-    uint cols = Down ? (shared ? shape.shared_intermediate : shape.intermediate) : shape.hidden;
-    float4 result_a, result_b;
-    batch_affine_dot(a, b, cols, input, offsets, valid, lane, result_a, result_b);
     if (lane != 0) return;
     #pragma unroll
     for (uint t = 0; t < MOE_BATCH_TILE_TOKENS; ++t) {
