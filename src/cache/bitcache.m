@@ -8,8 +8,8 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
-#include <zlib.h>
 
 struct q4_bitcache_command {
     q4_bitcache *owner;
@@ -25,7 +25,7 @@ struct q4_bitcache_command {
 struct q4_bitcache {
     q4_slab *slab;
     q4bp *split;
-    void *hi;
+    void **hi_layers;
     size_t keys;
     unsigned commands;
     q4_bitcache_sizes sizes;
@@ -75,9 +75,27 @@ bool q4_bitcache_has_expert(const q4_bitcache *cache, q4_bitcache_key key) {
 static void dispose_cache(q4_bitcache *cache) {
     for (unsigned i = 0; i < cache->commands; ++i)
         if (cache->records[i].buffer) CFRelease(cache->records[i].buffer);
-    if (cache->hi) CFRelease(cache->hi);
+    if (cache->hi_layers) {
+        for (uint32_t slot = 0; slot < cache->sizes.layers; ++slot)
+            if (cache->hi_layers[slot]) CFRelease(cache->hi_layers[slot]);
+        free(cache->hi_layers);
+    }
     q4bp_close(cache->split);
     free(cache);
+}
+
+static void prefetch_high_layers(const q4_bitcache *cache) {
+    /* Queue in layer order. After close, only the in-flight advice needs
+     * to retain its mapping; queued layers can already be reclaimed. */
+    dispatch_queue_t queue = dispatch_queue_create("q4.bitcache.hi-prefetch",
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    for (uint32_t slot = 0; slot < cache->sizes.layers; ++slot) {
+        __weak id<MTLBuffer> pending = (__bridge id<MTLBuffer>)cache->hi_layers[slot];
+        dispatch_async(queue, ^{
+            __attribute__((objc_precise_lifetime)) id<MTLBuffer> layer = pending;
+            if (layer) (void)madvise(layer.contents, layer.length, MADV_WILLNEED);
+        });
+    }
 }
 
 int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, id<MTLDevice> device,
@@ -98,14 +116,16 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
     }
     uint64_t hi_layer, hi_bytes, table, lookup_bytes, overhead;
     uint64_t page = (uint64_t)getpagesize();
-    size_t control = sizeof(q4_bitcache) + commands * sizeof(q4_bitcache_command);
+    size_t control = sizeof(q4_bitcache) + commands * sizeof(q4_bitcache_command), hi_handles;
     q4_slab_options slab_options = options->slab;
     if (__builtin_mul_overflow(g->hi_stride, g->experts, &hi_layer) ||
         __builtin_mul_overflow(hi_layer, info->layer_count, &hi_bytes) ||
+        __builtin_mul_overflow(info->layer_count, sizeof(void *), &hi_handles) ||
         __builtin_mul_overflow(info->key_count, sizeof(uint32_t), &table) ||
         __builtin_add_overflow(table, page - 1, &lookup_bytes) ||
         __builtin_mul_overflow(lookup_bytes / page * page, commands, &overhead) ||
         __builtin_add_overflow(overhead, control, &overhead) ||
+        __builtin_add_overflow(overhead, hi_handles, &overhead) ||
         __builtin_add_overflow(overhead, q4bp_metadata_bytes(split), &overhead) ||
         __builtin_add_overflow(slab_options.resident_bytes, hi_bytes, &slab_options.resident_bytes) ||
         __builtin_add_overflow(slab_options.resident_bytes, overhead, &slab_options.resident_bytes)) {
@@ -113,23 +133,18 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
         return EOVERFLOW;
     }
     lookup_bytes = lookup_bytes / page * page;
-    if (!hi_bytes || hi_bytes > device.maxBufferLength || lookup_bytes > device.maxBufferLength) {
+    if (!hi_layer || hi_layer > device.maxBufferLength || lookup_bytes > device.maxBufferLength) {
         q4bp_close(split);
         return ENOSPC;
+    }
+    if (g->hi_first % page || hi_layer % page) {
+        q4bp_close(split);
+        return EINVAL;
     }
     q4_slab_plan_info plan;
     err = q4_slab_plan(&slab_options, g->lo_stride, &plan);
     if (err) { q4bp_close(split); return err; }
 
-    uint64_t present = 0;
-    for (uint32_t layer = 0; layer < info->layer_count; ++layer) {
-        q4bp_layer_view view;
-        err = split_error(q4bp_layer(split, layer, &view));
-        if (!err) err = slab_nocache(view.lo_fd);
-        if (!err) err = slab_nocache(view.hi_fd);
-        if (err) { q4bp_close(split); return err; }
-        present += view.experts_present;
-    }
     q4_bitcache *cache = calloc(1, control);
     if (!cache) { q4bp_close(split); return ENOMEM; }
     cache->split = split;
@@ -137,28 +152,30 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
     cache->commands = commands;
     cache->sizes = (q4_bitcache_sizes){.layers = info->layer_count, .experts_per_layer = g->experts,
         .hi_bytes = hi_bytes, .hi_layer_bytes = hi_layer, .command_metadata_bytes = overhead};
-    int result = slab_create(NULL, device, &slab_options, g->lo_stride, present, &cache->slab);
-    if (result) { dispose_cache(cache); return result; }
-    cache->sizes.low = q4_slab_get_sizes(cache->slab);
+    cache->hi_layers = calloc(1, hi_handles);
+    if (!cache->hi_layers) { err = ENOMEM; goto fail; }
 
-    id<MTLBuffer> hi = slab_alloc_buffer(device, (size_t)hi_bytes, &err);
-    if (!hi) goto fail;
-    cache->hi = (__bridge_retained void *)hi;
-    uint8_t *resident = hi.contents;
-    /* For sparse fixture sidecars, missing experts never reach READY. Apple
-     * page-aligned anonymous VM starts zeroed, also for skipped hi records. */
-    if (page < Q4_FILE_PAGE_BYTES && present < info->key_count) memset(resident, 0, (size_t)hi_bytes);
-    for (size_t key = 0; key < cache->keys; ++key) {
-        q4bp_expert_view expert;
-        int rc = q4bp_expert_by_key(split, key, &expert);
-        if (rc == Q4BP_NOT_FOUND) continue;
-        if ((err = split_error(rc))) goto fail;
-        if (expert.hi_record.bytes != g->hi_stride) { err = EINVAL; goto fail; }
-        uint8_t *dest = resident + key * g->hi_stride;
-        err = slab_pread(expert.hi_fd, dest, (size_t)g->hi_stride, expert.hi_record.offset, NULL);
-        if (err) goto fail;
-        if (crc32_z(0, dest, (size_t)g->hi_stride) != expert.hi_crc32) { err = EBADMSG; goto fail; }
+    uint64_t present = 0;
+    for (uint32_t slot = 0; slot < info->layer_count; ++slot) {
+        q4bp_layer_view view;
+        if ((err = split_error(q4bp_layer(split, slot, &view)))) goto fail;
+        if ((err = slab_nocache(view.lo_fd))) goto fail;
+        present += view.experts_present;
+
+        /* The reader validated the extent. Map only expert data, preserving
+         * sparse holes and allowing the OS to page high weights on demand. */
+        size_t length = (size_t)view.hi_experts.bytes;
+        void *base = mmap(NULL, length, PROT_READ, MAP_SHARED, view.hi_fd, (off_t)view.hi_experts.offset);
+        if (base == MAP_FAILED) { err = errno; goto fail; }
+        id<MTLBuffer> hi = [device newBufferWithBytesNoCopy:base length:length
+                                                   options:MTLResourceStorageModeShared
+                                               deallocator:^(void *p, NSUInteger len) { munmap(p, len); }];
+        if (!hi) { munmap(base, length); err = ENOMEM; goto fail; }
+        cache->hi_layers[slot] = (__bridge_retained void *)hi;
     }
+    err = slab_create(NULL, device, &slab_options, g->lo_stride, present, &cache->slab);
+    if (err) goto fail;
+    cache->sizes.low = q4_slab_get_sizes(cache->slab);
     for (unsigned i = 0; i < commands; ++i) {
         id<MTLBuffer> buffer = slab_alloc_buffer(device, (size_t)lookup_bytes, &err);
         if (!buffer) goto fail;
@@ -166,6 +183,7 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
         cache->records[i].buffer = (__bridge_retained void *)buffer;
         cache->records[i].table = buffer.contents;
     }
+    prefetch_high_layers(cache);
     *out = cache;
     return 0;
 fail:
@@ -174,8 +192,8 @@ fail:
     return err;
 }
 
-id<MTLBuffer> q4_bitcache_hi_buffer(q4_bitcache *cache) {
-    return cache ? (__bridge id<MTLBuffer>)cache->hi : nil;
+id<MTLBuffer> q4_bitcache_hi_layer_buffer(q4_bitcache *cache, uint32_t slot) {
+    return cache && slot < cache->sizes.layers ? (__bridge id<MTLBuffer>)cache->hi_layers[slot] : nil;
 }
 
 id<MTLBuffer> q4_bitcache_lo_buffer(q4_bitcache *cache) { return cache ? q4_slab_buffer(cache->slab) : nil; }

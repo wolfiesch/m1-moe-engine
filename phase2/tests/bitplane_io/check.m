@@ -145,10 +145,10 @@ static void encode(const witness *w, q4_bitcache *cache, q4_bitcache_command *sn
 
     const q4_bitcache_sizes size = q4_bitcache_get_sizes(cache);
     const moe_split_buffers split = {
-        .high = q4_bitcache_hi_buffer(cache), .low = q4_bitcache_lo_buffer(cache),
+        .high = q4_bitcache_hi_layer_buffer(cache, w->layer_slot), .low = q4_bitcache_lo_buffer(cache),
         .ready = q4_bitcache_ready_buffer(snapshot), .eligible = missing ? w->eligibility : nil,
         .verdicts = w->verdict, .geometry = w->g, .layer = 0, .low_slots = (q4_u32)size.low.slots,
-        .high_offset = w->layer_slot*size.hi_layer_bytes,
+        .high_offset = 0,
         .ready_offset = w->layer_slot*size.experts_per_layer*sizeof(uint32_t),
     };
     id<MTLCommandBuffer> cb = [w->queue commandBuffer];

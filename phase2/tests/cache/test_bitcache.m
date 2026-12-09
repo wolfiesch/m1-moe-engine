@@ -31,6 +31,9 @@ static q4_bitcache *make_cache(const char *base, const char *split, id<MTLDevice
     q4_bitcache_sizes s = q4_bitcache_get_sizes(cache);
     assert(s.low.slots == slots && s.low.slot_bytes == low_stride && s.low.slab_bytes == slots * low_stride);
     assert(s.hi_layer_bytes == 256 * high_stride && s.hi_bytes == 2 * s.hi_layer_bytes);
+    assert(q4_bitcache_hi_layer_buffer(cache, 0).length == s.hi_layer_bytes);
+    assert(q4_bitcache_hi_layer_buffer(cache, 1).length == s.hi_layer_bytes);
+    assert(!q4_bitcache_hi_layer_buffer(cache, s.layers) && !q4_bitcache_hi_layer_buffer(NULL, 0));
     assert(s.low.reserved_bytes == s.hi_bytes + s.command_metadata_bytes +
                                   o.slab.resident_bytes + o.slab.state_bytes + o.slab.scratch_bytes);
     assert(s.low.reserved_bytes + s.low.metadata_bytes + s.low.slab_bytes <= o.slab.mem_budget_bytes);
@@ -81,14 +84,14 @@ static id<MTLBuffer> encode_compare(id<MTLCommandBuffer> cb, q4_bitcache_command
     assert(pread(view.fd, expected.contents, expected.length, view.gate_up.q.offset) == (ssize_t)expected.length);
     *(uint32_t *)bad.contents = 0;
     const q4bp_geometry *g = &q4_bitcache_get_format(cache)->geometry;
-    uint64_t hi = (key.layer * g->experts + key.expert) * g->hi_stride + g->gate_up.hi.offset;
+    uint64_t hi = key.expert * g->hi_stride + g->gate_up.hi.offset;
     assert(g->gate_up.lo.offset == 0 && g->gate_up.lo.bytes * 2 == expected.length);
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     assert(e);
     [e setComputePipelineState:pipe];
     [e setBuffer:q4_bitcache_ready_buffer(cmd) offset:key.layer * g->experts * sizeof(uint32_t) atIndex:0];
     [e setBuffer:q4_bitcache_lo_buffer(cache) offset:0 atIndex:1];
-    [e setBuffer:q4_bitcache_hi_buffer(cache) offset:hi atIndex:2];
+    [e setBuffer:q4_bitcache_hi_layer_buffer(cache, key.layer) offset:hi atIndex:2];
     [e setBuffer:expected offset:0 atIndex:3];
     [e setBuffer:bad offset:0 atIndex:4];
     [e dispatchThreads:MTLSizeMake(expected.length / 2, 1, 1)
@@ -174,25 +177,48 @@ static void snapshot_test(const char *base_dir, const char *split_dir, packfmt *
     assert(!q4_bitcache_freeze(extra, 0, 2));
     assert(slot_for(extra, b) < 2); /* eviction and reload finished even after its command was released */
     assert_reads(extra, 0);
+    cb = [queue commandBuffer];
+    assert(!q4_bitcache_encode_wait(cb, extra));
+    bad = encode_compare(cb, extra, cache, base, b);
+    assert(!q4_bitcache_submit(cb, extra, NULL));
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted && *(uint32_t *)bad.contents == 0);
     q4_bitcache_release(extra);
     assert(!q4_bitcache_destroy(cache));
 }
 
-static void corrupt(const char *path, const q4bp_expert_view *view, bool short_read) {
+static int open_plane(const char *path, const char *plane, uint32_t layer) {
     char *file = NULL;
-    assert(asprintf(&file, "%s/lo/layer_%02u.bin", path, view->layer) > 0);
+    assert(asprintf(&file, "%s/%s/layer_%02u.bin", path, plane, layer) > 0);
     int fd = open(file, O_RDWR);
     assert(fd >= 0);
-    unsigned char byte;
-    off_t offset = (off_t)view->lo_blob.offset;
-    if (short_read) assert(!ftruncate(fd, offset + 4096));
-    else {
-        assert(pread(fd, &byte, 1, offset) == 1);
-        byte ^= 0xff;
-        assert(pwrite(fd, &byte, 1, offset) == 1);
-    }
-    close(fd);
     free(file);
+    return fd;
+}
+
+static void flip_byte(int fd, off_t offset) {
+    unsigned char byte;
+    assert(pread(fd, &byte, 1, offset) == 1);
+    byte ^= 0xff;
+    assert(pwrite(fd, &byte, 1, offset) == 1);
+}
+
+static void deferred_high_crc_test(const char *base_dir, const char *split_dir, id<MTLDevice> dev) {
+    q4bp *sidecar;
+    assert(!q4bp_open(split_dir, base_dir, &sidecar, NULL, 0));
+    q4bp_expert_view view;
+    assert(!q4bp_expert(sidecar, b.layer, b.expert, &view));
+    assert(!q4bp_verify_expert(&view));
+
+    int fd = open_plane(split_dir, "hi", view.layer);
+    off_t offset = (off_t)view.hi_record.offset;
+    flip_byte(fd, offset);
+    q4_bitcache *cache = make_cache(base_dir, split_dir, dev, 1);
+    assert(q4bp_verify_expert(&view) == Q4BP_CHECKSUM);
+    assert(!q4_bitcache_destroy(cache));
+    flip_byte(fd, offset);
+    close(fd);
+    q4bp_close(sidecar);
 }
 
 static void failure_test(const char *base_dir, const char *split_dir, id<MTLDevice> dev) {
@@ -206,10 +232,14 @@ static void failure_test(const char *base_dir, const char *split_dir, id<MTLDevi
         assert(!q4bp_expert(sidecar, layer, key.expert, &view));
         assert(view.lo_blob.bytes == low_stride && view.lo_blob.offset == 16384 + key.expert * low_stride);
         assert(!q4bp_verify_roundtrip(&view, &q4bp_get_info(sidecar)->geometry));
-        uint64_t hi_offset = (layer * 256 + key.expert) * high_stride;
-        const unsigned char *hi = q4_bitcache_hi_buffer(cache).contents;
+        uint64_t hi_offset = key.expert * high_stride;
+        const unsigned char *hi = q4_bitcache_hi_layer_buffer(cache, layer).contents;
         assert(crc32_z(0, hi + hi_offset, high_stride) == view.hi_crc32);
-        corrupt(split_dir, &view, layer == 1);
+        int fd = open_plane(split_dir, "lo", view.layer);
+        off_t offset = (off_t)view.lo_blob.offset;
+        if (layer) assert(!ftruncate(fd, offset + 4096));
+        else flip_byte(fd, offset);
+        close(fd);
         q4_bitcache_command *cmd;
         assert(!q4_bitcache_begin(cache, &cmd));
         assert(q4_bitcache_io_error(cache) == (layer ? EBADMSG : 0));
@@ -239,9 +269,10 @@ int main(int argc, char **argv) {
         assert(!packfmt_open(argv[1], &base, NULL, 0));
         assert(!make_cache(argv[1], argv[2], dev, 0));
         snapshot_test(argv[1], argv[2], base, dev);
+        deferred_high_crc_test(argv[1], argv[2], dev);
         failure_test(argv[1], argv[2], dev);
         packfmt_close(base);
-        printf("bitcache: budget, dedup, exact split GPU parity, immutable multi-layer snapshot and IO faults passed on %s\n",
+        printf("bitcache: budget, exact split GPU parity, multi-layer snapshots, and payload integrity checks passed on %s\n",
                dev.name.UTF8String);
     }
     return 0;
