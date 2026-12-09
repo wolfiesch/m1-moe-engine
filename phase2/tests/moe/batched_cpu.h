@@ -27,14 +27,15 @@ static void check_batch_cpu(void) {
             unsigned tiles = 0, visited = 0;
             for (unsigned e = 0; e < MOE_MAX_EXPERTS; ++e) {
                 require(count[e] <= n, "per-expert list overflow");
-                for (unsigned row = 0; row < count[e]; row += MOE_BATCH_TILE_TOKENS) {
-                    unsigned tail = MIN(count[e]-row, MOE_BATCH_TILE_TOKENS);
+                for (unsigned row = 0; row < count[e]; row += MOE_GROUP_TILE_TOKENS) {
+                    unsigned tail = MIN(count[e]-row, MOE_GROUP_TILE_TOKENS);
                     require(tail && row + tail <= count[e], "CPU tile tail overflow");
                     visited += tail;
                     ++tiles;
                 }
             }
-            unsigned bound = (n * Q4_ROUTER_K + (MOE_BATCH_TILE_TOKENS - 1) * MOE_MAX_EXPERTS) / MOE_BATCH_TILE_TOKENS;
+            unsigned routed = MIN(MOE_MAX_EXPERTS, n * Q4_ROUTER_K);
+            unsigned bound = (n * Q4_ROUTER_K + (MOE_GROUP_TILE_TOKENS - 1) * routed) / MOE_GROUP_TILE_TOKENS;
             require(visited == expected_routes && tiles <= bound, "CPU dispatch plan exceeds the workspace bound");
             ++cases;
         }
@@ -47,7 +48,7 @@ static void check_batch_cpu(void) {
                         "CPU split nibble order differs from the packed ABI");
         }
     printf("CPU grouped geometry proved cases=%u max_rows=%d tile_rows=%d split_byte_pairs=65536\n",
-           cases, MOE_BATCH_MAX_TOKENS, MOE_BATCH_TILE_TOKENS);
+           cases, MOE_BATCH_MAX_TOKENS, MOE_GROUP_TILE_TOKENS);
 }
 
 #endif

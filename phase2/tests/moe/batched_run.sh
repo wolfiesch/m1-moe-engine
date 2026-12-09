@@ -3,8 +3,8 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 cd -- "$root"
 mode=${1:-test}
-if [[ $# -gt 1 || ! "$mode" =~ ^(cpu|build|split-test|test|bench|hybrid-test|hybrid-bench|attrib)$ ]]; then
-    printf 'usage: %s [cpu | build | split-test | test | bench | hybrid-test | hybrid-bench | attrib]\n' "$0" >&2
+if [[ $# -gt 1 || ! "$mode" =~ ^(cpu|build|split-test|test|bench|hybrid-test|hybrid-bench|attrib|split-bench)$ ]]; then
+    printf 'usage: %s [cpu | build | split-test | test | bench | hybrid-test | hybrid-bench | attrib | split-bench]\n' "$0" >&2
     exit 2
 fi
 if [[ ( "$mode" == *bench || "$mode" == attrib ) &&
