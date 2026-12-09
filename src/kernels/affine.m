@@ -1,11 +1,22 @@
 #import "affine.h"
 
 static _Thread_local BOOL batch_enabled = YES;
+static _Thread_local BOOL dense_mma_enabled;
 static _Thread_local const q4_affine_b1_scope *b1_scope;
 
 BOOL q4_affine_set_batch_enabled(BOOL enabled) {
     const BOOL previous = batch_enabled;
     batch_enabled = enabled;
+    return previous;
+}
+
+BOOL q4_affine_dense_mma_enabled(void) {
+    return batch_enabled && dense_mma_enabled;
+}
+
+BOOL q4_affine_set_dense_mma_enabled(BOOL enabled) {
+    const BOOL previous = dense_mma_enabled;
+    dense_mma_enabled = enabled;
     return previous;
 }
 
@@ -57,15 +68,41 @@ BOOL q4_affine_tail_mma_shape(q4_affine_view v) {
             (v.bits == 8 && v.rows == 8192 && v.cols == 256));
 }
 
+static BOOL mma_device(id<MTLDevice> device) {
+    if (![device.name isEqualToString:@"Apple M4 Pro"] && ![device.name isEqualToString:@"Apple M5 Pro"]) return NO;
+    if (@available(macOS 14.0, *)) return [device supportsFamily:MTLGPUFamilyApple9];
+    return NO;
+}
+
+static BOOL mma_pipeline_shape(id<MTLComputePipelineState> p) {
+    return p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= Q4_AFFINE_MMA_THREADS;
+}
+
 id<MTLComputePipelineState> q4_affine_tail_mma_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, q4_affine_view v) {
-    if (!q4_affine_tail_mma_shape(v) ||
-        (![device.name isEqualToString:@"Apple M4 Pro"] && ![device.name isEqualToString:@"Apple M5 Pro"])) return nil;
-    if (@available(macOS 14.0, *)) {
-        if (![device supportsFamily:MTLGPUFamilyApple9]) return nil;
-        id<MTLComputePipelineState> p = pipeline(device,lib,v.bits == 4 ? @"affine_mma_q4" : @"affine_mma_q8",NULL);
-        if (p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= Q4_AFFINE_MMA_THREADS) return p;
+    if (!q4_affine_tail_mma_shape(v) || !mma_device(device)) return nil;
+    id<MTLComputePipelineState> p = pipeline(device,lib,v.bits == 4 ? @"affine_mma_q4" : @"affine_mma_q8",NULL);
+    return mma_pipeline_shape(p) ? p : nil;
+}
+
+static NSString *dense_mma_function(uint32_t bits) {
+    switch (bits) {
+        case 4: return @"affine_dense_mma_q4";
+        case 8: return @"affine_dense_mma_q8";
+        default: return nil;
     }
-    return nil;
+}
+
+id<MTLComputePipelineState> q4_affine_dense_mma_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, uint32_t bits) {
+    NSString *name = dense_mma_function(bits);
+    if (!name || !mma_device(device) || lib.device != device) return nil;
+    id<MTLFunction> f = [lib newFunctionWithName:name];
+    if (!f) return nil;
+    MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+    desc.computeFunction = f;
+    desc.label = name;
+    id<MTLComputePipelineState> p = [device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone
+                                                                      reflection:NULL error:NULL];
+    return mma_pipeline_shape(p) && p.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength ? p : nil;
 }
 
 static BOOL span(NSUInteger total, q4_range r, uint64_t required) {
@@ -84,7 +121,7 @@ static BOOL view_valid(NSUInteger total, q4_affine_view v) {
     return span(total, v.q, count / 8 * v.bits) && span(total, v.scale, sb) && span(total, v.bias, sb) &&
            !((v.scale.offset | v.bias.offset) & 1);
 }
-typedef enum { BaselineDispatch, BatchDispatch, B1Dispatch, TailMMADispatch } AffineDispatch;
+typedef enum { BaselineDispatch, BatchDispatch, B1Dispatch, TailMMADispatch, DenseMMADispatch } AffineDispatch;
 
 static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p, AffineDispatch dispatch,
                    id<MTLBuffer> weights, q4_affine_view v,
@@ -108,9 +145,12 @@ static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState>
         const NSUInteger rows = ((NSUInteger)v.rows + Q4_AFFINE_B1_ROWS - 1) / Q4_AFFINE_B1_ROWS;
         [enc dispatchThreadgroups:MTLSizeMake(rows, 1, 1)
              threadsPerThreadgroup:MTLSizeMake(Q4_AFFINE_B1_ROWS * p.threadExecutionWidth, 1, 1)];
-    } else if (dispatch == TailMMADispatch) {
+    } else if (dispatch == TailMMADispatch || dispatch == DenseMMADispatch) {
         [enc setBytes:&tokens length:sizeof tokens atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake(v.rows / Q4_AFFINE_MMA_ROWS,1,1)
+        const NSUInteger rows = dispatch == DenseMMADispatch
+            ? ((NSUInteger)v.rows + Q4_AFFINE_MMA_ROWS - 1) / Q4_AFFINE_MMA_ROWS
+            : v.rows / Q4_AFFINE_MMA_ROWS;
+        [enc dispatchThreadgroups:MTLSizeMake(rows,1,1)
              threadsPerThreadgroup:MTLSizeMake(Q4_AFFINE_MMA_THREADS,1,1)];
     } else {
         [enc dispatchThreadgroups:MTLSizeMake(v.rows,tokens,1) threadsPerThreadgroup:MTLSizeMake(p.threadExecutionWidth,1,1)];
@@ -164,6 +204,15 @@ BOOL q4_affine_encode_tail_mma_f32(id<MTLComputeCommandEncoder> enc, id<MTLCompu
                                    id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens) {
     return tokens >= 4 && tokens <= 8 && q4_affine_tail_mma_shape(v) &&
            encode(enc,p,TailMMADispatch,weights,v,input,inputOffset,output,outputOffset,tokens,Q4_DTYPE_F32,Q4_DTYPE_F32);
+}
+
+BOOL q4_affine_encode_dense_mma_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
+                                    id<MTLBuffer> weights, q4_affine_view v,
+                                    id<MTLBuffer> input, NSUInteger inputOffset,
+                                    id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens) {
+    if (tokens < 4 || tokens > 8 || !mma_pipeline_shape(p) || p.device != enc.device ||
+        ![p.label isEqualToString:dense_mma_function(v.bits)]) return NO;
+    return encode(enc,p,DenseMMADispatch,weights,v,input,inputOffset,output,outputOffset,tokens,Q4_DTYPE_F32,Q4_DTYPE_F32);
 }
 
 id<MTLComputePipelineState> q4_affine_gate_up_silu_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, NSError **error) {

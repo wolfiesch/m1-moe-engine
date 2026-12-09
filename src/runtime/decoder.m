@@ -994,6 +994,10 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                                            deferredRows:_options.deferredEngram && !forceExact error:error];
     if (!chunk) return NO; /* Engram I/O starts before any encoder. */
     const BOOL previousBatch = q4_affine_set_batch_enabled(_options.batchedAffine);
+    /* Only the resident target owns this approximation. MTP and split recovery
+     * use the same layer encoders but retain their existing projections. */
+    const BOOL previousDense = q4_affine_set_dense_mma_enabled(
+        n >= 4 && n <= 8 && _options.expertMode == Q4DecoderExpertResident);
     const q4_affine_b1_scope b1 = {_b1Affine, _profileEnabled ? &_profile.b1_affine_dispatches : NULL};
     const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope(n == 1 && _b1Affine ? &b1 : NULL);
     const hc_b1_fusion_scope fusion = {
@@ -1064,6 +1068,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         return YES;
     } @finally {
         q4_affine_set_batch_enabled(previousBatch);
+        q4_affine_set_dense_mma_enabled(previousDense);
         q4_affine_set_b1_scope(previousB1);
         hc_set_b1_fusion_scope(previousHC);
         if (chunk) [_edges finishChunk:chunk success:NO error:NULL];

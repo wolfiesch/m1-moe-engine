@@ -7,6 +7,7 @@
     id<MTLDevice> device;
     id<MTLBuffer> weights, frequencies;
     id<MTLComputePipelineState> project, batch_project, norm, pool, save_tail, score, topk, attend, indices;
+    id<MTLComputePipelineState> dense_project[2];
     q4_sparse_attn_config config;
     q4_sparse_attn_weights views;
     q4_affine_view index_q, index_k;
@@ -130,6 +131,8 @@ Q4SparseAttention *q4_sparse_attn_create(id<MTLDevice> device, id<MTLLibrary> li
     if (!a->project) return nil;
     a->batch_project = q4_affine_batch_pipeline(device, lib, error);
     if (!a->batch_project) return nil;
+    a->dense_project[0] = q4_affine_dense_mma_pipeline(device, lib, 4);
+    a->dense_project[1] = q4_affine_dense_mma_pipeline(device, lib, 8);
     if (!(a->norm = make_pipeline(device, lib, @"qsa_norm_rope", YES, error)) ||
         !(a->pool = make_pipeline(device, lib, @"qsa_pool", YES, error)) ||
         !(a->save_tail = make_pipeline(device, lib, @"qsa_save_tail", NO, error)) ||
@@ -314,9 +317,13 @@ static void encode_norm(id<MTLComputeCommandEncoder> e, Q4SparseAttention *a,
     simd_grid(e, layout.heads, tokens);
 }
 
-static BOOL encode_project(id<MTLComputeCommandEncoder> e, Q4SparseAttention *a, q4_affine_view w,
+static BOOL encode_project(id<MTLComputeCommandEncoder> e, Q4SparseAttention *a,
+                           id<MTLComputePipelineState> const __strong *dense, q4_affine_view w,
                            id<MTLBuffer> in, NSUInteger in_offset, id<MTLBuffer> out, NSUInteger out_offset,
                            q4_u32 tokens) {
+    id<MTLComputePipelineState> mma = dense ? dense[w.bits == 8] : nil;
+    if (mma && q4_affine_encode_dense_mma_f32(e, mma, a->weights, w, in, in_offset, out, out_offset, tokens))
+        return YES;
     return q4_affine_encode_batched(e, a->project, a->batch_project, a->weights, w, in, in_offset, out, out_offset,
                                     tokens, Q4_DTYPE_F32, Q4_DTYPE_F32);
 }
@@ -356,16 +363,19 @@ BOOL q4_sparse_attn_encode(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<M
     const q4_u32 tail_start = MAX(first, end - end % c.compress_ratio);
     const q4_u32 dense_rows = (q4_u32)(MAX((q4_u64)first, MIN((q4_u64)end, sparse_start(c))) - first);
     const q4_u32 sparse_rows = tokens - dense_rows;
+    id<MTLComputePipelineState> const __strong *dense =
+        tokens >= 4 && tokens <= 8 && q4_affine_dense_mma_enabled() ? a->dense_project : NULL;
     const qsa_batch b = {first, tokens, dense_rows, blocks};
     const NSUInteger kv_offset = (NSUInteger)first * c.kv_heads * c.head_dim * sizeof(float);
     id<MTLComputeCommandEncoder> e = [command computeCommandEncoder];
     if (!e) return qsa_error(error, @"Could not create sparse-attention compute encoder");
     e.label = @"Qwen sparse attention";
-    if (!encode_project(e, a, w.q_gate, input, input_offset, s->q_gate, 0, tokens) ||
-        !encode_project(e, a, w.k, input, input_offset, s->k, kv_offset, tokens) ||
-        !encode_project(e, a, w.v, input, input_offset, s->v, kv_offset, tokens) ||
-        !encode_project(e, a, a->index_k, input, input_offset, s->raw, 0, tokens) ||
-        (sparse_rows && !encode_project(e, a, a->index_q, input,
+    // Query indexing is dispatched only for the sparse suffix of this tile.
+    if (!encode_project(e, a, dense, w.q_gate, input, input_offset, s->q_gate, 0, tokens) ||
+        !encode_project(e, a, dense, w.k, input, input_offset, s->k, kv_offset, tokens) ||
+        !encode_project(e, a, dense, w.v, input, input_offset, s->v, kv_offset, tokens) ||
+        !encode_project(e, a, dense, a->index_k, input, input_offset, s->raw, 0, tokens) ||
+        (sparse_rows && !encode_project(e, a, sparse_rows >= 4 ? dense : NULL, a->index_q, input,
                                       input_offset + (NSUInteger)dense_rows * c.hidden * sizeof(float),
                                       s->index_q, 0, sparse_rows))) {
         [e endEncoding];
@@ -436,7 +446,7 @@ BOOL q4_sparse_attn_encode(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<M
         thread_grid(e, a->indices, index_width, tokens);
     }
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    const BOOL projected = encode_project(e, a, w.o, s->gated, 0, output, output_offset, tokens);
+    const BOOL projected = encode_project(e, a, dense, w.o, s->gated, 0, output, output_offset, tokens);
     [e endEncoding];
     if (!projected) return qsa_error(error, @"Could not encode sparse-attention output projection");
     s->next_token = end;
