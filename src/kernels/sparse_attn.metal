@@ -150,6 +150,49 @@ kernel void qsa_topk(device const float *scores [[buffer(0)]],
     }
 }
 
+struct qsa_attention_span {
+    device const uint *selected;
+    uint first_tail, keep, count;
+};
+
+static inline qsa_attention_span qsa_span(device const uint *selected, constant q4_sparse_attn_config &c,
+                                          constant qsa_batch &b, uint t) {
+    const uint prefix = b.first + t + 1;
+    if (t < b.dense_rows) return {nullptr, 0, 0, prefix};
+    const uint tail = prefix % c.compress_ratio;
+    const uint block_budget = c.token_budget / c.compress_ratio;
+    const uint keep = block_budget * c.compress_ratio;
+    return {selected + size_t(t - b.dense_rows) * block_budget, prefix - tail, keep, keep + tail};
+}
+
+static inline uint qsa_token(qsa_attention_span span, uint i, uint ratio) {
+    if (!span.selected) return i;
+    return i < span.keep ? span.selected[i / ratio] * ratio + i % ratio : span.first_tail + i - span.keep;
+}
+
+// Both paths use the same lane reduction and sequential FP32 online softmax.
+template <typename K, typename V>
+static inline void qsa_accumulate(device const float *q, K k, V v, uint dim, uint lane, float scale,
+                                  thread float &peak, thread float &denom, thread float *acc) {
+    float dot = 0.0f;
+    for (uint j = lane; j < dim; j += 32) dot = fma(q[j], k[j], dot);
+    const float logit = simd_sum(dot) * scale;
+    const float next_peak = max(peak, logit);
+    const float keep_scale = exp(peak - next_peak), prob = exp(logit - next_peak);
+    denom = fma(keep_scale, denom, prob);
+    for (uint j = lane; j < dim; j += 32)
+        acc[j / 32] = fma(prob, v[j], keep_scale * acc[j / 32]);
+    peak = next_peak;
+}
+
+static inline void qsa_gate_store(device const float *q, device float *out, uint dim, uint lane,
+                                  float denom, thread const float *acc) {
+    for (uint j = lane; j < dim; j += 32) {
+        const float gate = 1.0f / (1.0f + exp(-q[dim + j]));
+        out[j] = (acc[j / 32] / denom) * gate;
+    }
+}
+
 // Gather only selected KV rows. Dense-prefix rows are exactly the case in
 // which every completed block and the unfinished tail fit the causal budget.
 kernel void qsa_attend(device const float *q_gate [[buffer(0)]],
@@ -163,39 +206,61 @@ kernel void qsa_attend(device const float *q_gate [[buffer(0)]],
                        uint lane [[thread_index_in_simdgroup]]) {
     const uint t = cell.y, h = cell.x;
     const uint kv_head = h / (c.query_heads / c.kv_heads);
-    const uint prefix = b.first + t + 1;
-    const uint tail = prefix % c.compress_ratio;
-    const uint block_budget = c.token_budget / c.compress_ratio;
-    const uint keep = block_budget * c.compress_ratio;
-    const bool sparse = t >= b.dense_rows;
-    const uint count = sparse ? keep + tail : prefix;
+    const qsa_attention_span span = qsa_span(selected, c, b, t);
     const size_t q_row = (size_t(t) * c.query_heads + h) * c.head_dim;
     device const float *q = q_gate + q_row * 2;
     const float scale = rsqrt(float(c.head_dim));
     float peak = -INFINITY, denom = 0.0f;
     float acc[8] = {}; // one lane owns every 32nd element, head_dim <= 256
-    for (uint i = 0; i < count; ++i) {
-        uint token = i;
-        if (sparse) {
-            token = i < keep
-                ? selected[size_t(t - b.dense_rows) * block_budget + i / c.compress_ratio] * c.compress_ratio + i % c.compress_ratio
-                : prefix - tail + i - keep;
-        }
+    for (uint i = 0; i < span.count; ++i) {
+        const uint token = qsa_token(span, i, c.compress_ratio);
         const size_t kv_row = (size_t(token) * c.kv_heads + kv_head) * c.head_dim;
-        float dot = 0.0f;
-        for (uint j = lane; j < c.head_dim; j += 32) dot = fma(q[j], k[kv_row + j], dot);
-        const float logit = simd_sum(dot) * scale;
-        const float next_peak = max(peak, logit);
-        const float keep_scale = exp(peak - next_peak), prob = exp(logit - next_peak);
-        denom = fma(keep_scale, denom, prob);
-        for (uint j = lane; j < c.head_dim; j += 32)
-            acc[j / 32] = fma(prob, v[kv_row + j], keep_scale * acc[j / 32]);
-        peak = next_peak;
+        qsa_accumulate(q, k + kv_row, v + kv_row, c.head_dim, lane, scale, peak, denom, acc);
     }
-    for (uint j = lane; j < c.head_dim; j += 32) {
-        const float gate = 1.0f / (1.0f + exp(-q[c.head_dim + j]));
-        gated[q_row + j] = (acc[j / 32] / denom) * gate;
+    qsa_gate_store(q, gated + q_row, c.head_dim, lane, denom, acc);
+}
+
+// One threadgroup per (real KV head, query row), one SIMD group per Q head.
+// Each SIMD group loads a different token into shared memory. All eight heads
+// then consume the tile in the original chronological or selected-block order.
+kernel void qsa_attend_gqa(device const float *q_gate [[buffer(0)]],
+                           device const float *k [[buffer(1)]],
+                           device const float *v [[buffer(2)]],
+                           device const uint *selected [[buffer(3)]],
+                           device float *gated [[buffer(4)]],
+                           constant q4_sparse_attn_config &c [[buffer(5)]],
+                           constant qsa_batch &b [[buffer(6)]],
+                           threadgroup float *tile_k [[threadgroup(0)]],
+                           uint2 cell [[threadgroup_position_in_grid]],
+                           uint simd [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    const uint t = cell.y, kv_head = cell.x;
+    const uint h = kv_head * QSA_GQA_HEADS + simd;
+    const uint dim = c.head_dim;
+    const qsa_attention_span span = qsa_span(selected, c, b, t);
+    const size_t q_row = (size_t(t) * c.query_heads + h) * dim;
+    device const float *q = q_gate + q_row * 2;
+    threadgroup float *tile_v = tile_k + QSA_GQA_TILE_TOKENS * dim;
+    const float scale = rsqrt(float(dim));
+    float peak = -INFINITY, denom = 0.0f;
+    float acc[8] = {};
+    for (uint first = 0; first < span.count; first += QSA_GQA_TILE_TOKENS) {
+        const uint live = min(uint(QSA_GQA_TILE_TOKENS), span.count - first);
+        if (simd < live) {
+            const uint token = qsa_token(span, first + simd, c.compress_ratio);
+            const size_t kv_row = (size_t(token) * c.kv_heads + kv_head) * dim;
+            for (uint j = lane; j < dim; j += 32) {
+                tile_k[simd * dim + j] = k[kv_row + j];
+                tile_v[simd * dim + j] = v[kv_row + j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0; i < live; ++i)
+            qsa_accumulate(q, tile_k + i * dim, tile_v + i * dim, dim, lane, scale, peak, denom, acc);
+        if (first + live < span.count)
+            threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    qsa_gate_store(q, gated + q_row, dim, lane, denom, acc);
 }
 
 kernel void qsa_indices(device const uint *selected [[buffer(0)]],

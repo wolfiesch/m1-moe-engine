@@ -1,6 +1,9 @@
 #import "hc_engram.h"
 #import "affine.h"
 #include <math.h>
+#ifdef M1MOE_HC_VERIFY_WITNESS
+#include <stdatomic.h>
+#endif
 
 #define HC_PIPELINES(X)  \
     X(hc_other_projection) X(hc_norm) X(hc_rank_silu) X(hc_mix_out) X(hc_combine) \
@@ -10,6 +13,10 @@
 @package
     id<MTLComputePipelineState> affine, affineBatch;
     id<MTLComputePipelineState> affineDense[2];
+    id<MTLComputePipelineState> verify[HC_VERIFY_FUSION_COUNT];
+#ifdef M1MOE_HC_VERIFY_WITNESS
+    _Atomic uint64_t verifyDispatches[HC_VERIFY_FUSION_COUNT];
+#endif
 #define DECLARE(name) id<MTLComputePipelineState> name;
     HC_PIPELINES(DECLARE)
 #undef DECLARE
@@ -37,8 +44,46 @@
 #undef LOAD
     return self;
 }
+
+- (BOOL)prepareVerifyFusionsWithLibrary:(id<MTLLibrary>)lib error:(NSError **)error {
+    @synchronized (self) {
+        if (verify[HC_VERIFY_DOWN_INJECT_RANK]) return YES;
+        static NSString *const names[] = {
+            @"hc_verify_down_inject_rank", @"hc_verify_up_mix", @"hc_verify_combine_norm"
+        };
+        id<MTLDevice> device = affine.device;
+        id<MTLComputePipelineState> pipelines[HC_VERIFY_FUSION_COUNT];
+        for (unsigned i = 0; i < HC_VERIFY_FUSION_COUNT; ++i) {
+            id<MTLFunction> f = lib.device == device ? [lib newFunctionWithName:names[i]] : nil;
+            if (f) {
+                pipelines[i] = [device newComputePipelineStateWithFunction:f error:error];
+                if (!pipelines[i]) return NO;
+                const NSUInteger simds = i == HC_VERIFY_COMBINE_NORM ? 1 : Q4_AFFINE_BATCH_ROWS;
+                if (pipelines[i].threadExecutionWidth == 32 &&
+                    pipelines[i].maxTotalThreadsPerThreadgroup >= simds * 32) continue;
+            }
+            if (error) *error = [NSError errorWithDomain:@"m1moe.hc" code:3 userInfo:
+                @{NSLocalizedDescriptionKey:[@"Missing or incompatible verify HC SIMD32 pipeline: "
+                                                stringByAppendingString:names[i]]}];
+            return NO;
+        }
+        for (unsigned i = 0; i < HC_VERIFY_FUSION_COUNT; ++i) verify[i] = pipelines[i];
+    }
+    return YES;
+}
 @end
 #undef HC_PIPELINES
+
+#ifdef M1MOE_HC_VERIFY_WITNESS
+void hc_verify_fusion_dispatches(Q4HCMetal *gpu, uint64_t dispatches[HC_VERIFY_FUSION_COUNT]) {
+    for (unsigned i = 0; i < HC_VERIFY_FUSION_COUNT; ++i)
+        dispatches[i] = atomic_load_explicit(&gpu->verifyDispatches[i], memory_order_relaxed);
+}
+#define count_verify_fusion(gpu, fusion) \
+    ((void)atomic_fetch_add_explicit(&(gpu)->verifyDispatches[fusion], 1, memory_order_relaxed))
+#else
+#define count_verify_fusion(gpu, fusion) ((void)0)
+#endif
 
 static _Thread_local const hc_b1_fusion_scope *b1_fusions;
 
@@ -103,6 +148,14 @@ static BOOL matrix_is(hc_weight w, q4_u32 rows, q4_u32 cols) {
     const NSUInteger groups = (NSUInteger)rows*(cols/Q4_GROUP_SIZE);
     return range_fits(w.buffer, v.q, groups*8*v.bits, 1) &&
         range_fits(w.buffer, v.scale, groups*2, 2) && range_fits(w.buffer, v.bias, groups*2, 2);
+}
+
+/* The native verify H/R shapes and the full Q8 mix (not the no-inject
+ * final/edge path). The caller also validates the corresponding views. */
+static BOOL verify_mix_shape(hc_tile tile, const hc_mix_weights *w) {
+    return tile.tokens >= HC_VERIFY_MIN_TOKENS && tile.tokens <= HC_VERIFY_MAX_TOKENS &&
+        tile.hidden == HC_VERIFY_HIDDEN && w->rank == HC_VERIFY_RANK && w->inject.buffer &&
+        w->down.layout.affine.bits == 8 && w->up.layout.affine.bits == 8 && w->inject.layout.affine.bits == 8;
 }
 
 static void bind(id<MTLComputeCommandEncoder> enc, hc_slice s, NSUInteger i) {
@@ -187,6 +240,27 @@ static void encode_up_mix(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelin
     count_b1_fusion(HC_B1_UP_MIX);
 }
 
+static void encode_verify_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                              const hc_mix_weights *w, hc_slice norm, hc_slice lo,
+                              hc_slice mixed, hc_slice injection) {
+    const NSUInteger simds = Q4_AFFINE_BATCH_ROWS;
+    const MTLSize threads_per_group = MTLSizeMake(32 * simds,1,1);
+    [enc setComputePipelineState:gpu->verify[HC_VERIFY_DOWN_INJECT_RANK]];
+    bind(enc,(hc_slice){w->down.buffer,0},0); ARG(w->down.layout.affine,1);
+    bind(enc,(hc_slice){w->inject.buffer,0},2); ARG(w->inject.layout.affine,3);
+    bind(enc,norm,4); bind(enc,lo,5); bind(enc,injection,6); ARG(tile.tokens,7);
+    [enc dispatchThreadgroups:MTLSizeMake((HC_VERIFY_RANK + Q4_HC_STREAMS) / simds,1,1)
+         threadsPerThreadgroup:threads_per_group];
+    count_verify_fusion(gpu, HC_VERIFY_DOWN_INJECT_RANK);
+
+    [enc setComputePipelineState:gpu->verify[HC_VERIFY_UP_MIX]];
+    bind(enc,(hc_slice){w->up.buffer,0},0); ARG(w->up.layout.affine,1);
+    bind(enc,lo,2); bind(enc,norm,3); bind(enc,mixed,4); ARG(tile.tokens,5);
+    [enc dispatchThreadgroups:MTLSizeMake(HC_VERIFY_HIDDEN / simds,1,1)
+         threadsPerThreadgroup:threads_per_group];
+    count_verify_fusion(gpu, HC_VERIFY_UP_MIX);
+}
+
 static BOOL encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
                        const hc_mix_weights *w, hc_slice hidden, hc_slice mixed, hc_slice injection,
                        hc_slice workspace, BOOL norm_ready, BOOL trunk,
@@ -210,6 +284,11 @@ static BOOL encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile
         bind(enc,hidden,0); bind(enc,(hc_slice){w->norm.buffer,0},1); ARG(w->norm.layout.raw,2);
         bind(enc,norm,3); ARG(tile,4);
         groups(enc,gpu->hc_norm,Q4_HC_STREAMS,tile.tokens);
+    }
+    if (gpu->verify[HC_VERIFY_DOWN_INJECT_RANK] && verify_mix_shape(tile,w)) {
+        encode_verify_mix(gpu,enc,tile,w,norm,lo,mixed,injection);
+        if (usedMMA) *usedMMA = NO;
+        return YES;
     }
     id<MTLComputePipelineState> down = w->rank == 256 && w->down.layout.affine.bits == 8 &&
         (!has_inject || w->inject.layout.affine.bits == 8) ? b1_pipeline(tile, HC_B1_DOWN_INJECT_RANK) : nil;
@@ -276,17 +355,32 @@ BOOL hc_encode_combine(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile
 BOOL hc_encode_combine_norm(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
                             hc_slice hidden, hc_slice block, hc_slice injection, hc_slice output,
                             const hc_mix_weights *next, hc_slice workspace) {
-    id<MTLComputePipelineState> p = b1_pipeline(tile, HC_B1_COMBINE_NORM);
-    if (!p || !gpu || !enc || !next || !valid_tile(tile)) return NO;
+    if (!gpu || !enc || !next || !valid_tile(tile)) return NO;
     const NSUInteger width = Q4_HC_STREAMS * tile.hidden;
-    if (!fits(hidden,floats(width),4) || !fits(output,floats(width),4) ||
-        !fits(block,floats(tile.hidden),4) || !fits(injection,floats(Q4_HC_STREAMS),4) ||
-        !raw_is(next->norm,1,(q4_u32)width,0,0) || !fits(workspace,floats(width),16)) return NO;
+    id<MTLComputePipelineState> p = b1_pipeline(tile, HC_B1_COMBINE_NORM);
+    const BOOL verify_path = !p && gpu->verify[HC_VERIFY_COMBINE_NORM] && verify_mix_shape(tile,next);
+    if (verify_path) {
+        if (!matrix_is(next->down,next->rank,(q4_u32)width) ||
+            !matrix_is(next->up,(q4_u32)width,next->rank) ||
+            !matrix_is(next->inject,Q4_HC_STREAMS,(q4_u32)width)) return NO;
+        p = gpu->verify[HC_VERIFY_COMBINE_NORM];
+    }
+    if (!p) return NO;
+    const NSUInteger wide = (NSUInteger)tile.tokens * width;
+    if (!fits(hidden,floats(wide),4) || !fits(output,floats(wide),4) ||
+        !fits(block,floats((NSUInteger)tile.tokens*tile.hidden),4) ||
+        !fits(injection,floats((NSUInteger)tile.tokens*Q4_HC_STREAMS),4) ||
+        !raw_is(next->norm,1,(q4_u32)width,0,0) || !fits(workspace,floats(wide),16)) return NO;
     [enc setComputePipelineState:p];
     bind(enc,hidden,0); bind(enc,block,1); bind(enc,injection,2); bind(enc,(hc_slice){next->norm.buffer,0},3);
     ARG(next->norm.layout.raw,4); ARG(tile,5); bind(enc,output,6); bind(enc,workspace,7);
-    groups(enc,p,Q4_HC_STREAMS,1);
-    count_b1_fusion(HC_B1_COMBINE_NORM);
+    if (verify_path) {
+        groups(enc,p,Q4_HC_STREAMS,tile.tokens);
+        count_verify_fusion(gpu, HC_VERIFY_COMBINE_NORM);
+    } else {
+        groups(enc,p,Q4_HC_STREAMS,1);
+        count_b1_fusion(HC_B1_COMBINE_NORM);
+    }
     return YES;
 }
 

@@ -18,6 +18,8 @@ typedef struct {
     q4_u32 dim, stride, heads, first;
 } qsa_norm_layout;
 
+enum { QSA_GQA_HEADS = 8, QSA_GQA_TILE_TOKENS = QSA_GQA_HEADS, QSA_GQA_MAX_ROWS = 8 };
+
 #ifndef __METAL_VERSION__
 #import <Metal/Metal.h>
 
@@ -42,6 +44,13 @@ Q4SparseAttention *q4_sparse_attn_create(id<MTLDevice> device, id<MTLLibrary> li
                                          id<MTLBuffer> weights, q4_sparse_attn_config config,
                                          q4_sparse_attn_weights views, NSError **error);
 
+/* Opt in before encoding. The alternate attend pipeline is prepared only
+ * for supported 8:1 GQA geometry and used only for batches of 1–8 rows.
+ * Other geometry, device resource limits and larger batches use scalar
+ * attention; encoder reuse is independent of that dispatch choice. */
+BOOL q4_sparse_attn_prepare_verify_fusions(Q4SparseAttention *attn, id<MTLLibrary> library, NSError **error);
+BOOL q4_sparse_attn_fuses_encoder(Q4SparseAttention *attn);
+
 /* Allocate state for one sequence and reusable scratch for up to max_batch
  * appended tokens per encode. KV and compressed keys remain GPU-resident. */
 Q4SparseAttentionCache *q4_sparse_attn_cache_create(Q4SparseAttention *attn, q4_u32 capacity,
@@ -63,6 +72,16 @@ BOOL q4_sparse_attn_encode(Q4SparseAttention *attn, Q4SparseAttentionCache *cach
                            id<MTLBuffer> input, NSUInteger input_offset,
                            id<MTLBuffer> output, NSUInteger output_offset,
                            id<MTLBuffer> indices, NSUInteger indices_offset, NSError **error);
+
+/* Same append and transaction rules as above. The encoder must belong to
+ * command; the caller owns its lifetime and any input/output barriers
+ * with neighboring work. This function never ends the encoder. */
+BOOL q4_sparse_attn_encode_in_encoder(Q4SparseAttention *attn, Q4SparseAttentionCache *cache,
+                                      id<MTLCommandBuffer> command, id<MTLComputeCommandEncoder> encoder,
+                                      q4_u32 first_token, q4_u32 tokens,
+                                      id<MTLBuffer> input, NSUInteger input_offset,
+                                      id<MTLBuffer> output, NSUInteger output_offset,
+                                      id<MTLBuffer> indices, NSUInteger indices_offset, NSError **error);
 
 enum { Q4_SPARSE_ATTN_SPECULATION_MAX = 8 };
 

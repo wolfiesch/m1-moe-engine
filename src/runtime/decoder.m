@@ -313,6 +313,14 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     _layers = [[Q4NativeLayers alloc] initWithPack:_pack config:cfg device:device library:lib
                                      splitExperts:split batchedMoE:options.batchedMoE error:error];
     if (!_layers) return nil;
+    if (options.fusedVerifyLayers || (!split && options.batchedAffine)) {
+        for (unsigned layer = 0; layer < _layerCount; ++layer) {
+            const q4_layer_model *model = [_layers modelAtLayer:layer];
+            if (![model->hc prepareVerifyFusionsWithLibrary:lib error:error] ||
+                (model->sparse && !q4_sparse_attn_prepare_verify_fusions(model->sparse, lib, error)))
+                return nil;
+        }
+    }
     _edges = [[Q4NativeEdges alloc] initWithPack:_pack device:device library:lib resident:_layers.residentBuffer textConfig:cfg error:error];
     if (!_edges) return nil;
     _finalTailMMAAvailable = options.finalTailMMA && [_edges prepareFinalTailMMAWithLibrary:lib];

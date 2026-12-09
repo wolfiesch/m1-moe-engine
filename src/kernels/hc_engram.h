@@ -18,6 +18,11 @@ typedef struct {
     q4_u32 width, heads, row_width, taps, dilation, previous, has_mask, has_indices, has_delta;
 } hc_ple_params;
 
+enum {
+    HC_VERIFY_MIN_TOKENS = 4, HC_VERIFY_MAX_TOKENS = 8,
+    HC_VERIFY_HIDDEN = 2048, HC_VERIFY_RANK = 256
+};
+
 #ifdef __OBJC__
 #import <Metal/Metal.h>
 
@@ -58,7 +63,18 @@ typedef struct {
 @interface Q4HCMetal : NSObject
 - (instancetype)initWithDevice:(id<MTLDevice>)device
                         library:(id<MTLLibrary>)library error:(NSError **)error;
+/* Opt in before encoding, using the exact-order FP32 affine library.
+ * Successful preparation is idempotent for this object. */
+- (BOOL)prepareVerifyFusionsWithLibrary:(id<MTLLibrary>)lib error:(NSError **)error;
 @end
+
+enum {
+    HC_VERIFY_DOWN_INJECT_RANK, HC_VERIFY_UP_MIX, HC_VERIFY_COMBINE_NORM, HC_VERIFY_FUSION_COUNT
+};
+#ifdef M1MOE_HC_VERIFY_WITNESS
+/* Snapshot of actual encoded verification fusion dispatches, not submissions. */
+void hc_verify_fusion_dispatches(Q4HCMetal *gpu, uint64_t dispatches[HC_VERIFY_FUSION_COUNT]);
+#endif
 
 enum {
     HC_B1_DOWN_INJECT_RANK, HC_B1_UP_MIX, HC_B1_COMBINE_NORM, HC_B1_FUSION_COUNT
