@@ -133,6 +133,27 @@ BOOL q4_layer_encode_router(id<MTLCommandBuffer> command, const q4_layer_model *
     return ok || invalid(@"Exact recovery router", error);
 }
 
+BOOL q4_layer_encode_lookahead(id<MTLCommandBuffer> command, const q4_layer_model *const *targets,
+    const q4_layer_lookahead *scratch, unsigned count, const q4_layer_frame *f, hc_tile tile,
+    BOOL remix, NSError **error) {
+    if (!command || !targets || !scratch || !count || !f || !f->mixed || (remix && !f->mid))
+        return invalid(@"Incomplete router lookahead bindings", error);
+    id<MTLComputeCommandEncoder> e = command.computeCommandEncoder;
+    if (!e) return invalid(@"Could not begin router lookahead encoder", error);
+    BOOL ok = YES;
+    for (unsigned i = 0; ok && remix && i < count; ++i)
+        ok = targets[i] && scratch[i].mixed && scratch[i].inject && scratch[i].hc_work &&
+             hc_encode_mix(targets[i]->hc, e, tile, &targets[i]->mlp_mix, base(f->mid), base(scratch[i].mixed),
+                           base(scratch[i].inject), base(scratch[i].hc_work));
+    for (unsigned i = 0; ok && i < count; ++i) {
+        const moe_buffers io = {remix ? scratch[i].mixed : f->mixed, scratch[i].moe_work, nil,
+                                0, scratch[i].moe_work_offset, 0};
+        ok = targets[i] && scratch[i].moe_work && moe_encode_router(targets[i]->moe, e, targets[i]->moe_resident, &io, tile.tokens);
+    }
+    [e endEncoding];
+    return ok || invalid(@"Router lookahead", error);
+}
+
 BOOL q4_layer_encode_routed(id<MTLCommandBuffer> command, const q4_layer_model *m, const q4_layer_frame *f,
     hc_tile tile, hc_slice output, const moe_split_buffers *split, BOOL batched, q4_layer_gpu_range range,
     NSError **error) {

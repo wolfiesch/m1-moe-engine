@@ -11,6 +11,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <zlib.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <time.h>
 
 static int pack_error(int rc) {
     switch (rc) {
@@ -72,12 +75,20 @@ static void lru_front(q4_slab *s, uint32_t index) {
     s->lru_head = index;
 }
 
+static void lru_back(q4_slab *s, uint32_t index) {
+    s->slots[index].next = NONE;
+    s->slots[index].prev = s->lru_tail;
+    if (s->lru_tail != NONE) s->slots[s->lru_tail].next = index;
+    else s->lru_head = index;
+    s->lru_tail = index;
+}
+
 static void unindex(q4_slab *s, uint32_t index) {
     remove_key(s, s->slots[index].key);
     lru_remove(s, index);
 }
 
-static void free_failed(q4_slab *s, uint32_t index) {
+static void free_slot_locked(q4_slab *s, uint32_t index) {
     unindex(s, index);
     s->slots[index].link = s->free_slot;
     s->free_slot = index;
@@ -86,7 +97,7 @@ static void free_failed(q4_slab *s, uint32_t index) {
 void slab_unpin_locked(q4_slab *s, uint32_t index) {
     struct slot *slot = &s->slots[index];
     if (!--slot->pins && slot->state != SLOT_LOADING) {
-        if (slot->state == SLOT_FAILED) free_failed(s, index);
+        if (slot->state == SLOT_FAILED || s->no_app_lru) free_slot_locked(s, index);
         pthread_cond_broadcast(&s->changed);
     }
 }
@@ -106,23 +117,67 @@ int slab_pread(int fd, void *dst, size_t bytes, uint64_t offset, struct slab_io_
     return 0;
 }
 
+static int read_record(const struct slab_source *source, void *dst, size_t bytes,
+                       struct slab_io_account *account) {
+    int err = slab_pread(source->fd, dst, bytes, source->offset, account);
+    if (!err && source->verify_crc && crc32_z(0, dst, bytes) != source->crc) return EBADMSG;
+    return err;
+}
+
+static void io_push(q4_slab *s, uint32_t index, enum slab_lane lane) {
+    struct slot *slot = &s->slots[index];
+    struct io_queue *q = &s->io_queue[lane];
+    slot->lane = (uint8_t)lane;
+    slot->link = NONE;
+    slot->qprev = q->tail;
+    if (q->tail != NONE) s->slots[q->tail].link = index;
+    else q->head = index;
+    q->tail = index;
+}
+
+static void io_unlink(q4_slab *s, uint32_t index) {
+    struct slot *slot = &s->slots[index];
+    struct io_queue *q = &s->io_queue[slot->lane];
+    if (slot->qprev != NONE) s->slots[slot->qprev].link = slot->link;
+    else q->head = slot->link;
+    if (slot->link != NONE) s->slots[slot->link].qprev = slot->qprev;
+    else q->tail = slot->qprev;
+    slot->lane = LANE_NONE;
+}
+
+static uint32_t io_pop(q4_slab *s) {
+    for (unsigned lane = 0; lane < LANE_COUNT; ++lane) {
+        if (lane == LANE_BACKGROUND && s->bg_cap && s->bg_active >= s->bg_cap) continue;
+        uint32_t index = s->io_queue[lane].head;
+        if (index == NONE) continue;
+        io_unlink(s, index);
+        if (lane == LANE_BACKGROUND) {
+            s->slots[index].bg_run = 1;
+            ++s->bg_active;
+        } else if (s->io_queue[LANE_BACKGROUND].head != NONE) {
+            ++s->pf_stats.urgent_over_bg;
+        }
+        return index;
+    }
+    return NONE;
+}
+
 static void *io_worker(void *arg) {
     q4_slab *s = arg;
     pthread_mutex_lock(&s->lock);
     for (;;) {
-        while (s->io_head == NONE && !s->stopping) pthread_cond_wait(&s->io, &s->lock);
-        if (s->io_head == NONE) break;
-        uint32_t index = s->io_head;
+        uint32_t index;
+        while ((index = io_pop(s)) == NONE && !s->stopping) pthread_cond_wait(&s->io, &s->lock);
+        if (index == NONE) break;
         struct slot *slot = &s->slots[index];
-        s->io_head = slot->link;
-        if (s->io_head == NONE) s->io_tail = NONE;
         pthread_mutex_unlock(&s->lock);
         struct slab_io_account io = {0};
-        void *dst = s->data + (size_t)index * s->sizes.slot_bytes;
-        int err = slab_pread(slot->source.fd, dst, s->sizes.slot_bytes,
-                             slot->source.offset, slot->io_account ? &io : NULL);
-        if (!err && slot->source.verify_crc && crc32_z(0, dst, s->sizes.slot_bytes) != slot->source.crc)
-            err = EBADMSG;
+        struct slab_io_account *account = slot->io_account ? &io : NULL;
+        int err = read_record(&slot->source, s->data + (size_t)index * s->sizes.slot_bytes,
+                              s->sizes.slot_bytes, account);
+        if (!err && s->hi_stride)
+            err = read_record(&s->hi_sources[index], s->hi_data + (size_t)index * s->hi_stride,
+                              s->hi_stride, account);
         @autoreleasepool {
             pthread_mutex_lock(&s->lock);
             if (err && !atomic_load_explicit(&s->first_io_error, memory_order_relaxed))
@@ -138,10 +193,20 @@ static void *io_worker(void *arg) {
                 if (err && !a->first_error) a->first_error = err;
                 slot->io_account = NULL;
             }
+            if (slot->bg_run) {
+                slot->bg_run = 0;
+                --s->bg_active;
+            }
+            if (slot->pf) {
+                if (err) { slot->pf = 0; --s->pf_stats.live; }
+                else ++s->pf_stats.completed;
+            }
             if (err) {
                 slot->error = err;
                 slot->state = SLOT_FAILED;
-                if (!slot->pins) free_failed(s, index);
+                if (!slot->pins) free_slot_locked(s, index);
+            } else if (s->no_app_lru && !slot->pins) {
+                free_slot_locked(s, index);
             } else {
                 /* Allocate values in completion order under the same lock used
                  * for publication. A higher value cannot expose unfinished IO. */
@@ -164,16 +229,20 @@ static void rebase(q4_affine_view *v, uint64_t disk, uint64_t memory) {
 }
 
 void slab_touch_locked(q4_slab *s, struct expert_key key) {
+    if (s->no_app_lru) return;
     uint32_t index = s->lookup[find_bucket(s, key)];
     if (index != NONE && s->slots[index].state == SLOT_READY) {
         lru_remove(s, index);
         lru_front(s, index);
+        if (s->touched) s->touched[index] = s->generation;
     }
 }
 
 int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source source,
-                        bool pin, bool wait_for_slot, struct slab_io_account *account,
-                        enum slab_access *access, uint32_t *out) {
+                        const struct slab_source *hi_source,
+                        bool pin, bool wait_for_slot, bool urgent, struct slab_io_account *account,
+                        enum slab_access *access, uint32_t *out, struct expert_key *evicted) {
+    if (evicted) *evicted = (struct expert_key){.layer = UINT32_MAX};
     for (;;) {
         uint32_t index = s->lookup[find_bucket(s, key)];
         if (index != NONE) {
@@ -181,13 +250,30 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
             if (slot->state == SLOT_FAILED) return slot->error;
             if (pin && slot->pins == UINT64_MAX) return EOVERFLOW;
             *access = slot->state == SLOT_READY ? SLAB_READY : SLAB_PENDING;
-            lru_remove(s, index);
-            lru_front(s, index);
+            if (urgent && slot->state == SLOT_LOADING && slot->lane == LANE_BACKGROUND) {
+                io_unlink(s, index);
+                io_push(s, index, LANE_URGENT);
+                *access = SLAB_PROMOTED;
+                /* Idle workers may be parked on the background cap. */
+                pthread_cond_signal(&s->io);
+            }
+            if (urgent && slot->pf) {
+                slot->pf = 0;
+                --s->pf_stats.live;
+                if (slot->state == SLOT_READY) ++s->pf_stats.useful_ready;
+                else ++s->pf_stats.useful_late;
+            }
+            if (s->touched) s->touched[index] = s->generation;
+            if (!s->no_app_lru) {
+                lru_remove(s, index);
+                lru_front(s, index);
+            }
         } else {
             if (s->free_slot != NONE) {
                 index = s->free_slot;
                 s->free_slot = s->slots[index].link;
             } else {
+                if (s->no_app_lru) return EAGAIN;
                 for (index = s->lru_tail; index != NONE; index = s->slots[index].prev)
                     if (!s->slots[index].pins && s->slots[index].state == SLOT_READY) break;
                 if (index == NONE) {
@@ -195,16 +281,22 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
                     pthread_cond_wait(&s->changed, &s->lock);
                     continue;
                 }
+                if (evicted) *evicted = s->slots[index].key;
+                if (s->slots[index].pf) {
+                    s->slots[index].pf = 0;
+                    --s->pf_stats.live;
+                    ++s->pf_stats.wasted;
+                }
                 unindex(s, index);
             }
             s->slots[index] = (struct slot){.key = key, .state = SLOT_LOADING, .source = source,
-                                           .io_account = account, .link = NONE};
+                                           .io_account = account};
+            if (s->hi_stride) s->hi_sources[index] = *hi_source;
             if (account) ++account->pending;
             s->lookup[find_bucket(s, key)] = index;
             lru_front(s, index);
-            if (s->io_tail != NONE) s->slots[s->io_tail].link = index;
-            else s->io_head = index;
-            s->io_tail = index;
+            if (s->touched) s->touched[index] = s->generation;
+            io_push(s, index, urgent ? LANE_URGENT : LANE_BACKGROUND);
             ++s->io_pending;
             *access = SLAB_QUEUED;
             pthread_cond_signal(&s->io);
@@ -214,6 +306,127 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
         *out = index;
         return 0;
     }
+}
+
+void slab_prefetch_locked(q4_slab *s, struct expert_key key, struct slab_source source,
+                          const struct slab_source *hi_source) {
+    q4_slab_prefetch_stats *st = &s->pf_stats;
+    if (!s->pf_cap) return;
+    uint32_t index = s->lookup[find_bucket(s, key)];
+    if (index != NONE) {
+        struct slot *slot = &s->slots[index];
+        if (slot->state == SLOT_READY) {
+            ++st->resident_hits;
+            lru_remove(s, index);
+            lru_front(s, index);
+            s->touched[index] = s->generation;
+        } else if (slot->state == SLOT_LOADING) {
+            ++st->inflight_hits;
+        }
+        return;
+    }
+    /* The live cap follows the usable slot count, not the opened capacity: after a pressure shrink the
+     * same quarter-of-the-cache rule applies to what is actually resident. */
+    uint64_t live_cap = (uint64_t)s->active_slots / 4;
+    if (!live_cap) live_cap = 1;
+    if (live_cap > s->pf_cap) live_cap = s->pf_cap;
+    if (st->live >= live_cap) {
+        ++st->skipped_cap;
+        return;
+    }
+    if (s->free_slot != NONE) {
+        index = s->free_slot;
+        s->free_slot = s->slots[index].link;
+    } else {
+        /* Only experts untouched by this forward may be displaced: a prediction
+         * must never push out something the current token still needs. */
+        for (index = s->lru_tail; index != NONE; index = s->slots[index].prev)
+            if (!s->slots[index].pins && s->slots[index].state == SLOT_READY &&
+                s->touched[index] != s->generation) break;
+        if (index == NONE) {
+            ++st->skipped_nospace;
+            return;
+        }
+        if (s->slots[index].pf) {
+            s->slots[index].pf = 0;
+            --st->live;
+            ++st->wasted;
+        }
+        unindex(s, index);
+        ++st->evictions;
+    }
+    s->slots[index] = (struct slot){.key = key, .state = SLOT_LOADING, .source = source, .pf = 1};
+    if (s->hi_stride) s->hi_sources[index] = *hi_source;
+    s->lookup[find_bucket(s, key)] = index;
+    lru_front(s, index);
+    s->touched[index] = s->generation;
+    io_push(s, index, LANE_BACKGROUND);
+    ++s->io_pending;
+    ++st->issued;
+    if (++st->live > st->live_peak) st->live_peak = st->live;
+    pthread_cond_signal(&s->io);
+}
+
+void slab_prefetch_protect_locked(q4_slab *s, struct expert_key key) {
+    if (!s->pf_cap) return;
+    uint32_t index = s->lookup[find_bucket(s, key)];
+    if (index != NONE) s->touched[index] = s->generation;
+}
+
+void slab_prefetch_flush_locked(q4_slab *s) {
+    if (!s->pf_stats.live) return;
+    for (size_t i = 0; i < s->sizes.slots; ++i) {
+        if (!s->slots[i].pf) continue;
+        s->slots[i].pf = 0;
+        ++s->pf_stats.wasted;
+        /* A prediction nobody asked for this forward is the first victim next time. */
+        lru_remove(s, (uint32_t)i);
+        lru_back(s, (uint32_t)i);
+    }
+    s->pf_stats.live = 0;
+}
+
+int slab_prefetch_configure(q4_slab *s, uint64_t max_live, unsigned bg_cap) {
+    if (!s || s->no_app_lru || !s->hi_stride || !max_live) return EINVAL;
+    pthread_mutex_lock(&s->lock);
+    if (!s->touched) s->touched = calloc(s->sizes.slots, sizeof *s->touched);
+    int err = s->touched ? 0 : ENOMEM;
+    if (!err) {
+        uint64_t limit = s->sizes.slots / 4;
+        s->pf_cap = max_live < limit ? max_live : (limit ? limit : 1);
+        /* Leave at least one worker for urgent reads. */
+        unsigned most = s->worker_count > 1 ? s->worker_count - 1 : 1;
+        s->bg_cap = bg_cap && bg_cap < most ? bg_cap : most;
+        s->generation = 1;
+    }
+    pthread_mutex_unlock(&s->lock);
+    return err;
+}
+
+void slab_prefetch_begin_forward(q4_slab *s) {
+    pthread_mutex_lock(&s->lock);
+    if (s->pf_cap) {
+        ++s->generation;
+        slab_prefetch_flush_locked(s);
+    }
+    pthread_mutex_unlock(&s->lock);
+}
+
+q4_slab_prefetch_stats slab_prefetch_get_stats(q4_slab *s) {
+    pthread_mutex_lock(&s->lock);
+    q4_slab_prefetch_stats out = s->pf_stats;
+    out.unit_bytes = s->sizes.slot_bytes + s->hi_stride;
+    out.pf_cap = s->pf_cap;
+    out.bg_cap = s->bg_cap;
+    pthread_mutex_unlock(&s->lock);
+    return out;
+}
+
+void slab_prefetch_clear_stats(q4_slab *s) {
+    pthread_mutex_lock(&s->lock);
+    /* live is a gauge of slots still waiting for a demand request, not a counter. */
+    s->pf_stats = (q4_slab_prefetch_stats){.live = s->pf_stats.live, .live_peak = s->pf_stats.live};
+    pthread_mutex_unlock(&s->lock);
 }
 
 int q4_slab_acquire(q4_slab *s, uint32_t layer, bool mtp, uint32_t expert,
@@ -233,7 +446,7 @@ int q4_slab_acquire(q4_slab *s, uint32_t layer, bool mtp, uint32_t expert,
     ++s->cpu_pins;
     uint32_t index;
     enum slab_access access;
-    err = slab_acquire_locked(s, key, source, true, wait_for_slot, NULL, &access, &index);
+    err = slab_acquire_locked(s, key, source, NULL, true, wait_for_slot, false, NULL, &access, &index, NULL);
     if (err) --s->cpu_pins;
     pthread_mutex_unlock(&s->lock);
     if (err) return err;
@@ -278,11 +491,233 @@ id<MTLBuffer> q4_slab_buffer(q4_slab *s) { return s ? (__bridge id<MTLBuffer>)s-
 
 static void dispose(q4_slab *s) {
     if (s->buffer) CFRelease(s->buffer);  /* buffer deallocator owns the aligned allocation */
+    if (s->hi_buffer) CFRelease(s->hi_buffer);
     if (s->ready_event) CFRelease(s->ready_event);
+    if (s->adapt.lo_anchor) CFRelease(s->adapt.lo_anchor);  /* anchor deallocators own the regions */
+    if (s->adapt.hi_anchor) CFRelease(s->adapt.hi_anchor);
+    if (s->adapt.device) CFRelease(s->adapt.device);
     free(s->slots);
     free(s->lookup);
+    free(s->hi_sources);
     free(s->gpu_pins);
+    free(s->touched);
     free(s);
+}
+
+/* Pressure-adaptive capacity. The regions are anonymous mmaps at full capacity;
+ * the Metal buffers bound to GPU work are prefix wrappers over them. Metal wires
+ * the whole range of a NoCopy buffer on first GPU use, so the tail of the
+ * regions can only be handed back (MADV_FREE_REUSABLE) once the larger wrapper
+ * has been released and unwired; reclaim passes verify per-page dirtiness. */
+enum { RECLAIM_SETTLE_NS = 700000000, RECLAIM_RETRY_NS = 400000000, RECLAIM_MAX_PASSES = 12,
+       RECLAIM_DIRTY_DIVISOR = 64 };
+
+static uint64_t uptime_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+static int adapt_region(id<MTLDevice> device, size_t bytes, unsigned char **region, void **anchor) {
+    void *base = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (base == MAP_FAILED) return errno;
+    id<MTLBuffer> owner = [device newBufferWithBytesNoCopy:base length:bytes
+                                                   options:MTLResourceStorageModeShared
+                                               deallocator:^(void *p, NSUInteger length) { munmap(p, length); }];
+    if (!owner) { munmap(base, bytes); return ENOMEM; }
+    *region = base;
+    *anchor = (__bridge_retained void *)owner;
+    return 0;
+}
+
+static id<MTLBuffer> adapt_wrap(const q4_slab *s, unsigned char *region, size_t bytes) {
+    return [(__bridge id<MTLDevice>)s->adapt.device newBufferWithBytesNoCopy:region length:bytes
+                                                                     options:MTLResourceStorageModeShared
+                                                                 deallocator:nil];
+}
+
+static int adapt_init(q4_slab *s, id<MTLDevice> device, size_t count, size_t stride, size_t hi_stride) {
+    struct slab_adapt *a = &s->adapt;
+    a->device = (__bridge_retained void *)device;
+    int err = adapt_region(device, count * stride, &a->lo_region, &a->lo_anchor);
+    if (!err) err = adapt_region(device, count * hi_stride, &a->hi_region, &a->hi_anchor);
+    if (err) return err;
+    id<MTLBuffer> lo = adapt_wrap(s, a->lo_region, count * stride);
+    id<MTLBuffer> hi = adapt_wrap(s, a->hi_region, count * hi_stride);
+    if (!lo || !hi) return ENOMEM;
+    s->data = a->lo_region;
+    s->hi_data = a->hi_region;
+    s->buffer = (__bridge_retained void *)lo;
+    s->hi_buffer = (__bridge_retained void *)hi;
+    a->dropped_from = a->madvised_from = count;
+    a->enabled = true;
+    return 0;
+}
+
+/* Dirty bytes in [base, base+bytes); an unanswerable query counts as all dirty. */
+static uint64_t dirty_bytes(const void *base, size_t bytes) {
+    const size_t page = (size_t)getpagesize();
+    int info[4096];
+    uint64_t dirty = 0;
+    for (size_t off = 0; off < bytes;) {
+        size_t chunk = bytes - off < sizeof info / sizeof *info * page ? bytes - off : sizeof info / sizeof *info * page;
+        mach_vm_size_t n = chunk / page;
+        if (mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)((uintptr_t)base + off), chunk,
+                                     (mach_vm_address_t)(uintptr_t)info, &n))
+            return bytes;
+        for (mach_vm_size_t i = 0; i < n; ++i) if (info[i] & VM_PAGE_QUERY_PAGE_DIRTY) dirty += page;
+        off += chunk;
+    }
+    return dirty;
+}
+
+static void relocate_slot(q4_slab *s, uint32_t src, uint32_t dst) {
+    memcpy(s->data + (size_t)dst * s->sizes.slot_bytes, s->data + (size_t)src * s->sizes.slot_bytes,
+           s->sizes.slot_bytes);
+    memcpy(s->hi_data + (size_t)dst * s->hi_stride, s->hi_data + (size_t)src * s->hi_stride, s->hi_stride);
+    s->hi_sources[dst] = s->hi_sources[src];
+    if (s->touched) { s->touched[dst] = s->touched[src]; s->touched[src] = 0; }
+    const struct slot moved = s->slots[src];
+    s->lookup[find_bucket(s, moved.key)] = dst; /* still reached through src's slot record */
+    s->slots[dst] = moved;
+    if (moved.prev != NONE) s->slots[moved.prev].next = dst;
+    else s->lru_head = dst;
+    if (moved.next != NONE) s->slots[moved.next].prev = dst;
+    else s->lru_tail = dst;
+}
+
+int slab_resize_locked(q4_slab *s, size_t target, int (*quiesce)(void *), void *ctx,
+                       q4_slab_resize_report *report) {
+    struct slab_adapt *a = &s->adapt;
+    if (!a->enabled) return ENOTSUP;
+    const size_t capacity = s->sizes.slots, from = s->active_slots;
+    const size_t stride = s->sizes.slot_bytes, hi_stride = s->hi_stride;
+    if (report) *report = (q4_slab_resize_report){.from_slots = from, .to_slots = from};
+    if (!target || target > capacity) return EINVAL;
+    /* Safe point: no queued/active read, no submitted GPU use, nothing the owner
+     * still has running. The lock is released while waiting, so only a thread
+     * that submits work could invalidate this; the decode thread is the caller. */
+    for (;;) {
+        int rc = quiesce ? quiesce(ctx) : 0;
+        if (rc && rc != EAGAIN) return rc;
+        if (!rc && !s->io_pending && s->gpu_free_count == s->gpu_limit) break;
+        pthread_cond_wait(&s->changed, &s->lock);
+    }
+    if (target == from) return 0;
+    if (s->cpu_pins) return EBUSY;
+    size_t live = 0;
+    for (uint32_t i = s->lru_head; i != NONE; i = s->slots[i].next) {
+        if (s->slots[i].pins || s->slots[i].state != SLOT_READY) return EBUSY;
+        ++live;
+    }
+    id<MTLBuffer> lo = adapt_wrap(s, a->lo_region, target * stride);
+    id<MTLBuffer> hi = adapt_wrap(s, a->hi_region, target * hi_stride);
+    if (!lo || !hi) return ENOMEM;
+    unsigned char *used = target < from ? calloc(from, 1) : NULL;
+    if (target < from && !used) return ENOMEM;
+
+    size_t evicted = 0, relocated = 0;
+    uint64_t relocate_ns = 0;
+    if (target < from) {
+        const uint64_t begin = uptime_ns();
+        /* Evict from the LRU tail down to the new capacity, then compact the
+         * survivors that sit above it into free slots below it. */
+        while (live > target) {
+            const uint32_t victim = s->lru_tail;
+            if (s->slots[victim].pf) { /* an unconsumed prefetch dropped by a shrink */
+                s->slots[victim].pf = 0;
+                --s->pf_stats.live;
+                ++s->pf_stats.wasted;
+            }
+            unindex(s, victim); --live; ++evicted;
+        }
+        for (uint32_t i = s->lru_head; i != NONE; i = s->slots[i].next) used[i] = 1;
+        uint32_t dst = 0;
+        for (uint32_t src = (uint32_t)target; src < from; ++src) {
+            if (!used[src]) continue;
+            while (used[dst]) ++dst;
+            relocate_slot(s, src, dst);
+            used[src] = 0;
+            used[dst] = 1;
+            ++relocated;
+        }
+        s->free_slot = NONE;
+        for (uint32_t i = (uint32_t)target; i-- > 0;)
+            if (!used[i]) { s->slots[i] = (struct slot){.link = s->free_slot}; s->free_slot = i; }
+        for (size_t i = target; i < from; ++i) s->slots[i] = (struct slot){.prev = NONE, .next = NONE, .link = NONE};
+        free(used);
+        relocate_ns = uptime_ns() - begin;
+    } else {
+        if (a->madvised_from < target) { /* pages above may be marked reusable: take them back */
+            const size_t first = a->madvised_from > from ? a->madvised_from : from;
+            madvise(a->lo_region + first * stride, (target - first) * stride, MADV_FREE_REUSE);
+            madvise(a->hi_region + first * hi_stride, (target - first) * hi_stride, MADV_FREE_REUSE);
+            a->stats.restored_bytes += (target - first) * (stride + hi_stride);
+            a->madvised_from = target;
+        }
+        if (a->dropped_from < target) a->dropped_from = target;
+        for (size_t i = target; i-- > from;) {
+            s->slots[i] = (struct slot){.link = s->free_slot};
+            s->free_slot = (uint32_t)i;
+        }
+    }
+    void *old_lo = s->buffer, *old_hi = s->hi_buffer;
+    s->buffer = (__bridge_retained void *)lo;
+    s->hi_buffer = (__bridge_retained void *)hi;
+    CFRelease(old_lo);
+    CFRelease(old_hi);
+    s->active_slots = target;
+    if (target < from) {
+        a->attempts = 0;
+        a->next_attempt_ns = uptime_ns() + RECLAIM_SETTLE_NS;
+    }
+    ++a->stats.resizes;
+    a->stats.evicted_slots += evicted;
+    a->stats.relocated_slots += relocated;
+    a->stats.relocated_bytes += relocated * (stride + hi_stride);
+    if (report) *report = (q4_slab_resize_report){.from_slots = from, .to_slots = target, .evicted = evicted,
+        .relocated = relocated, .relocated_bytes = relocated * (stride + hi_stride), .relocate_ns = relocate_ns};
+    return 0;
+}
+
+uint64_t slab_reclaim_due_ns_locked(const q4_slab *s) {
+    const struct slab_adapt *a = &s->adapt;
+    return a->enabled && a->dropped_from > s->active_slots && a->attempts < RECLAIM_MAX_PASSES
+               ? a->next_attempt_ns : 0;
+}
+
+bool slab_reclaim_locked(q4_slab *s, uint64_t now_ns, q4_slab_reclaim_report *report) {
+    struct slab_adapt *a = &s->adapt;
+    const uint64_t due = slab_reclaim_due_ns_locked(s);
+    if (!due || now_ns < due) return false;
+    const size_t first = s->active_slots, count = a->dropped_from - first;
+    const size_t lo_bytes = count * s->sizes.slot_bytes, hi_bytes = count * s->hi_stride;
+    unsigned char *lo = a->lo_region + first * s->sizes.slot_bytes, *hi = a->hi_region + first * s->hi_stride;
+    madvise(lo, lo_bytes, MADV_FREE_REUSABLE);
+    madvise(hi, hi_bytes, MADV_FREE_REUSABLE);
+    if (first < a->madvised_from) a->madvised_from = first;
+    const uint64_t dirty = dirty_bytes(lo, lo_bytes) + dirty_bytes(hi, hi_bytes);
+    const bool verified = dirty <= (lo_bytes + hi_bytes) / RECLAIM_DIRTY_DIVISOR;
+    ++a->attempts;
+    ++a->stats.reclaim_passes;
+    if (a->attempts > 1) ++a->stats.reclaim_retries;
+    a->stats.tail_dirty_bytes = dirty;
+    if (report) *report = (q4_slab_reclaim_report){.bytes = lo_bytes + hi_bytes, .dirty_bytes = dirty,
+                                                  .attempts = a->attempts, .verified = verified};
+    if (verified) {
+        a->stats.reclaimed_bytes += lo_bytes + hi_bytes;
+        a->dropped_from = first;
+        a->attempts = 0;
+    } else {
+        a->next_attempt_ns = now_ns + RECLAIM_RETRY_NS;
+    }
+    return true;
+}
+
+void slab_capacity_stats_locked(const q4_slab *s, q4_slab_capacity_stats *out) {
+    const struct slab_adapt *a = &s->adapt;
+    *out = a->stats;
+    out->capacity_slots = s->sizes.slots;
+    out->active_slots = s->active_slots;
+    for (uint32_t i = s->lru_head; i != NONE; i = s->slots[i].next) ++out->live_slots;
+    out->pending_bytes = a->enabled && a->dropped_from > s->active_slots
+                             ? (a->dropped_from - s->active_slots) * (s->sizes.slot_bytes + s->hi_stride) : 0;
 }
 
 int q4_slab_destroy(q4_slab *s) {
@@ -348,7 +783,7 @@ int q4_slab_create(const packfmt *pack, id<MTLDevice> device,
     uint64_t expert_count;
     err = configure_expert_files(pack, &expert_count);
     if (err) return err;
-    return slab_create(pack, device, o, probe.blob.bytes, expert_count, out);
+    return slab_create(pack, device, o, probe.blob.bytes, 0, expert_count, false, out);
 }
 
 id<MTLBuffer> slab_alloc_buffer(id<MTLDevice> device, size_t length, int *error) {
@@ -378,43 +813,70 @@ id<MTLBuffer> slab_alloc_buffer(id<MTLDevice> device, size_t length, int *error)
 }
 
 int slab_create(const packfmt *pack, id<MTLDevice> device, const q4_slab_options *o,
-                uint64_t stride, uint64_t expert_count, q4_slab **out) {
+                uint64_t stride, uint64_t hi_stride, uint64_t slot_limit, bool no_app_lru,
+                q4_slab **out) {
     size_t page = (size_t)getpagesize();
     q4_slab_plan_info plan;
-    int err = q4_slab_plan(o, stride, &plan);
+    int err = slab_plan(o, stride, hi_stride, &plan);
     if (err) return err;
     unsigned workers = slab_workers(o);
     uint32_t gpu_pins = slab_gpu_pins(o);
     size_t stack_bytes = slab_stack_size(page);
     uint64_t count = plan.slots;
     uint64_t device_slots = device.maxBufferLength / stride;
-    if (!device_slots) return ENOSPC;
     if (count > device_slots) count = device_slots;
-    if (count > expert_count) count = expert_count;
+    if (hi_stride) {
+        device_slots = device.maxBufferLength / hi_stride;
+        if (count > device_slots) count = device_slots;
+    }
+    if (count > slot_limit) count = slot_limit;
     if (!count) return ENOSPC;
+    if (o->pressure_adapt && (!hi_stride || no_app_lru || page < Q4_FILE_PAGE_BYTES || stride % page ||
+                              hi_stride % page))
+        return ENOTSUP;
 
     q4_slab *s = calloc(1, sizeof *s);
     if (!s) return ENOMEM;
     s->pack = pack;
+    s->hi_stride = hi_stride;
+    s->no_app_lru = no_app_lru;
+    s->active_slots = count;
     atomic_init(&s->first_io_error, 0);
     s->sizes = (q4_slab_sizes){.slots = count, .slot_bytes = stride, .slab_bytes = count * stride,
-                             .reserved_bytes = plan.reserved_total,
-                             .metadata_bytes = plan.metadata_bytes - (plan.slots - count) * slab_slot_metadata()};
-    s->io_head = s->io_tail = s->lru_head = s->lru_tail = NONE;
+                             .reserved_bytes = plan.reserved_total + count * hi_stride,
+                             .metadata_bytes = plan.metadata_bytes -
+                                               (plan.slots - count) * slab_slot_metadata(hi_stride != 0)};
+    s->lru_head = s->lru_tail = NONE;
+    for (unsigned lane = 0; lane < LANE_COUNT; ++lane) s->io_queue[lane] = (struct io_queue){NONE, NONE};
     s->buckets = 2 * (size_t)count;
     s->gpu_free_count = s->gpu_limit = gpu_pins;
     s->slots = calloc(count, sizeof *s->slots);
     s->lookup = malloc(s->buckets * sizeof *s->lookup);
     s->gpu_pins = calloc(gpu_pins, sizeof *s->gpu_pins);
     if (!s->slots || !s->lookup || !s->gpu_pins) { dispose(s); return ENOMEM; }
+    if (hi_stride) {
+        s->hi_sources = malloc(count * sizeof *s->hi_sources);
+        if (!s->hi_sources) { dispose(s); return ENOMEM; }
+    }
     for (uint32_t i = 0; i < count; ++i) s->slots[i].link = i + 1 == count ? NONE : i + 1;
     for (uint32_t i = 0; i < gpu_pins; ++i) s->gpu_pins[i].next = i + 1 == gpu_pins ? NONE : i + 1;
     memset(s->lookup, 0xff, s->buckets * sizeof *s->lookup);
 
-    id<MTLBuffer> buffer = slab_alloc_buffer(device, s->sizes.slab_bytes, &err);
-    if (!buffer) { dispose(s); return err; }
-    s->data = buffer.contents;
-    s->buffer = (__bridge_retained void *)buffer;
+    if (o->pressure_adapt) {
+        err = adapt_init(s, device, count, stride, hi_stride);
+        if (err) { dispose(s); return err; }
+    } else {
+        id<MTLBuffer> buffer = slab_alloc_buffer(device, s->sizes.slab_bytes, &err);
+        if (!buffer) { dispose(s); return err; }
+        s->data = buffer.contents;
+        s->buffer = (__bridge_retained void *)buffer;
+        if (hi_stride) {
+            id<MTLBuffer> high = slab_alloc_buffer(device, count * hi_stride, &err);
+            if (!high) { dispose(s); return err; }
+            s->hi_data = high.contents;
+            s->hi_buffer = (__bridge_retained void *)high;
+        }
+    }
     id<MTLSharedEvent> ready = [device newSharedEvent];
     if (!ready) { dispose(s); return ENOTSUP; }
     s->ready_event = (__bridge_retained void *)ready;

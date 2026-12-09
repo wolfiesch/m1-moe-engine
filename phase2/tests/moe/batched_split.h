@@ -259,6 +259,64 @@ static void check_batched_split(id<MTLDevice> device, id<MTLCommandQueue> queue,
     }
     free(legacy_projections);
     for (unsigned id = 0; id < s.experts; ++id) { r[id] = s.experts-1-id; h[id] = 1; }
+    {
+        /* Whole-expert LRU: high records live in ready[id] slots at high_offset == 0. */
+        const size_t hi_stride = pack.split.geometry->hi_stride;
+        id<MTLBuffer> whole_hi = buffer(device, s.experts * hi_stride);
+        for (unsigned id = 0; id < s.experts; ++id) {
+            memcpy((uint8_t *)whole_hi.contents + (size_t)r[id] * hi_stride,
+                   (const uint8_t *)pack.high.contents + pack.split.high_offset + (size_t)id * hi_stride,
+                   hi_stride);
+        }
+        moe_split_buffers wsplit = pack.split;
+        wsplit.high = whole_hi;
+        wsplit.high_offset = 0;
+        wsplit.high_present = nil;
+        wsplit.high_present_offset = 0;
+        wsplit.eligible = nil;
+        wsplit.eligible_offset = 0;
+        wsplit.policy = MOE_SPLIT_BOUNDED_BOTTOM;
+        wsplit.whole_expert_lru = true;
+        wsplit.layer = 0;
+        wsplit.midpoint_gain = 1.0f;
+        memset(ws_a.contents, 0xff, ws_a.length); memset(ws_b.contents, 0xff, ws_b.length);
+        memset(out_a.contents, 0xff, out_a.length); memset(out_b.contents, 0xff, out_b.length);
+        memset(verdict_a.contents, 0xff, verdict_a.length); memset(verdict_b.contents, 0xff, verdict_b.length);
+        id<MTLCommandBuffer> wcmd = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> we = [wcmd computeCommandEncoder];
+        wsplit.verdicts = verdict_a;
+        require(moe_encode_router(m, we, c->resident, &a, ROWS), "whole-lru scalar router failed");
+        [we endEncoding];
+        we = [wcmd computeCommandEncoder];
+        require(moe_encode_split_experts(m, we, c->resident, &wsplit, &a, ROWS), "whole-lru scalar split failed");
+        [we endEncoding];
+        we = [wcmd computeCommandEncoder];
+        wsplit.verdicts = verdict_b;
+        require(moe_encode_router(m, we, c->resident, &b, ROWS), "whole-lru grouped router failed");
+        [we endEncoding];
+        we = [wcmd computeCommandEncoder];
+        require(moe_encode_batched_split_experts(m, we, c->resident, &wsplit, &b, ROWS), "whole-lru grouped split failed");
+        finish(wcmd, we);
+        require(memchr(work + w.bytes, 0, grouped.bytes - w.bytes) != NULL, "whole-lru grouped split did not plan");
+        require(!memcmp(contents_at(out_a, OUT_A_OFF), out, out_bytes), "whole-lru grouped vs scalar split drift");
+        printf("split_grouped_case=whole-expert-lru rows=%d parity=bitwise\n", ROWS);
+        /* active_k subset parity (top-4 of 8) on grouped split vs scalar split. */
+        wsplit.active_k = 4;
+        memset(ws_a.contents, 0xff, ws_a.length); memset(ws_b.contents, 0xff, ws_b.length);
+        memset(out_a.contents, 0xff, out_a.length); memset(out_b.contents, 0xff, out_b.length);
+        memset(verdict_a.contents, 0xff, verdict_a.length); memset(verdict_b.contents, 0xff, verdict_b.length);
+        wcmd = [queue commandBuffer];
+        we = [wcmd computeCommandEncoder];
+        wsplit.verdicts = verdict_a;
+        require(moe_encode_split(m, we, c->resident, &wsplit, &a, ROWS), "active_k scalar split failed");
+        [we endEncoding];
+        we = [wcmd computeCommandEncoder];
+        wsplit.verdicts = verdict_b;
+        require(moe_encode_batched_split(m, we, c->resident, &wsplit, &b, ROWS), "active_k grouped split failed");
+        finish(wcmd, we);
+        require(!memcmp(contents_at(out_a, OUT_A_OFF), out, out_bytes), "active_k grouped vs scalar split drift");
+        printf("split_grouped_case=whole-expert-lru-active-k4 rows=%d parity=bitwise\n", ROWS);
+    }
     reject_split_gains("moe_encode_batched_split (B9)", moe_encode_batched_split, m, c->resident, split, &b, ROWS);
     reject_split_gains("moe_encode_batched_split (B1)", moe_encode_batched_split, m, c->resident, split, &b, 1);
     id<MTLCommandBuffer> cmd = [queue commandBuffer];

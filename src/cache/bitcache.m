@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <time.h>
 
 struct q4_bitcache_command {
     q4_bitcache *owner;
@@ -25,7 +26,7 @@ struct q4_bitcache_command {
 struct q4_bitcache {
     q4_slab *slab;
     q4bp *split;
-    void **hi_layers;
+    void **hi_layers;         /* split mode: one mapped high-plane buffer per sidecar layer; NULL in whole-expert mode */
     size_t keys;
     unsigned commands;
     q4_bitcache_sizes sizes;
@@ -103,6 +104,8 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
     if (!out) return EINVAL;
     *out = NULL;
     if (!base_directory || !sidecar_directory || !device || !options || options->commands > 64) return EINVAL;
+    if (options->no_app_lru && (options->whole_expert_lru || !options->inflight_slots)) return EINVAL;
+    if (options->slab.pressure_adapt && !options->whole_expert_lru) return EINVAL;
     unsigned commands = options->commands ? options->commands : 4;
     q4bp *split;
     int err = split_error(q4bp_open(sidecar_directory, base_directory, &split, NULL, 0));
@@ -110,17 +113,19 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
     const q4bp_info *info = q4bp_get_info(split);
     const q4bp_geometry *g = &info->geometry;
     if (!info->base_verified || !info->layer_count || !g->experts || g->lo_stride != g->lo_blob_bytes ||
+        !g->hi_stride || g->hi_stride != g->hi_record_bytes ||
         info->key_count != (uint64_t)info->layer_count * g->experts) {
         q4bp_close(split);
         return EINVAL;
     }
-    uint64_t hi_layer, hi_bytes, table, lookup_bytes, overhead;
+    uint64_t hi_layer = 0, hi_bytes = 0, table, lookup_bytes, overhead;
+    uint64_t hi_stride = options->whole_expert_lru ? g->hi_stride : 0;
     uint64_t page = (uint64_t)getpagesize();
-    size_t control = sizeof(q4_bitcache) + commands * sizeof(q4_bitcache_command), hi_handles;
+    size_t control = sizeof(q4_bitcache) + commands * sizeof(q4_bitcache_command), hi_handles = 0;
     q4_slab_options slab_options = options->slab;
-    if (__builtin_mul_overflow(g->hi_stride, g->experts, &hi_layer) ||
-        __builtin_mul_overflow(hi_layer, info->layer_count, &hi_bytes) ||
-        __builtin_mul_overflow(info->layer_count, sizeof(void *), &hi_handles) ||
+    if ((!hi_stride && (__builtin_mul_overflow(g->hi_stride, g->experts, &hi_layer) ||
+                        __builtin_mul_overflow(hi_layer, info->layer_count, &hi_bytes) ||
+                        __builtin_mul_overflow(info->layer_count, sizeof(void *), &hi_handles))) ||
         __builtin_mul_overflow(info->key_count, sizeof(uint32_t), &table) ||
         __builtin_add_overflow(table, page - 1, &lookup_bytes) ||
         __builtin_mul_overflow(lookup_bytes / page * page, commands, &overhead) ||
@@ -133,18 +138,17 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
         return EOVERFLOW;
     }
     lookup_bytes = lookup_bytes / page * page;
-    if (!hi_layer || hi_layer > device.maxBufferLength || lookup_bytes > device.maxBufferLength) {
+    if ((!hi_stride && (!hi_layer || hi_layer > device.maxBufferLength)) || lookup_bytes > device.maxBufferLength) {
         q4bp_close(split);
         return ENOSPC;
     }
-    if (g->hi_first % page || hi_layer % page) {
+    if (!hi_stride && (g->hi_first % page || hi_layer % page)) {
         q4bp_close(split);
         return EINVAL;
     }
     q4_slab_plan_info plan;
-    err = q4_slab_plan(&slab_options, g->lo_stride, &plan);
+    err = slab_plan(&slab_options, g->lo_stride, hi_stride, &plan);
     if (err) { q4bp_close(split); return err; }
-
     q4_bitcache *cache = calloc(1, control);
     if (!cache) { q4bp_close(split); return ENOMEM; }
     cache->split = split;
@@ -152,15 +156,21 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
     cache->commands = commands;
     cache->sizes = (q4_bitcache_sizes){.layers = info->layer_count, .experts_per_layer = g->experts,
         .hi_bytes = hi_bytes, .hi_layer_bytes = hi_layer, .command_metadata_bytes = overhead};
-    cache->hi_layers = calloc(1, hi_handles);
-    if (!cache->hi_layers) { err = ENOMEM; goto fail; }
-
     uint64_t present = 0;
+    if (!hi_stride) {
+        cache->hi_layers = calloc(1, hi_handles);
+        if (!cache->hi_layers) { err = ENOMEM; goto fail; }
+    }
     for (uint32_t slot = 0; slot < info->layer_count; ++slot) {
         q4bp_layer_view view;
         if ((err = split_error(q4bp_layer(split, slot, &view)))) goto fail;
-        if ((err = slab_nocache(view.lo_fd))) goto fail;
+        if (!options->allow_os_cache && (err = slab_nocache(view.lo_fd))) goto fail;
         present += view.experts_present;
+        if (hi_stride) {
+            /* Whole-expert hi records are read into slab slots, bypassing the page cache like the lo blobs. */
+            if (!options->allow_os_cache && (err = slab_nocache(view.hi_fd))) goto fail;
+            continue;
+        }
 
         /* The reader validated the extent. Map only expert data, preserving
          * sparse holes and allowing the OS to page high weights on demand. */
@@ -173,9 +183,13 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
         if (!hi) { munmap(base, length); err = ENOMEM; goto fail; }
         cache->hi_layers[slot] = (__bridge_retained void *)hi;
     }
-    err = slab_create(NULL, device, &slab_options, g->lo_stride, present, &cache->slab);
+    uint64_t slot_limit = present;
+    if (options->no_app_lru && slot_limit > options->inflight_slots) slot_limit = options->inflight_slots;
+    err = slab_create(NULL, device, &slab_options, g->lo_stride, hi_stride, slot_limit,
+                      options->no_app_lru, &cache->slab);
     if (err) goto fail;
     cache->sizes.low = q4_slab_get_sizes(cache->slab);
+    if (hi_stride) cache->sizes.hi_bytes = hi_stride * cache->sizes.low.slots;
     for (unsigned i = 0; i < commands; ++i) {
         id<MTLBuffer> buffer = slab_alloc_buffer(device, (size_t)lookup_bytes, &err);
         if (!buffer) goto fail;
@@ -183,7 +197,7 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
         cache->records[i].buffer = (__bridge_retained void *)buffer;
         cache->records[i].table = buffer.contents;
     }
-    prefetch_high_layers(cache);
+    if (cache->hi_layers) prefetch_high_layers(cache);
     *out = cache;
     return 0;
 fail:
@@ -192,8 +206,12 @@ fail:
     return err;
 }
 
+id<MTLBuffer> q4_bitcache_hi_buffer(q4_bitcache *cache) {
+    return cache && cache->slab ? (__bridge id<MTLBuffer>)cache->slab->hi_buffer : nil;
+}
+
 id<MTLBuffer> q4_bitcache_hi_layer_buffer(q4_bitcache *cache, uint32_t slot) {
-    return cache && slot < cache->sizes.layers ? (__bridge id<MTLBuffer>)cache->hi_layers[slot] : nil;
+    return cache && cache->hi_layers && slot < cache->sizes.layers ? (__bridge id<MTLBuffer>)cache->hi_layers[slot] : nil;
 }
 
 id<MTLBuffer> q4_bitcache_lo_buffer(q4_bitcache *cache) { return cache ? q4_slab_buffer(cache->slab) : nil; }
@@ -224,29 +242,94 @@ int q4_bitcache_begin(q4_bitcache *cache, q4_bitcache_command **out) {
     return *out ? 0 : EAGAIN;
 }
 
-static int request_locked(q4_bitcache_command *cmd, q4_bitcache_key key, bool pin, uint32_t *out) {
-    q4_bitcache *cache = cmd->owner;
+/* Resolve the lo/hi sources for a key; EINVAL if the sidecar geometry does not
+ * match the slab. Needs no slab lock beyond the callers' existing use. */
+static int resolve_sources(const q4_bitcache *cache, q4_bitcache_key key,
+                           struct slab_source *source, struct slab_source *hi_source) {
+    q4_slab *s = cache->slab;
     q4bp_expert_view view;
     int err = split_error(q4bp_expert(cache->split, key.layer, key.expert, &view));
+    if (err) return err;
+    if (view.lo_blob.bytes != s->sizes.slot_bytes || (s->hi_stride && view.hi_record.bytes != s->hi_stride))
+        return EINVAL;
+    *source = (struct slab_source){.fd = view.lo_fd, .offset = view.lo_blob.offset,
+                                   .verify_crc = true, .crc = view.lo_crc32};
+    if (s->hi_stride)
+        *hi_source = (struct slab_source){.fd = view.hi_fd, .offset = view.hi_record.offset,
+                                          .verify_crc = true, .crc = view.hi_crc32};
+    return 0;
+}
+
+static int request_locked(q4_bitcache_command *cmd, q4_bitcache_key key, bool pin, bool urgent, uint32_t *out,
+                          q4_cache_trace_note *note) {
+    q4_bitcache *cache = cmd->owner;
+    q4_slab *s = cache->slab;
+    struct slab_source source, hi_source;
+    int err = resolve_sources(cache, key, &source, &hi_source);
     if (!err) {
-        if (view.lo_blob.bytes != cache->sizes.low.slot_bytes) {
-            ++cmd->stats.rejected;
-            return EINVAL;
-        }
-        struct slab_source source = {.fd = view.lo_fd, .offset = view.lo_blob.offset,
-                                     .verify_crc = true, .crc = view.lo_crc32};
         enum slab_access access;
-        err = slab_acquire_locked(cache->slab, slab_key(key), source, pin, false, &cmd->io, &access, out);
+        struct expert_key victim;
+        err = slab_acquire_locked(s, slab_key(key), source, s->hi_stride ? &hi_source : NULL,
+                                  pin, false, urgent, &cmd->io, &access, out, note ? &victim : NULL);
         if (!err) {
             if (access == SLAB_READY) ++cmd->stats.ready_hits;
-            if (access == SLAB_PENDING) ++cmd->stats.dedup_pending;
+            if (access == SLAB_PENDING || access == SLAB_PROMOTED) ++cmd->stats.dedup_pending;
+            if (access == SLAB_PROMOTED) ++cmd->stats.promoted;
             if (access == SLAB_QUEUED) ++cmd->stats.queued;
+            if (note) {
+                *note = (q4_cache_trace_note){.access = access == SLAB_READY ? Q4_XTRACE_HIT :
+                                                        access == SLAB_PENDING ? Q4_XTRACE_PENDING :
+                                                        access == SLAB_PROMOTED ? Q4_XTRACE_PROMOTED : Q4_XTRACE_MISS};
+                if (access == SLAB_QUEUED && victim.layer != UINT32_MAX)
+                    *note = (q4_cache_trace_note){.access = Q4_XTRACE_MISS, .evicted = 1,
+                                                  .victim_layer = (uint16_t)victim.layer,
+                                                  .victim_expert = (uint16_t)victim.expert};
+            }
             return 0;
         }
     }
     if (err == EAGAIN) ++cmd->stats.backpressure;
     else ++cmd->stats.rejected;
     return err;
+}
+
+int q4_bitcache_prefetch_configure(q4_bitcache *cache, uint64_t max_live, unsigned bg_cap) {
+    return cache ? slab_prefetch_configure(cache->slab, max_live, bg_cap) : EINVAL;
+}
+
+void q4_bitcache_prefetch_begin_forward(q4_bitcache *cache) {
+    if (cache) slab_prefetch_begin_forward(cache->slab);
+}
+
+int q4_bitcache_prefetch_whole(q4_bitcache *cache, const q4_bitcache_key *keys, size_t count,
+                               const q4_bitcache_key *protect, size_t protect_count) {
+    if (!cache || (!keys && count) || (!protect && protect_count)) return EINVAL;
+    q4_slab *s = cache->slab;
+    for (size_t i = 0; i < count; ++i) if (!valid_key(cache, keys[i])) return ENOENT;
+    for (size_t i = 0; i < protect_count; ++i) if (!valid_key(cache, protect[i])) return ENOENT;
+    int result = 0;
+    pthread_mutex_lock(&s->lock);
+    for (size_t i = 0; i < protect_count; ++i) slab_prefetch_protect_locked(s, slab_key(protect[i]));
+    for (size_t i = 0; i < count; ++i) {
+        struct slab_source source, hi_source;
+        int err = resolve_sources(cache, keys[i], &source, &hi_source);
+        if (err) {
+            ++s->pf_stats.rejected;
+            if (!result) result = err;
+            continue;
+        }
+        slab_prefetch_locked(s, slab_key(keys[i]), source, &hi_source);
+    }
+    pthread_mutex_unlock(&s->lock);
+    return result;
+}
+
+void q4_bitcache_prefetch_clear_stats(q4_bitcache *cache) {
+    if (cache) slab_prefetch_clear_stats(cache->slab);
+}
+
+q4_slab_prefetch_stats q4_bitcache_get_prefetch_stats(const q4_bitcache *cache) {
+    return cache ? slab_prefetch_get_stats(cache->slab) : (q4_slab_prefetch_stats){0};
 }
 
 int q4_bitcache_prefetch(q4_bitcache_command *cmd, const q4_bitcache_key *keys, size_t count) {
@@ -256,7 +339,7 @@ int q4_bitcache_prefetch(q4_bitcache_command *cmd, const q4_bitcache_key *keys, 
     pthread_mutex_lock(&s->lock);
     for (size_t i = 0; i < count; ++i) {
         uint32_t index;
-        int rc = request_locked(cmd, keys[i], false, &index);
+        int rc = request_locked(cmd, keys[i], false, false, &index, NULL);
         if (rc && (!result || result == EAGAIN)) result = rc;
     }
     pthread_mutex_unlock(&s->lock);
@@ -327,9 +410,13 @@ static void mark_ready(q4_bitcache_command *cmd, const struct slot *slot) {
 }
 
 int q4_bitcache_freeze(q4_bitcache_command *cmd, uint32_t first, uint32_t count) {
-    if (!cmd || !cmd->held || cmd->frozen || !count) return EINVAL;
+    if (!cmd || !cmd->held || cmd->frozen) return EINVAL;
     q4_bitcache *cache = cmd->owner;
-    if (first >= cache->sizes.layers || count > cache->sizes.layers - first) return EINVAL;
+    if (first > cache->sizes.layers || count > cache->sizes.layers - first) return EINVAL;
+    if (!count) {
+        cmd->frozen = true;
+        return 0;
+    }
     q4_slab *s = cache->slab;
     pthread_mutex_lock(&s->lock);
     for (uint32_t i = s->lru_head; i != NONE; i = s->slots[i].next) {
@@ -350,33 +437,51 @@ static void unpin_locked(q4_bitcache_command *cmd) {
         if (cmd->table[i] != NONE) slab_unpin_locked(cache->slab, cmd->table[i]);
 }
 
-int q4_bitcache_freeze_exact(q4_bitcache_command *cmd, const q4_bitcache_key *keys, size_t count) {
+int q4_bitcache_freeze_exact_traced(q4_bitcache_command *cmd, const q4_bitcache_key *keys, size_t count,
+                                    q4_cache_trace_note *notes) {
     if (!cmd || !cmd->held || cmd->frozen || !keys || !count) return EINVAL;
+    if (notes) memset(notes, 0, count * sizeof *notes);
     q4_bitcache *cache = cmd->owner;
     for (size_t i = 0; i < count; ++i) if (!valid_key(cache, keys[i])) return ENOENT;
-    if (count > cache->sizes.low.slots) {
+    if (count > cache->slab->active_slots) {
         size_t unique = 0;
         for (size_t i = 0; i < count; ++i) {
             uint32_t *entry = &cmd->table[key_at(cache, keys[i])];
             if (*entry == NONE) { *entry = 0; ++unique; }
         }
         for (size_t i = 0; i < count; ++i) cmd->table[key_at(cache, keys[i])] = NONE;
-        if (unique > cache->sizes.low.slots) return E2BIG;
+        if (unique > cache->slab->active_slots) return E2BIG;
     }
     q4_slab *s = cache->slab;
     pthread_mutex_lock(&s->lock);
     int err = 0;
+    uint32_t acquired[64];
+    size_t acquired_n = 0;
+    bool overflow = false;
     for (size_t i = 0; i < count; ++i) {
         size_t at = key_at(cache, keys[i]);
-        if (cmd->table[at] != NONE) continue;
-        err = request_locked(cmd, keys[i], true, &cmd->table[at]);
+        if (cmd->table[at] != NONE) {
+            if (notes) notes[i].access = Q4_XTRACE_DUP;
+            continue;
+        }
+        err = request_locked(cmd, keys[i], true, true, &cmd->table[at], notes ? &notes[i] : NULL);
         if (err) break;
+        if (acquired_n < sizeof(acquired) / sizeof(acquired[0])) acquired[acquired_n++] = cmd->table[at];
+        else overflow = true;
     }
-    for (size_t i = 0; !err && i < cache->keys; ++i) {
-        uint32_t index = cmd->table[i];
-        if (index == NONE) continue;
-        err = slab_wait_locked(s, index, true);
-        if (!err) mark_ready(cmd, &s->slots[index]);
+    if (!overflow) {
+        for (size_t i = 0; !err && i < acquired_n; ++i) {
+            uint32_t index = acquired[i];
+            err = slab_wait_locked(s, index, true);
+            if (!err) mark_ready(cmd, &s->slots[index]);
+        }
+    } else {
+        for (size_t i = 0; !err && i < cache->keys; ++i) {
+            uint32_t index = cmd->table[i];
+            if (index == NONE) continue;
+            err = slab_wait_locked(s, index, true);
+            if (!err) mark_ready(cmd, &s->slots[index]);
+        }
     }
     if (!err) cmd->frozen = true;
     else {
@@ -387,6 +492,10 @@ int q4_bitcache_freeze_exact(q4_bitcache_command *cmd, const q4_bitcache_key *ke
     }
     pthread_mutex_unlock(&s->lock);
     return err;
+}
+
+int q4_bitcache_freeze_exact(q4_bitcache_command *cmd, const q4_bitcache_key *keys, size_t count) {
+    return q4_bitcache_freeze_exact_traced(cmd, keys, count, NULL);
 }
 
 int q4_bitcache_count_matches(q4_bitcache_command *cmd, const q4_bitcache_key *keys,
@@ -415,6 +524,14 @@ void q4_bitcache_release(q4_bitcache_command *cmd) {
     pthread_mutex_unlock(&s->lock);
 }
 
+void q4_bitcache_wait_retired(q4_bitcache_command *cmd) {
+    if (!cmd || !cmd->held) return;
+    q4_slab *s = cmd->owner->slab;
+    pthread_mutex_lock(&s->lock);
+    while (cmd->running) pthread_cond_wait(&s->changed, &s->lock);
+    pthread_mutex_unlock(&s->lock);
+}
+
 int q4_bitcache_destroy(q4_bitcache *cache) {
     if (!cache) return 0;
     q4_slab *s = cache->slab;
@@ -429,6 +546,52 @@ int q4_bitcache_destroy(q4_bitcache *cache) {
     return 0;
 }
 
+static int bitcache_quiesce(void *ctx) {
+    const q4_bitcache *cache = ctx;
+    for (unsigned i = 0; i < cache->commands; ++i) {
+        if (cache->records[i].running) return EAGAIN; /* completion handler broadcasts */
+        if (cache->records[i].held && cache->records[i].frozen && !cache->records[i].submitted) return EBUSY;
+    }
+    return 0;
+}
+
+int q4_bitcache_resize(q4_bitcache *cache, size_t target_slots, q4_slab_resize_report *report) {
+    if (!cache) return EINVAL;
+    q4_slab *s = cache->slab;
+    pthread_mutex_lock(&s->lock);
+    int err = slab_resize_locked(s, target_slots, bitcache_quiesce, cache, report);
+    pthread_mutex_unlock(&s->lock);
+    return err;
+}
+
+bool q4_bitcache_reclaim(q4_bitcache *cache, bool wait, q4_slab_reclaim_report *report) {
+    if (!cache) return false;
+    q4_slab *s = cache->slab;
+    bool ran = false;
+    for (;;) {
+        pthread_mutex_lock(&s->lock);
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        ran |= slab_reclaim_locked(s, now, report);
+        const uint64_t due = slab_reclaim_due_ns_locked(s);
+        pthread_mutex_unlock(&s->lock);
+        if (!wait || !due) return ran;
+        const uint64_t later = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (due > later) {
+            struct timespec nap = {.tv_sec = (time_t)((due - later) / 1000000000ULL),
+                                   .tv_nsec = (long)((due - later) % 1000000000ULL)};
+            nanosleep(&nap, NULL);
+        }
+    }
+}
+
+void q4_bitcache_capacity_stats(q4_bitcache *cache, q4_slab_capacity_stats *out) {
+    *out = (q4_slab_capacity_stats){0};
+    if (!cache) return;
+    pthread_mutex_lock(&cache->slab->lock);
+    slab_capacity_stats_locked(cache->slab, out);
+    pthread_mutex_unlock(&cache->slab->lock);
+}
+
 static bool valid_cb(id<MTLCommandBuffer> cb, const q4_bitcache_command *cmd) {
     return cmd && cmd->held && cmd->frozen && !cmd->submitted && cb &&
            cb.status == MTLCommandBufferStatusNotEnqueued && cb.device == q4_slab_buffer(cmd->owner->slab).device;
@@ -436,8 +599,11 @@ static bool valid_cb(id<MTLCommandBuffer> cb, const q4_bitcache_command *cmd) {
 
 int q4_bitcache_encode_wait(id<MTLCommandBuffer> cb, q4_bitcache_command *cmd) {
     if (!valid_cb(cb, cmd) || (cmd->prepared && cmd->prepared != (__bridge const void *)cb)) return EINVAL;
-    if (cmd->ready_value)
-        [cb encodeWaitForEvent:(__bridge id<MTLSharedEvent>)cmd->owner->slab->ready_event value:cmd->ready_value];
+    if (cmd->ready_value) {
+        id<MTLSharedEvent> ready = (__bridge id<MTLSharedEvent>)cmd->owner->slab->ready_event;
+        if (ready.signaledValue < cmd->ready_value)
+            [cb encodeWaitForEvent:ready value:cmd->ready_value];
+    }
     cmd->prepared = (__bridge const void *)cb;
     return 0;
 }
@@ -451,17 +617,21 @@ int q4_bitcache_submit_notifying(id<MTLCommandBuffer> cb, q4_bitcache_command *c
                                  id<MTLSharedEvent> __autoreleasing *retired, void (^done)(void)) {
     if (retired) *retired = nil;
     if (!valid_cb(cb, cmd) || cmd->prepared != (__bridge const void *)cb) return EINVAL;
-    id<MTLSharedEvent> event = [cb.device newSharedEvent];
-    if (!event) return ENOMEM;
+    id<MTLSharedEvent> event = nil;
+    void *event_ref = NULL;
+    if (retired) {
+        event = [cb.device newSharedEvent];
+        if (!event) return ENOMEM;
+        [cb encodeSignalEvent:event value:1];
+        event_ref = (__bridge_retained void *)event;
+    }
     q4_slab *s = cmd->owner->slab;
     pthread_mutex_lock(&s->lock);
     cmd->submitted = cmd->running = true;
     pthread_mutex_unlock(&s->lock);
-    [cb encodeSignalEvent:event value:1];
-    void *event_ref = (__bridge_retained void *)event;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
         (void)completed;
-        CFRelease(event_ref);
+        if (event_ref) CFRelease(event_ref);
         pthread_mutex_lock(&s->lock);
         unpin_locked(cmd);
         cmd->running = false;

@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -238,7 +239,7 @@ static BOOL slab_view(q4_affine_view *v, q4_range blob, uint64_t start) {
     return YES;
 }
 
-static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1MoE *moe,
+static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1MoE *moe, BOOL mmapExperts,
                          id<MTLBuffer> __strong *slab_out, id<MTLBuffer> __strong *table_out, NSError **error) {
     packfmt_expert_view first;
     if (packfmt_expert(pack, layer, false, 0, &first) != PACKFMT_OK ||
@@ -246,6 +247,28 @@ static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1
         return bind_error(error, [NSString stringWithFormat:@"Invalid native expert section for layer %u", layer]);
     const uint64_t bytes = first.blob.bytes * ExpertCount;
     const uint64_t start = first.blob.offset;
+    id<MTLBuffer> slab = nil;
+    uint64_t slabLimit = bytes;
+    const uint64_t viewBase = mmapExperts ? 0 : start;
+    if (mmapExperts) {
+        struct stat st;
+        if (fstat(first.fd, &st) != 0 || st.st_size <= 0 || start > (uint64_t)st.st_size ||
+            bytes > (uint64_t)st.st_size - start)
+            return bind_error(error, [NSString stringWithFormat:@"Invalid native expert file size for layer %u", layer]);
+        const size_t ps = (size_t)getpagesize();
+        const size_t mapLen = (((size_t)st.st_size) + ps - 1) & ~(ps - 1);
+        void *mapped = mmap(NULL, mapLen, PROT_READ, MAP_PRIVATE, first.fd, 0);
+        if (mapped == MAP_FAILED)
+            return bind_error(error, [NSString stringWithFormat:@"mmap failed for layer %u: %s", layer, strerror(errno)]);
+        slab = [device newBufferWithBytesNoCopy:mapped length:mapLen options:MTLResourceStorageModeShared
+                                    deallocator:^(void *ptr, NSUInteger len) { munmap(ptr, len); }];
+        if (!slab) {
+            munmap(mapped, mapLen);
+            return bind_error(error, [NSString stringWithFormat:@"Metal no-copy buffer failed for layer %u (%zu bytes)", layer, mapLen]);
+        }
+        slab.label = [NSString stringWithFormat:@"L%02u mmap experts", layer];
+        slabLimit = mapLen;
+    }
     id<MTLBuffer> table = shared_buffer(device, ExpertCount * sizeof(moe_expert_view),
                                        [NSString stringWithFormat:@"L%02u expert descriptors", layer], error);
     if (!table) return NO;
@@ -254,14 +277,16 @@ static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1
         packfmt_expert_view e;
         if (packfmt_expert(pack, layer, false, i, &e) != PACKFMT_OK || e.fd != first.fd ||
             e.blob.bytes != first.blob.bytes || e.blob.offset != start + (uint64_t)i * first.blob.bytes ||
-            !slab_view(&e.gate_up, e.blob, start) || !slab_view(&e.down, e.blob, start))
+            !slab_view(&e.gate_up, e.blob, viewBase) || !slab_view(&e.down, e.blob, viewBase))
             return bind_error(error, [NSString stringWithFormat:@"Invalid native expert %u in layer %u", i, layer]);
         records[i] = (moe_expert_view){e.gate_up, e.down};
-        if (!moe_validate_expert(moe, &records[i], bytes))
+        if (!moe_validate_expert(moe, &records[i], slabLimit))
             return bind_error(error, [NSString stringWithFormat:@"Invalid native expert %u affine views in layer %u", i, layer]);
     }
-    id<MTLBuffer> slab = shared_buffer(device, bytes, [NSString stringWithFormat:@"L%02u resident experts", layer], error);
-    if (!slab || !read_shared(first.fd, start, slab, error)) return NO;
+    if (!mmapExperts) {
+        slab = shared_buffer(device, bytes, [NSString stringWithFormat:@"L%02u resident experts", layer], error);
+        if (!slab || !read_shared(first.fd, start, slab, error)) return NO;
+    }
     *slab_out = slab;
     *table_out = table;
     return YES;
@@ -292,6 +317,12 @@ static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1
 - (instancetype)initWithPack:(packfmt *)pack config:(NSDictionary *)config device:(id<MTLDevice>)device
                        library:(id<MTLLibrary>)lib splitExperts:(BOOL)split batchedMoE:(BOOL)batched
                          error:(NSError **)error {
+    return [self initWithPack:pack config:config device:device library:lib splitExperts:split batchedMoE:batched mmapExperts:NO error:error];
+}
+
+- (instancetype)initWithPack:(packfmt *)pack config:(NSDictionary *)config device:(id<MTLDevice>)device
+                       library:(id<MTLLibrary>)lib splitExperts:(BOOL)split batchedMoE:(BOOL)batched
+                          mmapExperts:(BOOL)mmapExperts error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
     if (!pack || !device || lib.device != device) {
@@ -350,7 +381,7 @@ static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1
         m->moe = _moe[layer];
     }
     for (unsigned layer = 0; !split && layer < LayerCount; ++layer) {
-        if (!read_experts(pack, layer, device, _moe[layer], &_slabs[layer], &_tables[layer], error)) return nil;
+        if (!read_experts(pack, layer, device, _moe[layer], mmapExperts, &_slabs[layer], &_tables[layer], error)) return nil;
         _models[layer].expert_slab = _slabs[layer];
         _models[layer].expert_table = _tables[layer];
     }

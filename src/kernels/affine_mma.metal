@@ -164,3 +164,23 @@ kernel void Name(device const uchar *w [[buffer(0)]], device const uchar *x [[bu
 }
 DENSE_MMA_KERNEL(affine_dense_mma_q4, 4)
 DENSE_MMA_KERNEL(affine_dense_mma_q8, 8)
+
+#include "affine_q8_fast.inc"
+
+kernel void affine_mma_q8_fp32_head(device const uchar *w [[buffer(0)]], device const uchar *x [[buffer(1)]],
+                                    device uchar *y [[buffer(2)]], constant q4_affine_view &v [[buffer(3)]],
+                                    constant ulong2 &offsets [[buffer(4)]], constant uint &tokens [[buffer(5)]],
+                                    uint2 pos [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[4u * 4u * 64u];
+    q8_mma_f32_splitk<4u, 4u>(w, x, y, v, offsets, tokens, scratch, pos, sg, lane);
+}
+
+kernel void affine_mma_q8_fp32_up(device const uchar *w [[buffer(0)]], device const uchar *x [[buffer(1)]],
+                                  device uchar *y [[buffer(2)]], constant q4_affine_view &v [[buffer(3)]],
+                                  constant ulong2 &offsets [[buffer(4)]], constant uint &tokens [[buffer(5)]],
+                                  uint2 pos [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[2u * 4u * 64u];
+    q8_mma_f32_splitk<2u, 4u>(w, x, y, v, offsets, tokens, scratch, pos, sg, lane);
+}

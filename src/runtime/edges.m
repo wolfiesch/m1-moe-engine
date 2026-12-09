@@ -83,8 +83,8 @@ static NSData *read_int64(const packfmt *pack, const char *name, NSUInteger coun
     hc_ple_weights weights;
     engram_hash_spec hash;
     NSData *mult, *sizes, *offsets;
-    id<MTLBuffer> history, nextHistory, prefixHistory;
-    BOOL hasHistory;
+    id<MTLBuffer> history, nextHistory, prefixHistory, draftSavedHistory;
+    BOOL hasHistory, draftSavedHasHistory;
 }
 @end
 @implementation Q4EdgePLE
@@ -232,7 +232,8 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
     NSDictionary<NSNumber *,Q4EdgePLE *> *_ple;
     dispatch_queue_t _prefetchQueue;
     Q4EdgeChunk *_active;
-    NSData *_tail;
+    NSData *_tail, *_draftSavedTail;
+    BOOL _inDraftSpec;
     uint32_t _tailCapacity, _eos;
     id<MTLBuffer> _mixScratch, _mixWorkScratch, _argmaxPartialScratch, _logitsScratch, _selectedScratch;
 }
@@ -566,10 +567,58 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
     return [self commitChunk:chunk keep:keep];
 }
 
+- (BOOL)beginDraftSpeculationOnCommand:(id<MTLCommandBuffer>)cb error:(NSError **)error {
+    if (_active || _inDraftSpec || !cb || cb.status > MTLCommandBufferStatusEnqueued)
+        return failure(error,PACKFMT_INVALID,@"Cannot begin draft speculation on active edge tile");
+    _draftSavedTail = [_tail copy];
+    id<MTLBlitCommandEncoder> blit = nil;
+    for (Q4EdgePLE *p in _ple.objectEnumerator) {
+        p->draftSavedHasHistory = p->hasHistory;
+        if (!p->hasHistory || !p->historyCount) continue;
+        if (!p->draftSavedHistory) {
+            p->draftSavedHistory = [_device newBufferWithLength:p->history.length options:MTLResourceStorageModePrivate];
+            if (!p->draftSavedHistory) {
+                if (blit) [blit endEncoding];
+                _draftSavedTail = nil;
+                return failure(error,PACKFMT_NOMEM,@"Cannot allocate draft PLE history snapshot");
+            }
+        }
+        if (!blit) blit = cb.blitCommandEncoder;
+        if (!blit) {
+            _draftSavedTail = nil;
+            return failure(error,PACKFMT_INVALID,@"Cannot encode draft PLE history save");
+        }
+        [blit copyFromBuffer:p->history sourceOffset:0 toBuffer:p->draftSavedHistory destinationOffset:0 size:p->history.length];
+    }
+    if (blit) [blit endEncoding];
+    _inDraftSpec = YES;
+    return YES;
+}
+
+- (BOOL)rollbackDraftSpeculationOnCommand:(id<MTLCommandBuffer>)cb error:(NSError **)error {
+    if (_active || !_inDraftSpec || !cb || cb.status > MTLCommandBufferStatusEnqueued)
+        return failure(error,PACKFMT_INVALID,@"No active draft speculation to roll back");
+    _tail = _draftSavedTail;
+    _draftSavedTail = nil;
+    id<MTLBlitCommandEncoder> blit = nil;
+    for (Q4EdgePLE *p in _ple.objectEnumerator) {
+        p->hasHistory = p->draftSavedHasHistory;
+        if (!p->hasHistory || !p->historyCount) continue;
+        if (!blit) blit = cb.blitCommandEncoder;
+        if (!blit) return failure(error,PACKFMT_INVALID,@"Cannot encode draft PLE history restore");
+        [blit copyFromBuffer:p->draftSavedHistory sourceOffset:0 toBuffer:p->history destinationOffset:0 size:p->history.length];
+    }
+    if (blit) [blit endEncoding];
+    _inDraftSpec = NO;
+    return YES;
+}
+
 - (BOOL)resetSequence {
     if (_active) return NO;
     _tail = nil;
-    for (Q4EdgePLE *p in _ple.objectEnumerator) p->hasHistory = NO;
+    _draftSavedTail = nil;
+    _inDraftSpec = NO;
+    for (Q4EdgePLE *p in _ple.objectEnumerator) { p->hasHistory = NO; p->draftSavedHasHistory = NO; }
     return YES;
 }
 
@@ -589,7 +638,7 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
 
 - (BOOL)prepareFinalTailMMAWithLibrary:(id<MTLLibrary>)library {
     const q4_affine_view up = _mixer.up.layout.affine, head = _head.layout.affine;
-    if (up.bits != 8 || head.bits != 4 || !q4_affine_tail_mma_shape(up) || !q4_affine_tail_mma_shape(head)) return NO;
+    if (up.bits != 8 || (head.bits != 4 && head.bits != 8) || !q4_affine_tail_mma_shape(up) || !q4_affine_tail_mma_shape(head)) return NO;
     id<MTLComputePipelineState> upPSO = q4_affine_tail_mma_pipeline(_device,library,up);
     id<MTLComputePipelineState> headPSO = upPSO ? q4_affine_tail_mma_pipeline(_device,library,head) : nil;
     if (!headPSO) return NO;

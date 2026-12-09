@@ -667,6 +667,7 @@ kernel void moe_split_combine(device const q4_router_topk *topk [[buffer(0)]],
                               device const moe_split_verdict *verdicts [[buffer(6)]],
                               constant uint &hidden [[buffer(7)]],
                               constant float &midpoint_gain [[buffer(8)]],
+                              constant uint &active_k [[buffer(9)]],
                               uint2 pos [[thread_position_in_grid]]) {
     uint row = pos.x, token = pos.y;
     ulong i = ulong(token) * hidden + row;
@@ -677,11 +678,28 @@ kernel void moe_split_combine(device const q4_router_topk *topk [[buffer(0)]],
     }
     float sum = 0.0f;
     const uint mid_mask = verdicts[token].midpoint_mask;
-    #pragma unroll
-    for (uint k = 0; k < Q4_ROUTER_K; ++k) {
-        float w = topk[token].weights[k];
-        if (mid_mask & (1u << k)) w *= midpoint_gain;
-        sum = fma(w, down[(ulong(token) * Q4_ROUTER_K + k) * hidden + row], sum);
+    const uint ak = (active_k > 0 && active_k < Q4_ROUTER_K) ? active_k : Q4_ROUTER_K;
+    if (ak == Q4_ROUTER_K) {
+        #pragma unroll
+        for (uint k = 0; k < Q4_ROUTER_K; ++k) {
+            float w = topk[token].weights[k];
+            if (mid_mask & (1u << k)) w *= midpoint_gain;
+            sum = fma(w, down[(ulong(token) * Q4_ROUTER_K + k) * hidden + row], sum);
+        }
+    } else {
+        float total_w = 0.0f, sub_w = 0.0f;
+        #pragma unroll
+        for (uint k = 0; k < Q4_ROUTER_K; ++k) {
+            float wk = topk[token].weights[k];
+            total_w += wk;
+            if (k < ak) sub_w += wk;
+        }
+        const float renorm = sub_w > 0.0f ? (total_w / sub_w) : 1.0f;
+        for (uint k = 0; k < ak; ++k) {
+            float w = topk[token].weights[k] * renorm;
+            if (mid_mask & (1u << k)) w *= midpoint_gain;
+            sum = fma(w, down[(ulong(token) * Q4_ROUTER_K + k) * hidden + row], sum);
+        }
     }
     routed[i] = sum;
     out[i] = fma(shared_gate[token], shared[i], sum);
@@ -770,11 +788,13 @@ static inline float2 split_project_rows(device const uchar *hi, device const uch
 static inline float2 split_rows(device const uchar *high, device const uchar *low,
                                 device const uint *ready, device const moe_split_verdict &v, uint rank,
                                 constant q4bp_geometry &layout, constant q4bp_matrix &m, uint row,
-                                device const float *input, uint lane) {
+                                device const float *input, uint lane, uint whole_expert_lru) {
     uint id = v.ids[rank];
     bool midpoint = (v.midpoint_mask & (1u << rank)) != 0;
-    device const uchar *hi = high + ulong(id) * layout.hi_stride;
-    device const uchar *lo = midpoint ? nullptr : low + ulong(ready[id]) * layout.lo_stride;
+    uint slot = midpoint ? 0xffffffffu : ready[id];
+    uint hi_index = whole_expert_lru ? slot : id;
+    device const uchar *hi = high + ulong(hi_index) * layout.hi_stride;
+    device const uchar *lo = midpoint ? nullptr : low + ulong(slot) * layout.lo_stride;
     return layout.scale_format == Q4BP_SCALE_U8_SUPERSCALE
         ? split_project_rows<true>(hi, lo, m, row, input, lane)
         : split_project_rows<false>(hi, lo, m, row, input, lane);
@@ -790,26 +810,30 @@ kernel void moe_split_gate_up(device const uchar *resident [[buffer(0)]],
                                device float *activated [[buffer(7)]],
                                constant moe_resident_views &views [[buffer(8)]],
                                constant moe_shape &shape [[buffer(9)]],
+                               constant uint &active_k [[buffer(10)]],
+                               constant uint &whole_expert_lru [[buffer(11)]],
                                uint3 group [[threadgroup_position_in_grid]],
                                uint3 threads [[threads_per_threadgroup]],
                                uint simd [[simdgroup_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]]) {
     device const moe_split_verdict &v = verdicts[group.y];
     if (v.replay_mask) return;
+    const uint ak = (active_k > 0 && active_k < Q4_ROUTER_K) ? active_k : Q4_ROUTER_K;
+    const uint rank = (group.z == ak) ? Q4_ROUTER_K : group.z;
     uint row = output_row(group.x, simd, threads.x);
     device const float *x = input + ulong(group.y) * shape.hidden;
     float2 gu;
-    if (group.z == Q4_ROUTER_K) {
+    if (rank == Q4_ROUTER_K) {
         if (row >= shape.shared_intermediate) return;
         AffineRow gate = affine_row(resident, views.shared_gate, row);
         AffineRow up = affine_row(resident, views.shared_up, row);
         gu = affine_dot<true>(gate, up, x, lane);
     } else {
         if (row >= shape.intermediate) return;
-        gu = split_rows(high, low, ready, v, group.z, layout, layout.gate_up, 2 * row, x, lane);
+        gu = split_rows(high, low, ready, v, rank, layout, layout.gate_up, 2 * row, x, lane, whole_expert_lru);
     }
     if (lane == 0) {
-        ulong offset = activated_offset(shape, group.y, group.z) + row;
+        ulong offset = activated_offset(shape, group.y, rank) + row;
         activated[offset] = (gu.x * sigmoid(gu.x)) * gu.y;
     }
 }
@@ -825,16 +849,20 @@ kernel void moe_split_down(device const uchar *resident [[buffer(0)]],
                             device float *shared [[buffer(8)]],
                             constant q4_affine_view &shared_view [[buffer(9)]],
                             constant moe_shape &shape [[buffer(10)]],
+                            constant uint &active_k [[buffer(11)]],
+                            constant uint &whole_expert_lru [[buffer(12)]],
                             uint3 group [[threadgroup_position_in_grid]],
                             uint3 threads [[threads_per_threadgroup]],
                             uint simd [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
     device const moe_split_verdict &v = verdicts[group.y];
     if (v.replay_mask) return;
+    const uint ak = (active_k > 0 && active_k < Q4_ROUTER_K) ? active_k : Q4_ROUTER_K;
+    const uint rank = (group.z == ak) ? Q4_ROUTER_K : group.z;
     uint row = output_row(group.x, simd, threads.x) * MOE_DOWN_ROWS_PER_SIMD;
     if (row >= shape.hidden) return;
-    device const float *x = activated + activated_offset(shape, group.y, group.z);
-    if (group.z == Q4_ROUTER_K) {
+    device const float *x = activated + activated_offset(shape, group.y, rank);
+    if (rank == Q4_ROUTER_K) {
         AffineRow a = affine_row(resident, shared_view, row);
         AffineRow b = affine_row(resident, shared_view, row + 1);
         float2 result = affine_dot<true>(a, b, x, lane);
@@ -844,9 +872,9 @@ kernel void moe_split_down(device const uchar *resident [[buffer(0)]],
             shared[y + 1] = result.y;
         }
     } else {
-        float2 result = split_rows(high, low, ready, v, group.z, layout, layout.down, row, x, lane);
+        float2 result = split_rows(high, low, ready, v, rank, layout, layout.down, row, x, lane, whole_expert_lru);
         if (lane == 0) {
-            ulong y = (ulong(group.y) * Q4_ROUTER_K + group.z) * shape.hidden + row;
+            ulong y = (ulong(group.y) * Q4_ROUTER_K + rank) * shape.hidden + row;
             down[y] = result.x;
             down[y + 1] = result.y;
         }
@@ -1045,8 +1073,9 @@ template <bool Split>
 static inline void group_plan(device const q4_router_topk *topk, constant moe_expert_view *experts,
                               device uint *missing, device uint *lists, device moe_batch_tile *tiles,
                               device moe_batch_grid *grids, uint tokens, uint expert_count, uint2 row_groups,
-                              threadgroup atomic_uint *counts, uint expert, uint lane) {
+                              uint active_k, threadgroup atomic_uint *counts, uint expert, uint lane) {
     constexpr uint size = MOE_GROUP_TILE_TOKENS;
+    const uint ak = (Split && active_k > 0 && active_k < Q4_ROUTER_K) ? active_k : Q4_ROUTER_K;
     for (uint i = lane; i < expert; i += 32) atomic_store_explicit(&counts[i], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint count = 0;
@@ -1056,8 +1085,7 @@ static inline void group_plan(device const q4_router_topk *topk, constant moe_ex
             uint mask = Split ? missing[token] : native_missing(experts, topk[token]);
             if (!Split && expert == expert_count) missing[token] = mask;
             if (!mask) {
-                #pragma unroll
-                for (uint k = 0; k < Q4_ROUTER_K; ++k) {
+                for (uint k = 0; k < ak; ++k) {
                     uint id = topk[token].ids[k];
                     if (id < expert) atomic_fetch_add_explicit(&counts[id], 1u, memory_order_relaxed);
                     if (id == expert) rank = k;
@@ -1097,8 +1125,8 @@ kernel void moe_group_route(device const q4_router_topk *topk [[buffer(0)]],
                             uint expert [[threadgroup_position_in_grid]],
                             uint lane [[thread_index_in_simdgroup]]) {
     threadgroup atomic_uint counts[MOE_MAX_EXPERTS];
-    group_plan<false>(topk, experts, missing, lists, tiles, grids, tokens, expert_count, row_groups, counts,
-                      expert, lane);
+    group_plan<false>(topk, experts, missing, lists, tiles, grids, tokens, expert_count, row_groups,
+                      Q4_ROUTER_K, counts, expert, lane);
 }
 
 kernel void moe_group_split_route(device const q4_router_topk *topk [[buffer(0)]],
@@ -1109,11 +1137,12 @@ kernel void moe_group_split_route(device const q4_router_topk *topk [[buffer(0)]
                                   constant uint &tokens [[buffer(6)]],
                                   constant uint &expert_count [[buffer(7)]],
                                   constant uint2 &row_groups [[buffer(8)]],
+                                  constant uint &active_k [[buffer(9)]],
                                   uint expert [[threadgroup_position_in_grid]],
                                   uint lane [[thread_index_in_simdgroup]]) {
     threadgroup atomic_uint counts[MOE_MAX_EXPERTS];
-    group_plan<true>(topk, nullptr, missing, lists, tiles, grids, tokens, expert_count, row_groups, counts,
-                     expert, lane);
+    group_plan<true>(topk, nullptr, missing, lists, tiles, grids, tokens, expert_count, row_groups,
+                     active_k, counts, expert, lane);
 }
 
 // Rows per lane group in the grouped projections: MOE_GROUP_GATE_UP_ROWS
@@ -1246,13 +1275,15 @@ struct SplitExperts {
     device const uchar *high, *low;
     device const uint *ready;
     constant q4bp_geometry *layout;
+    uint whole_expert_lru;
     template <uint R>
     void block(bool down, uint expert, uint count, uint first, uint last, uint lanes, uint lane,
                device const float4 *x, thread const uint (&offset)[GROUP_CHUNK], thread float (&acc)[R][GROUP_CHUNK]) {
         constant q4bp_matrix *m = down ? &layout->down : &layout->gate_up;
-        device const uchar *hi = high + ulong(expert) * layout->hi_stride;
         bool superscale = layout->scale_format == Q4BP_SCALE_U8_SUPERSCALE;
         uint slot = ready[expert];
+        uint hi_index = whole_expert_lru ? slot : expert;
+        device const uchar *hi = high + ulong(hi_index) * layout->hi_stride;
         if (slot == 0xffffffffu) {
             if (superscale) group_block(GroupSplit<true, Mid2>{hi, nullptr, m}, count, first, last, lanes, lane, x, offset, acc);
             else group_block(GroupSplit<false, Mid2>{hi, nullptr, m}, count, first, last, lanes, lane, x, offset, acc);
@@ -1414,12 +1445,13 @@ kernel void moe_group_split_gate_up(device const uchar *resident [[buffer(0)]],
                                     device const moe_batch_tile *tiles [[buffer(9)]],
                                     constant uint &tokens [[buffer(10)]],
                                     constant q4bp_geometry &layout [[buffer(11)]],
+                                    constant uint &whole_expert_lru [[buffer(12)]],
                                     uint3 group [[threadgroup_position_in_grid]],
                                     uint3 threads [[threads_per_threadgroup]],
                                     uint simd [[simdgroup_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]]) {
-    group_gate_up_tile(resident, SplitExperts{high, low, ready, &layout}, lists, input, activated, views, shape,
-                       tiles[group.y], tokens, output_row(group.x, simd, threads.x), lane);
+    group_gate_up_tile(resident, SplitExperts{high, low, ready, &layout, whole_expert_lru}, lists, input, activated,
+                       views, shape, tiles[group.y], tokens, output_row(group.x, simd, threads.x), lane);
 }
 
 kernel void moe_group_split_down(device const uchar *resident [[buffer(0)]],
@@ -1435,12 +1467,13 @@ kernel void moe_group_split_down(device const uchar *resident [[buffer(0)]],
                                  constant uint &tokens [[buffer(10)]],
                                  constant q4bp_geometry &layout [[buffer(11)]],
                                  constant q4_affine_view &shared_view [[buffer(12)]],
+                                 constant uint &whole_expert_lru [[buffer(13)]],
                                  uint3 group [[threadgroup_position_in_grid]],
                                  uint3 threads [[threads_per_threadgroup]],
                                  uint simd [[simdgroup_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
-    group_down_tile(resident, SplitExperts{high, low, ready, &layout}, lists, activated, down, shared_out, shape,
-                    shared_view, tiles[group.y], tokens, output_row(group.x, simd, threads.x), lane);
+    group_down_tile(resident, SplitExperts{high, low, ready, &layout, whole_expert_lru}, lists, activated, down,
+                    shared_out, shape, shared_view, tiles[group.y], tokens, output_row(group.x, simd, threads.x), lane);
 }
 
 #ifdef M1MOE_MOE_TEST_SPLIT

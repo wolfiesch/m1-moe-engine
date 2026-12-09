@@ -196,3 +196,34 @@ kernel void q4_affine_project_gate_up_silu_tile(device const uchar *w [[buffer(0
         }
     }
 }
+
+#include "affine_q8_fast.inc"
+
+#define Q8_MMA_SK_KERNEL(Name, SGs, Frags) \
+kernel void Name(device const uchar *w [[buffer(0)]], device const uchar *x [[buffer(1)]], \
+                 device uchar *y [[buffer(2)]], constant q4_affine_view &v [[buffer(3)]], \
+                 constant ulong2 &offsets [[buffer(4)]], constant uint &tokens [[buffer(5)]], \
+                 uint2 pos [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]]) { \
+    threadgroup float scratch[(SGs) * (Frags) * 64u]; \
+    q8_mma_f32_splitk<(SGs), (Frags)>(w, x, y, v, offsets, tokens, scratch, pos, sg, lane); \
+}
+
+Q8_MMA_SK_KERNEL(q4_affine_q8_mma_sk4_r32, 4, 4)
+Q8_MMA_SK_KERNEL(q4_affine_q8_mma_sk2_r32, 2, 4)
+Q8_MMA_SK_KERNEL(q4_affine_q8_mma_sk4_r16, 4, 2)
+Q8_MMA_SK_KERNEL(q4_affine_q8_mma_sk8_r16, 8, 2)
+Q8_MMA_SK_KERNEL(q4_affine_q8_mma_sk8_r8,  8, 1)
+
+#define Q8_DIR_SK_KERNEL(Name, SGs) \
+kernel void Name(device const uchar *w [[buffer(0)]], device const uchar *x [[buffer(1)]], \
+                 device uchar *y [[buffer(2)]], constant q4_affine_view &v [[buffer(3)]], \
+                 constant ulong2 &offsets [[buffer(4)]], constant uint &tokens [[buffer(5)]], \
+                 uint2 pos [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]]) { \
+    threadgroup float partials[(SGs) * 8u]; \
+    q8_direct_splitk_1row<(SGs)>(w, x, y, v, offsets, tokens, partials, pos, sg, lane); \
+}
+
+Q8_DIR_SK_KERNEL(q4_affine_q8_dir_8sg,  8)
+Q8_DIR_SK_KERNEL(q4_affine_q8_dir_16sg, 16)

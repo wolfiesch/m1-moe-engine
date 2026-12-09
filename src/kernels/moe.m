@@ -334,12 +334,13 @@ static BOOL check_split_buffers(M1MoE *moe, const moe_split_buffers *split, q4_u
     if (!isfinite(split->midpoint_gain) || split->midpoint_gain < 0.0f) return NO;
     moe_shape s = moe->shape;
     if ((split->policy != MOE_SPLIT_BOUNDED_BOTTOM && split->policy != MOE_SPLIT_RESEARCH_ACTUAL_MISSES) ||
-        (split->policy == MOE_SPLIT_RESEARCH_ACTUAL_MISSES && !split->high_present))
+        (split->policy == MOE_SPLIT_RESEARCH_ACTUAL_MISSES && (split->whole_expert_lru || !split->high_present)))
         return NO;
     if (split->high_present && (split->high_present_offset % sizeof(q4_u32) ||
         !contains(split->high_present.length, split->high_present_offset, s.experts * sizeof(q4_u32))))
         return NO;
     const q4bp_geometry *g = split->geometry;
+    const q4_u32 high_slots = split->whole_expert_lru ? split->low_slots : s.experts;
     BOOL superscale = g->scale_format == Q4BP_SCALE_U8_SUPERSCALE;
     q4_u64 expert_align = Q4BP_PAGE_BYTES;
     if (superscale) {
@@ -366,15 +367,16 @@ static BOOL check_split_buffers(M1MoE *moe, const moe_split_buffers *split, q4_u
         !split_matrix(g->down, s.hidden, s.intermediate, superscale, &hi_end, &lo_end) ||
         hi_end > g->hi_record_bytes || g->hi_record_bytes > g->hi_stride ||
         lo_end > g->lo_blob_bytes || g->lo_blob_bytes > g->lo_stride ||
+        (split->whole_expert_lru && split->high_offset != 0) ||
         split->high_offset % Q4BP_PAGE_BYTES || split->high_offset > split->high.length ||
-        s.experts > (split->high.length - split->high_offset) / g->hi_stride ||
+        high_slots > (split->high.length - split->high_offset) / g->hi_stride ||
         (split->low_slots && (!split->low || split->low_slots > split->low.length / g->lo_stride)))
         return NO;
     return split->ready_offset % sizeof(q4_u32) == 0 &&
            contains(split->ready.length, split->ready_offset, s.experts * sizeof(q4_u32)) &&
            split->verdicts_offset % sizeof(q4_u32) == 0 &&
            contains(split->verdicts.length, split->verdicts_offset, (NSUInteger)tokens * sizeof(moe_split_verdict)) &&
-           (split->policy != MOE_SPLIT_BOUNDED_BOTTOM || !split->eligible ||
+           (split->whole_expert_lru || split->policy != MOE_SPLIT_BOUNDED_BOTTOM || !split->eligible ||
             (split->eligible_offset % sizeof(q4_u32) == 0 &&
              contains(split->eligible.length, split->eligible_offset, (NSUInteger)tokens * sizeof(q4_u32))));
 }
@@ -491,6 +493,8 @@ static void encode_combine(M1MoE *moe, id<MTLComputeCommandEncoder> e, const moe
         [e setBuffer:split->verdicts offset:split->verdicts_offset atIndex:6];
         const float gain = split->midpoint_gain == 0.0f ? 1.0f : split->midpoint_gain;
         BYTES(8, gain);
+        const q4_u32 ak = (split->active_k > 0 && split->active_k < Q4_ROUTER_K) ? split->active_k : Q4_ROUTER_K;
+        BYTES(9, ak);
     } else {
         WORK(6, missing);
     }
@@ -588,7 +592,7 @@ static void encode_split_classify(M1MoE *moe, id<MTLComputeCommandEncoder> e, co
     WORK(0, topk);
     [e setBuffer:split->ready offset:split->ready_offset atIndex:1];
     // The readiness table supplies the unused binding in exact-only mode.
-    q4_u32 eligible = split->policy == MOE_SPLIT_BOUNDED_BOTTOM && split->eligible != nil;
+    q4_u32 eligible = !split->whole_expert_lru && split->policy == MOE_SPLIT_BOUNDED_BOTTOM && split->eligible != nil;
     [e setBuffer:eligible ? split->eligible : split->ready
            offset:eligible ? split->eligible_offset : split->ready_offset atIndex:2];
     [e setBuffer:split->verdicts offset:split->verdicts_offset atIndex:3];
@@ -609,6 +613,8 @@ static void encode_split_classify(M1MoE *moe, id<MTLComputeCommandEncoder> e, co
 static void encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
                                  const moe_split_buffers *split, const moe_buffers *b,
                                  q4_u32 tokens, const moe_workspace *w) {
+    const q4_u32 ak = (split->active_k > 0 && split->active_k < Q4_ROUTER_K) ? split->active_k : Q4_ROUTER_K;
+    const q4_u32 whole_expert_lru = split->whole_expert_lru;
     encode_split_classify(moe, e, split, b, tokens, w);
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     [e setComputePipelineState:moe->split_gate_up];
@@ -623,7 +629,9 @@ static void encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<
     WORK(7, activated);
     BYTES(8, moe->views);
     BYTES(9, moe->shape);
-    rows(e, moe->simd_threads, MAX(moe->shape.intermediate, moe->shape.shared_intermediate), tokens, Q4_ROUTER_K + 1);
+    BYTES(10, ak);
+    BYTES(11, whole_expert_lru);
+    rows(e, moe->simd_threads, MAX(moe->shape.intermediate, moe->shape.shared_intermediate), tokens, ak + 1);
 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     [e setComputePipelineState:moe->split_down];
@@ -632,7 +640,9 @@ static void encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<
     WORK(8, shared);
     BYTES(9, moe->views.shared_down);
     BYTES(10, moe->shape);
-    rows(e, moe->simd_threads, moe->shape.hidden / MOE_DOWN_ROWS_PER_SIMD, tokens, Q4_ROUTER_K + 1);
+    BYTES(11, ak);
+    BYTES(12, whole_expert_lru);
+    rows(e, moe->simd_threads, moe->shape.hidden / MOE_DOWN_ROWS_PER_SIMD, tokens, ak + 1);
 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     encode_combine(moe, e, b, tokens, w, split);
@@ -645,7 +655,7 @@ static void encode_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<
 // plan the shared expert's tiles as well.
 static void encode_group_route(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> experts,
                                const moe_buffers *b, q4_u32 tokens, const moe_workspace *w,
-                               const batch_workspace *bw) {
+                               const batch_workspace *bw, q4_u32 active_k) {
     // A lane group spans one lane per eight-column code word, up to 32, and
     // owns MOE_GROUP_GATE_UP_ROWS intermediate rows or MOE_GROUP_DOWN_PAIRS
     // hidden row pairs. Split grids also cover the shared expert's rows.
@@ -667,6 +677,7 @@ static void encode_group_route(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MT
     BYTES(6, tokens);
     BYTES(7, moe->shape.experts);
     BYTES(8, row_groups);
+    if (split) BYTES(9, active_k);
     [e dispatchThreadgroups:MTLSizeMake(moe->shape.experts + 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 // The shared expert beside the router: phase 1 projects the router and the
@@ -718,7 +729,7 @@ static void encode_group_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<
                                  unsigned phases) {
     MTLSize threads = MTLSizeMake(moe->simd_threads, 1, 1);
     NSUInteger grids = b->workspace_offset + bw->grids;
-    if (phases & 4u) encode_group_route(moe, e, experts, b, tokens, w, bw);
+    if (phases & 4u) encode_group_route(moe, e, experts, b, tokens, w, bw, Q4_ROUTER_K);
 
     if (phases & 8u) {
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -763,8 +774,10 @@ static void encode_group_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> 
                                        const moe_workspace *w, const batch_workspace *bw) {
     MTLSize threads = MTLSizeMake(moe->simd_threads, 1, 1);
     NSUInteger grids = b->workspace_offset + bw->grids;
+    const q4_u32 ak = (split->active_k > 0 && split->active_k < Q4_ROUTER_K) ? split->active_k : Q4_ROUTER_K;
+    const q4_u32 whole_expert_lru = split->whole_expert_lru;
     encode_split_classify(moe, e, split, b, tokens, w);
-    encode_group_route(moe, e, nil, b, tokens, w, bw);
+    encode_group_route(moe, e, nil, b, tokens, w, bw, ak);
 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     [e setComputePipelineState:moe->group_split_gate_up];
@@ -781,6 +794,7 @@ static void encode_group_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> 
     BATCH(9, tiles);
     BYTES(10, tokens);
     BYTES(11, *split->geometry);
+    BYTES(12, whole_expert_lru);
     [e dispatchThreadgroupsWithIndirectBuffer:b->workspace indirectBufferOffset:grids threadsPerThreadgroup:threads];
 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -789,6 +803,7 @@ static void encode_group_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> 
     WORK(6, down);
     WORK(7, shared);
     BYTES(12, moe->views.shared_down);
+    BYTES(13, whole_expert_lru);
     [e dispatchThreadgroupsWithIndirectBuffer:b->workspace indirectBufferOffset:grids + sizeof(moe_batch_grid)
                        threadsPerThreadgroup:threads];
 
@@ -979,7 +994,7 @@ BOOL moe_encode_projection_scope(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<
         if (!moe->group_route || tokens <= 1 || tokens > MOE_BATCH_MAX_TOKENS ||
             !batch_tail(moe->shape, tokens, &w, &bw) ||
             !contains(b->workspace.length, b->workspace_offset, w.bytes)) return NO;
-        encode_group_route(moe, e, experts, b, tokens, &w, &bw);
+        encode_group_route(moe, e, experts, b, tokens, &w, &bw, Q4_ROUTER_K);
     }
     case MOE_PROJECTION_TILED_SHARED:
         if (!moe->hybrid_gate_up) return NO;

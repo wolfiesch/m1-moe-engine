@@ -1,6 +1,7 @@
 #import "dflash2_decode.h"
 #import "txn.h"
 #include "../draft/spec_loop.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -34,6 +35,8 @@ static NSError *where(NSError *e, NSString *context) {
     BOOL _captureOn;       /* this run turned the target's tap capture on */
     Q4DFlash2Stats *_stats;
     NSError *_cbError;
+    FILE *_trellisFP;
+    uint32_t _trellisRound;
     BOOL _combinedRoundAppend, _fuseRound;   /* property; this run fuses round syncs into propose */
     q4_dflash2_target_taps _held;
     BOOL _haveHeld;
@@ -210,6 +213,25 @@ static NSError *where(NSError *e, NSString *context) {
             return 1;
         }
     }
+    if (_trellisFP && [_draft isKindOfClass:[Q4DFlash2 class]]) {
+        NSDictionary<NSString *, id<MTLBuffer>> *dbg = ((Q4DFlash2 *)_draft).debugBuffers;
+        id<MTLBuffer> bCandId = dbg[@"cand_ids"];
+        id<MTLBuffer> bCandV  = dbg[@"cand_logits"];
+        id<MTLBuffer> bScore  = dbg[@"scores"];
+        id<MTLBuffer> bWalk   = dbg[@"walk"];
+        if (bCandId && bCandV && bScore && bWalk &&
+            bCandId.length >= 7 * 16 * sizeof(uint32_t) &&
+            bCandV.length  >= 7 * 16 * sizeof(float) &&
+            bScore.length  >= 7 * 16 * 16 * sizeof(float) &&
+            bWalk.length   >= 16 * sizeof(uint32_t)) {
+            uint32_t hdr[7] = {0x54524C31u, _trellisPromptIndex, _trellisRound++, (uint32_t)_nPrompt, (uint32_t)_nEmitted, (uint32_t)pending, maxK};
+            fwrite(hdr, sizeof(uint32_t), 7, _trellisFP);
+            fwrite(bCandId.contents, sizeof(uint32_t), 7 * 16, _trellisFP);
+            fwrite(bCandV.contents, sizeof(float), 7 * 16, _trellisFP);
+            fwrite(bScore.contents, sizeof(float), 7 * 16 * 16, _trellisFP);
+            fwrite(bWalk.contents, sizeof(uint32_t), 16, _trellisFP);
+        }
+    }
     _stats->propose_calls++;
     _stats->propose_count[maxK]++;
     _stats->propose_wall_s[maxK] += elapsed;
@@ -289,12 +311,18 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     }
     memset(stats, 0, sizeof *stats); [_trace removeAllObjects]; _tracing = o.trace;
     _stats = stats; _cbError = nil; _nPrompt = _nEmitted = 0; _prompt = _emitted = NULL; _committed = count;
+    _trellisRound = 0; _trellisFP = NULL;
+    if (_trellisDumpPath.length) {
+        _trellisFP = fopen(_trellisDumpPath.UTF8String, "ab");
+        if (!_trellisFP) { _stats = NULL; return fail(error, [NSString stringWithFormat:@"cannot open trellis dump %@", _trellisDumpPath]); }
+    }
     BOOL ok = [self runSpeculative:prompt count:count options:o output:out error:error];
     /* The capture is a per-run cost on the decoder (the plain baseline must not pay it); a failed run has already
      * reported its error, so a failing toggle there (pending verify) adds nothing. */
     NSError *off = nil;
     if (_captureOn && ![_target setDFlash2TapCaptureEnabled:NO error:&off] && ok) { if (error) *error = where(off, @"tap capture off"); ok = NO; }
     _captureOn = NO;
+    if (_trellisFP) { fclose(_trellisFP); _trellisFP = NULL; }
     _stats = NULL; _prompt = _emitted = NULL;
     return ok;
 }

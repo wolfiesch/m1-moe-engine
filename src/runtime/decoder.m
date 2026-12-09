@@ -2,6 +2,7 @@
 #import "bind.h"
 #import "txn.h"
 #import "../cache/bitcache.h"
+#import "../cache/pressure.h"
 #import "../kernels/affine.h"
 #include <errno.h>
 #include <mach/mach.h>
@@ -229,7 +230,10 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     uint32_t _configuredTileLimit, _cacheSlots[Q4_DECODER_LAYERS];
     q4_bitcache *_cache;
     q4_bitcache_sizes _cacheSize;
+    size_t _activeSlots;            /* == _cacheSize.low.slots unless pressure adaptation resized the cache */
+    Q4PressureController *_pressure;
     q4_bitcache_command *_prediction;
+    q4_xtrace *_xtrace; /* borrowed; opt-in expert access trace for exact recovery */
     q4_bitcache_key _causalKeys[RouteKeysPerToken];
     BOOL _causalValid;
     id<MTLBuffer> _verdictBuffer, _highPresent;
@@ -243,6 +247,20 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     BOOL _lo2Seeded;
     uint64_t _heavyRollbackBytes;
     id<MTLComputePipelineState> _b1Affine;
+    q4_bitcache_command *_pinCmd;
+    q4_bitcache_command *_draftPrefCmds[Q4_SPARSE_ATTN_SPECULATION_MAX];
+    uint32_t _pinFirstLayer, _pinLayerCount, _draftPrefCount;
+    BOOL _inSelfSpecDraft;
+    uint32_t _draftSavedCursor, _draftMaxK, _draftStepsUsed, _draftSavedLastTileCount;
+    id<MTLBuffer> _draftSavedLastRow;
+    /* Whole-expert prefetch (opt-in via options.wholePrefetch). */
+    q4_decoder_whole_prefetch _wp;
+    q4_layer_lookahead _lookahead[Q4_WHOLE_PREFETCH_MAX_DEPTH];
+    id<MTLBuffer> _lookBuffers[1+3*Q4_WHOLE_PREFETCH_MAX_DEPTH];
+    NSUInteger _lookStride;
+    BOOL _wpLookahead; /* current tile encoded lookahead routers */
+    uint64_t _wpPred[Q4_WHOLE_PREFETCH_MAX_DEPTH][Q4_DECODER_LAYERS][4];
+    BOOL _wpPredValid[Q4_WHOLE_PREFETCH_MAX_DEPTH][Q4_DECODER_LAYERS];
     id<MTLComputePipelineState> _b1HC[HC_B1_FUSION_COUNT];
 }
 - (instancetype)initWithPackDirectory:(NSString *)path config:(NSDictionary *)cfg
@@ -281,6 +299,31 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     if (options.forceExactSplit && !exact) {
         reject(error,@"Lockstep exact fetch requires split-exact mode"); return nil;
     }
+    if (options.pressureAdapt && !options.wholeExpertLRU) {
+        reject(error,@"Pressure adaptation requires the whole-expert LRU cache"); return nil;
+    }
+    if ((options.noAppLRU || options.wholeExpertLRU) &&
+        (!exact || !options.forceExactSplit || seedFile || options.enableSelfSpecDraft ||
+         (options.noAppLRU && options.wholeExpertLRU))) {
+        reject(error,@"Choose one demand cache control with an unseeded lockstep exact target and no self-draft"); return nil;
+    }
+    if (options.wholePrefetch > Q4DecoderWholePrefetchLookaheadRemix ||
+        (options.wholePrefetch && !options.wholeExpertLRU) ||
+        options.wholePrefetchDepth > Q4_WHOLE_PREFETCH_MAX_DEPTH || options.wholePrefetchTopK > Q4_ROUTER_K ||
+        options.wholePrefetchMaxRows > Q4_NATIVE_TRANSACTION_MAX) {
+        reject(error,@"Whole-expert prefetch requires whole-expert LRU, depth 1..4, top-k 1..8 and rows within the transaction limit"); return nil;
+    }
+    if (options.wholePrefetch) {
+        const uint32_t workers = options.splitIoWorkers ?: 4;
+        _options.wholePrefetchDepth = options.wholePrefetchDepth ?: 1;
+        _options.wholePrefetchTopK = options.wholePrefetchTopK ?: Q4_ROUTER_K;
+        _options.wholePrefetchMaxRows = MIN(options.wholePrefetchMaxRows ?: 5,_configuredTileLimit);
+        _options.wholePrefetchMaxLive = options.wholePrefetchMaxLive ?: 64;
+        _options.wholePrefetchBgWorkers = options.wholePrefetchBgWorkers ?: (workers > 2 ? workers-2 : 1);
+    }
+    if (options.mmapExperts && split) {
+        reject(error,@"Mmap experts mode requires resident (non-split) expert mode"); return nil;
+    }
     if (options.commitOnlyLo2 && !split) {
         reject(error,@"Commit-only low-plane cache requires split mode"); return nil;
     }
@@ -294,8 +337,9 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         reject(error,@"Exact event widths must be an admitted subset with event recovery enabled"); return nil;
     }
     if ((seedFile && (!split || !seedFile[0])) ||
-        (options.heavyExact && options.expertMode != Q4DecoderExpertSplitResearchMidpoint)) {
-        reject(error,@"Low-plane seed requires split mode; heavy exact requires research split"); return nil;
+        (options.heavyExact && options.expertMode != Q4DecoderExpertSplitResearchMidpoint) ||
+        (options.enableSelfSpecDraft && !exact)) {
+        reject(error,@"Low-plane seed requires split mode; heavy exact requires research; self-spec draft requires split-exact"); return nil;
     }
     if (split && !validate_sidecar(path,splitPath,exact || options.heavyExact,error)) return nil;
     char why[512] = {0};
@@ -314,7 +358,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         if ((options.b1HCFusions & (1u << i)) &&
             !(_b1HC[i] = hc_b1_fusion_pipeline(device,lib,i,error))) return nil;
     _layers = [[Q4NativeLayers alloc] initWithPack:_pack config:cfg device:device library:lib
-                                     splitExperts:split batchedMoE:options.batchedMoE error:error];
+                                     splitExperts:split batchedMoE:options.batchedMoE mmapExperts:options.mmapExperts error:error];
     if (!_layers) return nil;
     if (options.fusedVerifyLayers || (!split && options.batchedAffine)) {
         for (unsigned layer = 0; layer < _layerCount; ++layer) {
@@ -349,8 +393,11 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         const q4_bitcache_options cacheOptions = {.slab = {
             .mem_budget_bytes = options.splitMemoryBudgetBytes, .resident_bytes = _layers.residentBuffer.length,
             .state_bytes = options.splitStateReserveBytes + prefixBytes,
-            .scratch_bytes = (readyBytes+pageBytes-1)/pageBytes*pageBytes,
-        }, .commands = 8};
+            .scratch_bytes = (readyBytes+pageBytes-1)/pageBytes*pageBytes, .io_workers = options.splitIoWorkers,
+            .pressure_adapt = (bool)options.pressureAdapt,
+        }, .commands = 64, .allow_os_cache = (bool)options.allowOSCache,
+            .no_app_lru = (bool)options.noAppLRU, .whole_expert_lru = (bool)options.wholeExpertLRU,
+            .inflight_slots = (size_t)_configuredTileLimit * Q4_ROUTER_K};
         int status = q4_bitcache_open(path.fileSystemRepresentation,splitPath.fileSystemRepresentation,device,&cacheOptions,&_cache);
         if (status) { cache_error(error,@"Opening complete split cache",status); return nil; }
         _cacheSize = q4_bitcache_get_sizes(_cache);
@@ -365,8 +412,26 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
              _cacheSize.low.slots < (uint64_t)_configuredTileLimit*Q4_ROUTER_K))) {
             reject(error,@"Split target geometry or low budget cannot hold one exact layer tile"); return nil;
         }
-        if (!exact) {
-            _calibratedMidpoint = !options.legacyMidpointGain && f->geometry.scale_format == Q4BP_SCALE_F16 &&
+        _activeSlots = (size_t)_cacheSize.low.slots;
+        _options.pressureScript = NULL; /* borrowed for init only */
+        if (options.pressureAdapt) {
+            const uint32_t oneForward = _configuredTileLimit*Q4_ROUTER_K;
+            const uint32_t floorSlots = options.pressureFloorSlots ?: oneForward;
+            if (floorSlots < oneForward) {
+                reject(error,@"Pressure floor is below the experts one tile needs per layer"); return nil;
+            }
+            const q4_pressure_config pressure = {
+                .capacity_slots = _activeSlots, .floor_slots = floorSlots,
+                .warn_fraction = options.pressureWarnFraction > 0 ? options.pressureWarnFraction : 0.25,
+                .regrow_step = options.pressureRegrowStep > 0 ? options.pressureRegrowStep : 0.10,
+                .regrow_interval_s = options.pressureRegrowIntervalS > 0 ? options.pressureRegrowIntervalS : 2.0,
+            };
+            _pressure = [[Q4PressureController alloc] initWithCache:_cache config:pressure
+                                                             script:options.pressureScript error:error];
+            if (!_pressure) return nil;
+        }
+        if (!exact || options.enableSelfSpecDraft) {
+            _calibratedMidpoint = !exact && !options.legacyMidpointGain && f->geometry.scale_format == Q4BP_SCALE_F16 &&
                 !memcmp(f->base_pack_id,calibrated_midpoint_pack_id,sizeof calibrated_midpoint_pack_id);
             _highPresent = [device newBufferWithLength:_cacheSize.layers*ExpertCount*sizeof(uint32_t)
                                                options:MTLResourceStorageModeShared];
@@ -381,6 +446,11 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                     ((uint32_t *)_highPresent.contents)[_cacheSlots[layer]*ExpertCount+e] =
                         q4_bitcache_has_expert(_cache,(q4_bitcache_key){_cacheSlots[layer],e});
         }
+        if (_options.wholePrefetch) {
+            if (![self allocateWholePrefetch:error]) return nil;
+            const int status = q4_bitcache_prefetch_configure(_cache,_options.wholePrefetchMaxLive,_options.wholePrefetchBgWorkers);
+            if (status) { cache_error(error,@"Configuring whole-expert prefetch",status); return nil; }
+        }
         if (seedFile) {
             if (!prewarm_lo2(_cache,seedFile,_cacheSlots,&_lo2SeedStartup,error)) return nil;
             _lo2Seeded = YES;
@@ -388,8 +458,21 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     }
     return self;
 }
+- (void)releaseDraftPrefetchCommands {
+    for (uint32_t i = 0; i < Q4_SPARSE_ATTN_SPECULATION_MAX; ++i) {
+        if (_draftPrefCmds[i]) {
+            (void)q4_bitcache_wait_reads(_draftPrefCmds[i]);
+            q4_bitcache_release(_draftPrefCmds[i]);
+            _draftPrefCmds[i] = NULL;
+        }
+    }
+    _draftPrefCount = 0;
+}
 - (void)dealloc {
-    q4_bitcache_release(_prediction);
+    [self releaseDraftPrefetchCommands];
+    _pressure = nil; /* cancels the memory-pressure source before the cache it resizes goes away */
+    q4_bitcache_release(_pinCmd); _pinCmd = NULL;
+    q4_bitcache_release(_prediction); _prediction = NULL;
     if (_cache) q4_bitcache_destroy(_cache);
     _edges = nil; _layers = nil;
     if (_pack) packfmt_close(_pack);
@@ -435,11 +518,25 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
 }
 - (void)clearStepProfile {
     _profile = (q4_decoder_profile){.gpu_ranges_available = _gpuSamples != nil};
+    if (_options.wholePrefetch) {
+        _wp = (q4_decoder_whole_prefetch){0};
+        q4_bitcache_prefetch_clear_stats(_cache);
+    }
 }
 - (BOOL)getStepProfile:(q4_decoder_profile *)out {
     if (!out) return NO;
     *out = _profile;
     return _profileEnabled;
+}
+- (BOOL)getWholePrefetchStats:(q4_decoder_whole_prefetch *)out {
+    if (!out || !_options.wholePrefetch) return NO;
+    *out = _wp;
+    out->mode = _options.wholePrefetch;
+    out->depth = _options.wholePrefetchDepth;
+    out->max_rows = _options.wholePrefetchMaxRows;
+    out->top_k = _options.wholePrefetchTopK;
+    out->slab = q4_bitcache_get_prefetch_stats(_cache);
+    return YES;
 }
 - (BOOL)getMemoryFootprint:(q4_decoder_memory *)out {
     if (!out) return NO;
@@ -459,6 +556,9 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     };
     return YES;
 }
+- (void)resetPressureClock { [_pressure resetClock]; }
+- (void)flushPressure { [_pressure flush]; }
+- (NSDictionary *)pressureReport { return [_pressure report]; }
 - (BOOL)usesCalibratedMidpointGain { return _calibratedMidpoint; }
 - (uint32_t)prefillTileLimit { return _tileLimit; }
 - (BOOL)getLo2SeedStartup:(q4_decoder_seed_startup *)out {
@@ -577,6 +677,9 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
 
 - (BOOL)resetWithCapacity:(uint32_t)capacity error:(NSError **)error {
     _capacity = 0;
+    _inSelfSpecDraft = NO;
+    _draftStepsUsed = 0;
+    [self releaseDraftPrefetchCommands];
     q4_bitcache_release(_prediction); _prediction = NULL;
     _trace = (q4_decoder_route_trace){0};
     _causalValid = NO;
@@ -686,23 +789,33 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     [enc endEncoding];
     return verify ? result->decisions != nil : result->output != nil;
 }
-- (moe_split_buffers)splitAtLayer:(unsigned)layer ready:(id<MTLBuffer>)ready {
+- (moe_split_buffers)splitAtLayer:(unsigned)layer ready:(id<MTLBuffer>)ready draftMode:(BOOL)draftMode {
+    const BOOL research = draftMode || (_options.expertMode != Q4DecoderExpertSplitExact);
     const uint32_t slot = _cacheSlots[layer];
     const NSUInteger offset = (NSUInteger)slot*_cacheSize.experts_per_layer*sizeof(uint32_t);
+    const float draftGain = _options.selfSpecDraftMidpointGain > 0.0f ? _options.selfSpecDraftMidpointGain : 1.0f;
+    /* Whole-expert mode addresses one slab-wide high buffer by slot; split mode maps one buffer per layer. */
     return (moe_split_buffers){
-        .high = q4_bitcache_hi_layer_buffer(_cache, slot), .low = q4_bitcache_lo_buffer(_cache),
+        .high = _options.wholeExpertLRU ? q4_bitcache_hi_buffer(_cache) : q4_bitcache_hi_layer_buffer(_cache, slot),
+        .low = q4_bitcache_lo_buffer(_cache),
         .ready = ready, .verdicts = _verdictBuffer,
         .high_offset = 0, .ready_offset = offset,
+        .whole_expert_lru = (bool)_options.wholeExpertLRU,
         .verdicts_offset = (NSUInteger)layer*_tileLimit*sizeof(moe_split_verdict),
-        .layer = layer, .low_slots = (q4_u32)_cacheSize.low.slots, .geometry = &q4_bitcache_get_format(_cache)->geometry,
-        .policy = _highPresent ? MOE_SPLIT_RESEARCH_ACTUAL_MISSES : MOE_SPLIT_BOUNDED_BOTTOM,
-        .high_present = _highPresent, .high_present_offset = _highPresent ? offset : 0,
-        .midpoint_gain = _calibratedMidpoint ? q4bp_qwen4_hi2_miss_gain(layer) : 1.0f,
+        .layer = layer, .low_slots = (q4_u32)_activeSlots, .geometry = &q4_bitcache_get_format(_cache)->geometry,
+        .policy = research ? MOE_SPLIT_RESEARCH_ACTUAL_MISSES : MOE_SPLIT_BOUNDED_BOTTOM,
+        .high_present = research ? _highPresent : nil, .high_present_offset = research ? offset : 0,
+        .midpoint_gain = draftMode ? draftGain : (_calibratedMidpoint ? q4bp_qwen4_hi2_miss_gain(layer) : 1.0f),
+        .active_k = draftMode ? _options.selfSpecDraftTopK : Q4_ROUTER_K,
     };
 }
+- (moe_split_buffers)splitAtLayer:(unsigned)layer ready:(id<MTLBuffer>)ready {
+    return [self splitAtLayer:layer ready:ready draftMode:NO];
+}
 - (BOOL)inspectSplit:(q4_bitcache_command *)snapshot tokens:(uint32_t)n recovery:(BOOL)recovery
-              guarded:(BOOL *)guarded error:(NSError **)error {
+              draftMode:(BOOL)draftMode guarded:(BOOL *)guarded error:(NSError **)error {
     if (![self cacheHealthy:error]) return NO;
+    const BOOL research = draftMode || (_options.expertMode != Q4DecoderExpertSplitExact);
     const moe_split_verdict *verdicts = _verdictBuffer.contents;
     q4_bitcache_key keys[Q4_DECODER_MAX_TILE*Q4_ROUTER_K];
     BOOL heavyTile = NO;
@@ -714,11 +827,11 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             const moe_split_verdict *v = verdicts+layer*_tileLimit+t;
             const uint32_t missing = v->missing_mask, midpoint = v->midpoint_mask, retry = v->replay_mask;
             if (v->layer != layer || v->token != t || missing >= (1u << Q4_ROUTER_K) ||
-                (midpoint | retry) != missing || (midpoint & retry) || (!_highPresent && midpoint) ||
+                (midpoint | retry) != missing || (midpoint & retry) || (!research && midpoint) ||
                 (retry && midpoint) || (recovery && missing))
                 return reject(error,@"Invalid split policy verdict");
             replay |= retry != 0;
-            if (_highPresent && !recovery && (_options.heavyExact || _profileEnabled))
+            if (research && !recovery && (_options.heavyExact || _profileEnabled))
                 heavyRows += heavy_token_layer(missing);
             for (unsigned k=0; k<Q4_ROUTER_K; ++k) {
                 if (v->ids[k] >= _cacheSize.experts_per_layer) return reject(error,@"Split route outside checked geometry");
@@ -739,11 +852,11 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             if (result.misses != misses) return reject(error,@"Metal verdict disagrees with immutable readiness snapshot");
         }
         if (replay) {
-            if (_highPresent) return reject(error,@"Research split hit malformed metadata or absent high data");
+            if (research) return reject(error,@"Research split hit malformed metadata or absent high data");
             *guarded = YES;
             break; /* Downstream route IDs were computed from invalid output. */
         }
-        if (_profileEnabled && _highPresent && !recovery) {
+        if (_profileEnabled && research && !recovery) {
             ++_profile.split_layer_steps;
             _profile.split_token_layer_steps += n;
             _profile.heavy_layer_steps += heavyRows != 0;
@@ -752,8 +865,108 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         heavyTile |= heavyRows != 0;
     }
     if (_profileEnabled && heavyTile) ++_profile.heavy_candidate_tiles;
-    if (_options.heavyExact && heavyTile) *guarded = YES;
+    if (!draftMode && _options.heavyExact && heavyTile) *guarded = YES;
     return YES;
+}
+- (BOOL)inspectSplit:(q4_bitcache_command *)snapshot tokens:(uint32_t)n recovery:(BOOL)recovery
+              guarded:(BOOL *)guarded error:(NSError **)error {
+    return [self inspectSplit:snapshot tokens:n recovery:recovery draftMode:NO guarded:guarded error:error];
+}
+static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+- (BOOL)allocateWholePrefetch:(NSError **)error {
+    const q4_layer_model *m0 = [_layers modelAtLayer:0];
+    const uint32_t rows = _options.wholePrefetchMaxRows, depth = _options.wholePrefetchDepth;
+    const BOOL remix = _options.wholePrefetch == Q4DecoderWholePrefetchLookaheadRemix;
+    const hc_tile tile = {rows,_edges.hiddenSize,_edges.rmsEpsilon};
+    moe_workspace layout;
+    if (!m0 || !rows || !moe_workspace_layout(m0->moe,rows,&layout))
+        return reject(error,@"Could not size whole-expert prefetch router scratch");
+    const NSUInteger hcBytes = remix ? hc_mix_workspace_bytes(tile,m0->mlp_mix.rank) : 0;
+    if (remix && !hcBytes) return reject(error,@"Could not size whole-expert prefetch HC scratch");
+    _lookStride = (layout.bytes+255) & ~(NSUInteger)255;
+    _lookBuffers[0] = [_device newBufferWithLength:_lookStride*depth options:MTLResourceStorageModeShared];
+    if (!_lookBuffers[0]) return reject(error,@"Could not allocate whole-expert prefetch router scratch");
+    for (uint32_t i=0; i<depth; ++i) {
+        _lookahead[i] = (q4_layer_lookahead){.moe_work = _lookBuffers[0], .moe_work_offset = i*_lookStride};
+        if (!remix) continue;
+        const NSUInteger bytes[3] = {(NSUInteger)rows*tile.hidden*sizeof(float),
+                                     (NSUInteger)rows*Q4_HC_STREAMS*sizeof(float), hcBytes};
+        for (unsigned b=0; b<3; ++b) {
+            _lookBuffers[1+3*i+b] = [_device newBufferWithLength:bytes[b] options:MTLResourceStorageModePrivate];
+            if (!_lookBuffers[1+3*i+b]) return reject(error,@"Could not allocate whole-expert prefetch remix scratch");
+        }
+        _lookahead[i].mixed = _lookBuffers[1+3*i];
+        _lookahead[i].inject = _lookBuffers[2+3*i];
+        _lookahead[i].hc_work = _lookBuffers[3+3*i];
+    }
+    return YES;
+}
+/* Prediction only: router(s) of the next layers on this layer's activations, queued behind the exact router. */
+- (BOOL)encodeLookaheadAfterLayer:(unsigned)layer command:(id<MTLCommandBuffer>)cb frame:(const q4_layer_frame *)frame
+                             tile:(hc_tile)tile error:(NSError **)error {
+    const unsigned count = MIN(_options.wholePrefetchDepth,_layerCount-1-layer);
+    if (!count) return YES;
+    const q4_layer_model *targets[Q4_WHOLE_PREFETCH_MAX_DEPTH];
+    for (unsigned i=0; i<count; ++i) targets[i] = [_layers modelAtLayer:layer+1+i];
+    if (!q4_layer_encode_lookahead(cb,targets,_lookahead,count,frame,tile,
+                                   _options.wholePrefetch == Q4DecoderWholePrefetchLookaheadRemix,error)) return NO;
+    _wp.lookahead_encodes += count;
+    return YES;
+}
+- (void)beginWholePrefetchTile:(BOOL)lookahead {
+    q4_bitcache_prefetch_begin_forward(_cache);
+    ++_wp.tiles;
+    _wp.tiles_skipped_rows += !lookahead;
+    _wpLookahead = lookahead;
+    memset(_wpPredValid,0,sizeof _wpPredValid);
+}
+/* Called once the exact router of `layer` has finished and before its demand reads: score the earlier
+ * predictions for this layer, then ask the cache to fill the experts predicted for the next layers. */
+- (void)wholePrefetchAtLayer:(unsigned)layer routes:(const q4_router_topk *)routes tokens:(uint32_t)n {
+    if (n > _options.wholePrefetchMaxRows) return;
+    const uint64_t began = wp_now();
+    uint64_t actual[4] = {0};
+    for (unsigned t=0; t<n; ++t)
+        for (unsigned k=0; k<Q4_ROUTER_K; ++k) {
+            const uint32_t e = routes[t].ids[k];
+            if (e < ExpertCount) actual[e>>6] |= UINT64_C(1) << (e&63);
+        }
+    uint64_t actualCount = 0;
+    for (unsigned w=0; w<4; ++w) actualCount += (uint64_t)__builtin_popcountll(actual[w]);
+    for (unsigned d=0; d<_options.wholePrefetchDepth; ++d) {
+        if (!_wpPredValid[d][layer]) continue;
+        _wpPredValid[d][layer] = NO;
+        ++_wp.pred_layers[d];
+        _wp.actual_keys[d] += actualCount;
+        for (unsigned w=0; w<4; ++w) {
+            _wp.pred_keys[d] += (uint64_t)__builtin_popcountll(_wpPred[d][layer][w]);
+            _wp.pred_hits[d] += (uint64_t)__builtin_popcountll(_wpPred[d][layer][w] & actual[w]);
+        }
+    }
+    q4_bitcache_key keys[Q4_WHOLE_PREFETCH_MAX_DEPTH*ExpertCount], protect[ExpertCount];
+    size_t count = 0, protectCount = 0;
+    const unsigned targets = MIN(_options.wholePrefetchDepth,_layerCount-1-layer);
+    moe_workspace layout;
+    for (unsigned i=0; i<targets && moe_workspace_layout([_layers modelAtLayer:layer]->moe,n,&layout); ++i) {
+        const unsigned target = layer+1+i;
+        const q4_router_topk *predicted = (const void *)((const uint8_t *)_lookBuffers[0].contents+i*_lookStride+layout.topk);
+        uint64_t *mask = _wpPred[i][target];
+        memset(mask,0,4*sizeof *mask);
+        for (unsigned t=0; t<n; ++t)
+            for (unsigned k=0; k<_options.wholePrefetchTopK; ++k) {
+                const uint32_t e = predicted[t].ids[k];
+                if (e >= ExpertCount || (mask[e>>6] & (UINT64_C(1) << (e&63)))) continue;
+                mask[e>>6] |= UINT64_C(1) << (e&63);
+                keys[count++] = (q4_bitcache_key){_cacheSlots[target],e};
+            }
+        _wpPredValid[i][target] = YES;
+    }
+    for (uint32_t e=0; e<ExpertCount; ++e)
+        if (actual[e>>6] & (UINT64_C(1) << (e&63))) protect[protectCount++] = (q4_bitcache_key){_cacheSlots[layer],e};
+    ++_wp.issue_calls;
+    /* Best effort: a refused fill only costs residency, and the cache counts it as rejected. */
+    if (count && q4_bitcache_prefetch_whole(_cache,keys,count,protect,protectCount)) ++_wp.issue_errors;
+    _wp.issue_ns += wp_now()-began;
 }
 - (BOOL)sealRecoveryLayer:(unsigned)layer work:(id<MTLBuffer>)work tokens:(uint32_t)n
                    snapshot:(q4_bitcache_command **)snapshot error:(NSError **)error {
@@ -766,13 +979,27 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         for (unsigned k=0; k<Q4_ROUTER_K; ++k) keys[t*Q4_ROUTER_K+k] = (q4_bitcache_key){_cacheSlots[layer],routes[t].ids[k]};
     int status = q4_bitcache_begin(_cache,snapshot);
     if (status) return cache_error(error,@"Beginning exact layer snapshot",status);
+    const BOOL prefetching = _options.wholePrefetch != Q4DecoderWholePrefetchOff;
+    if (prefetching && _wpLookahead) [self wholePrefetchAtLayer:layer routes:routes tokens:n];
     const uint64_t joining = [self profileClock];
-    status = q4_bitcache_freeze_exact(*snapshot,keys,n*Q4_ROUTER_K);
+    uint16_t traceIds[Q4_NATIVE_TRANSACTION_MAX*Q4_ROUTER_K];
+    q4_cache_trace_note notes[Q4_NATIVE_TRANSACTION_MAX*Q4_ROUTER_K];
+    const uint64_t waiting = prefetching ? wp_now() : 0;
+    status = _xtrace ? q4_bitcache_freeze_exact_traced(*snapshot,keys,n*Q4_ROUTER_K,notes)
+                     : q4_bitcache_freeze_exact(*snapshot,keys,n*Q4_ROUTER_K);
+    if (waiting) _wp.demand_wait_ns += wp_now()-waiting;
+    if (!status && _xtrace) {
+        for (unsigned i=0; i<n*Q4_ROUTER_K; ++i) traceIds[i] = (uint16_t)keys[i].expert;
+        q4_xtrace_layer(_xtrace,layer,n,Q4_ROUTER_K,traceIds,notes);
+    }
     if (joining) {
         _profile.cache_join_ns += [self profileClock]-joining;
         const q4_bitcache_stats stats = q4_bitcache_get_stats(*snapshot);
         _profile.exact_pread_calls += stats.pread_calls;
+        _profile.exact_ready_hits += stats.ready_hits;
+        _profile.exact_demand_fills += stats.reads_completed;
         _profile.exact_pread_bytes += stats.pread_bytes;
+        _profile.exact_promoted += stats.promoted;
     }
     return !status || cache_error(error,@"Reading exact routed experts",status);
 }
@@ -891,23 +1118,30 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         if (![self beginTile:chunk command:cb transaction:transaction checkpoint:checkpoint
                     deferred:_options.deferredEngram prefix:prefix timing:&timing error:error]) return NO;
         if (_profileEnabled && recovery) ++_profile.exact_recovery_tiles;
+        if (_xtrace && recovery) q4_xtrace_tile(_xtrace,verify,(uint32_t)_cursor,tile.tokens);
+        /* Exact recovery joins the Engram rows before the first PLE layer is encoded:
+         * no committed command buffer can read a row the CPU is still filling. */
         BOOL plePending = recovery && _options.deferredEngram;
         unsigned tapSlot = 0, cur = 0;
-        for (unsigned layer=0; layer<_layerCount; ++layer) {
-            q4_layer_model model;
-            q4_layer_frame frame = {0};
-            if (![self prepareLayer:layer chunk:chunk command:cb model:&model frame:&frame residual:&cur
-                         plePending:&plePending timing:&timing error:error]) return NO;
-            if (prefix) [_txn bindPrefixFrame:&frame layer:layer];
-            hc_slice read = {0};
-            if (taps && tapSlot<Q4_DFLASH2_TAP_COUNT && layer==tap_layers[tapSlot])
-                read = (hc_slice){taps,tapSlot++*tap_stride(_tileLimit,tile.hidden)};
-            const unsigned rangeID = Q4_DECODE_RANGE_LAYER0+layer;
-            q4_layer_gpu_range range = [self range:rangeID timing:&timing];
-            if (segment) {
+        const BOOL lookahead = recovery && _options.wholePrefetch && tile.tokens <= _options.wholePrefetchMaxRows;
+        if (recovery && _options.wholePrefetch) [self beginWholePrefetchTile:lookahead];
+        if (segment) {
+            for (unsigned layer=0; layer<_layerCount; ++layer) {
+                q4_layer_model model;
+                q4_layer_frame frame = {0};
+                if (![self prepareLayer:layer chunk:chunk command:cb model:&model frame:&frame residual:&cur
+                             plePending:&plePending timing:&timing error:error]) return NO;
+                if (prefix) [_txn bindPrefixFrame:&frame layer:layer];
+                hc_slice read = {0};
+                if (taps && tapSlot<Q4_DFLASH2_TAP_COUNT && layer==tap_layers[tapSlot])
+                    read = (hc_slice){taps,tapSlot++*tap_stride(_tileLimit,tile.hidden)};
+                const unsigned rangeID = Q4_DECODE_RANGE_LAYER0+layer;
+                q4_layer_gpu_range range = [self range:rangeID timing:&timing];
                 q4_layer_gpu_range routerRange = range;
                 routerRange.end = MTLCounterDontSample;
-                if (!q4_layer_encode_router(cb,&model,&frame,tile,_cursor,whole(_residual[cur]),read,routerRange,error)) return NO;
+                if (!q4_layer_encode_router(cb,&model,&frame,tile,_cursor,whole(_residual[cur]),read,routerRange,error) ||
+                    (lookahead && ![self encodeLookaheadAfterLayer:layer command:cb frame:&frame tile:tile error:error]))
+                    return NO;
                 routeWork[layer] = frame.moe_work;
                 /* The router-to-low handshake owns the shared MoE scratch
                  * until the CPU has gathered routes for every tile row. */
@@ -929,10 +1163,23 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                     cb = [_queue commandBuffer];
                     if (!cb) return reject(error,@"Could not create next event-gated command buffer");
                 }
-            } else if (recovery) {
-                if (!q4_layer_encode_router(cb,&model,&frame,tile,_cursor,whole(_residual[cur]),read,range,error) ||
-                    ![self finishRecoveryCommand:cb snapshot:NULL timing:timing error:error] ||
-                    ![self sealRecoveryLayer:layer work:frame.moe_work tokens:tile.tokens snapshot:&snapshot error:error]) return NO;
+                cur ^= 1;
+            }
+        } else if (recovery) {
+            q4_layer_model model;
+            q4_layer_frame frame = {0};
+            if (![self prepareLayer:0 chunk:chunk command:cb model:&model frame:&frame residual:&cur
+                         plePending:&plePending timing:&timing error:error]) return NO;
+            if (prefix) [_txn bindPrefixFrame:&frame layer:0];
+            hc_slice read0 = {0};
+            if (taps && tapSlot<Q4_DFLASH2_TAP_COUNT && 0==tap_layers[tapSlot])
+                read0 = (hc_slice){taps,tapSlot++*tap_stride(_tileLimit,tile.hidden)};
+            q4_layer_gpu_range range0 = [self range:Q4_DECODE_RANGE_LAYER0 timing:&timing];
+            if (!q4_layer_encode_router(cb,&model,&frame,tile,_cursor,whole(_residual[cur]),read0,range0,error) ||
+                (lookahead && ![self encodeLookaheadAfterLayer:0 command:cb frame:&frame tile:tile error:error]) ||
+                ![self finishRecoveryCommand:cb snapshot:NULL timing:timing error:error]) return NO;
+            for (unsigned layer=0; layer<_layerCount; ++layer) {
+                if (![self sealRecoveryLayer:layer work:frame.moe_work tokens:tile.tokens snapshot:&snapshot error:error]) return NO;
                 timing = [self beginEncodeTiming];
                 if (_profileEnabled) ++_profile.exact_recovery_layer_steps;
                 cb = [_queue commandBuffer];
@@ -940,23 +1187,47 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                 const int status = q4_bitcache_encode_wait(cb,snapshot);
                 if (status) return cache_error(error,@"Binding exact layer snapshot",status);
                 const moe_split_buffers split = [self splitAtLayer:layer ready:q4_bitcache_ready_buffer(snapshot)];
-                range = [self range:rangeID timing:&timing];
+                q4_layer_gpu_range range = [self range:Q4_DECODE_RANGE_LAYER0+layer timing:&timing];
                 if (!q4_layer_encode_routed(cb,&model,&frame,tile,whole(_residual[cur^1]),&split,_options.batchedMoE,range,error)) return NO;
+                cur ^= 1;
                 if (layer+1 != _layerCount) {
-                    if (![self finishRecoveryCommand:cb snapshot:snapshot timing:timing error:error]) return NO;
+                    q4_layer_model nextModel;
+                    q4_layer_frame nextFrame = {0};
+                    if (![self prepareLayer:layer+1 chunk:chunk command:cb model:&nextModel frame:&nextFrame residual:&cur
+                                  plePending:&plePending timing:&timing error:error]) return NO;
+                    if (prefix) [_txn bindPrefixFrame:&nextFrame layer:layer+1];
+                    hc_slice nextRead = {0};
+                    if (taps && tapSlot<Q4_DFLASH2_TAP_COUNT && (layer+1)==tap_layers[tapSlot])
+                        nextRead = (hc_slice){taps,tapSlot++*tap_stride(_tileLimit,tile.hidden)};
+                    q4_layer_gpu_range nextRange = [self range:Q4_DECODE_RANGE_LAYER0+layer+1 timing:&timing];
+                    if (!q4_layer_encode_router(cb,&nextModel,&nextFrame,tile,_cursor,whole(_residual[cur]),nextRead,nextRange,error) ||
+                        (lookahead && ![self encodeLookaheadAfterLayer:layer+1 command:cb frame:&nextFrame tile:tile error:error]) ||
+                        ![self finishRecoveryCommand:cb snapshot:snapshot timing:timing error:error]) return NO;
+                    q4_bitcache_wait_retired(snapshot);
                     q4_bitcache_release(snapshot); snapshot = NULL;
-                    timing = [self beginEncodeTiming];
-                    cb = [_queue commandBuffer];
-                    if (!cb) return reject(error,@"Could not create exact router command buffer");
+                    model = nextModel;
+                    frame = nextFrame;
                 }
-            } else {
+            }
+        } else {
+            for (unsigned layer=0; layer<_layerCount; ++layer) {
+                q4_layer_model model;
+                q4_layer_frame frame = {0};
+                if (![self prepareLayer:layer chunk:chunk command:cb model:&model frame:&frame residual:&cur
+                             plePending:&plePending timing:&timing error:error]) return NO;
+                if (prefix) [_txn bindPrefixFrame:&frame layer:layer];
+                hc_slice read = {0};
+                if (taps && tapSlot<Q4_DFLASH2_TAP_COUNT && layer==tap_layers[tapSlot])
+                    read = (hc_slice){taps,tapSlot++*tap_stride(_tileLimit,tile.hidden)};
+                const unsigned rangeID = Q4_DECODE_RANGE_LAYER0+layer;
+                q4_layer_gpu_range range = [self range:rangeID timing:&timing];
                 moe_split_buffers split;
                 if (snapshot) split = [self splitAtLayer:layer ready:q4_bitcache_ready_buffer(snapshot)];
                 if (!q4_layer_encode_mode(cb,&model,&frame,tile,_cursor,whole(_residual[cur]),whole(_residual[cur^1]),read,
                                           snapshot ? &split : NULL,_options.batchedMoE,range,error))
                     return NO;
+                cur ^= 1;
             }
-            cur ^= 1;
         }
         result->residual = cur;
         if (plePending && ![self waitForPLE:chunk error:error]) return NO;
@@ -983,6 +1254,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     if (!q4_bitcache_begin(_cache,&_prediction))
         (void)q4_bitcache_prefetch(_prediction,_causalKeys,RouteKeysPerToken); /* backpressure is not a wait */
 }
+- (void)setExpertTrace:(q4_xtrace *)trace { _xtrace = trace; }
 - (void)prefetchCommittedRoutes {
     if (!_cache || _options.forceExactSplit || !_trace.committed || !_trace.verdicts) return;
     for (unsigned l=0; l<_layerCount; ++l) {
@@ -1006,6 +1278,9 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     verifying:(uint32_t *)targets forceExact:(BOOL)forceExact error:(NSError **)error {
     _trace.verdicts = NULL; _trace.committed = NO;
     if (![self cacheHealthy:error]) return NO;
+    /* Safe point for pressure adaptation: every command buffer of the previous tile has completed and its
+     * cache command is released, and nothing of this tile has touched the cache yet. */
+    if (_pressure && [_pressure poll]) _activeSlots = _pressure.activeSlots;
     forceExact |= _options.forceExactSplit;
     Q4EdgeChunk *chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL
                                            deferredRows:_options.deferredEngram error:error];
@@ -1129,6 +1404,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
 - (BOOL)resolveTargetPrefix:(uint32_t)keep error:(NSError **)error {
     uint32_t n = _pending.tokenCount;
     if (!n || !_capacity || keep>n) return reject(error,@"No such pending target prefix");
+    if (_xtrace) q4_xtrace_resolve(_xtrace,n,keep);
     Q4EdgeChunk *chunk = _pending; _pending = nil;
     _lastResolveReplayed = NO;
     const BOOL replayExactPrefix = _pendingHeavyReplay;
@@ -1184,8 +1460,323 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     return YES;
 }
 - (BOOL)resolveKeeping:(uint32_t)keep error:(NSError **)error {
+    if (_inSelfSpecDraft) return reject(error,@"Cannot resolve target prefix during active draft speculation");
     const uint64_t begin = [self profileClock];
     @try { return [self resolveTargetPrefix:keep error:error]; }
     @finally { if (begin) _profile.host_wall_ns += [self profileClock]-begin; }
+}
+
+- (BOOL)pinLayersExact:(uint32_t)firstLayer count:(uint32_t)count error:(NSError **)error {
+    if (!_cache || _pending || _inSelfSpecDraft || _pressure)
+        return reject(error,@"Pinning layers requires split cache with no pending verify/draft");
+    q4_bitcache_release(_pinCmd); _pinCmd = NULL;
+    _pinFirstLayer = 0; _pinLayerCount = 0;
+    if (!count) return YES;
+    if (firstLayer >= _layerCount || count > _layerCount - firstLayer)
+        return reject(error,@"Pin layer range outside model depth");
+    const size_t total = (size_t)count * ExpertCount;
+    if (total >= _cacheSize.low.slots)
+        return reject(error,@"Pinned layer experts exceed split low cache capacity");
+    q4_bitcache_key *keys = malloc(total * sizeof *keys);
+    if (!keys) return reject(error,@"Could not allocate pin key list");
+    size_t idx = 0;
+    for (uint32_t l = firstLayer; l < firstLayer + count; ++l)
+        for (uint32_t e = 0; e < ExpertCount; ++e)
+            keys[idx++] = (q4_bitcache_key){_cacheSlots[l], e};
+    int status = q4_bitcache_begin(_cache, &_pinCmd);
+    if (!status) status = q4_bitcache_freeze_exact(_pinCmd, keys, total);
+    free(keys);
+    if (status) {
+        q4_bitcache_release(_pinCmd); _pinCmd = NULL;
+        return cache_error(error,@"Pinning layer experts in split cache",status);
+    }
+    _pinFirstLayer = firstLayer;
+    _pinLayerCount = count;
+    return YES;
+}
+
+- (BOOL)selfSpecDraftBeginWithMaxK:(uint32_t)maxK error:(NSError **)error {
+    if (_options.expertMode != Q4DecoderExpertSplitExact || !_options.enableSelfSpecDraft ||
+        !_cursor || !_capacity || _pending || _inSelfSpecDraft ||
+        !maxK || maxK > Q4_SPARSE_ATTN_SPECULATION_MAX || maxK > _capacity - _cursor)
+        return reject(error,@"Cannot begin self-speculation draft");
+    [self releaseDraftPrefetchCommands];
+    q4_bitcache_release(_prediction); _prediction = NULL;
+    if (!_txn) _txn = [[Q4NativeTransaction alloc] initWithLayers:_layers device:_device];
+    if (!_txn) return reject(error,@"Could not allocate target transaction");
+    const NSUInteger rowBytes = (NSUInteger)_edges.hiddenSize * 4 * sizeof(float);
+    if (!_draftSavedLastRow) _draftSavedLastRow = [_device newBufferWithLength:rowBytes options:MTLResourceStorageModePrivate];
+    if (!_draftSavedLastRow || !_lastBuffer || !_lastTileCount)
+        return reject(error,@"Could not checkpoint last hidden row for draft");
+    id<MTLCommandBuffer> cb = [_queue commandBuffer];
+    if (!cb) return reject(error,@"Could not create self-spec draft begin command buffer");
+    if (![_txn begin:cb tokens:maxK capacity:_capacity prefixSnapshots:NO error:error]) return NO;
+    if (![_edges beginDraftSpeculationOnCommand:cb error:error]) { [_txn invalidate]; return NO; }
+    id<MTLBlitCommandEncoder> blit = cb.blitCommandEncoder;
+    if (!blit) { [_txn invalidate]; return reject(error,@"Could not save last hidden row for draft"); }
+    [blit copyFromBuffer:_lastBuffer sourceOffset:(NSUInteger)(_lastTileCount - 1) * rowBytes
+                toBuffer:_draftSavedLastRow destinationOffset:0 size:rowBytes];
+    [blit endEncoding];
+    step_encode_timing timing = [self beginEncodeTiming];
+    if (![self finishCommand:cb snapshot:NULL deferred:nil timing:timing error:error]) {
+        [_txn invalidate]; _capacity = 0; return NO;
+    }
+    _inSelfSpecDraft = YES;
+    _draftSavedCursor = _cursor;
+    _draftMaxK = maxK;
+    _draftStepsUsed = 0;
+    _draftSavedLastTileCount = _lastTileCount;
+    return YES;
+}
+
+- (BOOL)selfSpecDraftStep:(uint32_t)inputID greedy:(uint32_t *)outID
+                   routes:(q4_bitcache_key *)outRoutes40x8 error:(NSError **)error {
+    if (!_inSelfSpecDraft || _draftStepsUsed >= _draftMaxK || !outID || !_capacity || _cursor >= _capacity)
+        return reject(error,@"Invalid self-speculation draft step state");
+    if (![self cacheHealthy:error]) return NO;
+    Q4EdgeChunk *chunk = [_edges beginChunkWithTokenIDs:&inputID count:1 validMask:NULL
+                                           deferredRows:_options.deferredEngram error:error];
+    if (!chunk) return NO;
+    const BOOL previousBatch = q4_affine_set_batch_enabled(_options.batchedAffine);
+    const q4_affine_b1_scope b1 = {_b1Affine, _profileEnabled ? &_profile.b1_affine_dispatches : NULL};
+    const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope(_b1Affine ? &b1 : NULL);
+    q4_bitcache_command *snapshot = NULL;
+    @try {
+        int status = q4_bitcache_begin(_cache, &snapshot);
+        if (!status) {
+            if (_options.selfSpecInMemoryDraft) status = q4_bitcache_freeze(snapshot, 0, _layerCount);
+            else status = q4_bitcache_freeze(snapshot, _pinFirstLayer, _pinLayerCount);
+        }
+        if (status) return cache_error(error,@"Freezing draft pinned/in-memory layers",status);
+        step_encode_timing timing = [self beginEncodeTiming];
+        id<MTLCommandBuffer> cb = [_queue commandBuffer];
+        if (!cb) return reject(error,@"Could not create draft step command buffer");
+        status = q4_bitcache_encode_wait(cb, snapshot);
+        if (status) return cache_error(error,@"Binding draft readiness",status);
+        if (![self beginTile:chunk command:cb transaction:NO checkpoint:NO
+                    deferred:_options.deferredEngram prefix:NO timing:&timing error:error]) return NO;
+        const hc_tile tile = {1, _edges.hiddenSize, _edges.rmsEpsilon};
+        unsigned cur = 0;
+        for (unsigned layer = 0; layer < _layerCount; ++layer) {
+            q4_layer_model model;
+            q4_layer_frame frame = {0};
+            if (![self prepareLayer:layer chunk:chunk command:cb model:&model frame:&frame residual:&cur
+                         plePending:NULL timing:&timing error:error]) return NO;
+            q4_layer_gpu_range range = [self range:Q4_DECODE_RANGE_LAYER0 + layer timing:&timing];
+            moe_split_buffers split = [self splitAtLayer:layer ready:q4_bitcache_ready_buffer(snapshot) draftMode:YES];
+            if (!q4_layer_encode_mode(cb, &model, &frame, tile, _cursor, whole(_residual[cur]), whole(_residual[cur ^ 1]),
+                                      (hc_slice){0}, &split, NO, range, error))
+                return NO;
+            cur ^= 1;
+        }
+        tile_result result = {.residual = cur};
+        if (![self encodeHead:cb tokens:1 logits:NO greedy:YES verify:NO result:&result timing:&timing error:error]) return NO;
+        if (![self finishCommand:cb snapshot:snapshot deferred:_options.deferredEngram ? chunk : nil
+                          timing:timing error:error]) return NO;
+        BOOL guarded = NO;
+        if (![self inspectSplit:snapshot tokens:1 recovery:NO draftMode:YES guarded:&guarded error:error] || guarded)
+            return reject(error,@"Draft forward triggered unexpected guard");
+        q4_bitcache_wait_retired(snapshot);
+        q4_bitcache_release(snapshot);
+        snapshot = NULL;
+        if (![_edges finishChunk:chunk success:YES error:error]) return NO;
+        chunk = nil;
+        *outID = *(const uint32_t *)result.output.greedy.contents;
+        _lastBuffer = _residual[result.residual];
+        _lastTileCount = 1;
+        _cursor += 1;
+        _draftStepsUsed += 1;
+        const moe_split_verdict *verdicts = _verdictBuffer.contents;
+        if (outRoutes40x8) {
+            for (unsigned l = 0; l < _layerCount; ++l) {
+                const moe_split_verdict *v = verdicts + l * _tileLimit;
+                for (unsigned k = 0; k < Q4_ROUTER_K; ++k)
+                    outRoutes40x8[l * Q4_ROUTER_K + k] = (q4_bitcache_key){_cacheSlots[l], v->ids[k]};
+            }
+        }
+        if (_options.selfSpecDraftPrefetchLayers > 0 && _draftPrefCount < Q4_SPARSE_ATTN_SPECULATION_MAX) {
+            const uint32_t prefL = MIN(_options.selfSpecDraftPrefetchLayers, _layerCount);
+            q4_bitcache_key prefKeys[Q4_DECODER_LAYERS * Q4_ROUTER_K];
+            uint32_t pkCount = 0;
+            for (unsigned l = 0; l < prefL; ++l) {
+                if (_pinLayerCount && l >= _pinFirstLayer && l < _pinFirstLayer + _pinLayerCount) continue;
+                const moe_split_verdict *v = verdicts + l * _tileLimit;
+                for (unsigned k = 0; k < Q4_ROUTER_K; ++k)
+                    prefKeys[pkCount++] = (q4_bitcache_key){_cacheSlots[l], v->ids[k]};
+            }
+            if (pkCount && q4_bitcache_begin(_cache, &_draftPrefCmds[_draftPrefCount]) == 0) {
+                (void)q4_bitcache_prefetch(_draftPrefCmds[_draftPrefCount], prefKeys, pkCount);
+                ++_draftPrefCount;
+            }
+        }
+        return YES;
+    } @finally {
+        if (snapshot) { q4_bitcache_wait_retired(snapshot); q4_bitcache_release(snapshot); }
+        q4_affine_set_batch_enabled(previousBatch);
+        q4_affine_set_b1_scope(previousB1);
+        if (chunk) [_edges finishChunk:chunk success:NO error:NULL];
+    }
+}
+
+- (BOOL)selfSpecDraftRollback:(NSError **)error {
+    if (!_inSelfSpecDraft) return reject(error,@"No active self-speculation draft to roll back");
+    step_encode_timing timing = [self beginEncodeTiming];
+    id<MTLCommandBuffer> cb = [_queue commandBuffer];
+    if (!cb) return reject(error,@"Could not create self-spec rollback command buffer");
+    if (![_txn rollback:cb error:error] ||
+        ![_edges rollbackDraftSpeculationOnCommand:cb error:error] ||
+        ![self finishCommand:cb snapshot:NULL deferred:nil timing:timing error:error]) {
+        [_txn invalidate]; _capacity = 0; _inSelfSpecDraft = NO;
+        return NO;
+    }
+    _cursor = _draftSavedCursor;
+    _lastBuffer = _draftSavedLastRow;
+    _lastTileCount = 1;
+    _inSelfSpecDraft = NO;
+    _draftStepsUsed = 0;
+    return YES;
+}
+
+- (BOOL)selfSpecVerifyInputs:(const uint32_t *)ids count:(uint32_t)n argmax:(uint32_t *)rows
+            draftKeysByLayer:(const q4_bitcache_key *)keys stride:(uint32_t)stride
+                      counts:(const uint32_t *)counts lookahead:(uint32_t)lookahead
+                       stats:(q4_selfspec_verify_stats *)vstats error:(NSError **)error {
+    if (vstats) *vstats = (q4_selfspec_verify_stats){0};
+    if (!_cursor || !_capacity || _pending || _inSelfSpecDraft || !rows || !ids ||
+        !n || n > Q4_SPARSE_ATTN_SPECULATION_MAX || n > _tileLimit || n > _capacity - _cursor)
+        return reject(error,@"Verify requires a committed prefix and room for 1-8 inputs");
+    if (![self cacheHealthy:error]) return NO;
+    q4_bitcache_release(_prediction); _prediction = NULL;
+    _trace.verdicts = NULL; _trace.committed = NO;
+    Q4EdgeChunk *chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL deferredRows:NO error:error];
+    if (!chunk) return NO;
+    const BOOL previousBatch = q4_affine_set_batch_enabled(_options.batchedAffine);
+    const q4_affine_b1_scope b1 = {_b1Affine, _profileEnabled ? &_profile.b1_affine_dispatches : NULL};
+    const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope(n == 1 && _b1Affine ? &b1 : NULL);
+    q4_bitcache_command *snapshot = NULL;
+    q4_bitcache_command *prefCmd[Q4_DECODER_LAYERS] = {0};
+    q4_bitcache_command **prefPtr = prefCmd;
+    const BOOL doPrefetch = keys && counts && lookahead > 0;
+    const uint32_t alreadyDraftPrefL = _draftPrefCount ? MIN(_options.selfSpecDraftPrefetchLayers, _layerCount) : 0;
+    void (^enqueueLayer)(unsigned) = ^(unsigned targetLayer) {
+        if (!doPrefetch || targetLayer >= _layerCount || targetLayer < alreadyDraftPrefL || prefPtr[targetLayer]) return;
+        if (_pinLayerCount && targetLayer >= _pinFirstLayer && targetLayer < _pinFirstLayer + _pinLayerCount) return;
+        const uint32_t cnt = counts[targetLayer];
+        if (!cnt) return;
+        if (q4_bitcache_begin(_cache, &prefPtr[targetLayer]) == 0) {
+            (void)q4_bitcache_prefetch(prefPtr[targetLayer], keys + (size_t)targetLayer * stride, cnt);
+            if (vstats) vstats->draft_routes_submitted += cnt;
+        }
+    };
+    @try {
+        const uint32_t initLa = doPrefetch ? MIN(lookahead, _layerCount) : 0;
+        for (unsigned l = 0; l < initLa; ++l) enqueueLayer(l);
+        step_encode_timing timing = [self beginEncodeTiming];
+        id<MTLCommandBuffer> cb = [_queue commandBuffer];
+        if (!cb) return reject(error,@"Could not create self-spec verify command buffer");
+        const BOOL prefix = _options.prefixCommit && n > 1;
+        if (![self beginTile:chunk command:cb transaction:YES checkpoint:YES
+                    deferred:NO prefix:prefix timing:&timing error:error]) return NO;
+        const hc_tile tile = {n, _edges.hiddenSize, _edges.rmsEpsilon};
+        unsigned cur = 0;
+        q4_layer_model model;
+        q4_layer_frame frame = {0};
+        if (![self prepareLayer:0 chunk:chunk command:cb model:&model frame:&frame residual:&cur
+                      plePending:NULL timing:&timing error:error]) return NO;
+        if (prefix) [_txn bindPrefixFrame:&frame layer:0];
+        q4_layer_gpu_range range0 = [self range:Q4_DECODE_RANGE_LAYER0 timing:&timing];
+        if (!q4_layer_encode_router(cb, &model, &frame, tile, _cursor, whole(_residual[cur]), (hc_slice){0}, range0, error) ||
+            ![self finishRecoveryCommand:cb snapshot:NULL timing:timing error:error]) return NO;
+        for (unsigned layer = 0; layer < _layerCount; ++layer) {
+            if (doPrefetch && layer + lookahead < _layerCount) enqueueLayer(layer + lookahead);
+            const uint64_t syncT0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (![self sealRecoveryLayer:layer work:frame.moe_work tokens:n snapshot:&snapshot error:error]) return NO;
+            const uint64_t syncT1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (vstats) {
+                vstats->sync_miss_wait_ns += syncT1 - syncT0;
+                const q4_bitcache_stats st = q4_bitcache_get_stats(snapshot);
+                vstats->sync_miss_pread_calls += st.pread_calls;
+                vstats->sync_miss_pread_bytes += st.pread_bytes;
+                vstats->sync_miss_promoted += st.promoted;
+            }
+            timing = [self beginEncodeTiming];
+            cb = [_queue commandBuffer];
+            if (!cb) return reject(error,@"Could not create exact routed command buffer");
+            const int status = q4_bitcache_encode_wait(cb, snapshot);
+            if (status) return cache_error(error,@"Binding exact layer snapshot",status);
+            const moe_split_buffers split = [self splitAtLayer:layer ready:q4_bitcache_ready_buffer(snapshot) draftMode:NO];
+            q4_layer_gpu_range range = [self range:Q4_DECODE_RANGE_LAYER0 + layer timing:&timing];
+            if (!q4_layer_encode_routed(cb, &model, &frame, tile, whole(_residual[cur ^ 1]), &split, _options.batchedMoE, range, error)) return NO;
+            cur ^= 1;
+            if (layer + 1 < _layerCount) {
+                q4_layer_model nextModel;
+                q4_layer_frame nextFrame = {0};
+                if (![self prepareLayer:layer + 1 chunk:chunk command:cb model:&nextModel frame:&nextFrame residual:&cur
+                              plePending:NULL timing:&timing error:error]) return NO;
+                if (prefix) [_txn bindPrefixFrame:&nextFrame layer:layer + 1];
+                q4_layer_gpu_range nextRange = [self range:Q4_DECODE_RANGE_LAYER0 + layer + 1 timing:&timing];
+                if (!q4_layer_encode_router(cb, &nextModel, &nextFrame, tile, _cursor, whole(_residual[cur]),
+                                            (hc_slice){0}, nextRange, error)) return NO;
+                if (![self finishRecoveryCommand:cb snapshot:snapshot timing:timing error:error]) return NO;
+                q4_bitcache_wait_retired(snapshot);
+                q4_bitcache_release(snapshot);
+                snapshot = NULL;
+                model = nextModel;
+                frame = nextFrame;
+            }
+        }
+        tile_result result = {.residual = cur};
+        if (![self encodeHead:cb tokens:n logits:NO greedy:NO verify:YES result:&result timing:&timing error:error]) return NO;
+        if (![self finishRecoveryCommand:cb snapshot:snapshot timing:timing error:error]) return NO;
+        q4_bitcache_wait_retired(snapshot);
+        q4_bitcache_release(snapshot);
+        snapshot = NULL;
+        if (prefix && ![_txn sealPrefixAfterCommand:cb error:error]) return NO;
+        BOOL guarded = NO;
+        if (![self inspectSplit:NULL tokens:n recovery:YES draftMode:NO guarded:&guarded error:error] || guarded)
+            return reject(error,@"Exact self-spec verify triggered unexpected guard");
+        memcpy(rows, result.decisions.contents, n * sizeof(*rows));
+        if (!_options.prefixCommit) memcpy(_ids, ids, n * sizeof(*ids));
+        _pendingHeavyReplay = NO;
+        _pending = chunk;
+        chunk = nil;
+        _lastBuffer = _residual[result.residual];
+        _lastTileCount = n;
+        _trace.firstToken = _cursor; _trace.tokenCount = n; ++_trace.ordinal;
+        _trace.verdicts = _verdictBuffer.contents; _trace.committed = NO;
+        return YES;
+    } @finally {
+        if (snapshot) { q4_bitcache_wait_retired(snapshot); q4_bitcache_release(snapshot); }
+        const uint64_t drainT0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        for (uint32_t i = 0; i < _draftPrefCount; ++i) {
+            if (!_draftPrefCmds[i]) continue;
+            (void)q4_bitcache_wait_reads(_draftPrefCmds[i]);
+            if (vstats) {
+                const q4_bitcache_stats pst = q4_bitcache_get_stats(_draftPrefCmds[i]);
+                vstats->bg_prefetch_pread_calls += pst.pread_calls;
+                vstats->bg_prefetch_pread_bytes += pst.pread_bytes;
+                vstats->draft_routes_ready_hits += pst.ready_hits;
+            }
+            q4_bitcache_release(_draftPrefCmds[i]);
+            _draftPrefCmds[i] = NULL;
+        }
+        _draftPrefCount = 0;
+        for (unsigned l = 0; l < _layerCount; ++l) {
+            if (!prefCmd[l]) continue;
+            (void)q4_bitcache_wait_reads(prefCmd[l]);
+            if (vstats) {
+                const q4_bitcache_stats pst = q4_bitcache_get_stats(prefCmd[l]);
+                vstats->bg_prefetch_pread_calls += pst.pread_calls;
+                vstats->bg_prefetch_pread_bytes += pst.pread_bytes;
+                vstats->draft_routes_ready_hits += pst.ready_hits;
+            }
+            q4_bitcache_release(prefCmd[l]);
+            prefCmd[l] = NULL;
+        }
+        if (vstats) vstats->bg_drain_wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - drainT0;
+        q4_affine_set_batch_enabled(previousBatch);
+        q4_affine_set_b1_scope(previousB1);
+        if (chunk) { [_edges finishChunk:chunk success:NO error:NULL]; [_txn invalidate]; _capacity = 0; }
+    }
 }
 @end

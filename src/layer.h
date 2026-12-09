@@ -74,6 +74,21 @@ BOOL q4_layer_encode_mode(id<MTLCommandBuffer> command, const q4_layer_model *mo
 BOOL q4_layer_encode_router(id<MTLCommandBuffer> command, const q4_layer_model *model,
     const q4_layer_frame *frame, hc_tile tile, q4_u32 first_token, hc_slice input,
     hc_slice attention_read, q4_layer_gpu_range range, NSError **error);
+/* Prediction only: router lookahead for later layers, never used for results.
+ * One serial encoder, encoded on the command buffer that already holds the
+ * exact router of the layer owning `source`. Each target layer routes either
+ * source->mixed (the source layer's MoE input; remix NO) or its own HC mix of
+ * source->mid (remix YES; needs scratch.mixed/inject/hc_work). Predicted top-K
+ * lands in scratch.moe_work at scratch.moe_work_offset (moe_workspace_layout of
+ * the target, 256-byte aligned), leaving every frame buffer untouched. */
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> mixed, inject, hc_work, moe_work;
+    NSUInteger moe_work_offset;
+} q4_layer_lookahead;
+BOOL q4_layer_encode_lookahead(id<MTLCommandBuffer> command, const q4_layer_model *const *targets,
+    const q4_layer_lookahead *scratch, unsigned count, const q4_layer_frame *source, hc_tile tile,
+    BOOL remix, NSError **error);
+
 BOOL q4_layer_encode_routed(id<MTLCommandBuffer> command, const q4_layer_model *model,
     const q4_layer_frame *frame, hc_tile tile, hc_slice output, const moe_split_buffers *split,
     BOOL batched, q4_layer_gpu_range range, NSError **error);
