@@ -14,7 +14,7 @@ _Static_assert(sizeof(moe_batch_tile) == 12, "MoE tile ABI");
     moe_resident_views views;
     NSUInteger resident_bytes, simd_threads;
     id<MTLComputePipelineState> router_project, router_project_tokens, router_topk, gate_up, down, combine;
-    id<MTLComputePipelineState> router_shared, topk_shared_down, down_combine;
+    id<MTLComputePipelineState> router_shared, topk_gate_up_shared_down, down_combine;
     id<MTLComputePipelineState> split_classify, split_gate_up, split_down, split_combine;
     id<MTLComputePipelineState> batch_lists, batch_plan, batch_split_gate_up, batch_split_down;
     id<MTLComputePipelineState> group_router_shared_gate_up, group_topk_shared_down, group_route, group_gate_up, group_down;
@@ -110,8 +110,8 @@ M1MoE *moe_create(id<MTLDevice> device, id<MTLLibrary> library,
     if (!moe->combine) return nil;
     moe->router_shared = pipeline(device, library, @"moe_router_shared_gate_up", error);
     if (!moe->router_shared) return nil;
-    moe->topk_shared_down = pipeline(device, library, @"moe_topk_shared_down", error);
-    if (!moe->topk_shared_down) return nil;
+    moe->topk_gate_up_shared_down = pipeline(device, library, @"moe_topk_gate_up_shared_down", error);
+    if (!moe->topk_gate_up_shared_down) return nil;
     moe->down_combine = pipeline(device, library, @"moe_down_combine", error);
     if (!moe->down_combine) return nil;
     moe->simd_threads = [device supportsFamily:MTLGPUFamilyApple9] ? 128 : 64;
@@ -123,10 +123,10 @@ M1MoE *moe_create(id<MTLDevice> device, id<MTLLibrary> library,
         moe->gate_up.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
         moe->down.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
         moe->combine.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
-        moe->router_shared.threadExecutionWidth != 32 || moe->topk_shared_down.threadExecutionWidth != 32 ||
+        moe->router_shared.threadExecutionWidth != 32 || moe->topk_gate_up_shared_down.threadExecutionWidth != 32 ||
         moe->down_combine.threadExecutionWidth != 32 ||
         moe->router_shared.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
-        moe->topk_shared_down.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
+        moe->topk_gate_up_shared_down.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
         moe->down_combine.maxTotalThreadsPerThreadgroup < 32 * Q4_ROUTER_K) {
         if (error) *error = moe_error(@"MoE requires SIMD32 and the Apple-family threadgroup geometry");
         return nil;
@@ -514,16 +514,16 @@ static void encode_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuf
     encode_combine(moe, e, b, tokens, w, NULL);
 }
 
-// moe_encode's schedule (see moe_router_shared_gate_up): the shared expert runs beside the
-// router and top-k, and routed down folds into the combine. Outputs match encode_router +
-// encode_experts bitwise, including the per-slot `down` scratch.
+// moe_encode's schedule (see moe_router_shared_gate_up): the shared expert's gate/up runs beside
+// the router, its down beside the routed gate/up (which re-derives top-k from the logits), and
+// routed down folds into the combine. Outputs match encode_router + encode_experts bitwise,
+// including the per-slot `down` scratch.
 static void encode_dense(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
                          id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b,
                          q4_u32 tokens, const moe_workspace *w, unsigned phases) {
     const moe_shape s = moe->shape;
     const NSUInteger simds = moe->simd_threads / 32;
     const MTLSize group = MTLSizeMake(moe->simd_threads, 1, 1);
-    NSUInteger down_groups = (s.hidden / MOE_DOWN_ROWS_PER_SIMD + simds - 1) / simds;
     if (phases & 1u) {
     [e setComputePipelineState:moe->router_shared];
     BUFFER(0, resident);
@@ -540,25 +540,21 @@ static void encode_dense(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffe
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
     if (phases & 2u) {
-    [e setComputePipelineState:moe->topk_shared_down];
-    BUFFER(0, resident);
-    WORK(1, logits);
-    WORK(2, topk);
-    BUFFER(3, experts);
-    WORK(4, activated);
-    WORK(5, shared);
-    BYTES(6, moe->views.shared_down);
-    BYTES(7, moe->shape);
-    WORK(8, missing);
-    [e dispatchThreadgroups:MTLSizeMake(1 + down_groups, tokens, 1) threadsPerThreadgroup:group];
-    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    }
-    if (phases & 4u) {
+    [e setComputePipelineState:moe->topk_gate_up_shared_down];
     bind_experts(e, resident, slab, experts, b, w);
-    encode_gate_up(moe, e, b, tokens, w, Q4_ROUTER_K, moe->gate_up);
+    [e setBuffer:b->input offset:b->input_offset atIndex:4];
+    WORK(5, activated);
+    BYTES(6, moe->views);
+    BYTES(7, moe->shape);
+    WORK(8, logits);
+    WORK(9, shared);
+    WORK(10, missing);
+    NSUInteger routed_groups = Q4_ROUTER_K * ((s.intermediate + simds - 1) / simds);
+    NSUInteger down_groups = (s.hidden / MOE_DOWN_ROWS_PER_SIMD + simds - 1) / simds;
+    [e dispatchThreadgroups:MTLSizeMake(routed_groups + down_groups, tokens, 1) threadsPerThreadgroup:group];
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
-    if (!(phases & 8u)) return;
+    if (!(phases & 4u)) return;
     [e setComputePipelineState:moe->down_combine];
     BUFFER(0, slab);
     BUFFER(1, experts);
@@ -844,7 +840,7 @@ BOOL moe_encode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> 
     moe_workspace w;
     if (!check_buffers(moe, encoder, resident, b, tokens, &w, YES) ||
         !check_expert_buffers(moe, slab, experts)) return NO;
-    encode_dense(moe, encoder, resident, slab, experts, b, tokens, &w, 15u);
+    encode_dense(moe, encoder, resident, slab, experts, b, tokens, &w, 7u);
     return YES;
 }
 

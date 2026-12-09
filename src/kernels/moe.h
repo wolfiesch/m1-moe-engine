@@ -200,7 +200,7 @@ BOOL moe_encode_stage(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBu
                       id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers,
                       q4_u32 tokens, moe_stage stage);
 /* Attribution only: encode the moe_encode phases selected by bit mask (1 router + shared
- * gate/up, 2 top-k + shared down, 4 routed gate/up, 8 routed down + combine). */
+ * gate/up, 2 top-k + routed gate/up + shared down, 4 routed down + combine). */
 BOOL moe_encode_dense_phases(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
                              id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers,
                              q4_u32 tokens, unsigned phases);
