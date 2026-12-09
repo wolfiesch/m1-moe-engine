@@ -28,7 +28,12 @@ build() {
         "${objects[@]}" phase2/tests/dflash2/check.m -o "$work/check"
 }
 gen() { py phase2/tests/dflash2/compare.py gen "$work/data"; }
-check() { "$work/check" "$work/df2.metallib" "$pack" "$model" "$work/data" "$work/out" 1 | tee "$work/check.log"; }
+# Optional packed draft (DFLASH2_PACKED_DIR + DFLASH2_PACKED_BITS=4|8) also runs the fused gate/up checks on packed weights.
+check() {
+    local packed=()
+    if [[ -n ${DFLASH2_PACKED_DIR:-} ]]; then packed=(default "$DFLASH2_PACKED_DIR" "${DFLASH2_PACKED_BITS:?set DFLASH2_PACKED_BITS with DFLASH2_PACKED_DIR}"); fi
+    "$work/check" "$work/df2.metallib" "$pack" "$model" "$work/data" "$work/out" 1 ${packed[@]+"${packed[@]}"} | tee "$work/check.log"
+}
 verify() { py phase2/tests/dflash2/compare.py verify "$work/data" "$work/out" "$pack" "$model" --report "$work/report.json"; }
 
 case $step in

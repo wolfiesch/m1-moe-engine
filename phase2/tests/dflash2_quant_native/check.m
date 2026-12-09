@@ -72,6 +72,14 @@ static BOOL prefix_matches(const void *a, const void *b, unsigned count, BOOL id
     return YES;
 }
 
+/* Fused gate/up+SiLU dispatches: one per layer per propose call on packed weights (counted as two projections above), none on BF16. */
+static void verify_fused(Q4DFlash2 *d, unsigned bits, unsigned proposes) {
+    const uint64_t want = bits ? (uint64_t)proposes * Layers : 0;
+    require(d.fusedGateUp == (bits != 0) && d.fusedGateUpSiluDispatches == want,
+            [NSString stringWithFormat:@"fused gate/up dispatches: got %llu (enabled %d), expected %llu",
+                (unsigned long long)d.fusedGateUpSiluDispatches, (int)d.fusedGateUp, (unsigned long long)want]);
+}
+
 /* This check's metallib carries the draft FP32 head kernel: with the default head (not the explicit tile) on an allowlisted
  * device, each 4...7-row proposal dispatches it; every other mode never builds it. */
 static BOOL g_floatHeadKernel;
@@ -119,6 +127,7 @@ static void check_mode(id<MTLDevice> device, id<MTLLibrary> lib, id<MTLBuffer> r
     append(d, taps, 10, Rows - 10, 0); /* repeated publication */
     verify_counts(d, total, tiled, heads, floatAvailable, floats);
     require(d.contextStart == First && d.contextLength == First + Rows, @"context span");
+    verify_fused(d, bits, 0);
 
     NSDictionary<NSString *, id<MTLBuffer>> *b = d.debugBuffers;
     NSData *ringK = held(d, @"ring_k"), *ringV = held(d, @"ring_v");
@@ -171,6 +180,7 @@ static void check_mode(id<MTLDevice> device, id<MTLLibrary> lib, id<MTLBuffer> r
     }
     require([ringK isEqualToData:held(d, @"ring_k")] && [ringV isEqualToData:held(d, @"ring_v")] &&
             d.contextStart == First && d.contextLength == First + Rows, @"proposals mutated the committed context");
+    verify_fused(d, bits, P);
     require(d.weightPayloadSHA256.length == 64 && d.weightPayloadBytes > 0, @"payload identity missing");
     NSDictionary *meta = @{@"bytes": @(d.weightPayloadBytes), @"sha256": d.weightPayloadSHA256,
                            @"packed_projections": @(total), @"tiled_packed_projections": @(tiled), @"tiled_heads": @(heads), @"float_mma_heads": @(floats)};

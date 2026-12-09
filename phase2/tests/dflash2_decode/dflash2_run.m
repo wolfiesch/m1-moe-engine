@@ -66,6 +66,11 @@ static double max_directional_kl(const float *p, const float *q, size_t n) {
 }
 @end
 @implementation Q4DFlash2HeadAudit
+/* The fused append+propose round bypasses proposeAnchor; the audit takes the equivalent split path so every round is audited. */
+- (BOOL)appendContext:(const q4_dflash2_target_taps *)taps appended:(uint32_t *)appended thenProposeAnchor:(uint32_t)anchor count:(uint32_t)n
+               tokens:(uint32_t *)tokens error:(NSError **)error {
+    return [self appendContext:taps appended:appended error:error] && [self proposeAnchor:anchor count:n tokens:tokens error:error];
+}
 - (BOOL)proposeAnchor:(uint32_t)anchor count:(uint32_t)n tokens:(uint32_t *)tokens error:(NSError **)error {
     if (n < 4 || !(self.floatMMAHead && self.floatMMAHeadAvailable)) return [super proposeAnchor:anchor count:n tokens:tokens error:error];
     const uint64_t before = self.floatMMAHeadDispatches;
@@ -211,7 +216,8 @@ static NSDictionary *stats_dict(const Q4DFlash2Stats *s) {
              @"verify_by_width": width_stats(s->verify_count, s->verify_wall_s, Q4_SPEC_MAX_BATCH),
              @"context_start": @(s->context_start), @"context_length": @(s->context_length),
              @"prefill_s": @(s->prefill_s), @"decode_s": @(s->decode_s), @"target_verify_s": @(s->target_verify_s),
-             @"target_resolve_s": @(s->target_resolve_s), @"context_s": @(s->context_s), @"propose_s": @(s->propose_s)};
+             @"target_resolve_s": @(s->target_resolve_s), @"context_s": @(s->context_s), @"propose_s": @(s->propose_s),
+             @"fused_calls": @(s->fused_calls), @"fused_s": @(s->fused_s), @"prefill_context_s": @(s->prefill_context_s)};
 }
 
 static int64_t first_divergence(const uint32_t *a, uint64_t na, const uint32_t *b, uint64_t nb) {
@@ -354,7 +360,7 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
@@ -370,6 +376,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     BOOL draftBatchHead = NO;
     BOOL draftScalarHead = NO;
     BOOL draftHeadAudit = NO;
+    BOOL draftSerial = NO, draftNoFusedGate = NO, draftNoFusedRound = NO;
     for (int i = 4; i < argc; ++i) {
         const char *a = argv[i]; BOOL more = i + 1 < argc;
         if (!strcmp(a, "--trace")) trace = YES;
@@ -426,6 +433,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--draft-batch-head")) draftBatchHead = YES;
         else if (!strcmp(a, "--draft-scalar-head")) draftScalarHead = YES;
         else if (!strcmp(a, "--draft-head-audit")) draftHeadAudit = YES;
+        else if (!strcmp(a, "--draft-serial")) draftSerial = YES;
+        else if (!strcmp(a, "--draft-no-fused-gate")) draftNoFusedGate = YES;
+        else if (!strcmp(a, "--draft-no-fused-round")) draftNoFusedRound = YES;
         else if (!strcmp(a, "--draft-packed") && more) draftPacked = @(argv[++i]);
         else if (!strcmp(a, "--draft-bits") && more) {
             const char *bits = argv[++i];
@@ -573,10 +583,12 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (df && draftScalarHead) df.floatMMAHead = NO; /* the pre-FP32-MMA default: one scalar head dispatch per proposal row */
     if (draftHeadAudit && (!df || arm || coldMode || draftBatchHead || draftScalarHead || !df.floatMMAHeadAvailable))
         return die(@"--draft-head-audit needs the available default FP32 MMA head in the multi-run flow, not --arm/--cold-first-turn");
+    if (df) { df.concurrentDispatch = !draftSerial; df.fusedGateUp = !draftNoFusedGate; }
     double dfS = loadDraft ? now_s() - t0 : 0;
     if (loadDraft) [memory addObject:mem(device, @"after DFlash2 load")];
     Q4DFlash2Runner *runner = df ? [[Q4DFlash2Runner alloc] initWithTarget:dec draft:df targetIdentity:tid draftIdentity:did
         draftName:@"qwen4-dflash2-162f0a55" artifactSHA256:df.weightPayloadSHA256] : nil;
+    runner.combinedRoundAppend = !draftNoFusedRound;
     Q4SpecRunner *plainRunner = ![arm isEqualToString:@"spec"] || adaptivePlain ? [[Q4SpecRunner alloc] initWithTarget:dec draft:nil
         targetIdentity:tid draftIdentity:did draftName:@"none (plain greedy)" artifactSHA256:df.weightPayloadSHA256 ?: @DFLASH2_SOURCE_SHA256] : nil;
 
@@ -591,7 +603,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         @"draft_options":@{@"storage":df ? (draftPacked ? @"native-affine" : @"bf16") : @"none", @"bits":@(df ? (draftBits ?: 16) : 0),
                            @"batched_head":@(df && draftBatchHead), @"scalar_head":@(df && draftScalarHead), @"head_audit":@(df && draftHeadAudit),
                            @"float_mma_head_active":@(df && df.floatMMAHead && df.floatMMAHeadAvailable), @"float_mma_head_available":@(df && df.floatMMAHeadAvailable),
-                           @"payload_bytes":@(df.weightPayloadBytes),
+                           @"concurrent_dispatch":@(df.concurrentDispatch), @"fused_gate_up":@(df.fusedGateUp),
+                           @"fused_round":@(df && runner.combinedRoundAppend), @"payload_bytes":@(df.weightPayloadBytes),
                            @"payload_sha256":df.weightPayloadSHA256 ?: (id)NSNull.null, @"budget_reserved_bytes":@(draftReserve)},
         @"options": @{@"prompts": names, @"prompt_file": turnFile ? @"pinned native-turns.json" :
                            (promptFile ? [NSString stringWithFormat:@"%@ (sha256 %@)", promptFile, promptFileSha] : @"prompt_tokens.json next to the executable"),
@@ -744,7 +757,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                 o.k = kn.unsignedIntValue; Q4DFlash2Stats ss; getloadavg(load, 1);
                 const uint64_t headsBefore = df.batchedHeadDispatches, packedBefore = df.packedProjectionDispatches;
                 const uint64_t floatBefore = df.floatMMAHeadDispatches;
-                const uint64_t tiledBefore = df.batchedPackedProjectionDispatches;
+                const uint64_t tiledBefore = df.batchedPackedProjectionDispatches, fusedBefore = df.fusedGateUpSiluDispatches;
                 const double gpuBefore = df.totalProposeGPUSeconds;
                 const uint64_t timedBefore = df.timedProposeCommandBuffers;
                 if (profileTarget) [dec clearStepProfile];
@@ -758,7 +771,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                 rec[@"draft_dispatches"] = @{@"batched_head":@(df.batchedHeadDispatches-headsBefore),
                                                @"float_mma_head":@(df.floatMMAHeadDispatches-floatBefore),
                                                @"packed_projections":@(df.packedProjectionDispatches-packedBefore),
-                                               @"tiled_packed_projections":@(df.batchedPackedProjectionDispatches-tiledBefore)};
+                                               @"tiled_packed_projections":@(df.batchedPackedProjectionDispatches-tiledBefore),
+                                               @"fused_gate_up_silu":@(df.fusedGateUpSiluDispatches-fusedBefore),
+                                               @"last_pass_dispatches":@(df.lastPassDispatches), @"last_pass_levels":@(df.lastPassLevels)};
                 const uint64_t timed = df.timedProposeCommandBuffers - timedBefore;
                 rec[@"draft_gpu"] = @{@"sampled_s":@(df.totalProposeGPUSeconds - gpuBefore),
                                       @"sampled_calls":@(timed), @"all_calls_timed":@(ss.propose_calls && timed == ss.propose_calls)};

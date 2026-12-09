@@ -11,6 +11,12 @@
  * after a cooldown of no-draft rounds; callback or ledger errors are still fatal.
  * Adaptive mode on a causal target uses plain K=0 without draft or tap work.
  *
+ * Round fusion: when the draft implements the combined appendContext:...thenProposeAnchor: call (and
+ * combinedRoundAppend is on) the sync callback only validates the retained taps and holds them; the propose
+ * callback then appends and proposes in one drafter submission. Nothing touches the target between the two
+ * callbacks, and any other target work (verify, causal advance) first flushes held taps through a standalone append,
+ * so the drafter always sees the same committed rows in the same order as the unfused runner.
+ *
  * DFlash2 state: the drafter attends to a K/V context built from the target's COMMITTED taps (HC mixed attention
  * reads at layers 20/24/28/32/36), one row per committed position. This runner enables tap capture on the target,
  * ingests the taps of each physical prefill tile (so the drafter sees the whole prompt from position 0) and, before
@@ -44,6 +50,12 @@ NS_ASSUME_NONNULL_BEGIN
                 error:(NSError *_Nullable *_Nullable)error;
 - (BOOL)proposeAnchor:(uint32_t)anchor count:(uint32_t)count tokens:(uint32_t *)tokens
                 error:(NSError *_Nullable *_Nullable)error;
+@optional
+/* Append the committed taps and propose in one drafter submission. Same contract as the two calls in order; the
+ * runner uses it for the retained taps of the previous resolve when the draft implements it. */
+- (BOOL)appendContext:(const q4_dflash2_target_taps *)taps appended:(uint32_t *_Nullable)appended
+    thenProposeAnchor:(uint32_t)anchor count:(uint32_t)count tokens:(uint32_t *)tokens
+                error:(NSError *_Nullable *_Nullable)error;
 @end
 
 @interface Q4DFlash2 (Q4DFlash2Draft) <Q4DFlash2Draft>
@@ -70,6 +82,10 @@ typedef struct {
     uint32_t context_length;         /* drafter context end; may lag the final committed position */
     double prefill_s, decode_s;      /* wall clock of prompt prefill (target + context ingest) and of the generation loop */
     double target_verify_s, target_resolve_s, context_s, propose_s; /* inside decode_s (context_s also covers prefill ingest) */
+    /* Round fusion: fused_calls rounds appended and proposed in one drafter call; their wall time is inside propose_s
+     * (not context_s) and propose_wall_s[k]. prefill_context_s is the part of context_s spent on prompt chunks. */
+    uint64_t fused_calls;
+    double fused_s, prefill_context_s;
 } Q4DFlash2Stats;
 
 @interface Q4DFlash2Runner : NSObject
@@ -88,6 +104,8 @@ typedef struct {
 /* One dictionary per speculative round of the last -generate when options.trace was set:
  * committed, pending, drafts[], target[], matched. */
 @property(nonatomic, readonly) NSArray<NSDictionary *> *roundTrace;
+/* Use the draft's combined append+propose for round syncs (default YES). NO keeps the two separate calls. */
+@property(nonatomic) BOOL combinedRoundAppend;
 @end
 
 NS_ASSUME_NONNULL_END

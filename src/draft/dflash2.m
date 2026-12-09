@@ -1,9 +1,11 @@
 #import "dflash2.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #import "../kernels/affine.h"
+#include "df2_dag.h"
 
 enum {
     kH = 2048,                  /* drafter and target hidden size */
@@ -18,8 +20,12 @@ enum {
     kFeat = DFLASH2_FEATURES,
     kCoef = DFLASH2_CONV_COEF_ROWS,
     kLayers = DFLASH2_LAYERS,
-    kTabAppendRows = 64         /* preallocated append rope-table rows; larger tiles get a one-off table */
+    kTabAppendRows = 64,        /* preallocated append rope-table rows; larger tiles get a one-off table */
+    kFusedMaxRows = 64,         /* append rows that share a command buffer and dependency graph with a propose */
+    kBarrierResources = 32      /* resources named by one barrier; more use a buffer-scope barrier */
 };
+
+_Static_assert(DF2_WALK_TOP == DFLASH2_SELECTOR_TOP_K, "host walk and selector disagree on the candidate count");
 
 /* Mirror of the structs in dflash2.metal (same field order, same padding). */
 typedef struct { uint64_t w_off; uint32_t K, N, M, x_stride, y_stride, pad0, pad1; } df2_gemv_args;
@@ -40,6 +46,12 @@ typedef struct {
 typedef struct { uint32_t pos0, ctx_start, ring_mod, window; float scale; uint32_t pad0, pad1, pad2; } df2_attn_args;
 typedef struct { uint32_t vocab, rows, chunks, pad; } df2_topk_args;
 typedef struct { uint64_t pred_off, succ_off; uint32_t rows, rank, pad0, pad1; } df2_score_args;
+
+/* One dispatch of a pass: encodes itself on the encoder it is given. */
+typedef void (^df2_emit)(id<MTLComputeCommandEncoder> e);
+
+/* A validated append: rows [skip, skip + rows) of the tap tile land at positions [first, first + rows). */
+typedef struct { uint32_t first, skip, rows; } df2_append_plan;
 
 static const float kEps = 1e-6f;
 static const double kRopeTheta = 1e7;
@@ -105,6 +117,9 @@ static BOOL df2_encode_head_mma(id<MTLComputeCommandEncoder> e, id<MTLComputePip
     return YES;
 }
 
+/* Which lm_head kernel a propose of n rows runs; the dispatch counters key off the same selection. */
+typedef enum { DF2_HEAD_SCALAR, DF2_HEAD_TILED, DF2_HEAD_FLOAT_MMA } df2_head_kind;
+
 static id<MTLBuffer> df2_buffer(id<MTLDevice> device, NSUInteger bytes, NSString *label, NSError **error) {
     id<MTLBuffer> b = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (!b) {
@@ -141,6 +156,23 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
         threadsPerThreadgroup:MTLSizeMake(MIN((NSUInteger)256, p.maxTotalThreadsPerThreadgroup), 1, 1)];
 }
 
+/* Declared byte ranges (see df2_dag.h). Buffers nothing in a pass writes are never declared. */
+static inline df2_access df2_rd(id<MTLBuffer> b, NSUInteger lo, NSUInteger bytes) {
+    return (df2_access){(__bridge const void *)b, lo, lo + bytes, 0};
+}
+static inline df2_access df2_wr(id<MTLBuffer> b, NSUInteger lo, NSUInteger bytes) {
+    return (df2_access){(__bridge const void *)b, lo, lo + bytes, 1};
+}
+/* Ring rows pos0 ... pos0 + rows - 1 (rows <= kRing) of the plane at byte `base`; a wrapped span is two ranges. */
+static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base, uint32_t pos0, uint32_t rows) {
+    const NSUInteger row = (NSUInteger)kKV * sizeof(float);
+    const uint32_t slot = pos0 % kRing, head = MIN(rows, (uint32_t)kRing - slot);
+    out[0] = df2_wr(b, base + slot * row, head * row);
+    if (head == rows) return 1;
+    out[1] = df2_wr(b, base, (NSUInteger)(rows - head) * row);
+    return 2;
+}
+
 @implementation Q4DFlash2 {
     id<MTLDevice> _device;
     id<MTLCommandQueue> _queue;
@@ -152,13 +184,13 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
     id<MTLBuffer> _wbuf, _embedBuf, _lmBuf;
     q4_affine_view _embedView, _lmView;
 
-    id<MTLComputePipelineState> _affine, _affineBatch, _pGemv, _pEmbed, _pRms, _pHead, _pRing, _pGather, _pConv, _pAttn, _pSilu,
-        _pAdd, _pTopChunk, _pTopMerge, _pScores, _pWalk;
+    id<MTLComputePipelineState> _affine, _affineBatch, _pGateUp, _pGemv, _pEmbed, _pRms, _pHead, _pRing, _pGather, _pConv,
+        _pAttn, _pSilu, _pAdd, _pTopChunk, _pTopMerge, _pScores;
     id<MTLComputePipelineState> _lmHeadMMAFloat;
 
     /* context */
     id<MTLBuffer> _ringK, _ringV;
-    /* inject chunk work */
+    /* inject chunk work; _kc/_vc hold one [8][256] slice per layer so the ten K/V projections of a chunk are independent */
     id<MTLBuffer> _feats, _fcOut, _hn, _kc, _vc;
     /* block pass work */
     id<MTLBuffer> _ids, _emb, _layerX, _nrm, _coefA, _coefM, _nconv, _qb, _kb, _vb, _ao, _op, _a2, _res, _gate6, _up6,
@@ -167,10 +199,19 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
     id<MTLBuffer> _logits, _partV, _partId, _candV, _candId, _gate, _score, _walk, _status;
     NSDictionary<NSString *, id<MTLBuffer>> *_debug;
 
+    /* pass recording: ops are collected with their declared accesses, then levelled and emitted */
+    df2_dag *_dag;
+    NSMutableArray<df2_emit> *_ops;
+    BOOL _deferred;                         /* NO: emit immediately on _imm (serial, program order) */
+    id<MTLComputeCommandEncoder> _imm;
+    BOOL _concurrent, _fuseRequested;
+    uint32_t _passDispatches, _passLevels, _passBarriers;
+    uint64_t _totalPassDispatches, _totalPassLevels, _totalPassBarriers, _totalPasses;
+
     uint32_t _vocab, _length, _start;
     BOOL _haveContext, _broken, _fault;
     double _appendSeconds, _proposeSeconds;
-    uint32_t _encodedPackedProjections, _encodedBatchedPackedProjections;
+    uint32_t _encodedPackedProjections, _encodedBatchedPackedProjections, _encodedFused;
 }
 
 @synthesize vocabSize = _vocab, contextLength = _length, contextStart = _start;
@@ -180,11 +221,28 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
 @synthesize batchedHeadDispatches = _batchedHeadDispatches;
 @synthesize floatMMAHead = _floatMMAHead;
 @synthesize floatMMAHeadDispatches = _floatMMAHeadDispatches;
+@synthesize fusedGateUpSiluDispatches = _fusedGateUpSiluDispatches;
 @synthesize totalProposeGPUSeconds = _totalProposeGPUSeconds;
 @synthesize timedProposeCommandBuffers = _timedProposeCommandBuffers;
+@synthesize concurrentDispatch = _concurrent;
 
 - (uint32_t)ringCapacity { return kRing; }
 - (BOOL)floatMMAHeadAvailable { return _lmHeadMMAFloat != nil; }
+- (uint32_t)maxFusedAppendRows { return kFusedMaxRows; }
+- (uint32_t)lastPassDispatches { return _passDispatches; }
+- (uint32_t)lastPassLevels { return _passLevels; }
+- (uint32_t)lastPassBarriers { return _passBarriers; }
+- (uint64_t)totalPassDispatches { return _totalPassDispatches; }
+- (uint64_t)totalPassLevels { return _totalPassLevels; }
+- (uint64_t)totalPassBarriers { return _totalPassBarriers; }
+- (uint64_t)totalPasses { return _totalPasses; }
+- (BOOL)fusedGateUp { return _packedBits && _fuseRequested; }
+- (void)setFusedGateUp:(BOOL)fused { _fuseRequested = fused; }
+- (df2_head_kind)headKindForRows:(uint32_t)n {
+    if (_batchedHead && n >= 4) return DF2_HEAD_TILED;
+    if (_floatMMAHead && _lmHeadMMAFloat && n >= 4) return DF2_HEAD_FLOAT_MMA;
+    return DF2_HEAD_SCALAR;
+}
 - (double)lastAppendGPUSeconds { return _appendSeconds; }
 - (double)lastProposeGPUSeconds { return _proposeSeconds; }
 - (NSDictionary<NSString *, id<MTLBuffer>> *)debugBuffers { return _debug; }
@@ -242,6 +300,14 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
     _vocab = DFLASH2_VOCAB;
     _packedBits = bits;
     _batchedHead = batchedHead;
+    _concurrent = YES;
+    _fuseRequested = YES;
+    _dag = calloc(1, sizeof *_dag);
+    _ops = [NSMutableArray arrayWithCapacity:DF2_DAG_MAX_OPS];
+    if (!_dag) {
+        df2_fail(error, @"DFlash2: cannot allocate the dependency graph");
+        return nil;
+    }
 
     char msg[512] = "";
     const int load = packedDirectory
@@ -269,7 +335,10 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
     }
     _floatMMAHead = YES; /* default FP32 MMA head where the pipeline exists: see dflash2.h */
     if (!batchedHead) _lmHeadMMAFloat = df2_head_mma_pipeline(device, library, lmHeadView); /* nil: scalar head */
-    if (!bits) {
+    if (bits) {
+        _pGateUp = q4_affine_gate_up_silu_pipeline(device, library, error);
+        if (!_pGateUp) return nil;
+    } else {
         _pGemv = df2_pipeline(device, library, @"df2_gemv", 128, error);
         if (!_pGemv) return nil;
     }
@@ -278,7 +347,7 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
         {@"df2_head_norm_rope", 128, &_pHead}, {@"df2_ring_copy", 1, &_pRing},    {@"df2_gather_feats", 1, &_pGather},
         {@"df2_conv_mix", 1, &_pConv},       {@"df2_attention", 256, &_pAttn},    {@"df2_silu_mul", 1, &_pSilu},
         {@"df2_add", 1, &_pAdd},             {@"df2_topk_chunk", 256, &_pTopChunk}, {@"df2_topk_merge", 256, &_pTopMerge},
-        {@"df2_scores", 128, &_pScores},     {@"df2_walk", 1, &_pWalk},
+        {@"df2_scores", 128, &_pScores},
     };
     for (size_t i = 0; i < sizeof kernels / sizeof kernels[0]; ++i) {
         *kernels[i].slot = df2_pipeline(device, library, kernels[i].name, kernels[i].threads, error);
@@ -293,8 +362,8 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
         {@"feats", (NSUInteger)kBlock * kFeat * f, &_feats},
         {@"fc_out", (NSUInteger)kBlock * kH * f, &_fcOut},
         {@"hn", (NSUInteger)kBlock * kH * f, &_hn},
-        {@"kc", (NSUInteger)kBlock * kKV * f, &_kc},
-        {@"vc", (NSUInteger)kBlock * kKV * f, &_vc},
+        {@"kc", (NSUInteger)kLayers * kBlock * kKV * f, &_kc},
+        {@"vc", (NSUInteger)kLayers * kBlock * kKV * f, &_vc},
         {@"ids", kBlock * sizeof(uint32_t), &_ids},
         {@"emb", (NSUInteger)kBlock * kH * f, &_emb},
         {@"layer_x", (NSUInteger)kLayers * kBlock * kH * f, &_layerX},
@@ -371,6 +440,7 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
 - (void)dealloc {
     _wbuf = nil;
     if (_weightsOpen) dflash2_weights_close(&_w);
+    free(_dag);
 }
 
 - (BOOL)resetWithError:(NSError **)error {
@@ -386,40 +456,52 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
     return !_broken || df2_fail(error, @"DFlash2: a previous call failed; resetWithError: first");
 }
 
-/* ------------------------------------------------------------------ encode helpers */
+/* ------------------------------------------------------------------ op recording */
+
+/* Adds one dispatch with the byte ranges it reads and writes. Deferred passes record it in program order; an
+ * immediate pass (long append) encodes it at once. */
+- (void)op:(const df2_access *)acc n:(uint32_t)n emit:(df2_emit)emit {
+    if (!_deferred) {
+        emit(_imm);
+        return;
+    }
+    (void)df2_dag_add(_dag, acc, n);
+    [_ops addObject:[emit copy]];
+}
 
 /* y[m, n] = W[n, :] . x[m, :]. Shapes are checked against the checkpoint tensor; a mismatch is a
  * programming error and fails the whole call. */
-- (void)gemv:(id<MTLComputeCommandEncoder>)e
-           w:(const dflash2_tensor *)t
-           K:(uint32_t)K
-           N:(uint32_t)N
-           M:(uint32_t)M
-           x:(id<MTLBuffer>)x xOff:(NSUInteger)xo xStride:(uint32_t)xs
-           y:(id<MTLBuffer>)y yOff:(NSUInteger)yo yStride:(uint32_t)ys {
+- (void)gemvW:(const dflash2_tensor *)t
+            K:(uint32_t)K
+            N:(uint32_t)N
+            M:(uint32_t)M
+            x:(id<MTLBuffer>)x xOff:(NSUInteger)xo xStride:(uint32_t)xs
+            y:(id<MTLBuffer>)y yOff:(NSUInteger)yo yStride:(uint32_t)ys {
+    /* All call sites read and write contiguous FP32 rows; nonzero xo (selector skips the anchor) is a byte offset. */
     if (t->rank != 2 || t->shape[0] != N || t->shape[1] != K || !M || M > kBlock ||
-        t->affine.bits != _packedBits) {
+        t->affine.bits != _packedBits || xs != K || ys != N) {
         _fault = YES;
         return;
     }
+    const df2_access acc[] = {df2_rd(x, xo, (NSUInteger)M * K * sizeof(float)),
+                              df2_wr(y, yo, (NSUInteger)M * N * sizeof(float))};
     if (_packedBits) {
-        /* All affine call sites start at a byte offset into contiguous FP32 rows, not a
-         * different leading dimension. Nonzero xo (selector skips the anchor) is supported. */
         const q4_affine_view v = t->affine;
-        if (v.rows != N || v.cols != K || xs != K || ys != N) {
+        if (v.rows != N || v.cols != K) {
             _fault = YES;
             return;
         }
         const BOOL tiled = M >= 4;
-        const BOOL encoded = tiled
-            ? q4_affine_encode_tile_f32(e, _affineBatch, _wbuf, v, x, xo, y, yo, M)
-            : q4_affine_encode(e, _affine, _wbuf, v, x, xo, y, yo, M, Q4_DTYPE_F32, Q4_DTYPE_F32);
-        if (!encoded) {
-            _fault = YES;
-            return;
-        }
+        id<MTLBuffer> wbuf = _wbuf;
+        id<MTLComputePipelineState> pTile = _affineBatch, pBase = _affine;
         ++_encodedPackedProjections;
         _encodedBatchedPackedProjections += tiled;
+        [self op:acc n:2 emit:^(id<MTLComputeCommandEncoder> e) {
+            const BOOL encoded = tiled
+                ? q4_affine_encode_tile_f32(e, pTile, wbuf, v, x, xo, y, yo, M)
+                : q4_affine_encode(e, pBase, wbuf, v, x, xo, y, yo, M, Q4_DTYPE_F32, Q4_DTYPE_F32);
+            if (!encoded) self->_fault = YES;
+        }];
         return;
     }
     if (K % 256 || N % 16) {
@@ -427,77 +509,184 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
         return;
     }
     const df2_gemv_args a = {.w_off = t->file_offset, .K = K, .N = N, .M = M, .x_stride = xs, .y_stride = ys};
-    df2_bind(e, _pGemv);
-    df2_buf(e, _wbuf, 0, 0);
-    df2_buf(e, x, xo, 1);
-    df2_buf(e, y, yo, 2);
-    [e setBytes:&a length:sizeof a atIndex:3];
-    df2_groups(e, (N + 15) / 16, 1, 128);
+    id<MTLBuffer> wbuf = _wbuf;
+    id<MTLComputePipelineState> p = _pGemv;
+    [self op:acc n:2 emit:^(id<MTLComputeCommandEncoder> e) {
+        df2_bind(e, p);
+        df2_buf(e, wbuf, 0, 0);
+        df2_buf(e, x, xo, 1);
+        df2_buf(e, y, yo, 2);
+        [e setBytes:&a length:sizeof a atIndex:3];
+        df2_groups(e, (N + 15) / 16, 1, 128);
+    }];
 }
 
-- (void)rms:(id<MTLComputeCommandEncoder>)e w:(const dflash2_tensor *)t rows:(uint32_t)rows
-         in:(id<MTLBuffer>)in inOff:(NSUInteger)io out:(id<MTLBuffer>)out outOff:(NSUInteger)oo {
+/* act[m, n] = silu(gate[n, :] . x[m, :]) * (up[n, :] . x[m, :]), all M = 8 rows. Packed: one fused dispatch,
+ * counted as the two projections it contains. BF16 raw or fusion off: two projections and the elementwise pass. */
+- (void)gateUpSilu:(const dflash2_layer_weights *)L x:(id<MTLBuffer>)x {
+    const NSUInteger actBytes = (NSUInteger)kBlock * kFFN * sizeof(float);
+    if (!self.fusedGateUp) {
+        [self gemvW:&L->gate_proj K:kH N:kFFN M:kBlock x:x xOff:0 xStride:kH y:_gate6 yOff:0 yStride:kFFN];
+        [self gemvW:&L->up_proj K:kH N:kFFN M:kBlock x:x xOff:0 xStride:kH y:_up6 yOff:0 yStride:kFFN];
+        const df2_access acc[] = {df2_rd(_gate6, 0, actBytes), df2_rd(_up6, 0, actBytes), df2_wr(_act, 0, actBytes)};
+        const uint32_t count = kBlock * kFFN;
+        id<MTLComputePipelineState> p = _pSilu;
+        id<MTLBuffer> gate6 = _gate6, up6 = _up6, act = _act;
+        [self op:acc n:3 emit:^(id<MTLComputeCommandEncoder> e) {
+            df2_bind(e, p);
+            df2_buf(e, gate6, 0, 0);
+            df2_buf(e, up6, 0, 1);
+            df2_buf(e, act, 0, 2);
+            [e setBytes:&count length:sizeof count atIndex:3];
+            df2_grid(e, p, count);
+        }];
+        return;
+    }
+    const dflash2_tensor *g = &L->gate_proj, *u = &L->up_proj;
+    if (g->rank != 2 || g->shape[0] != kFFN || g->shape[1] != kH || g->affine.bits != _packedBits ||
+        u->rank != 2 || u->shape[0] != kFFN || u->shape[1] != kH || u->affine.bits != _packedBits ||
+        g->affine.rows != kFFN || g->affine.cols != kH || u->affine.rows != kFFN || u->affine.cols != kH) {
+        _fault = YES;
+        return;
+    }
+    const q4_affine_view gv = g->affine, uv = u->affine;
+    const df2_access acc[] = {df2_rd(x, 0, (NSUInteger)kBlock * kH * sizeof(float)), df2_wr(_act, 0, actBytes)};
+    id<MTLBuffer> wbuf = _wbuf, act = _act;
+    id<MTLComputePipelineState> p = _pGateUp;
+    _encodedPackedProjections += 2;
+    _encodedBatchedPackedProjections += 2;
+    ++_encodedFused;
+    [self op:acc n:2 emit:^(id<MTLComputeCommandEncoder> e) {
+        if (!q4_affine_encode_gate_up_silu_f32(e, p, wbuf, gv, uv, x, 0, act, 0, kBlock)) self->_fault = YES;
+    }];
+}
+
+- (void)rmsW:(const dflash2_tensor *)t rows:(uint32_t)rows
+          in:(id<MTLBuffer>)in inOff:(NSUInteger)io out:(id<MTLBuffer>)out outOff:(NSUInteger)oo {
     if (t->rank != 1 || t->shape[0] != kH) {
         _fault = YES;
         return;
     }
+    const NSUInteger bytes = (NSUInteger)rows * kH * sizeof(float);
+    const df2_access acc[] = {df2_rd(in, io, bytes), df2_wr(out, oo, bytes)};
     const df2_rms_args a = {.w_off = t->file_offset, .width = kH, .in_stride = kH, .out_stride = kH, .eps = kEps};
-    df2_bind(e, _pRms);
-    df2_buf(e, in, io, 0);
-    df2_buf(e, _wbuf, 0, 1);
-    df2_buf(e, out, oo, 2);
-    [e setBytes:&a length:sizeof a atIndex:3];
-    df2_groups(e, rows, 1, 256);
+    id<MTLBuffer> wbuf = _wbuf;
+    id<MTLComputePipelineState> p = _pRms;
+    [self op:acc n:2 emit:^(id<MTLComputeCommandEncoder> e) {
+        df2_bind(e, p);
+        df2_buf(e, in, io, 0);
+        df2_buf(e, wbuf, 0, 1);
+        df2_buf(e, out, oo, 2);
+        [e setBytes:&a length:sizeof a atIndex:3];
+        df2_groups(e, rows, 1, 256);
+    }];
 }
 
-- (void)headNorm:(id<MTLComputeCommandEncoder>)e w:(const dflash2_tensor *)t rows:(uint32_t)rows heads:(uint32_t)heads
-              in:(id<MTLBuffer>)in out:(id<MTLBuffer>)out outOff:(NSUInteger)oo ringPos0:(uint32_t)ringPos0
-            ring:(BOOL)ring tab:(id<MTLBuffer>)tab tabRow0:(uint32_t)tabRow0 {
+/* Per-head RMS norm plus RoPE of `rows` rows of `heads` heads. ring: rows go to the K ring plane at `outBase`
+ * (slot = position % ring); otherwise in place or into `out` at outBase. */
+- (void)headNormW:(const dflash2_tensor *)t rows:(uint32_t)rows heads:(uint32_t)heads
+               in:(id<MTLBuffer>)in inOff:(NSUInteger)io out:(id<MTLBuffer>)out outBase:(NSUInteger)ob
+         ringPos0:(uint32_t)ringPos0 ring:(BOOL)ring tab:(id<MTLBuffer>)tab tabRow0:(uint32_t)tabRow0 {
     if (t->rank != 1 || t->shape[0] != 128) {
         _fault = YES;
         return;
     }
+    const NSUInteger bytes = (NSUInteger)rows * heads * 128 * sizeof(float);
+    df2_access acc[3] = {df2_rd(in, io, bytes)};
+    uint32_t n = 1;
+    if (ring) n += df2_ring_span(acc + 1, out, ob, ringPos0, rows);
+    else acc[n++] = df2_wr(out, ob, bytes);
     const df2_head_args a = {.w_off = t->file_offset, .rows = rows, .heads = heads, .in_stride = heads * 128,
                              .out_stride = heads * 128, .ring_mod = ring ? kRing : 0, .ring_pos0 = ringPos0,
                              .tab_row0 = tabRow0, .eps = kEps};
-    df2_bind(e, _pHead);
-    df2_buf(e, in, 0, 0);
-    df2_buf(e, _wbuf, 0, 1);
-    df2_buf(e, tab, 0, 2);
-    df2_buf(e, out, oo, 3);
-    [e setBytes:&a length:sizeof a atIndex:4];
-    df2_groups(e, (rows * heads + 3) / 4, 1, 128);
+    id<MTLBuffer> wbuf = _wbuf;
+    id<MTLComputePipelineState> p = _pHead;
+    [self op:acc n:n emit:^(id<MTLComputeCommandEncoder> e) {
+        df2_bind(e, p);
+        df2_buf(e, in, io, 0);
+        df2_buf(e, wbuf, 0, 1);
+        df2_buf(e, tab, 0, 2);
+        df2_buf(e, out, ob, 3);
+        [e setBytes:&a length:sizeof a atIndex:4];
+        df2_groups(e, (rows * heads + 3) / 4, 1, 128);
+    }];
 }
 
-- (void)conv:(id<MTLComputeCommandEncoder>)e base:(const dflash2_tensor *)base side:(uint32_t)side
-        rows:(uint32_t)rows x:(id<MTLBuffer>)x xOff:(NSUInteger)xo coef:(id<MTLBuffer>)coef out:(id<MTLBuffer>)out
-      outOff:(NSUInteger)oo {
+- (void)convBase:(const dflash2_tensor *)base side:(uint32_t)side rows:(uint32_t)rows
+               x:(id<MTLBuffer>)x coef:(id<MTLBuffer>)coef out:(id<MTLBuffer>)out {
     if (base->rank != 3 || base->shape[0] != 2 || base->shape[1] != 2 || base->shape[2] != kH) {
         _fault = YES;
         return;
     }
+    const NSUInteger bytes = (NSUInteger)rows * kH * sizeof(float);
+    const df2_access acc[] = {df2_rd(x, 0, bytes), df2_rd(coef, 0, (NSUInteger)rows * kCoef * sizeof(float)),
+                              df2_wr(out, 0, bytes)};
     const df2_conv_args a = {.base_off = base->file_offset, .side = side, .rows = rows, .width = kH, .x_stride = kH,
                              .coef_stride = kCoef, .out_stride = kH};
-    df2_bind(e, _pConv);
-    df2_buf(e, x, xo, 0);
-    df2_buf(e, coef, 0, 1);
-    df2_buf(e, _wbuf, 0, 2);
-    df2_buf(e, out, oo, 3);
-    [e setBytes:&a length:sizeof a atIndex:4];
-    df2_grid(e, _pConv, (NSUInteger)rows * kH);
+    id<MTLBuffer> wbuf = _wbuf;
+    id<MTLComputePipelineState> p = _pConv;
+    [self op:acc n:3 emit:^(id<MTLComputeCommandEncoder> e) {
+        df2_bind(e, p);
+        df2_buf(e, x, 0, 0);
+        df2_buf(e, coef, 0, 1);
+        df2_buf(e, wbuf, 0, 2);
+        df2_buf(e, out, 0, 3);
+        [e setBytes:&a length:sizeof a atIndex:4];
+        df2_grid(e, p, (NSUInteger)rows * kH);
+    }];
 }
 
-- (void)add:(id<MTLComputeCommandEncoder>)e a:(id<MTLBuffer>)a aOff:(NSUInteger)ao b:(id<MTLBuffer>)b
-       out:(id<MTLBuffer>)out outOff:(NSUInteger)oo count:(uint32_t)count {
-    df2_bind(e, _pAdd);
-    df2_buf(e, a, ao, 0);
-    df2_buf(e, b, 0, 1);
-    df2_buf(e, out, oo, 2);
-    [e setBytes:&count length:sizeof count atIndex:3];
-    df2_grid(e, _pAdd, count);
+- (void)addA:(id<MTLBuffer>)a aOff:(NSUInteger)ao b:(id<MTLBuffer>)b
+         out:(id<MTLBuffer>)out outOff:(NSUInteger)oo count:(uint32_t)count {
+    const NSUInteger bytes = (NSUInteger)count * sizeof(float);
+    const df2_access acc[] = {df2_rd(a, ao, bytes), df2_rd(b, 0, bytes), df2_wr(out, oo, bytes)};
+    id<MTLComputePipelineState> p = _pAdd;
+    [self op:acc n:3 emit:^(id<MTLComputeCommandEncoder> e) {
+        df2_bind(e, p);
+        df2_buf(e, a, ao, 0);
+        df2_buf(e, b, 0, 1);
+        df2_buf(e, out, oo, 2);
+        [e setBytes:&count length:sizeof count atIndex:3];
+        df2_grid(e, p, count);
+    }];
 }
 
-- (BOOL)run:(id<MTLCommandBuffer>)cmd seconds:(double *)seconds error:(NSError **)error {
+/* ------------------------------------------------------------------ execution */
+
+/* Emits the recorded ops. Concurrent: dependency levels in program-order-equivalent order, a barrier in front of each
+ * level naming the resources it must see (df2_dag.h). Serial: program order on a serial encoder. */
+- (void)emitOps:(id<MTLComputeCommandEncoder>)e concurrent:(BOOL)concurrent {
+    _passDispatches = (uint32_t)_ops.count;
+    _passBarriers = 0;
+    if (!concurrent) {
+        _passLevels = _passDispatches;
+        for (df2_emit emit in _ops) emit(e);
+    } else {
+        df2_dag_finalize(_dag);
+        _passLevels = _dag->n_levels;
+        for (uint32_t level = 0; level < _dag->n_levels; ++level) {
+            if (level) {
+                const void *list[kBarrierResources];
+                const uint32_t n = df2_dag_barrier(_dag, level, list, kBarrierResources);
+                if (!n || n > kBarrierResources) {
+                    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                } else {
+                    id<MTLResource> resources[kBarrierResources];
+                    for (uint32_t i = 0; i < n; ++i) resources[i] = (__bridge id<MTLResource>)list[i];
+                    [e memoryBarrierWithResources:resources count:n];
+                }
+                ++_passBarriers;
+            }
+            for (uint32_t k = _dag->level_start[level]; k < _dag->level_start[level + 1]; ++k) _ops[_dag->order[k]](e);
+        }
+    }
+    _totalPassDispatches += _passDispatches;
+    _totalPassLevels += _passLevels;
+    _totalPassBarriers += _passBarriers;
+    ++_totalPasses;
+}
+
+- (BOOL)waitFor:(id<MTLCommandBuffer>)cmd seconds:(double *)seconds error:(NSError **)error {
     [cmd commit];
     [cmd waitUntilCompleted];
     if (cmd.status != MTLCommandBufferStatusCompleted) {
@@ -511,11 +700,8 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
 
 /* ------------------------------------------------------------------ committed context */
 
-- (BOOL)appendContext:(const q4_dflash2_target_taps *)taps
-             appended:(uint32_t *)appended
-                error:(NSError **)error {
-    if (appended) *appended = 0;
-    if (![self usable:error]) return NO;
+/* Validates a tap tile against the committed context. Nothing changes. rows == 0: everything was already held. */
+- (BOOL)planAppend:(const q4_dflash2_target_taps *)taps plan:(df2_append_plan *)plan error:(NSError **)error {
     if (!taps) return df2_fail(error, @"DFlash2: appendContext needs taps");
     if (taps->feature != Q4_DFLASH2_FEATURE_HC_MIXED_ATTN_READ)
         return df2_fail(error, @"DFlash2: tap feature is not the HC mixed attention read");
@@ -539,234 +725,363 @@ static inline void df2_grid(id<MTLComputeCommandEncoder> e, id<MTLComputePipelin
     if (_haveContext && taps->firstToken < _start)
         return df2_fail(error, [NSString stringWithFormat:@"DFlash2: tap starts at %u before the context start %u",
                                                           taps->firstToken, _start]);
-    const uint32_t first = _haveContext ? _length : taps->firstToken;
-    const uint32_t skip = _haveContext && taps->firstToken < _length ? MIN(_length - taps->firstToken, taps->tokenCount) : 0;
-    const uint32_t rows = taps->tokenCount - skip;
-    if (!rows) return YES; /* everything was already held */
+    plan->first = _haveContext ? _length : taps->firstToken;
+    plan->skip = _haveContext && taps->firstToken < _length ? MIN(_length - taps->firstToken, taps->tokenCount) : 0;
+    plan->rows = taps->tokenCount - plan->skip;
+    return YES;
+}
 
-    /* Every append waits for its command buffer, so the GPU never reads _tabAppend while the CPU refills it. */
-    id<MTLBuffer> table = _tabAppend;
-    if (rows > kTabAppendRows) {
-        table = df2_buffer(_device, (NSUInteger)rows * 64 * 2 * sizeof(float), @"dflash2.rope_append", error);
-        if (!table) return NO;
-    }
-    df2_rope_table(table.contents, first, rows);
-
-    _fault = NO;
-    _broken = YES; /* until this tile has fully landed */
-    id<MTLCommandBuffer> cmd = [_queue commandBuffer];
-    id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
-    _encodedPackedProjections = _encodedBatchedPackedProjections = 0;
-    for (uint32_t j0 = 0; j0 < rows; j0 += kBlock) {
-        const uint32_t r = MIN((uint32_t)kBlock, rows - j0);
-        const df2_gather_args g = {.rows = r, .width = kH, .row0 = skip + j0, .out_stride = kFeat};
-        df2_bind(e, _pGather);
-        for (uint32_t k = 0; k < Q4_DFLASH2_TAP_COUNT; ++k) df2_buf(e, taps->reads[k].buffer, taps->reads[k].offset, k);
-        df2_buf(e, _feats, 0, 5);
-        [e setBytes:&g length:sizeof g atIndex:6];
-        df2_grid(e, _pGather, (NSUInteger)r * kFeat);
-        [self gemv:e w:&_w.model.fc K:kFeat N:kH M:r x:_feats xOff:0 xStride:kFeat y:_fcOut yOff:0 yStride:kH];
-        [self rms:e w:&_w.model.hidden_norm rows:r in:_fcOut inOff:0 out:_hn outOff:0];
+/* Records the K/V ring update of the tile in 8-row chunks. */
+- (void)recordAppend:(const q4_dflash2_target_taps *)taps plan:(df2_append_plan)plan table:(id<MTLBuffer>)table {
+    const NSUInteger kvSlice = (NSUInteger)kBlock * kKV * sizeof(float);
+    for (uint32_t j0 = 0; j0 < plan.rows; j0 += kBlock) {
+        const uint32_t r = MIN((uint32_t)kBlock, plan.rows - j0), pos0 = plan.first + j0;
+        {
+            const df2_gather_args g = {.rows = r, .width = kH, .row0 = plan.skip + j0, .out_stride = kFeat};
+            const df2_access acc[] = {df2_wr(_feats, 0, (NSUInteger)r * kFeat * sizeof(float))};
+            id<MTLBuffer> feats = _feats;
+            id<MTLComputePipelineState> p = _pGather;
+            [self op:acc n:1 emit:^(id<MTLComputeCommandEncoder> e) {
+                df2_bind(e, p);
+                for (uint32_t k = 0; k < Q4_DFLASH2_TAP_COUNT; ++k) df2_buf(e, taps->reads[k].buffer, taps->reads[k].offset, k);
+                df2_buf(e, feats, 0, 5);
+                [e setBytes:&g length:sizeof g atIndex:6];
+                df2_grid(e, p, (NSUInteger)r * kFeat);
+            }];
+        }
+        [self gemvW:&_w.model.fc K:kFeat N:kH M:r x:_feats xOff:0 xStride:kFeat y:_fcOut yOff:0 yStride:kH];
+        [self rmsW:&_w.model.hidden_norm rows:r in:_fcOut inOff:0 out:_hn outOff:0];
         for (uint32_t l = 0; l < kLayers; ++l) {
             const dflash2_layer_weights *L = &_w.model.layer[l];
-            const NSUInteger ringOff = (NSUInteger)l * kRing * kKV * sizeof(float);
-            [self gemv:e w:&L->k_proj K:kH N:kKV M:r x:_hn xOff:0 xStride:kH y:_kc yOff:0 yStride:kKV];
-            [self gemv:e w:&L->v_proj K:kH N:kKV M:r x:_hn xOff:0 xStride:kH y:_vc yOff:0 yStride:kKV];
-            [self headNorm:e w:&L->k_norm rows:r heads:2 in:_kc out:_ringK outOff:ringOff ringPos0:first + j0 ring:YES
-                       tab:table tabRow0:j0];
+            const NSUInteger ringOff = (NSUInteger)l * kRing * kKV * sizeof(float), slice = l * kvSlice;
+            [self gemvW:&L->k_proj K:kH N:kKV M:r x:_hn xOff:0 xStride:kH y:_kc yOff:slice yStride:kKV];
+            [self gemvW:&L->v_proj K:kH N:kKV M:r x:_hn xOff:0 xStride:kH y:_vc yOff:slice yStride:kKV];
+            [self headNormW:&L->k_norm rows:r heads:2 in:_kc inOff:slice out:_ringK outBase:ringOff ringPos0:pos0
+                       ring:YES tab:table tabRow0:j0];
+            df2_access acc[3] = {df2_rd(_vc, slice, (NSUInteger)r * kKV * sizeof(float))};
+            const uint32_t n = 1 + df2_ring_span(acc + 1, _ringV, ringOff, pos0, r);
             const df2_ring_args a = {.rows = r, .width = kKV, .in_stride = kKV, .out_stride = kKV, .ring_mod = kRing,
-                                     .ring_pos0 = first + j0};
-            df2_bind(e, _pRing);
-            df2_buf(e, _vc, 0, 0);
-            df2_buf(e, _ringV, ringOff, 1);
-            [e setBytes:&a length:sizeof a atIndex:2];
-            df2_grid(e, _pRing, (NSUInteger)r * kKV);
+                                     .ring_pos0 = pos0};
+            id<MTLBuffer> vc = _vc, ringV = _ringV;
+            id<MTLComputePipelineState> p = _pRing;
+            [self op:acc n:n emit:^(id<MTLComputeCommandEncoder> e) {
+                df2_bind(e, p);
+                df2_buf(e, vc, slice, 0);
+                df2_buf(e, ringV, ringOff, 1);
+                [e setBytes:&a length:sizeof a atIndex:2];
+                df2_grid(e, p, (NSUInteger)r * kKV);
+            }];
         }
     }
-    [e endEncoding];
-    if (_fault) {
-        [cmd commit];
-        [cmd waitUntilCompleted];
-        return df2_fail(error, @"DFlash2: internal tensor shape mismatch while encoding context");
-    }
-    if (![self run:cmd seconds:&_appendSeconds error:error]) return NO;
-    _packedProjectionDispatches += _encodedPackedProjections;
-    _batchedPackedProjectionDispatches += _encodedBatchedPackedProjections;
-    _broken = NO;
-    if (!_haveContext) {
-        _haveContext = YES;
-        _start = first;
-    }
-    _length = first + rows;
-    if (appended) *appended = rows;
-    return YES;
 }
 
 /* ------------------------------------------------------------------ block pass + selector */
 
-- (BOOL)proposeAnchor:(uint32_t)anchor count:(uint32_t)n tokens:(uint32_t *)tokens error:(NSError **)error {
-    if (![self usable:error]) return NO;
-    if (!tokens || n < 1 || n > kProposals) return df2_fail(error, @"DFlash2: propose needs 1...7 proposals and an output");
-    if (!_haveContext || !_length) return df2_fail(error, @"DFlash2: propose before any committed context");
-    if (anchor >= _vocab) return df2_fail(error, [NSString stringWithFormat:@"DFlash2: anchor %u outside the vocabulary", anchor]);
-
-    uint32_t *ids = _ids.contents;
-    ids[0] = anchor;
-    for (uint32_t i = 1; i < kBlock; ++i) ids[i] = DFLASH2_MASK_TOKEN_ID;
-    memset(_status.contents, 0, _status.length);
-    memset(_walk.contents, 0, _walk.length);
-    df2_rope_table(_tabBlock.contents, _length, kBlock);
-
-    _fault = NO;
-    _encodedPackedProjections = _encodedBatchedPackedProjections = 0;
-    _broken = YES;
-    id<MTLCommandBuffer> cmd = [_queue commandBuffer];
-    id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
-
+/* Records the 8-row block pass at position pos0 (context rows [ctxStart, pos0) are in the rings) and the selector
+ * over the first n proposals. */
+- (void)recordProposeCount:(uint32_t)n pos0:(uint32_t)pos0 ctxStart:(uint32_t)ctxStart {
     const NSUInteger rowBytes = (NSUInteger)kBlock * kH * sizeof(float);
     {
         const df2_embed_args a = {.width = kH, .vocab = _vocab};
-        df2_bind(e, _pEmbed);
-        df2_buf(e, _embedBuf, 0, 0);
-        [e setBytes:&_embedView length:sizeof _embedView atIndex:1];
-        df2_buf(e, _ids, 0, 2);
-        [e setBytes:&a length:sizeof a atIndex:3];
-        df2_buf(e, _emb, 0, 4);
-        df2_groups(e, kBlock, 1, 256);
+        const df2_access acc[] = {df2_wr(_emb, 0, rowBytes)};
+        id<MTLBuffer> embedBuf = _embedBuf, ids = _ids, emb = _emb;
+        const q4_affine_view embedView = _embedView;
+        id<MTLComputePipelineState> p = _pEmbed;
+        [self op:acc n:1 emit:^(id<MTLComputeCommandEncoder> e) {
+            df2_bind(e, p);
+            df2_buf(e, embedBuf, 0, 0);
+            [e setBytes:&embedView length:sizeof embedView atIndex:1];
+            df2_buf(e, ids, 0, 2);
+            [e setBytes:&a length:sizeof a atIndex:3];
+            df2_buf(e, emb, 0, 4);
+            df2_groups(e, kBlock, 1, 256);
+        }];
     }
     for (uint32_t l = 0; l < kLayers; ++l) {
         const dflash2_layer_weights *L = &_w.model.layer[l];
         id<MTLBuffer> xin = l ? _layerX : _emb;
         const NSUInteger xoff = l ? (NSUInteger)(l - 1) * rowBytes : 0;
         const NSUInteger ringOff = (NSUInteger)l * kRing * kKV * sizeof(float);
+        const NSUInteger kvBytes = (NSUInteger)kBlock * kKV * sizeof(float);
 
-        [self rms:e w:&L->input_norm rows:kBlock in:xin inOff:xoff out:_nrm outOff:0];
-        [self gemv:e w:&L->attn_conv_proj K:kH N:kCoef M:kBlock x:_nrm xOff:0 xStride:kH y:_coefA yOff:0 yStride:kCoef];
-        [self conv:e base:&L->attn_conv_base side:0 rows:kBlock x:_nrm xOff:0 coef:_coefA out:_nconv outOff:0];
-        [self gemv:e w:&L->q_proj K:kH N:kH M:kBlock x:_nconv xOff:0 xStride:kH y:_qb yOff:0 yStride:kH];
-        [self gemv:e w:&L->k_proj K:kH N:kKV M:kBlock x:_nconv xOff:0 xStride:kH y:_kb yOff:0 yStride:kKV];
-        [self gemv:e w:&L->v_proj K:kH N:kKV M:kBlock x:_nconv xOff:0 xStride:kH y:_vb yOff:0 yStride:kKV];
-        [self headNorm:e w:&L->q_norm rows:kBlock heads:16 in:_qb out:_qb outOff:0 ringPos0:0 ring:NO tab:_tabBlock tabRow0:0];
-        [self headNorm:e w:&L->k_norm rows:kBlock heads:2 in:_kb out:_kb outOff:0 ringPos0:0 ring:NO tab:_tabBlock tabRow0:0];
+        [self rmsW:&L->input_norm rows:kBlock in:xin inOff:xoff out:_nrm outOff:0];
+        [self gemvW:&L->attn_conv_proj K:kH N:kCoef M:kBlock x:_nrm xOff:0 xStride:kH y:_coefA yOff:0 yStride:kCoef];
+        [self convBase:&L->attn_conv_base side:0 rows:kBlock x:_nrm coef:_coefA out:_nconv];
+        [self gemvW:&L->q_proj K:kH N:kH M:kBlock x:_nconv xOff:0 xStride:kH y:_qb yOff:0 yStride:kH];
+        [self gemvW:&L->k_proj K:kH N:kKV M:kBlock x:_nconv xOff:0 xStride:kH y:_kb yOff:0 yStride:kKV];
+        [self gemvW:&L->v_proj K:kH N:kKV M:kBlock x:_nconv xOff:0 xStride:kH y:_vb yOff:0 yStride:kKV];
+        [self headNormW:&L->q_norm rows:kBlock heads:16 in:_qb inOff:0 out:_qb outBase:0 ringPos0:0 ring:NO tab:_tabBlock
+                tabRow0:0];
+        [self headNormW:&L->k_norm rows:kBlock heads:2 in:_kb inOff:0 out:_kb outBase:0 ringPos0:0 ring:NO tab:_tabBlock
+                tabRow0:0];
         {
-            const df2_attn_args a = {.pos0 = _length, .ctx_start = _start, .ring_mod = kRing, .window = DFLASH2_WINDOW,
+            const df2_attn_args a = {.pos0 = pos0, .ctx_start = ctxStart, .ring_mod = kRing, .window = DFLASH2_WINDOW,
                                      .scale = 1.0f / sqrtf(128.0f)};
-            df2_bind(e, _pAttn);
-            df2_buf(e, _qb, 0, 0);
-            df2_buf(e, _kb, 0, 1);
-            df2_buf(e, _vb, 0, 2);
-            df2_buf(e, _ringK, ringOff, 3);
-            df2_buf(e, _ringV, ringOff, 4);
-            df2_buf(e, _ao, 0, 5);
-            [e setBytes:&a length:sizeof a atIndex:6];
-            df2_groups(e, 16, kBlock, 256);
+            const NSUInteger plane = (NSUInteger)kRing * kKV * sizeof(float);
+            const df2_access acc[] = {df2_rd(_qb, 0, rowBytes),      df2_rd(_kb, 0, kvBytes),
+                                      df2_rd(_vb, 0, kvBytes),       df2_rd(_ringK, ringOff, plane),
+                                      df2_rd(_ringV, ringOff, plane), df2_wr(_ao, 0, rowBytes)};
+            id<MTLBuffer> qb = _qb, kb = _kb, vb = _vb, ringK = _ringK, ringV = _ringV, ao = _ao;
+            id<MTLComputePipelineState> p = _pAttn;
+            [self op:acc n:6 emit:^(id<MTLComputeCommandEncoder> e) {
+                df2_bind(e, p);
+                df2_buf(e, qb, 0, 0);
+                df2_buf(e, kb, 0, 1);
+                df2_buf(e, vb, 0, 2);
+                df2_buf(e, ringK, ringOff, 3);
+                df2_buf(e, ringV, ringOff, 4);
+                df2_buf(e, ao, 0, 5);
+                [e setBytes:&a length:sizeof a atIndex:6];
+                df2_groups(e, 16, kBlock, 256);
+            }];
         }
-        [self gemv:e w:&L->o_proj K:kH N:kH M:kBlock x:_ao xOff:0 xStride:kH y:_op yOff:0 yStride:kH];
-        [self conv:e base:&L->attn_conv_base side:1 rows:kBlock x:_op xOff:0 coef:_coefA out:_a2 outOff:0];
-        [self add:e a:xin aOff:xoff b:_a2 out:_res outOff:0 count:kBlock * kH];
+        [self gemvW:&L->o_proj K:kH N:kH M:kBlock x:_ao xOff:0 xStride:kH y:_op yOff:0 yStride:kH];
+        [self convBase:&L->attn_conv_base side:1 rows:kBlock x:_op coef:_coefA out:_a2];
+        [self addA:xin aOff:xoff b:_a2 out:_res outOff:0 count:kBlock * kH];
 
-        [self rms:e w:&L->post_attn_norm rows:kBlock in:_res inOff:0 out:_nrm outOff:0];
-        [self gemv:e w:&L->mlp_conv_proj K:kH N:kCoef M:kBlock x:_nrm xOff:0 xStride:kH y:_coefM yOff:0 yStride:kCoef];
-        [self conv:e base:&L->mlp_conv_base side:0 rows:kBlock x:_nrm xOff:0 coef:_coefM out:_nconv outOff:0];
-        [self gemv:e w:&L->gate_proj K:kH N:kFFN M:kBlock x:_nconv xOff:0 xStride:kH y:_gate6 yOff:0 yStride:kFFN];
-        [self gemv:e w:&L->up_proj K:kH N:kFFN M:kBlock x:_nconv xOff:0 xStride:kH y:_up6 yOff:0 yStride:kFFN];
-        {
-            const uint32_t count = kBlock * kFFN;
-            df2_bind(e, _pSilu);
-            df2_buf(e, _gate6, 0, 0);
-            df2_buf(e, _up6, 0, 1);
-            df2_buf(e, _act, 0, 2);
-            [e setBytes:&count length:sizeof count atIndex:3];
-            df2_grid(e, _pSilu, count);
-        }
-        [self gemv:e w:&L->down_proj K:kFFN N:kH M:kBlock x:_act xOff:0 xStride:kFFN y:_dn yOff:0 yStride:kH];
-        [self conv:e base:&L->mlp_conv_base side:1 rows:kBlock x:_dn xOff:0 coef:_coefM out:_f2 outOff:0];
-        [self add:e a:_res aOff:0 b:_f2 out:_layerX outOff:(NSUInteger)l * rowBytes count:kBlock * kH];
+        [self rmsW:&L->post_attn_norm rows:kBlock in:_res inOff:0 out:_nrm outOff:0];
+        [self gemvW:&L->mlp_conv_proj K:kH N:kCoef M:kBlock x:_nrm xOff:0 xStride:kH y:_coefM yOff:0 yStride:kCoef];
+        [self convBase:&L->mlp_conv_base side:0 rows:kBlock x:_nrm coef:_coefM out:_nconv];
+        [self gateUpSilu:L x:_nconv];
+        [self gemvW:&L->down_proj K:kFFN N:kH M:kBlock x:_act xOff:0 xStride:kFFN y:_dn yOff:0 yStride:kH];
+        [self convBase:&L->mlp_conv_base side:1 rows:kBlock x:_dn coef:_coefM out:_f2];
+        [self addA:_res aOff:0 b:_f2 out:_layerX outOff:(NSUInteger)l * rowBytes count:kBlock * kH];
     }
-    [self rms:e w:&_w.model.final_norm rows:kBlock in:_layerX inOff:(NSUInteger)(kLayers - 1) * rowBytes out:_final outOff:0];
+    [self rmsW:&_w.model.final_norm rows:kBlock in:_layerX inOff:(NSUInteger)(kLayers - 1) * rowBytes out:_final outOff:0];
 
-    /* Selector: target lm_head over final rows 1...n, top 16, scores, greedy walk. */
+    /* Selector: target lm_head over final rows 1...n, top 16, scores. The greedy walk runs on the host. */
     const NSUInteger hiddenBytes = (NSUInteger)kH * sizeof(float);
-    const BOOL tiledHead = _batchedHead && n >= 4;
-    const BOOL floatHead = !tiledHead && _floatMMAHead && _lmHeadMMAFloat && n >= 4;
-    const BOOL headEncoded = floatHead
-        ? df2_encode_head_mma(e, _lmHeadMMAFloat, _lmBuf, _lmView, _final, hiddenBytes, _logits, n)
-        : tiledHead
-        ? q4_affine_encode_tile_f32(e, _affineBatch, _lmBuf, _lmView, _final, hiddenBytes, _logits, 0, n)
-        : q4_affine_encode(e, _affine, _lmBuf, _lmView, _final, hiddenBytes, _logits, 0, n, Q4_DTYPE_F32, Q4_DTYPE_F32);
-    if (!headEncoded) {
-        [e endEncoding];
-        [cmd commit];
-        [cmd waitUntilCompleted];
-        return df2_fail(error, @"DFlash2: cannot encode the lm_head product");
+    {
+        const df2_access acc[] = {df2_rd(_final, hiddenBytes, (NSUInteger)n * kH * sizeof(float)),
+                                  df2_wr(_logits, 0, (NSUInteger)n * _vocab * sizeof(float))};
+        const df2_head_kind kind = [self headKindForRows:n];
+        id<MTLBuffer> lmBuf = _lmBuf, final = _final, logits = _logits;
+        const q4_affine_view lmView = _lmView;
+        id<MTLComputePipelineState> pTile = _affineBatch, pBase = _affine, pFloat = _lmHeadMMAFloat;
+        [self op:acc n:2 emit:^(id<MTLComputeCommandEncoder> e) {
+            BOOL encoded;
+            switch (kind) {
+            case DF2_HEAD_FLOAT_MMA:
+                encoded = df2_encode_head_mma(e, pFloat, lmBuf, lmView, final, hiddenBytes, logits, n);
+                break;
+            case DF2_HEAD_TILED:
+                encoded = q4_affine_encode_tile_f32(e, pTile, lmBuf, lmView, final, hiddenBytes, logits, 0, n);
+                break;
+            default:
+                encoded = q4_affine_encode(e, pBase, lmBuf, lmView, final, hiddenBytes, logits, 0, n, Q4_DTYPE_F32, Q4_DTYPE_F32);
+                break;
+            }
+            if (!encoded) self->_fault = YES;
+        }];
     }
     const uint32_t chunks = (_vocab + kChunkLogits - 1) / kChunkLogits;
+    const NSUInteger partBytes = (NSUInteger)n * chunks * kTop * sizeof(float);
+    const NSUInteger candBytes = (NSUInteger)n * kTop * sizeof(float);
+    const df2_topk_args topk = {.vocab = _vocab, .rows = n, .chunks = chunks};
     {
-        const df2_topk_args a = {.vocab = _vocab, .rows = n, .chunks = chunks};
-        df2_bind(e, _pTopChunk);
-        df2_buf(e, _logits, 0, 0);
-        df2_buf(e, _partV, 0, 1);
-        df2_buf(e, _partId, 0, 2);
-        df2_buf(e, _status, 0, 3);
-        [e setBytes:&a length:sizeof a atIndex:4];
-        df2_groups(e, chunks, n, 256);
-        df2_bind(e, _pTopMerge);
-        df2_buf(e, _partV, 0, 0);
-        df2_buf(e, _partId, 0, 1);
-        df2_buf(e, _candV, 0, 2);
-        df2_buf(e, _candId, 0, 3);
-        [e setBytes:&a length:sizeof a atIndex:4];
-        df2_groups(e, n, 1, 256);
+        const df2_access acc[] = {df2_rd(_logits, 0, (NSUInteger)n * _vocab * sizeof(float)), df2_wr(_partV, 0, partBytes),
+                                  df2_wr(_partId, 0, partBytes), df2_wr(_status, 0, 4 * sizeof(uint32_t))};
+        id<MTLBuffer> logits = _logits, partV = _partV, partId = _partId, status = _status;
+        id<MTLComputePipelineState> p = _pTopChunk;
+        [self op:acc n:4 emit:^(id<MTLComputeCommandEncoder> e) {
+            df2_bind(e, p);
+            df2_buf(e, logits, 0, 0);
+            df2_buf(e, partV, 0, 1);
+            df2_buf(e, partId, 0, 2);
+            df2_buf(e, status, 0, 3);
+            [e setBytes:&topk length:sizeof topk atIndex:4];
+            df2_groups(e, chunks, n, 256);
+        }];
     }
-    [self gemv:e w:&_w.model.selector_hidden K:kH N:kRank M:n x:_final xOff:hiddenBytes xStride:kH y:_gate yOff:0 yStride:kRank];
+    {
+        const df2_access acc[] = {df2_rd(_partV, 0, partBytes), df2_rd(_partId, 0, partBytes),
+                                  df2_wr(_candV, 0, candBytes), df2_wr(_candId, 0, candBytes)};
+        id<MTLBuffer> partV = _partV, partId = _partId, candV = _candV, candId = _candId;
+        id<MTLComputePipelineState> p = _pTopMerge;
+        [self op:acc n:4 emit:^(id<MTLComputeCommandEncoder> e) {
+            df2_bind(e, p);
+            df2_buf(e, partV, 0, 0);
+            df2_buf(e, partId, 0, 1);
+            df2_buf(e, candV, 0, 2);
+            df2_buf(e, candId, 0, 3);
+            [e setBytes:&topk length:sizeof topk atIndex:4];
+            df2_groups(e, n, 1, 256);
+        }];
+    }
+    [self gemvW:&_w.model.selector_hidden K:kH N:kRank M:n x:_final xOff:hiddenBytes xStride:kH y:_gate yOff:0 yStride:kRank];
     {
         const df2_score_args a = {.pred_off = _w.model.predecessor.file_offset, .succ_off = _w.model.successor.file_offset,
                                   .rows = n, .rank = kRank};
-        df2_bind(e, _pScores);
-        df2_buf(e, _wbuf, 0, 0);
-        df2_buf(e, _candV, 0, 1);
-        df2_buf(e, _candId, 0, 2);
-        df2_buf(e, _gate, 0, 3);
-        df2_buf(e, _ids, 0, 4);
-        df2_buf(e, _score, 0, 5);
-        [e setBytes:&a length:sizeof a atIndex:6];
-        df2_groups(e, (NSUInteger)n * kTop * kTop / 4, 1, 128);
-        df2_bind(e, _pWalk);
-        df2_buf(e, _score, 0, 0);
-        df2_buf(e, _candId, 0, 1);
-        df2_buf(e, _walk, 0, 2);
-        [e setBytes:&n length:sizeof n atIndex:3];
-        df2_groups(e, 1, 1, 1);
+        const df2_access acc[] = {df2_rd(_candV, 0, candBytes), df2_rd(_candId, 0, candBytes),
+                                  df2_rd(_gate, 0, (NSUInteger)n * kRank * sizeof(float)),
+                                  df2_wr(_score, 0, (NSUInteger)n * kTop * kTop * sizeof(float))};
+        id<MTLBuffer> wbuf = _wbuf, candV = _candV, candId = _candId, gate = _gate, ids = _ids, score = _score;
+        id<MTLComputePipelineState> p = _pScores;
+        [self op:acc n:4 emit:^(id<MTLComputeCommandEncoder> e) {
+            df2_bind(e, p);
+            df2_buf(e, wbuf, 0, 0);
+            df2_buf(e, candV, 0, 1);
+            df2_buf(e, candId, 0, 2);
+            df2_buf(e, gate, 0, 3);
+            df2_buf(e, ids, 0, 4);
+            df2_buf(e, score, 0, 5);
+            [e setBytes:&a length:sizeof a atIndex:6];
+            df2_groups(e, (NSUInteger)n * kTop * kTop / 4, 1, 128);
+        }];
     }
-    [e endEncoding];
-    if (_fault) {
-        [cmd commit];
-        [cmd waitUntilCompleted];
-        return df2_fail(error, @"DFlash2: internal tensor shape mismatch while encoding the block pass");
+}
+
+/* One command buffer for an optional context append and an optional propose. rows == 0 or !propose drops that half.
+ * More than kFusedMaxRows append rows run as their own serial pass first. Arguments are already validated. */
+- (BOOL)runTaps:(const q4_dflash2_target_taps *)taps plan:(df2_append_plan)plan
+        propose:(BOOL)propose anchor:(uint32_t)anchor count:(uint32_t)n tokens:(uint32_t *)tokens
+          error:(NSError **)error {
+    if (propose && plan.rows > kFusedMaxRows) {
+        if (![self runTaps:taps plan:plan propose:NO anchor:0 count:0 tokens:NULL error:error]) return NO;
+        plan.rows = 0; /* held now; the propose pass starts from the extended context */
     }
-    if (![self run:cmd seconds:&_proposeSeconds error:error]) return NO;
-    const uint32_t *status = _status.contents;
-    if (status[0]) {
-        _broken = YES;
-        return df2_fail(error, [NSString stringWithFormat:@"DFlash2: %u non-finite logits", status[0]]);
-    }
-    const uint32_t *walk = _walk.contents;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (walk[8 + i] >= _vocab) {
-            _broken = YES;
-            return df2_fail(error, @"DFlash2: selector produced an out-of-range token");
+    const uint32_t rows = plan.rows, first = plan.first;
+    const uint32_t pos0 = rows ? first + rows : _length;
+    const uint32_t ctxStart = _haveContext ? _start : first;
+    const BOOL immediate = rows > kFusedMaxRows; /* only a standalone append */
+
+    id<MTLBuffer> table = nil;
+    if (rows) {
+        /* Every pass waits for its command buffer, so the GPU never reads _tabAppend while the CPU refills it. */
+        table = _tabAppend;
+        if (rows > kTabAppendRows) {
+            table = df2_buffer(_device, (NSUInteger)rows * 64 * 2 * sizeof(float), @"dflash2.rope_append", error);
+            if (!table) return NO;
         }
-        tokens[i] = walk[8 + i];
+        df2_rope_table(table.contents, first, rows);
     }
+    if (propose) {
+        uint32_t *ids = _ids.contents;
+        ids[0] = anchor;
+        for (uint32_t i = 1; i < kBlock; ++i) ids[i] = DFLASH2_MASK_TOKEN_ID;
+        memset(_status.contents, 0, _status.length);
+        memset(_walk.contents, 0, _walk.length);
+        df2_rope_table(_tabBlock.contents, pos0, kBlock);
+    }
+
+    _fault = NO;
+    _encodedPackedProjections = _encodedBatchedPackedProjections = _encodedFused = 0;
+    _broken = YES; /* until this pass has fully landed */
+    _deferred = !immediate;
+    df2_dag_reset(_dag);
+    [_ops removeAllObjects];
+
+    id<MTLCommandBuffer> cmd = nil;
+    if (immediate) {
+        cmd = [_queue commandBuffer];
+        _imm = [cmd computeCommandEncoder];
+    }
+    if (rows) [self recordAppend:taps plan:plan table:table];
+    if (propose) [self recordProposeCount:n pos0:pos0 ctxStart:ctxStart];
+    if (immediate) {
+        [_imm endEncoding];
+        _imm = nil;
+        _passDispatches = _passLevels = _passBarriers = 0;
+    } else if (!_fault) {
+        const BOOL concurrent = _concurrent && !_dag->overflow;
+        cmd = [_queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = concurrent ? [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                                                    : [cmd computeCommandEncoder];
+        [self emitOps:e concurrent:concurrent];
+        [e endEncoding];
+    }
+    [_ops removeAllObjects];
+    if (_fault) {
+        if (cmd) {
+            [cmd commit];
+            [cmd waitUntilCompleted];
+        }
+        return df2_fail(error, propose ? @"DFlash2: internal tensor shape mismatch while encoding the block pass"
+                                       : @"DFlash2: internal tensor shape mismatch while encoding context");
+    }
+    double seconds = 0;
+    if (![self waitFor:cmd seconds:&seconds error:error]) return NO;
+
+    if (rows) {
+        if (!_haveContext) {
+            _haveContext = YES;
+            _start = first;
+        }
+        _length = first + rows;
+    }
+    if (!propose) {
+        _appendSeconds = seconds;
+        _packedProjectionDispatches += _encodedPackedProjections;
+        _batchedPackedProjectionDispatches += _encodedBatchedPackedProjections;
+        _broken = NO;
+        return YES;
+    }
+    _proposeSeconds = seconds;
+    if (rows) _appendSeconds = 0; /* the append ran inside the propose pass: its time is part of lastProposeGPUSeconds */
+
+    /* Greedy walk over the selector scores; written to the debug buffer before any check so a failed call is inspectable. */
+    uint32_t *walk = _walk.contents;
+    q4_dflash2_greedy_walk(_score.contents, _candId.contents, n, walk);
+    const uint32_t *status = _status.contents;
+    if (status[0]) return df2_fail(error, [NSString stringWithFormat:@"DFlash2: %u non-finite logits", status[0]]);
+    for (uint32_t i = 0; i < n; ++i)
+        if (walk[8 + i] >= _vocab) return df2_fail(error, @"DFlash2: selector produced an out-of-range token");
+    memcpy(tokens, walk + 8, n * sizeof(uint32_t));
     _packedProjectionDispatches += _encodedPackedProjections;
     _batchedPackedProjectionDispatches += _encodedBatchedPackedProjections;
-    _batchedHeadDispatches += tiledHead;
-    _floatMMAHeadDispatches += floatHead;
+    _fusedGateUpSiluDispatches += _encodedFused;
+    const df2_head_kind head = [self headKindForRows:n];
+    _batchedHeadDispatches += head == DF2_HEAD_TILED;
+    _floatMMAHeadDispatches += head == DF2_HEAD_FLOAT_MMA;
     if (isfinite(_proposeSeconds) && _proposeSeconds > 0) {
         _totalProposeGPUSeconds += _proposeSeconds;
         ++_timedProposeCommandBuffers;
     }
     _broken = NO;
+    return YES;
+}
+
+- (BOOL)checkProposeAnchor:(uint32_t)anchor count:(uint32_t)n tokens:(const uint32_t *)tokens needsContext:(BOOL)needs
+                     error:(NSError **)error {
+    if (!tokens || n < 1 || n > kProposals) return df2_fail(error, @"DFlash2: propose needs 1...7 proposals and an output");
+    if (needs && (!_haveContext || !_length)) return df2_fail(error, @"DFlash2: propose before any committed context");
+    if (anchor >= _vocab) return df2_fail(error, [NSString stringWithFormat:@"DFlash2: anchor %u outside the vocabulary", anchor]);
+    return YES;
+}
+
+- (BOOL)appendContext:(const q4_dflash2_target_taps *)taps
+             appended:(uint32_t *)appended
+                error:(NSError **)error {
+    if (appended) *appended = 0;
+    if (![self usable:error]) return NO;
+    df2_append_plan plan;
+    if (![self planAppend:taps plan:&plan error:error]) return NO;
+    if (!plan.rows) return YES; /* everything was already held */
+    if (![self runTaps:taps plan:plan propose:NO anchor:0 count:0 tokens:NULL error:error]) return NO;
+    if (appended) *appended = plan.rows;
+    return YES;
+}
+
+- (BOOL)proposeAnchor:(uint32_t)anchor count:(uint32_t)n tokens:(uint32_t *)tokens error:(NSError **)error {
+    if (![self usable:error]) return NO;
+    if (![self checkProposeAnchor:anchor count:n tokens:tokens needsContext:YES error:error]) return NO;
+    return [self runTaps:NULL plan:(df2_append_plan){0, 0, 0} propose:YES anchor:anchor count:n tokens:tokens error:error];
+}
+
+- (BOOL)appendContext:(const q4_dflash2_target_taps *)taps
+             appended:(uint32_t *)appended
+   thenProposeAnchor:(uint32_t)anchor
+                count:(uint32_t)n
+               tokens:(uint32_t *)tokens
+                error:(NSError **)error {
+    if (appended) *appended = 0;
+    if (![self usable:error]) return NO;
+    df2_append_plan plan;
+    /* Both halves are validated before either changes anything. A held-only tile leaves the existing context. */
+    if (![self planAppend:taps plan:&plan error:error]) return NO;
+    if (![self checkProposeAnchor:anchor count:n tokens:tokens needsContext:NO error:error]) return NO;
+    if (![self runTaps:taps plan:plan propose:YES anchor:anchor count:n tokens:tokens error:error]) return NO;
+    if (appended) *appended = plan.rows;
     return YES;
 }
 @end

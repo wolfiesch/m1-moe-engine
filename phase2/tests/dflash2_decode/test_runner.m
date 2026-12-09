@@ -168,13 +168,14 @@ typedef enum { M_PERFECT, M_FLAKY, M_TAIL, M_NEVER, M_RECOVERING } Mode;
 }
 /* *At counts every call of that kind; silentAt returns success without storing the rows */
 @property int failAppendAt, failProposeAt, silentAppendAt;
-@property uint32_t appendCalls, rowAppends, rowsAdded, proposes, resets;
+@property uint32_t appendCalls, rowAppends, rowsAdded, proposes, resets, fusedCalls;
 - (instancetype)initWithMode:(Mode)m truth:(Truth)t;
 @end
 @implementation FakeDraft
 - (instancetype)initWithMode:(Mode)m truth:(Truth)t { if (!(self = [super init])) return nil; _mode = m; _truth = t; _failAppendAt = _failProposeAt = _silentAppendAt = -1; return self; }
 - (void)dealloc { free(_held); }
 - (uint32_t)contextLength { return _len; }
+- (uint64_t)rowHash:(uint32_t)p { return p < _len ? _held[p] : 0; }
 - (uint32_t)contextStart { return _start; }
 - (BOOL)resetWithError:(NSError **)e { (void)e; free(_held); _cap = _truth.n + 16; _held = calloc(_cap, sizeof *_held); _len = _start = 0; _have = _broken = NO; _resets++; return YES; }
 - (BOOL)appendContext:(const q4_dflash2_target_taps *)t appended:(uint32_t *)appended error:(NSError **)e {
@@ -231,6 +232,20 @@ typedef enum { M_PERFECT, M_FLAKY, M_TAIL, M_NEVER, M_RECOVERING } Mode;
 }
 @end
 
+/* The same drafter with the combined append+propose entry point (what Q4DFlash2 offers). */
+@interface FakeFusedDraft : FakeDraft
+@end
+@implementation FakeFusedDraft
+- (BOOL)appendContext:(const q4_dflash2_target_taps *)t appended:(uint32_t *)appended thenProposeAnchor:(uint32_t)anchor count:(uint32_t)count
+               tokens:(uint32_t *)tokens error:(NSError **)e {
+    self.fusedCalls++;
+    if (![self appendContext:t appended:appended error:e]) return NO;
+    return [self proposeAnchor:anchor count:count tokens:tokens error:e];
+}
+@end
+static BOOL gFused;
+static FakeDraft *new_draft(Mode m, Truth t) { return [[gFused ? [FakeFusedDraft class] : [FakeDraft class] alloc] initWithMode:m truth:t]; }
+
 /* ---- cases ---- */
 static NSString *kId = @"qwen4-test@rev", *kSha = @"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -261,7 +276,7 @@ static void run_case(Case c, int seed) {
     uint32_t want[256]; uint64_t wantN; int wantStop;
     expected_of(&truth, c.count, c.max_new, eos, n_eos, want, &wantN, &wantStop);
 
-    FakeTarget *t = [FakeTarget new]; FakeDraft *d = [[FakeDraft alloc] initWithMode:c.mode truth:truth];
+    FakeTarget *t = [FakeTarget new]; FakeDraft *d = new_draft(c.mode, truth);
     t.prefillTileLimit = seed % 2 ? TILE : 8;
     Q4DFlash2Runner *r = make_runner(t, d);
     Q4SpecRunner *plainRunner = [[Q4SpecRunner alloc] initWithTarget:t draft:nil targetIdentity:kId draftIdentity:kId draftName:@"none" artifactSHA256:kSha];
@@ -293,6 +308,10 @@ static void run_case(Case c, int seed) {
     CHECK(d.rowsAdded == d.contextLength && ss.context_rows == d.rowsAdded && ss.context_length == d.contextLength, "%s context rows %u/%llu length %u/%u", tag, d.rowsAdded, ss.context_rows, d.contextLength, ss.context_length);
     CHECK(ss.context_appends == d.rowAppends, "%s context appends %llu/%u", tag, ss.context_appends, d.rowAppends);
     CHECK(ss.propose_calls == d.proposes && ss.propose_calls == histRounds, "%s propose calls %llu/%u draft rounds %llu", tag, ss.propose_calls, d.proposes, histRounds);
+    if (gFused) CHECK(ss.fused_calls == d.fusedCalls && (ss.propose_calls ? ss.fused_calls + 1 == ss.propose_calls : !ss.fused_calls),
+                      "%s fused rounds %llu (drafter saw %u) of %llu proposals", tag, ss.fused_calls, d.fusedCalls, ss.propose_calls);
+    else CHECK(!ss.fused_calls && !d.fusedCalls, "%s unfused draft reported %llu fused rounds", tag, ss.fused_calls);
+    CHECK(ss.fused_s <= ss.propose_s && ss.prefill_context_s <= ss.context_s, "%s fused/prefill timing is not a subset of propose/context", tag);
     CHECK(d.contextLength >= c.count && d.contextLength + 1 <= c.count + ss.n_tokens, "%s final context %u outside [%u, %llu]", tag, d.contextLength, c.count, c.count + ss.n_tokens - 1);
     if (c.mode == M_PERFECT) {
         CHECK(ss.matched == ss.drafted, "%s perfect draft rejected: %llu/%llu", tag, ss.matched, ss.drafted);
@@ -340,7 +359,7 @@ static void test_faults(void) {
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
         const Fault f = cases[i];
-        FakeTarget *t = [FakeTarget new]; FakeDraft *d = [[FakeDraft alloc] initWithMode:f.mode truth:truth];
+        FakeTarget *t = [FakeTarget new]; FakeDraft *d = new_draft(f.mode, truth);
         t.failVerifyAt = f.fv; t.failResolveAt = f.fr; t.failAppendAt = f.fa; t.tapBug = f.bug;
         d.failAppendAt = f.da; d.failProposeAt = f.dp; d.silentAppendAt = f.ds;
         Q4DFlash2Runner *r = make_runner(t, d);
@@ -362,7 +381,7 @@ static void test_faults(void) {
 static void test_refusals(void) {
     uint32_t prompt[4] = {1, 2, 3, 4}, out[8]; Q4DFlash2Stats s; NSError *err = nil;
     Truth truth = make_truth(prompt, 4, 16);
-    FakeTarget *t = [FakeTarget new]; FakeDraft *d = [[FakeDraft alloc] initWithMode:M_PERFECT truth:truth];
+    FakeTarget *t = [FakeTarget new]; FakeDraft *d = new_draft(M_PERFECT, truth);
     Q4SpecOptions ok4 = {.k = 2, .max_new = 8};
     NSString *shas[] = {@"", @"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef", [kSha substringToIndex:63]};
     for (int i = 0; i < 3; ++i) {
@@ -389,7 +408,7 @@ static void test_adaptive_with_taps(void) {
         const BOOL causal = which != 0, adaptive = which != 1;
         FakeTarget *target = [FakeTarget new];
         target.prefillTileLimit = 8;
-        FakeDraft *draft = [[FakeDraft alloc] initWithMode:adaptive ? M_RECOVERING : M_TAIL truth:truth];
+        FakeDraft *draft = new_draft(adaptive ? M_RECOVERING : M_TAIL, truth);
         Q4DFlash2Runner *runner = make_runner(target, draft);
         Q4SpecOptions o = {.k=4,.max_new=40,.causalTarget=causal,.adaptiveK=adaptive,.trace=YES};
         NSError *err = nil; Q4DFlash2Stats s;
@@ -420,18 +439,94 @@ static void test_adaptive_with_taps(void) {
     }
     free(truth.seq); free(truth.hash);
 }
+/* The round fusion switch: the same drafter with and without the combined call yields the same sequence and rows. */
+static void test_fusion_switch(void) {
+    uint32_t prompt[35]; for (uint32_t i = 0; i < 35; ++i) prompt[i] = (uint32_t)(sm(909 + i) % V);
+    Truth truth = make_truth(prompt, 35, 48);
+    gFused = YES;
+    for (int on = 0; on < 2; ++on) {
+        FakeTarget *t = [FakeTarget new]; FakeDraft *d = new_draft(M_FLAKY, truth);
+        Q4DFlash2Runner *r = make_runner(t, d); r.combinedRoundAppend = on;
+        Q4SpecOptions o = {.k = 4, .max_new = 40}; Q4DFlash2Stats s; NSError *err = nil; uint32_t got[40];
+        const BOOL ok = [r generate:prompt count:35 options:o output:got stats:&s error:&err];
+        CHECK(ok && s.n_tokens == 40 && !memcmp(got, truth.seq + 35, sizeof got), "fusion switch %d: %s", on, err.localizedDescription.UTF8String);
+        CHECK(on ? s.fused_calls && s.fused_calls == d.fusedCalls : !s.fused_calls && !d.fusedCalls,
+              "fusion switch %d: %llu fused rounds reported, drafter saw %u", on, s.fused_calls, d.fusedCalls);
+        CHECK(d.rowsAdded == d.contextLength && s.context_rows == d.rowsAdded, "fusion switch %d: context rows %llu vs drafter %u", on, s.context_rows, d.rowsAdded);
+    }
+    free(truth.seq); free(truth.hash);
+}
+
+/* Adaptive K=0 rounds sync the drafter without proposing. The round fusion must still hand those taps to the drafter
+ * before the target runs (they alias its buffers), so repeated zero-match -> cooldown -> probe cycles leave the fused
+ * path with the very rows, tokens and accepted counts of the serial path. */
+static void test_adaptive_fusion_equivalence(void) {
+    enum { N = 20, NEW = 80 };
+    uint32_t prompt[N]; for (uint32_t i = 0; i < N; ++i) prompt[i] = (uint32_t)(sm(1301 + i) % V);
+    Truth truth = make_truth(prompt, N, NEW + 24);
+    static const Mode modes[] = {M_NEVER, M_RECOVERING, M_FLAKY};
+    static const uint32_t ks[] = {1, 3, 7};
+    gFused = YES;
+    for (size_t mi = 0; mi < sizeof modes / sizeof *modes; ++mi)
+        for (size_t ki = 0; ki < sizeof ks / sizeof *ks; ++ki) {
+            Q4DFlash2Stats st[2]; FakeDraft *d[2]; FakeTarget *tg[2]; NSArray *trace[2]; uint32_t got[2][NEW]; BOOL ok[2];
+            for (int on = 0; on < 2; ++on) {
+                tg[on] = [FakeTarget new]; tg[on].prefillTileLimit = 8; d[on] = new_draft(modes[mi], truth);
+                Q4DFlash2Runner *r = make_runner(tg[on], d[on]); r.combinedRoundAppend = on;
+                Q4SpecOptions o = {.k = ks[ki], .max_new = NEW, .adaptiveK = YES, .trace = YES}; NSError *err = nil;
+                ok[on] = [r generate:prompt count:N options:o output:got[on] stats:&st[on] error:&err];
+                CHECK(ok[on], "adaptive fusion mode %d k=%u fused=%d: %s", (int)modes[mi], ks[ki], on, err.localizedDescription.UTF8String);
+                if (!ok[on]) continue;
+                trace[on] = r.roundTrace;
+                CHECK(st[on].n_tokens == NEW && !memcmp(got[on], truth.seq + N, sizeof got[on]),
+                      "adaptive fusion mode %d k=%u fused=%d: tokens differ from the committed sequence", (int)modes[mi], ks[ki], on);
+                /* The first proposal follows the prefill ingest and a probe right after K=0 rounds follows their standalone append:
+                 * neither has rows to fuse. */
+                CHECK(on ? st[on].fused_calls == d[on].fusedCalls && st[on].fused_calls < st[on].propose_calls : !st[on].fused_calls && !d[on].fusedCalls,
+                      "adaptive fusion mode %d k=%u fused=%d: %llu fused rounds of %llu proposals, drafter saw %u", (int)modes[mi], ks[ki], on,
+                      st[on].fused_calls, st[on].propose_calls, d[on].fusedCalls);
+            }
+            if (!ok[0] || !ok[1]) continue;
+            const Q4DFlash2Stats *a = &st[0], *b = &st[1];
+            if (modes[mi] == M_NEVER) CHECK(a->adaptive_fallbacks >= 3 && a->adaptive_b1_rounds >= 9 && a->adaptive_probe_rounds >= 3,
+                  "adaptive fusion k=%u: repeated zero-match rounds did not cycle through cooldown and probe (%llu fallbacks, %llu K=0, %llu probes)",
+                  ks[ki], a->adaptive_fallbacks, a->adaptive_b1_rounds, a->adaptive_probe_rounds);
+            CHECK(a->rounds == b->rounds && a->drafted == b->drafted && a->matched == b->matched && a->no_draft_rounds == b->no_draft_rounds &&
+                  !memcmp(a->matched_hist, b->matched_hist, sizeof a->matched_hist) &&
+                  a->adaptive_fallbacks == b->adaptive_fallbacks && a->adaptive_b1_rounds == b->adaptive_b1_rounds &&
+                  a->adaptive_probe_rounds == b->adaptive_probe_rounds && a->adaptive_reenables == b->adaptive_reenables &&
+                  !memcmp(a->verify_count, b->verify_count, sizeof a->verify_count) && !memcmp(a->propose_count, b->propose_count, sizeof a->propose_count) &&
+                  a->target_decode_passes == b->target_decode_passes && a->target_replay_rounds == b->target_replay_rounds &&
+                  tg[0].verifyCalls == tg[1].verifyCalls && tg[0].resolveCalls == tg[1].resolveCalls && tg[0].appendCalls == tg[1].appendCalls,
+                  "adaptive fusion mode %d k=%u: round accounting differs between serial and fused", (int)modes[mi], ks[ki]);
+            CHECK([trace[0] isEqualToArray:trace[1]], "adaptive fusion mode %d k=%u: per-round drafts/decisions/matched differ", (int)modes[mi], ks[ki]);
+            CHECK(a->context_rows == b->context_rows && a->context_appends == b->context_appends && a->context_length == b->context_length &&
+                  a->context_start == b->context_start && d[0].contextLength == d[1].contextLength && d[0].rowsAdded == d[1].rowsAdded &&
+                  d[0].rowAppends == d[1].rowAppends && d[0].appendCalls == d[1].appendCalls && d[0].proposes == d[1].proposes,
+                  "adaptive fusion mode %d k=%u: drafter context length or append counts differ", (int)modes[mi], ks[ki]);
+            BOOL same = YES;
+            for (uint32_t p = d[0].contextStart; p < d[0].contextLength; ++p) same &= [d[0] rowHash:p] == [d[1] rowHash:p] && [d[0] rowHash:p] == truth.hash[p];
+            CHECK(same, "adaptive fusion mode %d k=%u: drafter context rows differ from the committed sequence", (int)modes[mi], ks[ki]);
+        }
+    free(truth.seq); free(truth.hash);
+}
 
 int main(void) { @autoreleasepool {
     static const uint32_t counts[] = {1, 2, 31, 32, 33, 35, 46, 64, 70}, news[] = {1, 2, 3, 9, 40};
     int cases = 0;
-    for (uint32_t k = 1; k <= Q4_SPEC_MAX_DRAFT; ++k)
-        for (int m = 0; m < 4; ++m)
-            for (size_t ci = 0; ci < sizeof counts / sizeof *counts; ++ci)
-                for (size_t ni = 0; ni < sizeof news / sizeof *news; ++ni)
-                    for (int e = 0; e < 4; ++e, ++cases) run_case((Case){counts[ci], news[ni], k, (Mode)m, e}, cases % 17 + 1);
-    test_faults();
-    test_refusals();
-    test_adaptive_with_taps();
+    for (int pass = 0; pass < 2; ++pass) {
+        gFused = pass;   /* every group runs against the plain drafter, then against the one with the combined call */
+        for (uint32_t k = 1; k <= Q4_SPEC_MAX_DRAFT; ++k)
+            for (int m = 0; m < 4; ++m)
+                for (size_t ci = 0; ci < sizeof counts / sizeof *counts; ++ci)
+                    for (size_t ni = 0; ni < sizeof news / sizeof *news; ++ni)
+                        for (int e = 0; e < 4; ++e, ++cases) run_case((Case){counts[ci], news[ni], k, (Mode)m, e}, cases % 17 + 1);
+        test_faults();
+        test_refusals();
+        test_adaptive_with_taps();
+    }
+    test_fusion_switch();
+    test_adaptive_fusion_equivalence();
     printf("dflash2_decode runner: %d cases, %d checks, %d failures\n", cases, g_checks, g_fail);
     return g_fail ? 1 : 0;
 } }
