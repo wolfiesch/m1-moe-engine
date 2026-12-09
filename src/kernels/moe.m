@@ -787,15 +787,12 @@ static void encode_group_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<
     encode_combine(moe, e, b, tokens, w, NULL);
 }
 
-static void encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
-                           id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_split_buffers *split,
-                           const moe_buffers *b, q4_u32 tokens, const moe_workspace *w, const batch_workspace *bw) {
-    if (!split) {
-        encode_group_shared(moe, e, resident, b, tokens, w, 3u);
-        encode_group_experts(moe, e, resident, slab, experts, b, tokens, w, bw, ~0u);
-        return;
-    }
-    encode_router(moe, e, resident, b, tokens, w);
+// Routed experts over split planes after the router: classify, per-expert
+// tiles, both projections and the combine. Every expert tile reads its
+// weights once for up to MOE_BATCH_TILE_TOKENS rows.
+static void encode_batch_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
+                                       const moe_split_buffers *split, const moe_buffers *b, q4_u32 tokens,
+                                       const moe_workspace *w, const batch_workspace *bw) {
     encode_batch_plan(moe, e, split, b, tokens, w, bw);
     MTLSize threads = MTLSizeMake(moe->simd_threads, 1, 1);
 
@@ -827,6 +824,13 @@ static void encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuf
 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     encode_combine(moe, e, b, tokens, w, split);
+}
+
+static void encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
+                           id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *b, q4_u32 tokens,
+                           const moe_workspace *w, const batch_workspace *bw) {
+    encode_group_shared(moe, e, resident, b, tokens, w, 3u);
+    encode_group_experts(moe, e, resident, slab, experts, b, tokens, w, bw, ~0u);
 }
 #undef BATCH
 #undef WORK
@@ -912,8 +916,17 @@ BOOL moe_encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTL
         !check_expert_buffers(moe, slab, experts) ||
         !batch_tail(moe->shape, tokens, &w, &bw) ||
         !contains(b->workspace.length, b->workspace_offset, w.bytes)) return NO;
-    encode_batched(moe, encoder, resident, slab, experts, NULL, b, tokens, &w, &bw);
+    encode_batched(moe, encoder, resident, slab, experts, b, tokens, &w, &bw);
     return YES;
+}
+
+static BOOL batch_split_ready(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                              const moe_split_buffers *split, const moe_buffers *b, q4_u32 tokens,
+                              moe_workspace *w, batch_workspace *bw) {
+    return check_buffers(moe, encoder, resident, b, tokens, w, YES) &&
+           check_split_buffers(moe, split, tokens) &&
+           batch_tail(moe->shape, tokens, w, bw) &&
+           contains(b->workspace.length, b->workspace_offset, w->bytes);
 }
 
 BOOL moe_encode_batched_split(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
@@ -922,11 +935,20 @@ BOOL moe_encode_batched_split(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, 
     batch_workspace bw;
     if (!moe || !moe->batch_split_gate_up || tokens > MOE_BATCH_MAX_TOKENS) return NO;
     if (tokens == 1) return moe_encode_split(moe, encoder, resident, split, b, tokens);
-    if (!check_buffers(moe, encoder, resident, b, tokens, &w, YES) ||
-        !check_split_buffers(moe, split, tokens) ||
-        !batch_tail(moe->shape, tokens, &w, &bw) ||
-        !contains(b->workspace.length, b->workspace_offset, w.bytes)) return NO;
-    encode_batched(moe, encoder, resident, nil, nil, split, b, tokens, &w, &bw);
+    if (!batch_split_ready(moe, encoder, resident, split, b, tokens, &w, &bw)) return NO;
+    encode_router(moe, encoder, resident, b, tokens, &w);
+    encode_batch_split_experts(moe, encoder, resident, split, b, tokens, &w, &bw);
+    return YES;
+}
+
+BOOL moe_encode_batched_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                                      const moe_split_buffers *split, const moe_buffers *b, q4_u32 tokens) {
+    moe_workspace w;
+    batch_workspace bw;
+    if (!moe || !moe->batch_split_gate_up || tokens > MOE_BATCH_MAX_TOKENS) return NO;
+    if (tokens == 1) return moe_encode_split_experts(moe, encoder, resident, split, b, tokens);
+    if (!batch_split_ready(moe, encoder, resident, split, b, tokens, &w, &bw)) return NO;
+    encode_batch_split_experts(moe, encoder, resident, split, b, tokens, &w, &bw);
     return YES;
 }
 

@@ -213,6 +213,23 @@ static void check_batched_split(id<MTLDevice> device, id<MTLCommandQueue> queue,
             cpu_split_row(c, &b, &w, work, out, routes, 0, MULTI);
             cpu_split_row(c, &b, &w, work, out, routes, 1, OTHER_GROUP);
         }
+        // Exact recovery shape: the router and the experts run in separate encoders.
+        memset(ws_b.contents, 0xff, ws_b.length); memset(out_b.contents, 0xff, out_b.length);
+        memset(verdict_b.contents, 0xff, verdict_b.length);
+        cmd = [queue commandBuffer];
+        e = [cmd computeCommandEncoder];
+        require(moe_encode_router(m, e, c->resident, &b, ROWS), "split router scenario failed");
+        [e endEncoding];
+        e = [cmd computeCommandEncoder];
+        require(moe_encode_batched_split_experts(m, e, c->resident, &split, &b, ROWS),
+                "grouped split experts scenario failed");
+        finish(cmd, e);
+        require(memchr(work + w.bytes, 0, grouped.bytes - w.bytes) != NULL, "grouped split experts did not plan");
+        require(!memcmp(contents_at(out_a, OUT_A_OFF), out, out_bytes),
+                "grouped split experts vs exact/scalar output drift: %s", names[mode]);
+        if (mode != HIT)
+            require(!memcmp(contents_at(verdict_a, VERDICT_OFF), v, verdict_bytes),
+                    "split experts verdict drift: %s", names[mode]);
         printf("split_grouped_case=%s rows=%d gain_layer=L%02u gain=%.9g parity=bitwise\n",
                names[mode], ROWS, split.layer, split.midpoint_gain);
     }
