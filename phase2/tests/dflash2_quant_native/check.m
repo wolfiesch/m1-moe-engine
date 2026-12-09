@@ -72,17 +72,23 @@ static BOOL prefix_matches(const void *a, const void *b, unsigned count, BOOL id
     return YES;
 }
 
-static void verify_counts(Q4DFlash2 *d, uint64_t packed, uint64_t tiled, uint64_t head) {
+/* This check's metallib carries the draft FP32 head kernel: with the default head (not the explicit tile) on an allowlisted
+ * device, each 4...7-row proposal dispatches it; every other mode never builds it. */
+static BOOL g_floatHeadKernel;
+static void verify_counts(Q4DFlash2 *d, uint64_t packed, uint64_t tiled, uint64_t head, BOOL floatAvailable, uint64_t floats) {
     require(d.packedProjectionDispatches == packed && d.batchedPackedProjectionDispatches == tiled &&
             d.batchedHeadDispatches == head, [NSString stringWithFormat:@"dispatch counts: got %llu/%llu/%llu, expected %llu/%llu/%llu",
                 (unsigned long long)d.packedProjectionDispatches, (unsigned long long)d.batchedPackedProjectionDispatches,
                 (unsigned long long)d.batchedHeadDispatches, (unsigned long long)packed, (unsigned long long)tiled,
                 (unsigned long long)head]);
+    require(d.floatMMAHeadAvailable == floatAvailable && d.floatMMAHeadDispatches == floats,
+            [NSString stringWithFormat:@"FP32 MMA head: available %d (expected %d), dispatches %llu (expected %llu)", d.floatMMAHeadAvailable,
+                floatAvailable, (unsigned long long)d.floatMMAHeadDispatches, (unsigned long long)floats]);
 }
 
 static void check_mode(id<MTLDevice> device, id<MTLLibrary> lib, id<MTLBuffer> resident,
                        q4_affine_view ev, q4_affine_view hv, NSArray<id<MTLBuffer>> *taps, unsigned anchor,
-                       NSString *raw, NSString *packed, unsigned bits, BOOL head, NSString *out) {
+                       NSString *raw, NSString *packed, unsigned bits, BOOL head, BOOL scalar, NSString *out) {
     NSError *err = nil;
     NSFileManager *fm = [NSFileManager defaultManager];
     require([fm createDirectoryAtPath:out withIntermediateDirectories:YES attributes:nil error:&err],
@@ -100,16 +106,18 @@ static void check_mode(id<MTLDevice> device, id<MTLLibrary> lib, id<MTLBuffer> r
                                    embedding:resident embedView:ev lmHead:resident lmHeadView:hv error:&err];
     }
     require(d != nil, [NSString stringWithFormat:@"init: %@", err]);
-    verify_counts(d, 0, 0, 0);
+    d.floatMMAHead = !scalar; /* scalar: the exact c7d control. The pipeline is still built; it just must never dispatch. */
+    const BOOL floatAvailable = g_floatHeadKernel && !head;
+    verify_counts(d, 0, 0, 0, floatAvailable, 0);
     const uint32_t initRows = 12; /* two tiled projections per matrix: 8 + 4 */
     append(d, taps, 0, initRows, initRows);
-    uint64_t total = bits ? 2 * AppendProjections : 0, tiled = total, heads = 0;
-    verify_counts(d, total, tiled, heads);
+    uint64_t total = bits ? 2 * AppendProjections : 0, tiled = total, heads = 0, floats = 0;
+    verify_counts(d, total, tiled, heads, floatAvailable, floats);
     append(d, taps, 10, Rows - 10, Rows - initRows); /* skip overlap, then 3-row baseline */
     total += bits ? AppendProjections : 0;
-    verify_counts(d, total, tiled, heads);
+    verify_counts(d, total, tiled, heads, floatAvailable, floats);
     append(d, taps, 10, Rows - 10, 0); /* repeated publication */
-    verify_counts(d, total, tiled, heads);
+    verify_counts(d, total, tiled, heads, floatAvailable, floats);
     require(d.contextStart == First && d.contextLength == First + Rows, @"context span");
 
     NSDictionary<NSString *, id<MTLBuffer>> *b = d.debugBuffers;
@@ -133,7 +141,8 @@ static void check_mode(id<MTLDevice> device, id<MTLLibrary> lib, id<MTLBuffer> r
             tiled += BlockProjections - (n < 4); /* only the selector projection shrinks with n */
         }
         heads += head && n >= 4;
-        verify_counts(d, total, tiled, heads);
+        floats += floatAvailable && !scalar && n >= 4;
+        verify_counts(d, total, tiled, heads, floatAvailable, floats);
         const uint32_t *walk = b[@"walk"].contents;
         for (unsigned j = 0; j < n; ++j) require(tokens[j] == walk[8 + j], @"returned tokens differ from walk");
         for (unsigned j = n; j < P; ++j) require(tokens[j] == 0xa5a5a5a5, @"proposal wrote beyond n tokens");
@@ -164,11 +173,11 @@ static void check_mode(id<MTLDevice> device, id<MTLLibrary> lib, id<MTLBuffer> r
             d.contextStart == First && d.contextLength == First + Rows, @"proposals mutated the committed context");
     require(d.weightPayloadSHA256.length == 64 && d.weightPayloadBytes > 0, @"payload identity missing");
     NSDictionary *meta = @{@"bytes": @(d.weightPayloadBytes), @"sha256": d.weightPayloadSHA256,
-                           @"packed_projections": @(total), @"tiled_packed_projections": @(tiled), @"tiled_heads": @(heads)};
+                           @"packed_projections": @(total), @"tiled_packed_projections": @(tiled), @"tiled_heads": @(heads), @"float_mma_heads": @(floats)};
     NSData *json = [NSJSONSerialization dataWithJSONObject:meta options:NSJSONWritingPrettyPrinted error:&err];
     require([json writeToFile:[out stringByAppendingPathComponent:@"payload.json"] atomically:NO], @"write payload metadata");
-    printf("%s: verified native n=1..7, packed=%llu tiled-packed=%llu tiled-head=%llu\n", out.lastPathComponent.UTF8String,
-           (unsigned long long)total, (unsigned long long)tiled, (unsigned long long)heads);
+    printf("%s: verified native n=1..7, packed=%llu tiled-packed=%llu tiled-head=%llu fp32-mma-head=%llu\n", out.lastPathComponent.UTF8String,
+           (unsigned long long)total, (unsigned long long)tiled, (unsigned long long)heads, (unsigned long long)floats);
 }
 
 int main(int argc, const char **argv) {
@@ -182,6 +191,8 @@ int main(int argc, const char **argv) {
         id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&err];
         require(lib != nil, [NSString stringWithFormat:@"Metal library: %@", err]);
         printf("device: %s\n", device.name.UTF8String);
+        g_floatHeadKernel = ([device.name isEqualToString:@"Apple M4 Pro"] || [device.name isEqualToString:@"Apple M5 Pro"]) &&
+                            [lib.functionNames containsObject:@"df2_head_mma_q4"];
         packfmt *pack = NULL;
         char msg[256] = "";
         const int opened = packfmt_open(argv[2], &pack, msg, sizeof msg);
@@ -223,11 +234,16 @@ int main(int argc, const char **argv) {
         const q4_affine_b1_scope scope = {.pipeline = b1, .dispatches = &b1Dispatches};
         const q4_affine_b1_scope *prevB1 = q4_affine_set_b1_scope(&scope);
         const BOOL prevBatch = q4_affine_set_batch_enabled(NO);
-        const char *names[] = {"bf16", "bf16-head", "q4", "q8"};
-        const unsigned bits[] = {0, 0, 4, 8};
+        /* bf16-scalar/q4-scalar: the exact c7d control (floatMMAHead NO); bf16/q4-fp32: the unflagged default FP32 MMA head;
+         * bf16-head/q4/q8: the explicit pre-existing tile (batchedHead). */
+        const char *names[] = {"bf16-scalar", "bf16", "bf16-head", "q4-scalar", "q4-fp32", "q4", "q8"};
+        const unsigned bits[] = {0, 0, 0, 4, 4, 4, 8};
+        const BOOL tile[] = {NO, NO, YES, NO, NO, YES, YES};
+        const BOOL scalar[] = {YES, NO, NO, YES, NO, NO, NO};
         for (unsigned i = 0; i < sizeof bits / sizeof bits[0]; ++i) @autoreleasepool {
             check_mode(device, lib, resident, ev.affine, hv.affine, taps, anchor, @(argv[3]),
-                       bits[i] ? @(argv[2 + i]) : nil, bits[i], i != 0, [work stringByAppendingPathComponent:@(names[i])]);
+                       bits[i] ? @(argv[bits[i] == 4 ? 4 : 5]) : nil, bits[i], tile[i], scalar[i],
+                       [work stringByAppendingPathComponent:@(names[i])]);
         }
         require(q4_affine_set_batch_enabled(prevBatch) == NO, @"draft changed target batch override");
         require(q4_affine_set_b1_scope(prevB1) == &scope && !b1Dispatches, @"draft changed or used target B1 override");

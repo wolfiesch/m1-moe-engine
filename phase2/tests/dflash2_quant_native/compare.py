@@ -20,6 +20,20 @@ P = O.BLOCK - 1
 HEADER = struct.Struct("<8sIIIIQQ64s24s")
 RECORD = struct.Struct("<96sII3Q6Q")
 
+TOL_FP32_AB = 2e-6  # default FP32 MMA head vs exact scalar head, normalized max |a-b|; the explicit tile keeps the original 1e-6
+KL_MAX = 1e-6
+
+
+def directional_kl(p_logits, q_logits):
+    """max over rows of KL(softmax(p) || softmax(q)) in float64."""
+    p = np.asarray(p_logits, dtype=np.float64)
+    q = np.asarray(q_logits, dtype=np.float64)
+    lp = p - p.max(axis=-1, keepdims=True)
+    lp -= np.log(np.exp(lp).sum(axis=-1, keepdims=True))
+    lq = q - q.max(axis=-1, keepdims=True)
+    lq -= np.log(np.exp(lq).sum(axis=-1, keepdims=True))
+    return float((np.exp(lp) * (lp - lq)).sum(axis=-1).max())
+
 
 class PackedDraft(O.Draft):
     def __init__(self, path, bits):
@@ -88,7 +102,11 @@ def verify(work, pack, raw, q4, q8):
     ints = {"cand_ids", "tokens", "walk"}
     before = None
 
-    for mode, bits, path in (("bf16", 0, raw / "model.safetensors"), ("bf16-head", 0, raw / "model.safetensors"),
+    # bf16-scalar/q4-scalar are the exact c7d controls (floatMMAHead NO), bf16/q4-fp32 the production default (unflagged FP32 MMA
+    # head over 4...7 rows) on the BF16 and packed-Q4 drafts, bf16-head/q4/q8 the explicit pre-existing tile.
+    for mode, bits, path in (("bf16-scalar", 0, raw / "model.safetensors"), ("bf16", 0, raw / "model.safetensors"),
+                             ("bf16-head", 0, raw / "model.safetensors"),
+                             ("q4-scalar", 4, q4 / "weights.bin"), ("q4-fp32", 4, q4 / "weights.bin"),
                              ("q4", 4, q4 / "weights.bin"), ("q8", 8, q8 / "weights.bin")):
         g = {k: fload(work / mode / (k + ".bin"), s, "<u4" if k in ints else "<f4") for k, s in shape.items()}
         ident = json.loads((work / mode / "payload.json").read_text())
@@ -103,7 +121,7 @@ def verify(work, pack, raw, q4, q8):
                 np.testing.assert_array_equal(g[key], before[key], err_msg=f"BF16/head A/B: {key}")
             for key in ("logits", "cand_logits", "scores"):
                 judge(key + "_ab", g[key], before[key], 1e-6)
-            assert ident["sha256"] == rep["modes"]["bf16"]["payload"]["sha256"]
+            assert ident["sha256"] == rep["modes"]["bf16-scalar"]["payload"]["sha256"]
             assert ident["bytes"] == path.stat().st_size
         else:
             with path.open("rb") as f:
@@ -142,9 +160,21 @@ def verify(work, pack, raw, q4, q8):
                 assert expected.max() - expected[c] < TIE, (mode, "CPU selector", j)
                 assert g["tokens"][j] == g["walk"][8 + j] == g["cand_ids"][j, c], (mode, "walk id", j)
                 prev = c
-        if mode == "bf16":
+        if mode in ("bf16", "q4-fp32"):
+            # Only the head differs from the scalar control: everything upstream is bit-identical, the top-16 ids and walk are
+            # exact, and the logits stay within accumulation-order noise (normalized max, plus directional KL both ways).
+            for key in ("emb", "context_hidden", "ring_k", "ring_v", "layer_x", "final", "gate"):
+                np.testing.assert_array_equal(g[key].view("<u4"), before[key].view("<u4"), err_msg=f"FP32/scalar A/B: {key}")
+            for key in ("cand_ids", "walk", "tokens"):
+                np.testing.assert_array_equal(g[key], before[key], err_msg=f"FP32/scalar A/B: {key}")
+            for key in ("logits", "cand_logits", "scores"):
+                judge(key + "_ab", g[key], before[key], TOL_FP32_AB)
+            r["logits_kl_max"] = max(directional_kl(g["logits"], before["logits"]), directional_kl(before["logits"], g["logits"]))
+            assert r["logits_kl_max"] <= KL_MAX, (mode, "directional KL vs scalar", r["logits_kl_max"])
+            assert ident["sha256"] == rep["modes"]["bf16-scalar" if bits == 0 else "q4-scalar"]["payload"]["sha256"]
+        if mode in ("bf16-scalar", "q4-scalar"):
             before = g
-        elif mode == "bf16-head":
+        elif mode in ("bf16-head", "q4-fp32"):
             before = None
         print(f"{mode}: payload identity, head, taps, ring, layers and selector passed", flush=True)
     (work / "report.json").write_text(json.dumps(rep, indent=2) + "\n")
