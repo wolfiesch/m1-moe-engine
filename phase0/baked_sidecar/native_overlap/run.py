@@ -120,7 +120,7 @@ def stage_data():
 
 def build_metallib(workdir):
     """moe.metal + overlap.metal -> one metallib, compiled here with the macros moe.m's geometry assumes."""
-    flags = ['-std=metal3.0', '-O3', '-fno-fast-math', f'-DM1MOE_MOE_PAIR_DOWN={PAIR_DOWN}', f'-DM1MOE_MOE_PAIR_GATE_UP={PAIR_GATE_UP}']
+    flags = ['-std=metal3.2', '-O3', '-fno-fast-math', f'-DM1MOE_MOE_PAIR_DOWN={PAIR_DOWN}', f'-DM1MOE_MOE_PAIR_GATE_UP={PAIR_GATE_UP}']
     airs = []
     for src in ('src/kernels/moe.metal', 'src/ane_baked/overlap.metal'):
         air = workdir / (Path(src).stem + '.air')

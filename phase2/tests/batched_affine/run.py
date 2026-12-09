@@ -18,7 +18,7 @@ HOST = ('src/kernels/affine.m', 'phase2/diff/fixture.c', 'src/packfmt/internal.c
 SOURCE = (*HOST, 'include/q4_contract.h', 'src/kernels/affine.h', 'src/kernels/affine.metal',
           'src/kernels/hc_b1_fused.inc', 'src/kernels/hc_engram.h',
           'phase2/diff/fixture.h', 'src/packfmt/internal.h', f'{TEST}/run.py')
-METAL = ('xcrun', '-sdk', 'macosx', 'metal', '-std=metal3.0', '-O3', '-fno-fast-math', '-Wall', '-Wextra', '-Werror')
+METAL = ('xcrun', '-sdk', 'macosx', 'metal', '-std=metal3.2', '-O3', '-fno-fast-math', '-Wall', '-Wextra', '-Werror')
 LINK = ('xcrun', '-sdk', 'macosx', 'metallib')
 CLANG = ('xcrun', '-sdk', 'macosx', 'clang', '-std=c11', '-O2', '-fobjc-arc', '-Wall', '-Wextra', '-Werror',
          '-framework', 'Foundation', '-framework', 'Metal')

@@ -23,7 +23,7 @@ for variant in optimized scalar-control bench-stages; do
     xcrun -sdk macosx clang -std=c11 -O3 -fobjc-arc -Wall -Wextra -Werror \
         ${common[@]+"${common[@]}"} -framework Foundation -framework Metal \
         src/kernels/moe.m "$tests/air_test.m" -o "$build/air-test"
-    xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -Wall -Wextra -Werror -DM1MOE_MOE_TEST_SPLIT \
+    xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -Wall -Wextra -Werror -DM1MOE_MOE_TEST_SPLIT \
         ${common[@]+"${common[@]}"} ${metal[@]+"${metal[@]}"} -c src/kernels/moe.metal -o "$build/moe.air"
     xcrun -sdk macosx metallib "$build/moe.air" -o "$build/moe.metallib"
     MTL_DEBUG_LAYER=1 "$build/air-test" "$build/moe.metallib" "$build"

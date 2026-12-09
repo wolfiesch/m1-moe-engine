@@ -27,15 +27,15 @@ air=(); host=()
 for k in "${kernels[@]}"; do
     host+=("src/kernels/$k.m")
     if [[ $k == affine && $packed == 1 ]]; then
-        xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -DM1MOE_PACKED_AFFINE -c "src/kernels/$k.metal" -o "$d/$k.air"
+        xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -DM1MOE_PACKED_AFFINE -c "src/kernels/$k.metal" -o "$d/$k.air"
     else
-        xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c "src/kernels/$k.metal" -o "$d/$k.air"
+        xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -c "src/kernels/$k.metal" -o "$d/$k.air"
     fi
     air+=("$d/$k.air")
 done
-xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c src/runtime/edges.metal -o "$d/edges.air"
-xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c src/draft/dflash2.metal -o "$d/dflash2.air"
-xcrun -sdk macosx metal -std=metal3.0 -O3 -fno-fast-math -c src/kernels/affine_mma.metal -o "$d/affine_mma.air"
+xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -c src/runtime/edges.metal -o "$d/edges.air"
+xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -c src/draft/dflash2.metal -o "$d/dflash2.air"
+xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -c src/kernels/affine_mma.metal -o "$d/affine_mma.air"
 xcrun -sdk macosx metallib "${air[@]}" "$d/edges.air" "$d/dflash2.air" "$d/affine_mma.air" -o "$out/decoder.metallib"
 cp "$fixtures/config.json" "$out/"
 for name in prompt_tokens generation_config; do
