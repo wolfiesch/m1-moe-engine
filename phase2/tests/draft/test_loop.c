@@ -107,8 +107,9 @@ static void rig_destroy(rig_t *g) {
 }
 
 static sd_decode_args rig_args(rig_t *g, const cfg_t *c, int32_t *out, size_t cap) {
-    return (sd_decode_args){&g->target, c->use_draft ? &g->draft : NULL, g->ledger, make_limits(c), c->k,
-                            g->prompt, c->n_prompt, g->first, c->n_prompt, out, cap};
+    return (sd_decode_args){.target=&g->target, .draft=c->use_draft ? &g->draft : NULL,
+        .ledger=g->ledger, .limits=make_limits(c), .k=c->k, .prompt=g->prompt, .n_prompt=c->n_prompt,
+        .first_token=g->first, .committed=c->n_prompt, .out=out, .out_capacity=cap};
 }
 
 static struct {
@@ -365,8 +366,10 @@ static void test_faults_and_resume(void) {
                     for (size_t i = 0; i < nh; i++) hist[i] = i < c.n_prompt ? g.prompt[i] : out[i - c.n_prompt];
                     cfg_t c2 = c;
                     c2.max_new = c.max_new - res.n_tokens + 1;
-                    sd_decode_args b = {&g.target, &g.draft, g.ledger, make_limits(&c2), c.k, hist, nh,
-                                        out[res.n_tokens - 1], res.committed, out2, c2.max_new};
+                    sd_decode_args b = {.target=&g.target, .draft=&g.draft, .ledger=g.ledger,
+                        .limits=make_limits(&c2), .k=c.k, .prompt=hist, .n_prompt=nh,
+                        .first_token=out[res.n_tokens - 1], .committed=res.committed,
+                        .out=out2, .out_capacity=c2.max_new};
                     b.limits.max_positions = c.n_prompt + c.extra;
                     sd_decode_result res2;
                     CHECK_EQ(sd_decode(&b, &res2), SD_OK);

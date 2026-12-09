@@ -37,6 +37,38 @@
 @end
 #undef HC_PIPELINES
 
+static _Thread_local const hc_b1_fusion_scope *b1_fusions;
+
+const hc_b1_fusion_scope *hc_set_b1_fusion_scope(const hc_b1_fusion_scope *scope) {
+    const hc_b1_fusion_scope *previous = b1_fusions;
+    b1_fusions = scope;
+    return previous;
+}
+
+id<MTLComputePipelineState> hc_b1_fusion_pipeline(id<MTLDevice> device, id<MTLLibrary> lib,
+                                                  unsigned fusion, NSError **error) {
+    static NSString *const names[] = {@"b1_hc_down_inject", @"b1_hc_up_mix", @"b1_hc_combine_norm"};
+    id<MTLFunction> f = [lib newFunctionWithName:names[fusion]];
+    if (f) {
+        id<MTLComputePipelineState> p = [device newComputePipelineStateWithFunction:f error:error];
+        if (!p) return nil;
+        const NSUInteger n = fusion == HC_B1_COMBINE_NORM ? 1 : Q4_AFFINE_B1_ROWS;
+        if (p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= n * 32) return p;
+    }
+    if (error)
+        *error = [NSError errorWithDomain:@"m1moe.hc" code:2 userInfo:
+                  @{NSLocalizedDescriptionKey:[@"Missing or incompatible SIMD32 pipeline: " stringByAppendingString:names[fusion]]}];
+    return nil;
+}
+
+static id<MTLComputePipelineState> b1_pipeline(hc_tile tile, unsigned fusion) {
+    return tile.tokens == 1 && tile.hidden == 2048 && b1_fusions ? b1_fusions->pipeline[fusion] : nil;
+}
+
+static void count_b1_fusion(unsigned fusion) {
+    if (b1_fusions->dispatches) ++b1_fusions->dispatches[fusion];
+}
+
 static BOOL fits(hc_slice s, NSUInteger size, NSUInteger alignment) {
     return s.buffer && s.offset % alignment == 0 && s.offset <= s.buffer.length && size <= s.buffer.length - s.offset;
 }
@@ -118,9 +150,35 @@ NSUInteger hc_mix_workspace_bytes(hc_tile tile, q4_u32 rank) {
     return aligned(wide)*2 + aligned(floats((NSUInteger)tile.tokens*rank));
 }
 
+static void encode_down_inject(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
+                               const hc_mix_weights *w, hc_slice norm, hc_slice lo, hc_slice inject) {
+    const BOOL has_inject = w->inject.buffer != nil;
+    const q4_affine_view injection = has_inject ? w->inject.layout.affine : (q4_affine_view){0};
+    [enc setComputePipelineState:p];
+    bind(enc,(hc_slice){w->down.buffer,0},0); ARG(w->down.layout.affine,1);
+    bind(enc,(hc_slice){has_inject ? w->inject.buffer : w->down.buffer,0},2); ARG(injection,3);
+    bind(enc,norm,4); bind(enc,lo,5); bind(enc,has_inject ? inject : lo,6);
+    const NSUInteger rows = (256 + injection.rows) / Q4_AFFINE_B1_ROWS;
+    [enc dispatchThreadgroups:MTLSizeMake(rows,1,1)
+         threadsPerThreadgroup:MTLSizeMake(32*Q4_AFFINE_B1_ROWS,1,1)];
+    count_b1_fusion(HC_B1_DOWN_INJECT_RANK);
+}
+
+static void encode_up_mix(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
+                          const hc_mix_weights *w, hc_slice lo, hc_slice norm, hc_slice mixed,
+                          hc_slice injection, q4_u32 activate_inject) {
+    [enc setComputePipelineState:p];
+    bind(enc,(hc_slice){w->up.buffer,0},0); ARG(w->up.layout.affine,1);
+    bind(enc,lo,2); bind(enc,norm,3); bind(enc,mixed,4);
+    bind(enc,activate_inject ? injection : mixed,5); ARG(activate_inject,6);
+    [enc dispatchThreadgroups:MTLSizeMake(2048/Q4_AFFINE_B1_ROWS,1,1)
+         threadsPerThreadgroup:MTLSizeMake(32*Q4_AFFINE_B1_ROWS,1,1)];
+    count_b1_fusion(HC_B1_UP_MIX);
+}
+
 static BOOL encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
-                       const hc_mix_weights *w, hc_slice hidden, hc_slice mixed,
-                       hc_slice injection, hc_slice workspace, id<MTLComputePipelineState> upMMA, BOOL *usedMMA) {
+                       const hc_mix_weights *w, hc_slice hidden, hc_slice mixed, hc_slice injection,
+                       hc_slice workspace, BOOL norm_ready, id<MTLComputePipelineState> upMMA, BOOL *usedMMA) {
     if (!gpu || !enc || !w) return NO;
     const NSUInteger scratch = hc_mix_workspace_bytes(tile,w->rank);
     if (!scratch || !fits(workspace,scratch,16)) return NO;
@@ -133,21 +191,40 @@ static BOOL encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile
                         !fits(injection,floats((NSUInteger)tile.tokens*Q4_HC_STREAMS),4)))) return NO;
     hc_slice norm = take(&workspace,wide_count), gate = take(&workspace,wide_count);
     hc_slice lo = take(&workspace,(NSUInteger)tile.tokens*w->rank);
-    [enc setComputePipelineState:gpu->hc_norm];
-    bind(enc,hidden,0); bind(enc,(hc_slice){w->norm.buffer,0},1); ARG(w->norm.layout.raw,2);
-    bind(enc,norm,3); ARG(tile,4);
-    groups(enc,gpu->hc_norm,Q4_HC_STREAMS,tile.tokens);
-    if (!project(gpu,enc,w->down,norm,lo,w->rank,tile.tokens)) return NO;
-    [enc setComputePipelineState:gpu->hc_rank_silu]; bind(enc,lo,0);
-    threads(enc,gpu->hc_rank_silu,(NSUInteger)tile.tokens*w->rank,1);
+    if (!norm_ready) {
+        [enc setComputePipelineState:gpu->hc_norm];
+        bind(enc,hidden,0); bind(enc,(hc_slice){w->norm.buffer,0},1); ARG(w->norm.layout.raw,2);
+        bind(enc,norm,3); ARG(tile,4);
+        groups(enc,gpu->hc_norm,Q4_HC_STREAMS,tile.tokens);
+    }
+    id<MTLComputePipelineState> down = w->rank == 256 && w->down.layout.affine.bits == 8 &&
+        (!has_inject || w->inject.layout.affine.bits == 8) ? b1_pipeline(tile, HC_B1_DOWN_INJECT_RANK) : nil;
+    if (down) {
+        encode_down_inject(enc,down,w,norm,lo,injection);
+    } else {
+        if (!project(gpu,enc,w->down,norm,lo,w->rank,tile.tokens)) return NO;
+        [enc setComputePipelineState:gpu->hc_rank_silu]; bind(enc,lo,0);
+        threads(enc,gpu->hc_rank_silu,(NSUInteger)tile.tokens*w->rank,1);
+    }
+    /* Native mix only activates the injection logits not already computed
+     * as multipliers by the fused down kernel. */
+    const q4_u32 activate_inject = has_inject && !down;
+    id<MTLComputePipelineState> up = w->rank == 256 && w->up.layout.affine.bits == 8 ?
+        b1_pipeline(tile, HC_B1_UP_MIX) : nil;
+    if (up) {
+        if (activate_inject && !project(gpu,enc,w->inject,norm,injection,Q4_HC_STREAMS,tile.tokens)) return NO;
+        encode_up_mix(enc,up,w,lo,norm,mixed,injection,activate_inject);
+        if (usedMMA) *usedMMA = NO;
+        return YES;
+    }
     const BOOL used = upMMA && q4_affine_encode_tail_mma_f32(enc,upMMA,w->up.buffer,w->up.layout.affine,
                                                             lo.buffer,lo.offset,gate.buffer,gate.offset,tile.tokens);
     if (usedMMA) *usedMMA = used;
     if ((!used && !project(gpu,enc,w->up,lo,gate,width,tile.tokens)) ||
-        (has_inject && !project(gpu,enc,w->inject,norm,injection,Q4_HC_STREAMS,tile.tokens))) return NO;
+        (activate_inject && !project(gpu,enc,w->inject,norm,injection,Q4_HC_STREAMS,tile.tokens))) return NO;
     [enc setComputePipelineState:gpu->hc_mix_out];
     bind(enc,norm,0); bind(enc,gate,1); bind(enc,mixed,2); bind(enc,has_inject ? injection : mixed,3);
-    ARG(tile,4); ARG(has_inject,5);
+    ARG(tile,4); ARG(activate_inject,5);
     threads(enc,gpu->hc_mix_out,MAX(tile.hidden,(q4_u32)Q4_HC_STREAMS),tile.tokens);
     return YES;
 }
@@ -155,13 +232,19 @@ static BOOL encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile
 BOOL hc_encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
                    const hc_mix_weights *w, hc_slice hidden, hc_slice mixed,
                    hc_slice injection, hc_slice workspace) {
-    return encode_mix(gpu,enc,tile,w,hidden,mixed,injection,workspace,nil,NULL);
+    return encode_mix(gpu,enc,tile,w,hidden,mixed,injection,workspace,NO,nil,NULL);
+}
+
+BOOL hc_encode_mix_from_norm(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                             const hc_mix_weights *w, hc_slice hidden, hc_slice mixed,
+                             hc_slice injection, hc_slice workspace) {
+    return encode_mix(gpu,enc,tile,w,hidden,mixed,injection,workspace,YES,nil,NULL);
 }
 
 BOOL hc_encode_final_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
                          const hc_mix_weights *w, hc_slice hidden, hc_slice mixed, hc_slice workspace,
                          id<MTLComputePipelineState> upMMA, BOOL *usedMMA) {
-    return encode_mix(gpu,enc,tile,w,hidden,mixed,(hc_slice){0},workspace,upMMA,usedMMA);
+    return encode_mix(gpu,enc,tile,w,hidden,mixed,(hc_slice){0},workspace,NO,upMMA,usedMMA);
 }
 
 BOOL hc_encode_combine(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
@@ -173,6 +256,23 @@ BOOL hc_encode_combine(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile
     [enc setComputePipelineState:gpu->hc_combine];
     bind(enc,hidden,0); bind(enc,block,1); bind(enc,injection,2); bind(enc,output,3); ARG(tile.hidden,4);
     threads(enc,gpu->hc_combine,tile.hidden*Q4_HC_STREAMS,tile.tokens);
+    return YES;
+}
+
+BOOL hc_encode_combine_norm(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                            hc_slice hidden, hc_slice block, hc_slice injection, hc_slice output,
+                            const hc_mix_weights *next, hc_slice workspace) {
+    id<MTLComputePipelineState> p = b1_pipeline(tile, HC_B1_COMBINE_NORM);
+    if (!p || !gpu || !enc || !next || !valid_tile(tile)) return NO;
+    const NSUInteger width = Q4_HC_STREAMS * tile.hidden;
+    if (!fits(hidden,floats(width),4) || !fits(output,floats(width),4) ||
+        !fits(block,floats(tile.hidden),4) || !fits(injection,floats(Q4_HC_STREAMS),4) ||
+        !raw_is(next->norm,1,(q4_u32)width,0,0) || !fits(workspace,floats(width),16)) return NO;
+    [enc setComputePipelineState:p];
+    bind(enc,hidden,0); bind(enc,block,1); bind(enc,injection,2); bind(enc,(hc_slice){next->norm.buffer,0},3);
+    ARG(next->norm.layout.raw,4); ARG(tile,5); bind(enc,output,6); bind(enc,workspace,7);
+    groups(enc,p,Q4_HC_STREAMS,1);
+    count_b1_fusion(HC_B1_COMBINE_NORM);
     return YES;
 }
 

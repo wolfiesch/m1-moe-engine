@@ -60,6 +60,19 @@ typedef struct {
                         library:(id<MTLLibrary>)library error:(NSError **)error;
 @end
 
+enum {
+    HC_B1_DOWN_INJECT_RANK, HC_B1_UP_MIX, HC_B1_COMBINE_NORM, HC_B1_FUSION_COUNT
+};
+/* Optional B1 pipelines borrowed on the caller's thread. NULL preserves the
+ * native path. An unset pipeline disables only its own fusion. */
+typedef struct {
+    __unsafe_unretained id<MTLComputePipelineState> pipeline[HC_B1_FUSION_COUNT];
+    uint64_t *dispatches;
+} hc_b1_fusion_scope;
+id<MTLComputePipelineState> hc_b1_fusion_pipeline(id<MTLDevice> device, id<MTLLibrary> lib,
+                                                  unsigned fusion, NSError **error);
+const hc_b1_fusion_scope *hc_set_b1_fusion_scope(const hc_b1_fusion_scope *scope);
+
 NSUInteger hc_mix_workspace_bytes(hc_tile tile, q4_u32 rank);
 NSUInteger hc_ple_workspace_bytes(hc_tile tile, const hc_ple_weights *weights);
 
@@ -77,6 +90,15 @@ BOOL hc_encode_final_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_ti
                          id<MTLComputePipelineState> upMMA, BOOL *usedMMA);
 BOOL hc_encode_combine(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
                        hc_slice hidden, hc_slice block, hc_slice injection, hc_slice output);
+/* On YES, writes both residual output and the next normalizer's result at
+ * the start of its HC workspace. On NO, the encoder is untouched. Consume
+ * the precomputed norm immediately with hc_encode_mix_from_norm. */
+BOOL hc_encode_combine_norm(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                            hc_slice hidden, hc_slice block, hc_slice injection, hc_slice output,
+                            const hc_mix_weights *next, hc_slice next_workspace);
+BOOL hc_encode_mix_from_norm(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                             const hc_mix_weights *weights, hc_slice hidden, hc_slice mixed,
+                             hc_slice injection, hc_slice workspace);
 
 /* Nil weights are an exact bypass returning `hidden` without consuming any
  * PLE inputs or encoding work. Otherwise returns io.hidden_out; nil buffer on

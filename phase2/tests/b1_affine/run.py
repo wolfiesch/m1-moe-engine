@@ -19,6 +19,7 @@ HOST = ('src/kernels/affine.m', 'src/packfmt/packfmt.c', 'src/packfmt/internal.c
         str(HERE / 'check.m'))
 KERNEL = 'src/kernels/affine.metal'
 SOURCE = (*HOST, KERNEL, 'src/kernels/affine.h', 'include/q4_contract.h', 'phase2/diff/fixture.h',
+          'src/kernels/hc_b1_fused.inc', 'src/kernels/hc_engram.h',
           'src/packfmt/internal.h', str(HERE / 'run.py'))
 METAL = ('xcrun', '-sdk', 'macosx', 'metal', '-std=metal3.0', '-O3', '-fno-fast-math', '-Wall', '-Wextra', '-Werror')
 LINK = ('xcrun', '-sdk', 'macosx', 'metallib')

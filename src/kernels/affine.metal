@@ -144,3 +144,5 @@ kernel void q4_affine_project_tile(device const uchar *w [[buffer(0)]], device c
     }
 }
 #endif
+
+#include "hc_b1_fused.inc"

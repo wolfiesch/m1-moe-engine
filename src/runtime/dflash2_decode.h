@@ -1,13 +1,15 @@
 #ifndef M1MOE_RUNTIME_DFLASH2_DECODE_H
 #define M1MOE_RUNTIME_DFLASH2_DECODE_H
 
-/* Greedy speculative decoding runner: the resident target (Q4Decoder) verifies, the DFlash2 block drafter proposes.
+/* Greedy speculative decoding runner: Q4Decoder advances the target, DFlash2 proposes.
  *
  * The round protocol is the host driver of src/draft/spec_loop.c (sd_decode), the same one Q4SpecRunner uses for the
  * bundled MTP head: plan, sync, begin, propose, one target pass over [pending, d_0 .. d_{k-1}], exact greedy verdict
  * (sd_verify), resolve(keep), emit. Emitted tokens are always the target's own argmax; the draft decides only how many
- * come out of a pass. There is no fallback path: a failed callback, tap/context mismatch or ledger error is returned
- * and the decoder and drafter must be reset.
+ * come out of a pass. Optional causal mode uses one append per already confirmed
+ * greedy input instead of verifying a tentative batch. Optional adaptive K probes
+ * after a cooldown of no-draft rounds; callback or ledger errors are still fatal.
+ * Adaptive mode on a causal target uses plain K=0 without draft or tap work.
  *
  * DFlash2 state: the drafter attends to a K/V context built from the target's COMMITTED taps (HC mixed attention
  * reads at layers 20/24/28/32/36), one row per committed position. This runner enables tap capture on the target,
@@ -50,21 +52,22 @@ NS_ASSUME_NONNULL_BEGIN
 typedef struct {
     int stop;                        /* sd_stop_reason */
     uint64_t n_tokens;               /* generated tokens, first included */
-    uint64_t rounds;                 /* verify passes (speculative decode) */
+    uint64_t rounds;                 /* draft/target cycles, not physical passes in causal mode */
     uint64_t drafted, matched, emitted, verified_inputs; /* sd_decode_stats */
     uint64_t matched_hist[Q4_SPEC_MAX_DRAFT + 1];        /* draft-carrying rounds by number of matching drafts */
-    uint64_t no_draft_rounds;        /* verify passes with no draft (final-token tail): rounds == sum(matched_hist) + no_draft_rounds */
+    uint64_t no_draft_rounds;        /* tail or adaptive K=0; rounds == sum(matched_hist) + no_draft_rounds */
     uint64_t target_prefill_passes;  /* decoder appends issued for the prompt */
-    uint64_t target_decode_passes;   /* verify passes */
+    uint64_t target_decode_passes;   /* physical verifies or canonical B1 appends */
     uint64_t target_replay_rounds;   /* resolves which executed an accepted-prefix forward pass */
     uint64_t context_appends;        /* appendContext calls that had rows to add */
+    uint64_t adaptive_fallbacks, adaptive_b1_rounds, adaptive_probe_rounds, adaptive_reenables;
     uint64_t context_rows;           /* committed rows the drafter actually added (prefill + rounds) */
     uint64_t propose_calls;
     /* Indexed by actual width; EOS/remaining-budget tails must not enter full-width averages. */
     uint64_t propose_count[Q4_SPEC_MAX_DRAFT + 1], verify_count[Q4_SPEC_MAX_BATCH + 1];
     double propose_wall_s[Q4_SPEC_MAX_DRAFT + 1], verify_wall_s[Q4_SPEC_MAX_BATCH + 1];
     uint32_t context_start;          /* first position the drafter holds (0 = whole prompt) */
-    uint32_t context_length;         /* drafter context rows' end at the last committed position */
+    uint32_t context_length;         /* drafter context end; may lag the final committed position */
     double prefill_s, decode_s;      /* wall clock of prompt prefill (target + context ingest) and of the generation loop */
     double target_verify_s, target_resolve_s, context_s, propose_s; /* inside decode_s (context_s also covers prefill ingest) */
 } Q4DFlash2Stats;
@@ -78,7 +81,8 @@ typedef struct {
                      draftName:(NSString *)draftName artifactSHA256:(NSString *)artifactSHA256 NS_DESIGNATED_INITIALIZER;
 
 /* Speculative generation. out holds options.max_new tokens (n_tokens valid). Resets target and draft, turns tap
- * capture on for the run and back off before returning. options.k = proposals per round, 1...7. */
+ * capture on for the run and back off before returning. options.k = proposal ceiling, 1...7.
+ * Causal mode's target.advance is the same one-token append used by plain greedy. */
 - (BOOL)generate:(const uint32_t *)prompt count:(uint32_t)count options:(Q4SpecOptions)options
           output:(uint32_t *)out stats:(Q4DFlash2Stats *)stats error:(NSError *_Nullable *_Nullable)error;
 /* One dictionary per speculative round of the last -generate when options.trace was set:

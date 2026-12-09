@@ -46,6 +46,24 @@ static void fill_tap(float *r, uint32_t slot, uint64_t pos, uint64_t hash) {
 }
 
 /* ---- target ---- */
+/* The runner borrows addresses, not a Metal device. Provide the two buffer
+ * getters used by this fixture so these checks need no GPU lane. */
+@interface FixtureBuffer : NSObject
+- (instancetype)initWithLength:(NSUInteger)length;
+- (void *)contents;
+- (NSUInteger)length;
+@end
+@implementation FixtureBuffer {
+    NSMutableData *_data;
+}
+- (instancetype)initWithLength:(NSUInteger)length {
+    if ((self = [super init])) _data = [[NSMutableData alloc] initWithLength:length];
+    return self;
+}
+- (void *)contents { return _data.mutableBytes; }
+- (NSUInteger)length { return _data.length; }
+@end
+
 typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
 @interface FakeTarget : NSObject <Q4DFlash2Target> {
     id<MTLBuffer> _hid, _tap; uint32_t _cap, _cursor, _tile, _pendN, _pendIds[8]; uint64_t _h, _pendHash[8];
@@ -58,13 +76,12 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
 @property BOOL captureEnabled;
 @property(nonatomic) BOOL lastResolveReplayed;
 @property uint32_t verifyCalls, resolveCalls, replayCalls, appendCalls, toggleCalls, capturedTiles;
-- (instancetype)initWithDevice:(id<MTLDevice>)d;
 @end
 @implementation FakeTarget
-- (instancetype)initWithDevice:(id<MTLDevice>)d {
+- (instancetype)init {
     if (!(self = [super init])) return nil;
-    _hid = [d newBufferWithLength:TILE * 4 * TW * sizeof(float) options:MTLResourceStorageModeShared];
-    _tap = [d newBufferWithLength:Q4_DFLASH2_TAP_COUNT * TILE * TW * sizeof(float) options:MTLResourceStorageModeShared];
+    _hid = (id)[[FixtureBuffer alloc] initWithLength:TILE * 4 * TW * sizeof(float)];
+    _tap = (id)[[FixtureBuffer alloc] initWithLength:Q4_DFLASH2_TAP_COUNT * TILE * TW * sizeof(float)];
     _prefillTileLimit = TILE;
     _failVerifyAt = _failResolveAt = _failAppendAt = -1; return self;
 }
@@ -145,7 +162,7 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
 @end
 
 /* ---- draft ---- */
-typedef enum { M_PERFECT, M_FLAKY, M_TAIL, M_NEVER } Mode;
+typedef enum { M_PERFECT, M_FLAKY, M_TAIL, M_NEVER, M_RECOVERING } Mode;
 @interface FakeDraft : NSObject <Q4DFlash2Draft> {
     uint64_t *_held; uint32_t _cap, _len, _start; BOOL _have, _broken; Mode _mode; Truth _truth;
 }
@@ -206,7 +223,8 @@ typedef enum { M_PERFECT, M_FLAKY, M_TAIL, M_NEVER } Mode;
     uint64_t h = mix(_held[_len - 1], anchor);
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t t = F(h);
-        if ((_mode == M_FLAKY && sm(h ^ 0x77) % 3 == 0) || (_mode == M_TAIL && i >= 2) || (_mode == M_NEVER && i == 0)) t = (t + 1) % V;
+        if ((_mode == M_FLAKY && sm(h ^ 0x77) % 3 == 0) || (_mode == M_TAIL && i >= 2) ||
+            ((_mode == M_NEVER || (_mode == M_RECOVERING && _proposes <= 3)) && i == 0)) t = (t + 1) % V;
         tokens[i] = t; h = mix(h, t);
     }
     return YES;
@@ -233,7 +251,7 @@ static Q4DFlash2Runner *make_runner(FakeTarget *t, FakeDraft *d) {
     return [[Q4DFlash2Runner alloc] initWithTarget:t draft:d targetIdentity:kId draftIdentity:kId draftName:@"fake-dflash2" artifactSHA256:kSha];
 }
 
-static void run_case(id<MTLDevice> dev, Case c, int seed) {
+static void run_case(Case c, int seed) {
     uint32_t prompt[128]; for (uint32_t i = 0; i < c.count; ++i) prompt[i] = (uint32_t)(sm((uint64_t)seed * 1000 + i) % V);
     Truth truth = make_truth(prompt, c.count, c.max_new + 16);
     int32_t eos[1]; uint32_t n_eos = 0;
@@ -243,7 +261,7 @@ static void run_case(id<MTLDevice> dev, Case c, int seed) {
     uint32_t want[256]; uint64_t wantN; int wantStop;
     expected_of(&truth, c.count, c.max_new, eos, n_eos, want, &wantN, &wantStop);
 
-    FakeTarget *t = [[FakeTarget alloc] initWithDevice:dev]; FakeDraft *d = [[FakeDraft alloc] initWithMode:c.mode truth:truth];
+    FakeTarget *t = [FakeTarget new]; FakeDraft *d = [[FakeDraft alloc] initWithMode:c.mode truth:truth];
     t.prefillTileLimit = seed % 2 ? TILE : 8;
     Q4DFlash2Runner *r = make_runner(t, d);
     Q4SpecRunner *plainRunner = [[Q4SpecRunner alloc] initWithTarget:t draft:nil targetIdentity:kId draftIdentity:kId draftName:@"none" artifactSHA256:kSha];
@@ -304,7 +322,7 @@ static void run_case(id<MTLDevice> dev, Case c, int seed) {
 
 typedef struct { const char *name; int fv, fr, fa, da, dp, ds, bug; Mode mode; } Fault;
 
-static void test_faults(id<MTLDevice> dev) {
+static void test_faults(void) {
     uint32_t prompt[40]; for (uint32_t i = 0; i < 40; ++i) prompt[i] = (uint32_t)(sm(555 + i) % V);
     Truth truth = make_truth(prompt, 40, 64);
     uint32_t want[30], got[30]; uint64_t wantN; int wantStop; expected_of(&truth, 40, 30, NULL, 0, want, &wantN, &wantStop);
@@ -322,7 +340,7 @@ static void test_faults(id<MTLDevice> dev) {
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
         const Fault f = cases[i];
-        FakeTarget *t = [[FakeTarget alloc] initWithDevice:dev]; FakeDraft *d = [[FakeDraft alloc] initWithMode:f.mode truth:truth];
+        FakeTarget *t = [FakeTarget new]; FakeDraft *d = [[FakeDraft alloc] initWithMode:f.mode truth:truth];
         t.failVerifyAt = f.fv; t.failResolveAt = f.fr; t.failAppendAt = f.fa; t.tapBug = f.bug;
         d.failAppendAt = f.da; d.failProposeAt = f.dp; d.silentAppendAt = f.ds;
         Q4DFlash2Runner *r = make_runner(t, d);
@@ -341,10 +359,10 @@ static void test_faults(id<MTLDevice> dev) {
     free(truth.seq); free(truth.hash);
 }
 
-static void test_refusals(id<MTLDevice> dev) {
+static void test_refusals(void) {
     uint32_t prompt[4] = {1, 2, 3, 4}, out[8]; Q4DFlash2Stats s; NSError *err = nil;
     Truth truth = make_truth(prompt, 4, 16);
-    FakeTarget *t = [[FakeTarget alloc] initWithDevice:dev]; FakeDraft *d = [[FakeDraft alloc] initWithMode:M_PERFECT truth:truth];
+    FakeTarget *t = [FakeTarget new]; FakeDraft *d = [[FakeDraft alloc] initWithMode:M_PERFECT truth:truth];
     Q4SpecOptions ok4 = {.k = 2, .max_new = 8};
     NSString *shas[] = {@"", @"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef", [kSha substringToIndex:63]};
     for (int i = 0; i < 3; ++i) {
@@ -363,18 +381,57 @@ static void test_refusals(id<MTLDevice> dev) {
     free(truth.seq); free(truth.hash);
 }
 
+static void test_adaptive_with_taps(void) {
+    uint32_t prompt[20], got[40];
+    for (unsigned i = 0; i < 20; ++i) prompt[i] = (uint32_t)(sm(731 + i) % V);
+    Truth truth = make_truth(prompt, 20, 56);
+    for (unsigned which = 0; which <= 2; ++which) {
+        const BOOL causal = which != 0, adaptive = which != 1;
+        FakeTarget *target = [FakeTarget new];
+        target.prefillTileLimit = 8;
+        FakeDraft *draft = [[FakeDraft alloc] initWithMode:adaptive ? M_RECOVERING : M_TAIL truth:truth];
+        Q4DFlash2Runner *runner = make_runner(target, draft);
+        Q4SpecOptions o = {.k=4,.max_new=40,.causalTarget=causal,.adaptiveK=adaptive,.trace=YES};
+        NSError *err = nil; Q4DFlash2Stats s;
+        const BOOL ok = [runner generate:prompt count:20 options:o output:got stats:&s error:&err];
+        CHECK(ok, "adaptive causal=%u lost its committed taps: %s", causal, err.localizedDescription.UTF8String);
+        if (!ok) continue;
+        CHECK(s.n_tokens == 40 && !memcmp(got,truth.seq + 20,sizeof got), "adaptive causal=%u differs from plain", causal);
+        if (causal && adaptive) {
+            CHECK(!target.toggleCalls && !target.capturedTiles && !target.verifyCalls && !target.resolveCalls &&
+                  target.appendCalls == 40 && !draft.resets && !draft.proposes && !draft.appendCalls &&
+                  s.target_decode_passes == 39 && s.adaptive_b1_rounds == 39 && !runner.roundTrace.count,
+                  "adaptive canonical B1 did not use the unmodified no-draft/no-tap plain loop");
+            continue;
+        }
+        if (adaptive) CHECK(s.adaptive_fallbacks == 2 && s.adaptive_b1_rounds == 6 &&
+              s.adaptive_probe_rounds == 2 && s.adaptive_reenables == 1 && s.verify_count[1] >= 6,
+              "adaptive causal=%u did not fall back, probe twice and resume", causal);
+        if (adaptive) CHECK(s.propose_count[4] > 2 && draft.contextLength > 20 + 12,
+              "adaptive causal=%u did not resume real K=4 drafting with fresh taps", causal);
+        if (causal) {
+            CHECK(target.verifyCalls == 0 && target.resolveCalls == 0 && s.target_decode_passes == 39 &&
+                  s.verify_count[1] == 39 && target.appendCalls == 42 && s.context_length == 58,
+                  "causal fallback entered a target transaction or failed to ingest each prior committed B1 tile");
+        } else {
+            CHECK(target.verifyCalls == s.rounds && target.resolveCalls == s.rounds && s.verify_count[5] > 2,
+                  "batched adaptive target did not resume wide verification");
+        }
+    }
+    free(truth.seq); free(truth.hash);
+}
+
 int main(void) { @autoreleasepool {
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    if (!dev) { printf("no Metal device (needed only for host-visible buffers)\n"); return 2; }
     static const uint32_t counts[] = {1, 2, 31, 32, 33, 35, 46, 64, 70}, news[] = {1, 2, 3, 9, 40};
     int cases = 0;
     for (uint32_t k = 1; k <= Q4_SPEC_MAX_DRAFT; ++k)
         for (int m = 0; m < 4; ++m)
             for (size_t ci = 0; ci < sizeof counts / sizeof *counts; ++ci)
                 for (size_t ni = 0; ni < sizeof news / sizeof *news; ++ni)
-                    for (int e = 0; e < 4; ++e, ++cases) run_case(dev, (Case){counts[ci], news[ni], k, (Mode)m, e}, cases % 17 + 1);
-    test_faults(dev);
-    test_refusals(dev);
+                    for (int e = 0; e < 4; ++e, ++cases) run_case((Case){counts[ci], news[ni], k, (Mode)m, e}, cases % 17 + 1);
+    test_faults();
+    test_refusals();
+    test_adaptive_with_taps();
     printf("dflash2_decode runner: %d cases, %d checks, %d failures\n", cases, g_checks, g_fail);
     return g_fail ? 1 : 0;
 } }

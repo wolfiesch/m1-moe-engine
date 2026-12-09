@@ -25,6 +25,10 @@ typedef NS_ENUM(uint32_t, Q4DecoderExpertMode) {
 enum {
     Q4_DECODER_LAYERS = 40,
     Q4_DECODER_MAX_TILE = 512,
+    /* Exact event lane: bit N denotes a physical Bn tile. Multirow admission
+     * applies only to verify; prefill and partial-resolve replay stay legacy. */
+    Q4_DECODER_EXACT_EVENT_WIDTH_MASK = 1u << 1,
+    Q4_DECODER_EXACT_EVENT_WIDTH_COUNT = 9,
     Q4_DECODE_RANGE_INGRESS = 0,
     Q4_DECODE_RANGE_LAYER0 = 1,
     Q4_DECODE_RANGE_PLE = 41,
@@ -38,6 +42,7 @@ typedef struct {
     BOOL batchedAffine;             /* independent multi-row candidate, applies at B>=4 */
     BOOL deferredEngram;            /* overlap row I/O with encoding; exact recovery stays synchronous */
     BOOL b1Affine;                  /* independent, default off; one-row native FP32 affine only */
+    uint32_t b1HCFusions;            /* optional 1u << HC_B1_*; down/up require b1Affine */
     /* Research split only: force 1.0 for A/B. Otherwise use per-layer gains
      * for the calibrated Qwen4 pack and 1.0 for other packs. */
     BOOL legacyMidpointGain;
@@ -49,6 +54,9 @@ typedef struct {
     uint64_t splitStateReserveBytes; /* base state/scratch charge; opt-in prefix arena is charged separately */
     BOOL finalTailMMA;              /* opt-in on M4/M5 Pro; full-row B4–8 verify, selected HC-up and head only */
     BOOL forceExactSplit;           /* split-exact only: lockstep per-layer exact fetch, no causal prefetch */
+    BOOL commitOnlyLo2;             /* split only: append canonical tokens and fence prior low reads before snapshots */
+    uint32_t exactRecoveryCBLayers;    /* 0 = legacy, 10–40 = layers per event-gated CB */
+    uint32_t exactRecoveryCBWidthMask; /* 0 uses Q4_DECODER_EXACT_EVENT_WIDTH_MASK when enabled; otherwise subset */
 } q4_decoder_options;
 
 typedef struct {
@@ -57,9 +65,13 @@ typedef struct {
     uint64_t deferred_buffers, deferred_submit_delay_ns; /* after encode until rows ready for submit */
     uint64_t b1_affine_dispatches, b1_affine_head_range_dispatches;
     uint64_t final_hc_up_mma_dispatches, lm_head_mma_dispatches;
+    uint64_t b1_hc_fusion_dispatches[HC_B1_FUSION_COUNT];        /* all attempts */
+    uint64_t b1_hc_heavy_replay_dispatches[HC_B1_FUSION_COUNT];  /* subset in heavy reruns */
     uint64_t prefix_restore_buffers, prefix_replay_tiles;
     uint64_t tiles, tile_rows[Q4_DECODER_MAX_TILE+1], fast_split_tiles, split_replays, rollback_buffers;
     uint64_t exact_recovery_buffers, exact_pread_calls, exact_pread_bytes;
+    uint64_t exact_route_waits, exact_route_wait_ns, exact_low_publication_ns;
+    uint64_t exact_event_width_tiles[Q4_DECODER_EXACT_EVENT_WIDTH_COUNT]; /* completed event tiles by physical width */
     uint64_t split_layer_steps, split_token_layer_steps; /* initial research verdicts inspected, before replay */
     uint64_t heavy_layer_steps, heavy_token_layer_steps, heavy_candidate_tiles, heavy_replay_tiles;
     uint64_t exact_recovery_tiles, exact_recovery_layer_steps, exact_prefix_replay_tiles;
@@ -117,6 +129,9 @@ typedef struct {
 /* Split modes only. Read before the next decode mutation. A verification
  * trace is tentative until keep-all; keep-zero invalidates a pending trace. */
 - (BOOL)getSplitRouteTrace:(q4_decoder_route_trace *)out;
+/* Proof-only committed-cache readback; waits for queued committed reads
+ * and copies all READY keys in MRU-first order. Capacity >= split_low_slots. */
+- (BOOL)copyCommittedLowLRU:(uint32_t *)keys capacity:(size_t)capacity count:(size_t *)count error:(NSError **)error;
 @property(nonatomic, readonly) uint32_t vocabSize;
 @property(nonatomic, readonly) BOOL finalTailMMAAvailable; /* requested and both selected PSOs available */
 - (BOOL)resetWithCapacity:(uint32_t)capacity error:(NSError **)error;

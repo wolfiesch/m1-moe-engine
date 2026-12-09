@@ -52,6 +52,8 @@ typedef struct {
     const int32_t *eos;       /* stop set (token included); NULL / 0 for a fixed-count witness */
     uint32_t n_eos;
     BOOL trace;               /* record one entry per round in -roundTrace */
+    BOOL adaptiveK;           /* DFlash2 only: fall back to K=0 on low acceptance and probe to resume */
+    BOOL causalTarget;        /* DFlash2 only: advance only canonical inputs via single-token append */
 } Q4SpecOptions;
 
 typedef struct {

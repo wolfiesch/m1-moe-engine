@@ -31,6 +31,7 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #import "timing_receipt.h"
+#import "checkpoint_proof.h"
 
 static int die(NSString *m) { fprintf(stderr, "dflash2_run: %s\n", m.UTF8String); return 1; }
 static double now_s(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
@@ -123,6 +124,8 @@ static NSDictionary *stats_dict(const Q4DFlash2Stats *s) {
              @"emitted": @(s->emitted), @"verified_inputs": @(s->verified_inputs), @"matched_hist": hist_array(s->matched_hist),
              @"no_draft_rounds": @(s->no_draft_rounds), @"target_prefill_passes": @(s->target_prefill_passes),
              @"target_decode_passes": @(s->target_decode_passes), @"target_replay_rounds": @(s->target_replay_rounds),
+             @"adaptive_fallbacks":@(s->adaptive_fallbacks), @"adaptive_b1_rounds":@(s->adaptive_b1_rounds),
+             @"adaptive_probe_rounds":@(s->adaptive_probe_rounds), @"adaptive_reenables":@(s->adaptive_reenables),
              @"context_appends": @(s->context_appends), @"context_rows": @(s->context_rows), @"propose_calls": @(s->propose_calls),
              @"propose_by_width": width_stats(s->propose_count, s->propose_wall_s, Q4_SPEC_MAX_DRAFT),
              @"verify_by_width": width_stats(s->verify_count, s->verify_wall_s, Q4_SPEC_MAX_BATCH),
@@ -153,14 +156,28 @@ static id target_profile(Q4Decoder *decoder, BOOL enabled) {
     NSMutableDictionary *hist = [NSMutableDictionary dictionary];
     for (unsigned n=1;n<=Q4_DECODER_MAX_TILE;++n)
         if (p.tile_rows[n]) hist[@(n).stringValue] = @(p.tile_rows[n]);
+    NSMutableArray *eventWidths = [NSMutableArray arrayWithCapacity:Q4_DECODER_EXACT_EVENT_WIDTH_COUNT];
+    for (unsigned n=0; n<Q4_DECODER_EXACT_EVENT_WIDTH_COUNT; ++n)
+        [eventWidths addObject:@(p.exact_event_width_tiles[n])];
+    NSMutableArray *hcDispatches = [NSMutableArray arrayWithCapacity:HC_B1_FUSION_COUNT];
+    NSMutableArray *hcReplayDispatches = [NSMutableArray arrayWithCapacity:HC_B1_FUSION_COUNT];
+    for (unsigned i=0; i<HC_B1_FUSION_COUNT; ++i) {
+        [hcDispatches addObject:@(p.b1_hc_fusion_dispatches[i])];
+        [hcReplayDispatches addObject:@(p.b1_hc_heavy_replay_dispatches[i])];
+    }
     return @{@"tile_rows":hist, @"command_buffers":@(p.command_buffers),
              @"final_hc_up_mma_dispatches":@(p.final_hc_up_mma_dispatches),
              @"lm_head_mma_dispatches":@(p.lm_head_mma_dispatches),
+             @"b1_hc_fusion_dispatches":hcDispatches, @"b1_hc_heavy_replay_dispatches":hcReplayDispatches,
              @"tiles":@(p.tiles), @"fast_split_tiles":@(p.fast_split_tiles),
              @"gpu_completion_host_waits":@(p.gpu_host_waits), @"rollback_buffers":@(p.rollback_buffers),
              @"prefix_restore_buffers":@(p.prefix_restore_buffers), @"prefix_replay_tiles":@(p.prefix_replay_tiles),
              @"prefix_checkpoint_bytes":@(memory.prefix_checkpoint_bytes),
              @"exact_recovery_buffers":@(p.exact_recovery_buffers), @"split_replays":@(p.split_replays),
+             @"exact_event_width_tiles":eventWidths,
+             @"exact_route_stage_host_waits":@(p.exact_route_waits),
+             @"exact_route_stage_host_wait_ns":@(p.exact_route_wait_ns),
+             @"exact_low_publication_ns":@(p.exact_low_publication_ns),
              @"exact_pread_calls":@(p.exact_pread_calls), @"exact_pread_bytes":@(p.exact_pread_bytes),
              @"exact_recovery_tiles":@(p.exact_recovery_tiles), @"exact_recovery_layer_steps":@(p.exact_recovery_layer_steps),
              @"exact_prefix_replay_tiles":@(p.exact_prefix_replay_tiles),
@@ -195,7 +212,7 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
         return nil;
     }
     for (uint32_t i=0; i<count; ++i) prompt[i] = [ids[i] unsignedIntValue];
-    const BOOL speculative = [mode isEqualToString:@"spec"];
+    const BOOL speculative = [mode isEqualToString:@"spec"] && !(o.causalTarget && o.adaptiveK);
     Q4SpecStats ps;
     Q4DFlash2Stats ss;
     if (profile) [decoder clearStepProfile];
@@ -228,8 +245,9 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
         @"eos_token_id":stop == SD_STOP_EOS && n ? @(tokens[n-1]) : NSNull.null} mutableCopy];
 #ifdef M1MOE_ORDERED_TIMING
     if (timed) {
-        const uint64_t cycles = speculative ? ss.rounds : ps.target_decode_passes;
-        const uint32_t perBatch = speculative ? 1 + o.k : 1;
+        const uint64_t cycles = speculative ?
+            (o.causalTarget ? ss.target_decode_passes : ss.rounds) : ps.target_decode_passes;
+        const uint32_t perBatch = speculative && !o.causalTarget ? 1 + o.k : 1;
         BOOL valid = n <= o.max_new && cycles < n &&
             ((stop == SD_STOP_LENGTH && n == o.max_new) ||
              (stop == SD_STOP_EOS && n && o.n_eos && sd_is_eos(&(sd_limits){.eos=o.eos,.n_eos=o.n_eos}, (int32_t)tokens[n-1])));
@@ -256,7 +274,7 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json]]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
@@ -265,6 +283,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     NSString *arm = nil, *turnFile = nil;
     BOOL maxNewSet = NO;
     BOOL profileTarget = NO;
+    BOOL adaptiveK = NO;
+    NSString *proofDir = nil;
     NSString *draftPacked = nil;
     unsigned draftBits = 0;
     BOOL draftBatchHead = NO;
@@ -286,6 +306,18 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         }
         else if (!strcmp(a, "--target-lo2-seed") && more && !targetOptions.lo2SeedFile) targetOptions.lo2SeedFile = argv[++i];
         else if (!strcmp(a, "--target-heavy-exact")) targetOptions.heavyExact = YES;
+        else if (!strcmp(a, "--target-exact-event-cb")) targetOptions.exactRecoveryCBLayers = Q4_DECODER_LAYERS;
+        else if (!strcmp(a, "--target-exact-event-width-mask") && more && !targetOptions.exactRecoveryCBWidthMask) {
+            const char *arg = argv[++i];
+            char *end = NULL;
+            const unsigned long mask = strtoul(arg,&end,10);
+            if (*arg < '0' || *arg > '9' || *end || !mask || (mask & ~(unsigned long)Q4_DECODER_EXACT_EVENT_WIDTH_MASK))
+                return die(@"--target-exact-event-width-mask must select admitted widths using decimal bits (bit N = physical Bn)");
+            targetOptions.exactRecoveryCBWidthMask = (uint32_t)mask;
+        }
+        else if (!strcmp(a, "--target-commit-only-lo2")) targetOptions.commitOnlyLo2 = YES;
+        else if (!strcmp(a, "--checkpoint-proof") && more && !proofDir) proofDir = @(argv[++i]);
+        else if (!strcmp(a, "--adaptive-k")) adaptiveK = YES;
         else if (!strcmp(a, "--final-tail-mma")) targetOptions.finalTailMMA = YES;
         else if (!strcmp(a, "--arm") && more && !arm) {
             arm = @(argv[++i]);
@@ -303,6 +335,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--target-deferred")) targetOptions.deferredEngram = YES;
         else if (!strcmp(a, "--prefix-commit")) targetOptions.prefixCommit = YES;
         else if (!strcmp(a, "--target-b1-affine")) targetOptions.b1Affine = YES;
+        else if (!strcmp(a, "--target-b1-hc") && more) {
+            const char *mask = argv[++i];
+            if (*mask < '0' || *mask > '7' || mask[1]) return die(@"--target-b1-hc requires mask 0–7");
+            targetOptions.b1HCFusions = (uint32_t)(*mask-'0');
+        }
         else if (!strcmp(a, "--profile-target")) profileTarget = YES;
         else if (!strcmp(a, "--draft-batch-head")) draftBatchHead = YES;
         else if (!strcmp(a, "--draft-packed") && more) draftPacked = @(argv[++i]);
@@ -328,8 +365,10 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (turnFile) {
         if (promptFile || ![promptsArg isEqualToString:@"all"] || (maxNewSet && maxNew != NativeReplayMaxNew) ||
             targetOptions.expertMode != Q4DecoderExpertSplitResearchMidpoint || targetOptions.lo2SeedFile ||
-            targetOptions.legacyMidpointGain || targetOptions.heavyExact)
+            targetOptions.legacyMidpointGain)
             return die(@"--ordered-turns uses the pinned order, natural EOS, cap 160, and unseeded calibrated split-research");
+        if (targetOptions.heavyExact && !targetOptions.commitOnlyLo2)
+            return die(@"--ordered-turns with heavy exact requires --target-commit-only-lo2 (canonical B1)");
         maxNew = NativeReplayMaxNew;
         eosArg = eosArg ?: @"248046,248044";
     } else if (arm && [promptsArg isEqualToString:@"all"]) {
@@ -343,6 +382,18 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if ((targetOptions.lo2SeedFile && (!splitDir || !targetOptions.lo2SeedFile[0])) ||
         (targetOptions.heavyExact && targetOptions.expertMode != Q4DecoderExpertSplitResearchMidpoint))
         return die(@"--target-lo2-seed requires split mode; --target-heavy-exact requires research split");
+    if (targetOptions.exactRecoveryCBLayers && targetOptions.expertMode != Q4DecoderExpertSplitExact &&
+        !targetOptions.heavyExact)
+        return die(@"--target-exact-event-cb requires split-exact or --target-heavy-exact");
+    if (targetOptions.exactRecoveryCBWidthMask && !targetOptions.exactRecoveryCBLayers)
+        return die(@"--target-exact-event-width-mask requires --target-exact-event-cb");
+    if (targetOptions.exactRecoveryCBLayers && !targetOptions.exactRecoveryCBWidthMask)
+        targetOptions.exactRecoveryCBWidthMask = Q4_DECODER_EXACT_EVENT_WIDTH_MASK;
+    if (targetOptions.commitOnlyLo2 && !splitDir)
+        return die(@"--target-commit-only-lo2 requires --target-split");
+    if (proofDir && (!proofDir.length || !arm || !targetOptions.commitOnlyLo2))
+        return die(@"--checkpoint-proof NEW_DIR requires --arm and --target-commit-only-lo2");
+    if (proofDir) profileTarget = YES;
     NSMutableArray<NSNumber *> *ks = [NSMutableArray array];
     for (NSString *p in [kArg componentsSeparatedByString:@","]) {
         long k = strtol(p.UTF8String, NULL, 10); if (k < 1 || k > Q4_SPEC_MAX_DRAFT) return die(@"--k values must be 1...7"); [ks addObject:@(k)];
@@ -350,8 +401,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     NSError *err = nil;
     NSString *dir = NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent.path;
     if (arm && ks.count != 1) return die(@"--arm requires one k");
-    const BOOL loadDraft = ![arm isEqualToString:@"plain"];
-    if (turnFile && loadDraft && ks.firstObject.unsignedIntValue != 4)
+    const BOOL adaptivePlain = targetOptions.commitOnlyLo2 && adaptiveK;
+    const BOOL loadDraft = ![arm isEqualToString:@"plain"] && !(adaptivePlain && (arm || coldMode));
+    if (turnFile && [arm isEqualToString:@"spec"] && ks.firstObject.unsignedIntValue != 4)
         return die(@"--ordered-turns spec requires --k 4");
     NSDictionary *cfgRoot = json_file([dir stringByAppendingPathComponent:@"config.json"], &err), *cfg = cfgRoot[@"text_config"];
     NSDictionary *prompts = turnFile ? native_replay_prompts(turnFile, &err) :
@@ -408,9 +460,18 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (!lib) return die(err.localizedDescription ?: @"Metal unavailable");
     NSMutableArray *memory = [NSMutableArray arrayWithObject:mem(device, @"start")];
     t0 = now_s();
-    Q4Decoder *dec = [[Q4Decoder alloc] initWithPackDirectory:pack config:cfg device:device library:lib
+    Class decoderClass = proofDir ? Q4CheckpointDecoder.class : Q4Decoder.class;
+    Q4Decoder *dec = [[decoderClass alloc] initWithPackDirectory:pack config:cfg device:device library:lib
                                               splitDirectory:splitDir options:targetOptions error:&err];
     if (!dec) return die(err.localizedDescription);
+    Q4CheckpointDecoder *proof = proofDir ? (Q4CheckpointDecoder *)dec : nil;
+    if (proofDir) {
+        NSFileManager *fs = NSFileManager.defaultManager;
+        if ([fs fileExistsAtPath:proofDir] ||
+            ![fs createDirectoryAtPath:proofDir withIntermediateDirectories:NO attributes:nil error:&err])
+            return die(err.localizedDescription ?: @"checkpoint proof requires a new output directory");
+        proof.checkpointDirectory = proofDir;
+    }
     if (targetOptions.finalTailMMA && !dec.finalTailMMAAvailable) return die(@"selected final-tail MMA is unavailable");
     if (turnFile && !dec.usesCalibratedMidpointGain)
         return die(@"--ordered-turns requires calibrated research midpoint gains for this pack");
@@ -427,7 +488,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (loadDraft) [memory addObject:mem(device, @"after DFlash2 load")];
     Q4DFlash2Runner *runner = df ? [[Q4DFlash2Runner alloc] initWithTarget:dec draft:df targetIdentity:tid draftIdentity:did
         draftName:@"qwen4-dflash2-162f0a55" artifactSHA256:df.weightPayloadSHA256] : nil;
-    Q4SpecRunner *plainRunner = ![arm isEqualToString:@"spec"] ? [[Q4SpecRunner alloc] initWithTarget:dec draft:nil
+    Q4SpecRunner *plainRunner = ![arm isEqualToString:@"spec"] || adaptivePlain ? [[Q4SpecRunner alloc] initWithTarget:dec draft:nil
         targetIdentity:tid draftIdentity:did draftName:@"none (plain greedy)" artifactSHA256:df.weightPayloadSHA256 ?: @DFLASH2_SOURCE_SHA256] : nil;
 
     NSMutableDictionary *root = [@{
@@ -448,8 +509,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                       @"stop_ids": u32_array((const uint32_t *)eosIds,nEos), @"trace": @(trace)},
         @"target_options":@{@"batched_affine":@(targetOptions.batchedAffine), @"deferred_engram":@(targetOptions.deferredEngram),
                             @"prefix_commit":@(targetOptions.prefixCommit), @"b1_affine":@(targetOptions.b1Affine),
+                            @"b1_hc_fusions":@(targetOptions.b1HCFusions),
                             @"final_tail_mma":@(targetOptions.finalTailMMA), @"final_tail_mma_available":@(dec.finalTailMMAAvailable),
                             @"legacy_midpoint_gain":@(targetOptions.legacyMidpointGain),
+                            @"exact_recovery_cb_layers":@(targetOptions.exactRecoveryCBLayers),
+                            @"exact_recovery_cb_width_mask":@(targetOptions.exactRecoveryCBWidthMask),
                             @"midpoint_gain_mode":dec.usesCalibratedMidpointGain ? @"calibrated" :
                                 (targetOptions.expertMode == Q4DecoderExpertSplitResearchMidpoint ? @"unity" : @"not_applicable"),
                             @"step_profile":@(profileTarget), @"expert_mode":expertMode,
@@ -461,6 +525,14 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     } mutableCopy];
     NSMutableArray *runs = [NSMutableArray array], *warm = [NSMutableArray array];
     root[@"runs"] = runs; root[@"warmup"] = warm;
+    if (adaptiveK || targetOptions.commitOnlyLo2) {
+        const BOOL requestedSpec = ![arm isEqualToString:@"plain"] && ![coldMode isEqualToString:@"plain"];
+        const BOOL runsSpec = requestedSpec && !adaptivePlain;
+        root[@"sprint3d"] = @{@"adaptive_k":@(adaptiveK && requestedSpec),
+            @"adaptive_plain":@(adaptivePlain && requestedSpec),
+            @"commit_only_lo2":@(targetOptions.commitOnlyLo2),
+            @"target_decode":runsSpec && !targetOptions.commitOnlyLo2 ? @"batched verify" : @"canonical B1 append"};
+    }
     if (arm || coldMode || targetOptions.lo2SeedFile || targetOptions.heavyExact) {
         q4_decoder_seed_startup seed;
         const BOOL seeded = [dec getLo2SeedStartup:&seed];
@@ -472,16 +544,24 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     }
     if (arm) {
         root[@"arm"] = @{@"mode":arm, @"pid":@(getpid()), @"processes":@1, @"warmup_runs":@0,
-            @"ordered_replay":@(turnFile != nil), @"max_decode_batch":@(loadDraft ? 1 + ks.firstObject.unsignedIntValue : 1),
+            @"ordered_replay":@(turnFile != nil),
+            @"max_decode_batch":@(loadDraft && !targetOptions.commitOnlyLo2 ? 1 + ks.firstObject.unsignedIntValue : 1),
             @"sequence":@"fresh target sequence each request; DFlash2 resets context; no cross-request prompt prefix or KV reuse",
             @"cache":@"one process across requests; exact slot budget shared by plain/spec; expert low-plane cache retained; OS file cache not purged"};
-        root[@"clock"] = @"CLOCK_UPTIME_RAW: generation entry to first native ready ID and to return; plain after output write, DFlash2 first ID after prefill/context ingest and later cohorts after successful resolve and copy. No IPC, tokenization, SSE, metric reduction, or receipt I/O.";
+        root[@"clock"] = @"CLOCK_UPTIME_RAW: generation entry to first native ready ID and to return; plain/causal B1 after each output write, DFlash2 first ID after prefill/context ingest, batched verify cohorts after successful resolve and copy. No IPC, tokenization, SSE, metric reduction, or receipt I/O.";
+        if (proof) {
+            root[@"checkpoint_proof"] = @{@"diagnostic_only":@YES, @"format":@"FP32 little endian logits + complete MRU-first u32le keys",
+                @"checkpoints":@"prompt end, next 16 appends, then every 32 appends"};
+            root[@"clock"] = @"diagnostic only; logits capture and cache drains are not timing evidence";
+        }
         const Q4SpecOptions o = {.k=ks.firstObject.unsignedIntValue, .max_new=(uint32_t)maxNew,
-            .eos=nEos ? eosIds : NULL, .n_eos=nEos};
+            .eos=nEos ? eosIds : NULL, .n_eos=nEos,
+            .adaptiveK=adaptiveK, .causalTarget=targetOptions.commitOnlyLo2};
         for (NSString *name in names) @autoreleasepool {
             NSDictionary *entry = prompts[name];
             NSArray *inputIDs = entry[@"input_ids"];
-            NSDictionary *record = arm_turn(arm,name,inputIDs,o,profileTarget,YES,dec,plainRunner,runner,&err);
+            proof.checkpointTurn = runs.count;
+            NSDictionary *record = arm_turn(arm,name,inputIDs,o,profileTarget,proof == nil,dec,plainRunner,runner,&err);
             if (!record) {
                 root[@"error"] = [NSString stringWithFormat:@"%@: %@", name, err.localizedDescription ?: @"generation failed"];
                 root[@"exit_code"] = @1;
@@ -489,6 +569,12 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                 return die(root[@"error"]);
             }
             NSMutableDictionary *indexed = [record mutableCopy];
+            if (proof) {
+                indexed[@"checkpoint_rows"] = proof.checkpointRows;
+                [indexed removeObjectForKey:@"turn_wall_s"];
+                [indexed removeObjectForKey:@"first_token_ready_s"];
+                indexed[@"finish_reason"] = [indexed[@"stats"][@"stop"] intValue] == SD_STOP_EOS ? @"stop" : @"length";
+            }
             indexed[@"input_ids"] = inputIDs;
             indexed[@"turn"] = @(runs.count);
             indexed[@"prompt_cached_tokens"] = @0;
@@ -511,7 +597,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         NSArray *ids = prompts[name][@"input_ids"];
         if (![ids isKindOfClass:NSArray.class] || !ids.count || ids.count > 4096) return die(@"cold prompt must have 1...4096 input IDs");
         Q4SpecOptions o = {.k = ks.firstObject.unsignedIntValue, .max_new = (uint32_t)maxNew,
-                          .eos = nEos ? eosIds : NULL, .n_eos = nEos, .trace = trace};
+                          .eos = nEos ? eosIds : NULL, .n_eos = nEos, .trace = trace,
+                          .adaptiveK=adaptiveK, .causalTarget=targetOptions.commitOnlyLo2};
         NSDictionary *record = arm_turn(coldMode,name,ids,o,YES,NO,dec,plainRunner,runner,&err);
         [memory addObject:mem(device, @"after cold first turn")];
         if (record) [runs addObject:record];
@@ -531,7 +618,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     uint32_t wp[4096]; if (wids.count > 4096) return die(@"warmup prompt too long");
     for (NSUInteger i = 0; i < wids.count; ++i) wp[i] = [wids[i] unsignedIntValue];
     uint32_t wo[16]; Q4SpecStats ws; Q4DFlash2Stats wd;
-    Q4SpecOptions wopt = {.k = (uint32_t)[ks.lastObject unsignedIntValue], .max_new = 8, .eos = NULL, .n_eos = 0, .trace = NO};
+    Q4SpecOptions wopt = {.k = (uint32_t)[ks.lastObject unsignedIntValue], .max_new = 8,
+        .adaptiveK=adaptiveK, .causalTarget=targetOptions.commitOnlyLo2};
     for (int pass = 0; pass < 2; ++pass) {
         BOOL ok = pass == 0 ? [plainRunner generatePlain:wp count:(uint32_t)wids.count options:wopt output:wo stats:&ws error:&err]
                             : [runner generate:wp count:(uint32_t)wids.count options:wopt output:wo stats:&wd error:&err];
@@ -546,7 +634,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         uint32_t *p = malloc(count * sizeof *p); for (NSUInteger i = 0; i < count; ++i) p[i] = [ids[i] unsignedIntValue];
         uint64_t plain0N = 0; NSMutableDictionary<NSNumber *, NSMutableDictionary *> *firstSpec = [NSMutableDictionary dictionary];
         for (long r = 0; r < repeats; ++r) {
-            Q4SpecOptions o = {.k = 1, .max_new = (uint32_t)maxNew, .eos = nEos ? eosIds : NULL, .n_eos = nEos, .trace = trace};
+            Q4SpecOptions o = {.k = 1, .max_new = (uint32_t)maxNew, .eos = nEos ? eosIds : NULL, .n_eos = nEos, .trace = trace,
+                .adaptiveK=adaptiveK, .causalTarget=targetOptions.commitOnlyLo2};
             Q4SpecStats ps; double load[1] = {0}; getloadavg(load, 1);
             if (profileTarget) [dec clearStepProfile];
             if (![plainRunner generatePlain:p count:(uint32_t)count options:o output:plain stats:&ps error:&err]) {
