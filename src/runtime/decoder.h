@@ -43,7 +43,7 @@ typedef struct {
     /* Opt-in, resident batchedAffine only: B4–8 trunk projections on MMA. Not
      * bitwise with B1, so verify can pick a different greedy token near ties. */
     BOOL denseMMA;
-    BOOL deferredEngram;            /* overlap row I/O with encoding; exact recovery stays synchronous */
+    BOOL deferredEngram;            /* overlap row I/O with encoding; exact recovery joins before PLE layer */
     BOOL b1Affine;                  /* independent, default off; one-row native FP32 affine only */
     uint32_t b1HCFusions;            /* optional 1u << HC_B1_*; down/up require b1Affine */
     /* Research split only: force 1.0 for A/B. Otherwise use per-layer gains

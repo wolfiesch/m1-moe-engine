@@ -639,12 +639,16 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
 }
 - (BOOL)prepareLayer:(unsigned)layer chunk:(Q4EdgeChunk *)chunk command:(id<MTLCommandBuffer>)cb
                model:(q4_layer_model *)bound frame:(q4_layer_frame *)frame residual:(unsigned *)cur
-              timing:(step_encode_timing *)timing error:(NSError **)error {
+          plePending:(BOOL *)plePending timing:(step_encode_timing *)timing error:(NSError **)error {
     const q4_layer_model *model = [_layers modelAtLayer:layer];
     if (!model) return reject(error,@"Decoder layer unavailable");
     *bound = *model;
     if (![_layers prepareFrame:frame layer:layer tokens:chunk.tokenCount capacity:_capacity error:error]) return NO;
     if (bound->ple) {
+        if (plePending && *plePending) {
+            if (![self waitForPLE:chunk error:error]) return NO;
+            *plePending = NO;
+        }
         const NSUInteger bytes = [_edges pleWorkspaceBytesForChunk:chunk layer:layer];
         if (bytes > _pleWork.length) _pleWork = [_device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
         if (!bytes || !_pleWork) return reject(error,@"Could not allocate PLE workspace");
@@ -885,14 +889,15 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         const BOOL prefix = verify && _options.prefixCommit && chunk.tokenCount>1;
         const BOOL checkpoint = verify && (!recovery || _options.forceExactSplit);
         if (![self beginTile:chunk command:cb transaction:transaction checkpoint:checkpoint
-                    deferred:_options.deferredEngram && !recovery prefix:prefix timing:&timing error:error]) return NO;
+                    deferred:_options.deferredEngram prefix:prefix timing:&timing error:error]) return NO;
         if (_profileEnabled && recovery) ++_profile.exact_recovery_tiles;
+        BOOL plePending = recovery && _options.deferredEngram;
         unsigned tapSlot = 0, cur = 0;
         for (unsigned layer=0; layer<_layerCount; ++layer) {
             q4_layer_model model;
             q4_layer_frame frame = {0};
             if (![self prepareLayer:layer chunk:chunk command:cb model:&model frame:&frame residual:&cur
-                              timing:&timing error:error]) return NO;
+                         plePending:&plePending timing:&timing error:error]) return NO;
             if (prefix) [_txn bindPrefixFrame:&frame layer:layer];
             hc_slice read = {0};
             if (taps && tapSlot<Q4_DFLASH2_TAP_COUNT && layer==tap_layers[tapSlot])
@@ -954,6 +959,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             cur ^= 1;
         }
         result->residual = cur;
+        if (plePending && ![self waitForPLE:chunk error:error]) return NO;
         const uint64_t affineBeforeHead = _profile.b1_affine_dispatches;
         if (![self encodeHead:cb tokens:tile.tokens logits:logits greedy:greedy verify:verify
                        result:result timing:&timing error:error]) return NO;
@@ -1002,7 +1008,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     if (![self cacheHealthy:error]) return NO;
     forceExact |= _options.forceExactSplit;
     Q4EdgeChunk *chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL
-                                           deferredRows:_options.deferredEngram && !forceExact error:error];
+                                           deferredRows:_options.deferredEngram error:error];
     if (!chunk) return NO; /* Engram I/O starts before any encoder. */
     const BOOL previousBatch = q4_affine_set_batch_enabled(_options.batchedAffine);
     /* Only the resident target owns this opt-in approximation. MTP and split
@@ -1037,7 +1043,8 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             const int status = q4_bitcache_wait_io_idle(_cache);
             if (joining) _profile.cache_join_ns += [self profileClock]-joining;
             if (status) return cache_error(error,@"Draining low reads for exact recovery",status);
-            chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL error:error];
+            chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL
+                                      deferredRows:_options.deferredEngram error:error];
             if (!chunk) return NO;
             result = (tile_result){0}; guarded = NO;
             /* runTile rebuilds the frame after rollback; keep the same HC
