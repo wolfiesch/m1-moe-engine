@@ -1,6 +1,7 @@
 /* Q4DFlash2 device witness (pure Metal drafter) - GPU side.
  *
- * usage: check METALLIB PACK_DIR DFLASH2_DIR DATA_DIR OUT_DIR [verify_sha=1]
+ * usage: check METALLIB PACK_DIR DFLASH2_DIR DATA_DIR OUT_DIR [verify_sha=1 [scalar-head]]
+ * (the default runs the production FP32 MMA head; `scalar-head` runs the exact pre-MMA scalar head as the control)
  *
  * DATA_DIR comes from `compare.py gen`: scenarios.json + one tap-feature file per scenario
  * ([tap 5][T][2048] FP32, tap order = target layers 20,24,28,32,36). This program
@@ -193,9 +194,13 @@ static void run_scenario(Q4DFlash2 *d, NSDictionary *sc, NSString *dataDir) {
     CHECK(d.contextLength == first + T && d.contextStart == first, "context [%u,%u) expected [%u,%u)", d.contextStart,
           d.contextLength, first, first + T);
     uint32_t tokens[8] = {0};
+    const uint64_t floatBefore = d.floatMMAHeadDispatches;
     const BOOL ok = [d proposeAnchor:anchor count:count tokens:tokens error:&err];
     CHECK(ok, "propose: %s", err.localizedDescription.UTF8String);
     if (!ok) return;
+    const uint64_t floatDispatched = d.floatMMAHeadDispatches - floatBefore;
+    CHECK(floatDispatched == (d.floatMMAHead && d.floatMMAHeadAvailable && count >= 4 ? 1u : 0u),
+          "FP32 MMA head dispatches for count %u: %llu", count, (unsigned long long)floatDispatched);
     printf("   tokens:");
     for (uint32_t i = 0; i < count; ++i) printf(" %u", tokens[i]);
     printf("\n   gpu seconds (single observation): appends %s propose %.6f\n",
@@ -219,6 +224,7 @@ static void run_scenario(Q4DFlash2 *d, NSDictionary *sc, NSString *dataDir) {
         @"name" : name, @"context_start" : @(d.contextStart), @"context_length" : @(d.contextLength),
         @"ring_capacity" : @(d.ringCapacity), @"vocab" : @(d.vocabSize), @"anchor_token" : @(anchor), @"count" : @(count),
         @"tokens" : tk, @"append_gpu_seconds" : appendSeconds, @"propose_gpu_seconds" : @(d.lastProposeGPUSeconds),
+        @"float_mma_head_dispatched" : @(floatDispatched),
         @"non_finite_logits" : @(((const uint32_t *)d.debugBuffers[@"status"].contents)[0]),
     };
     [[NSJSONSerialization dataWithJSONObject:meta options:NSJSONWritingPrettyPrinted error:nil]
@@ -506,7 +512,7 @@ static void attention_probe(void) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 6) {
-            fprintf(stderr, "usage: check METALLIB PACK_DIR DFLASH2_DIR DATA_DIR OUT_DIR [verify_sha=1]\n");
+            fprintf(stderr, "usage: check METALLIB PACK_DIR DFLASH2_DIR DATA_DIR OUT_DIR [verify_sha=1 [scalar-head]]\n");
             return 2;
         }
         if (argc > 6) g_sha = atoi(argv[6]) != 0;
@@ -563,9 +569,26 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Q4DFlash2 init: %s\n", err.localizedDescription.UTF8String);
             return 1;
         }
+        /* argv[7]: omitted = the default FP32 MMA head; "scalar-head" = the pre-MMA scalar control. */
+        const BOOL scalarHead = argc > 7 && !strcmp(argv[7], "scalar-head");
+        if (argc > 7 && !scalarHead) {
+            fprintf(stderr, "unknown head mode '%s' (expected scalar-head)\n", argv[7]);
+            return 2;
+        }
+        const BOOL floatHead = !scalarHead;
+        if (scalarHead) d.floatMMAHead = NO;
+        const BOOL deviceMMA = [g_dev.name isEqualToString:@"Apple M4 Pro"] || [g_dev.name isEqualToString:@"Apple M5 Pro"];
+        const BOOL floatExpected = deviceMMA && [g_lib.functionNames containsObject:@"df2_head_mma_q4"];
+        CHECK(d.floatMMAHeadAvailable == floatExpected, "FP32 MMA head available=%d, expected %d on %s", d.floatMMAHeadAvailable,
+              floatExpected, g_dev.name.UTF8String);
+        printf("MMA head: fp32 available=%d enabled=%d (%s)\n", d.floatMMAHeadAvailable, d.floatMMAHead,
+               scalarHead ? "scalar head control" : "default FP32 MMA head");
         printf("loaded DFlash2 weights %s (sha256 %s), target embed_tokens/lm_head in place from %s\n", g_weights.UTF8String,
                g_sha ? "verified" : "NOT verified", [@(argv[2]) lastPathComponent].UTF8String);
         for (NSDictionary *sc in spec[@"scenarios"]) run_scenario(d, sc, dataDir);
+        CHECK(floatHead ? (!floatExpected || d.floatMMAHeadDispatches > 0) : d.floatMMAHeadDispatches == 0,
+              "FP32 MMA head dispatches after the scenarios: %llu", (unsigned long long)d.floatMMAHeadDispatches);
+        printf("FP32 MMA head dispatches over the scenarios: %llu\n", (unsigned long long)d.floatMMAHeadDispatches);
         host_contract();
         attention_probe();
         printf("%d checks, %d failures\n", g_checks, g_failures);

@@ -63,7 +63,9 @@ def facts(raw, name, diagnostic, ref, payload):
             and p['tokens'] == s['tokens'] == ref['runs'][0]['tokens'] and s['identical_to_plain']
             and s['stats']['stop'] == p['stats']['stop'] == 1 and not st['target_replay_rounds']
             and a['bits'] == bits and bool(a['batched_head']) == head and a['payload_bytes'] > 0
+            and not a['float_mma_head_active']
             and bool(s['draft_dispatches']['batched_head']) == head
+            and not s['draft_dispatches']['float_mma_head']
             and bool(s['draft_dispatches']['packed_projections']) == (bits != 16)
             and bool(s['draft_dispatches']['tiled_packed_projections']) == (bits != 16)
             and raw['pack_id'] == ref['pack_id'] and raw['options']['max_new'] == 32
@@ -150,8 +152,7 @@ def main():
             args = [binary, 'pack', 'draft' if i < 2 else 'draft-metadata', label+'.json', *flags]
             if diag:
                 args += ['--trace','--profile-target']
-            if i:
-                args.append('--draft-batch-head')
+            args.append('--draft-batch-head' if i else '--draft-scalar-head')
             if i >= 2:
                 bits = '8' if i == 2 else '4'
                 args += ['--draft-packed', 'q'+bits, '--draft-bits', bits]

@@ -100,6 +100,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) uint64_t packedProjectionDispatches;
 @property(nonatomic, readonly) uint64_t batchedPackedProjectionDispatches;
 @property(nonatomic, readonly) uint64_t batchedHeadDispatches;
+/* Default YES (floatMMAHead): the lm_head over 4...7 proposals runs a draft-local simdgroup_float8x8 kernel (FP32
+ * activations, FP32 reconstructed weights, FP32 accumulate), which passes the DFlash2 oracle's candidate gate and moves
+ * the logits by ~1e-6 against the float64 reference. It needs the library to carry df2_head_mma_q4, the device and head
+ * shape on the MMA allowlist, and batchedHead NO; otherwise the scalar head runs. 1...3 rows always use the scalar
+ * head. Set NO to force the scalar head (the pre-MMA default, kept as the control). */
+@property(nonatomic) BOOL floatMMAHead;
+@property(nonatomic, readonly) BOOL floatMMAHeadAvailable;
+@property(nonatomic, readonly) uint64_t floatMMAHeadDispatches;
 
 @property(nonatomic, readonly) uint32_t vocabSize;
 /* Next position (one past the last committed context row) and the first position held. */
