@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <time.h>
 #include <string.h>
+#include <unistd.h>
 
 static BOOL reject(NSError **err, NSString *why) {
     if (err) *err = [NSError errorWithDomain:@"m1moe.decoder" code:1
@@ -230,6 +231,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     q4_bitcache_key _causalKeys[RouteKeysPerToken];
     BOOL _causalValid;
     id<MTLBuffer> _verdictBuffer, _highPresent;
+    id<MTLBuffer> _exactReady;
     BOOL _calibratedMidpoint;
     q4_decoder_route_trace _trace;
     BOOL _profileEnabled;
@@ -239,6 +241,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     BOOL _lo2Seeded;
     uint64_t _heavyRollbackBytes;
     id<MTLComputePipelineState> _b1Affine;
+    id<MTLComputePipelineState> _b1HC[HC_B1_FUSION_COUNT];
 }
 - (instancetype)initWithPackDirectory:(NSString *)path config:(NSDictionary *)cfg
                                device:(id<MTLDevice>)device library:(id<MTLLibrary>)lib error:(NSError **)error {
@@ -273,6 +276,18 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     if (options.forceExactSplit && !exact) {
         reject(error,@"Lockstep exact fetch requires split-exact mode"); return nil;
     }
+    if (options.commitOnlyLo2 && !split) {
+        reject(error,@"Commit-only low-plane cache requires split mode"); return nil;
+    }
+    if (options.exactRecoveryCBLayers &&
+        ((!exact && !options.heavyExact) || options.exactRecoveryCBLayers < 10 ||
+         options.exactRecoveryCBLayers > Q4_DECODER_LAYERS)) {
+        reject(error,@"Event-gated recovery requires exact recovery and 10–40 layers per command"); return nil;
+    }
+    if (options.exactRecoveryCBWidthMask &&
+        (!options.exactRecoveryCBLayers || (options.exactRecoveryCBWidthMask & ~Q4_DECODER_EXACT_EVENT_WIDTH_MASK))) {
+        reject(error,@"Exact event widths must be an admitted subset with event recovery enabled"); return nil;
+    }
     if ((seedFile && (!split || !seedFile[0])) ||
         (options.heavyExact && options.expertMode != Q4DecoderExpertSplitResearchMidpoint)) {
         reject(error,@"Low-plane seed requires split mode; heavy exact requires research split"); return nil;
@@ -285,6 +300,14 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     _device = device; _queue = [_device newCommandQueue];
     if (!_queue) { reject(error,@"Could not create Metal command queue"); return nil; }
     if (options.b1Affine && !(_b1Affine = q4_affine_b1_pipeline(device,lib,error))) return nil;
+    const uint32_t hcMask = (1u << HC_B1_FUSION_COUNT) - 1u;
+    const uint32_t hcAffineMask = (1u << HC_B1_DOWN_INJECT_RANK) | (1u << HC_B1_UP_MIX);
+    if ((options.b1HCFusions & ~hcMask) || ((options.b1HCFusions & hcAffineMask) && !options.b1Affine)) {
+        reject(error,@"Invalid B1 HC fusion options; projection fusion requires B1 affine"); return nil;
+    }
+    for (unsigned i=0; i<HC_B1_FUSION_COUNT; ++i)
+        if ((options.b1HCFusions & (1u << i)) &&
+            !(_b1HC[i] = hc_b1_fusion_pipeline(device,lib,i,error))) return nil;
     _layers = [[Q4NativeLayers alloc] initWithPack:_pack config:cfg device:device library:lib
                                      splitExperts:split batchedMoE:options.batchedMoE error:error];
     if (!_layers) return nil;
@@ -308,13 +331,20 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                 reject(error,@"Split state reserve must cover the heavy-exact rollback snapshot"); return nil;
             }
         }
+        const NSUInteger readyBytes = options.exactRecoveryCBLayers ? _layerCount*ExpertCount*sizeof(uint32_t) : 0;
+        const NSUInteger pageBytes = (NSUInteger)getpagesize();
         const q4_bitcache_options cacheOptions = {.slab = {
             .mem_budget_bytes = options.splitMemoryBudgetBytes, .resident_bytes = _layers.residentBuffer.length,
             .state_bytes = options.splitStateReserveBytes + prefixBytes,
+            .scratch_bytes = (readyBytes+pageBytes-1)/pageBytes*pageBytes,
         }, .commands = 8};
         int status = q4_bitcache_open(path.fileSystemRepresentation,splitPath.fileSystemRepresentation,device,&cacheOptions,&_cache);
         if (status) { cache_error(error,@"Opening complete split cache",status); return nil; }
         _cacheSize = q4_bitcache_get_sizes(_cache);
+        if (readyBytes) {
+            _exactReady = [device newBufferWithLength:readyBytes options:MTLResourceStorageModeShared];
+            if (!_exactReady) { reject(error,@"Could not allocate event-gated exact readiness"); return nil; }
+        }
         const q4bp_info *f = q4_bitcache_get_format(_cache);
         if (!f->base_verified || f->scope != Q4BP_SCOPE_ALL_LAYERS || f->base_main_layers != _layerCount ||
             _cacheSize.experts_per_layer != ExpertCount || f->geometry.hidden != _edges.hiddenSize ||
@@ -427,6 +457,12 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     *out = _capacity && _trace.verdicts ? _trace : (q4_decoder_route_trace){0};
     return out->verdicts != NULL;
 }
+- (BOOL)copyCommittedLowLRU:(uint32_t *)keys capacity:(size_t)capacity count:(size_t *)count error:(NSError **)error {
+    if (!_options.commitOnlyLo2 || !_cache || !_capacity || _pending)
+        return reject(error,@"Committed low LRU readback requires commit-only split decoding");
+    const int status = q4_bitcache_copy_ready_lru(_cache,keys,capacity,count);
+    return !status || cache_error(error,@"Reading committed low LRU",status);
+}
 - (uint64_t)profileClock {
     return _profileEnabled ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
 }
@@ -493,6 +529,14 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             ++_profile.deferred_buffers;
             _profile.deferred_submit_delay_ns += submitAt-waiting;
         }
+    } else if (snapshot && _options.commitOnlyLo2) {
+        /* Do not let later canonical prefetch observe a varying subset of
+         * GPU pins. The notification runs after cleanup, including on error. */
+        dispatch_semaphore_t retired = dispatch_semaphore_create(0);
+        const int status = q4_bitcache_submit_notifying(cb,snapshot,NULL,^{ dispatch_semaphore_signal(retired); });
+        if (status) return cache_error(error,@"Submitting commit-only split snapshot",status);
+        waiting = [self profileClock];
+        dispatch_semaphore_wait(retired,DISPATCH_TIME_FOREVER);
     } else {
         if (snapshot) {
             const int status = q4_bitcache_submit(cb,snapshot,NULL);
@@ -624,11 +668,11 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     [enc endEncoding];
     return verify ? result->decisions != nil : result->output != nil;
 }
-- (moe_split_buffers)splitAtLayer:(unsigned)layer snapshot:(q4_bitcache_command *)snapshot {
+- (moe_split_buffers)splitAtLayer:(unsigned)layer ready:(id<MTLBuffer>)ready {
     const NSUInteger slot = _cacheSlots[layer], offset = slot*_cacheSize.experts_per_layer*sizeof(uint32_t);
     return (moe_split_buffers){
         .high = q4_bitcache_hi_buffer(_cache), .low = q4_bitcache_lo_buffer(_cache),
-        .ready = q4_bitcache_ready_buffer(snapshot), .verdicts = _verdictBuffer,
+        .ready = ready, .verdicts = _verdictBuffer,
         .high_offset = slot*_cacheSize.hi_layer_bytes, .ready_offset = offset,
         .verdicts_offset = (NSUInteger)layer*_tileLimit*sizeof(moe_split_verdict),
         .layer = layer, .low_slots = (q4_u32)_cacheSize.low.slots, .geometry = &q4_bitcache_get_format(_cache)->geometry,
@@ -692,12 +736,12 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     if (_options.heavyExact && heavyTile) *guarded = YES;
     return YES;
 }
-- (BOOL)sealRecoveryLayer:(unsigned)layer frame:(const q4_layer_frame *)frame tokens:(uint32_t)n
+- (BOOL)sealRecoveryLayer:(unsigned)layer work:(id<MTLBuffer>)work tokens:(uint32_t)n
                    snapshot:(q4_bitcache_command **)snapshot error:(NSError **)error {
     moe_workspace layout;
     if (!moe_workspace_layout(([_layers modelAtLayer:layer])->moe,n,&layout))
         return reject(error,@"Could not locate recovery router output");
-    const q4_router_topk *routes = (const void *)((const uint8_t *)frame->moe_work.contents+layout.topk);
+    const q4_router_topk *routes = (const void *)((const uint8_t *)work.contents+layout.topk);
     q4_bitcache_key keys[Q4_NATIVE_TRANSACTION_MAX*Q4_ROUTER_K];
     for (unsigned t=0; t<n; ++t)
         for (unsigned k=0; k<Q4_ROUTER_K; ++k) keys[t*Q4_ROUTER_K+k] = (q4_bitcache_key){_cacheSlots[layer],routes[t].ids[k]};
@@ -720,13 +764,97 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     _profile.exact_recovery_buffers += _profile.command_buffers-before;
     return ok;
 }
+- (BOOL)finishEventRecovery:(id<MTLCommandBuffer>)cb routerEvent:(id<MTLSharedEvent>)routerEvent
+                   lowEvent:(id<MTLSharedEvent>)lowEvent first:(unsigned)first end:(unsigned)end
+                       work:(id<MTLBuffer> const *)work tokens:(uint32_t)n timing:(step_encode_timing)timing error:(NSError **)error {
+    if (timing.start) _profile.cpu_encode_ns += [self profileClock]-timing.start-(_profile.ple_join_ns-timing.prior_ple_ns);
+    const NSUInteger rowBytes = _cacheSize.experts_per_layer*sizeof(uint32_t);
+    q4_bitcache_command *pins = NULL;
+    BOOL staged = YES;
+    [cb commit];
+    @try {
+        for (unsigned layer=first; layer<end; ++layer) {
+            const uint64_t begin = [self profileClock], value = layer+1;
+            /* A failed GPU command may never signal, and a deferred event
+             * may stall without reaching terminal status. Bound the stage
+             * wait (2 s), checking the command error every 25 ms. */
+            BOOL arrived = NO;
+            for (unsigned attempt=0; attempt<80 && cb.status < MTLCommandBufferStatusCompleted; ++attempt)
+                if ((arrived = [routerEvent waitUntilSignaledValue:value timeoutMS:25])) break;
+            const uint64_t publishedFrom = [self profileClock];
+            if (begin) {
+                ++_profile.exact_route_waits;
+                _profile.exact_route_wait_ns += publishedFrom-begin;
+            }
+            if (!arrived) {
+                staged = reject(error,cb.error.localizedDescription ?: @"Timed out waiting for the exact router event");
+                break;
+            }
+
+            /* This milestone follows the previous expert encoder. The GPU
+             * is now blocked on lowEvent, so the previous slots can be
+             * recycled before pinning the current layer, even at minimum
+             * capacity. Keep the current pins until the next milestone. */
+            q4_bitcache_release(pins); pins = NULL;
+            if (![self sealRecoveryLayer:layer work:work[layer] tokens:n snapshot:&pins error:error]) {
+                staged = NO;
+                break;
+            }
+            const NSUInteger offset = _cacheSlots[layer]*rowBytes;
+            id<MTLBuffer> frozen = q4_bitcache_ready_buffer(pins);
+            memcpy((uint8_t *)_exactReady.contents+offset,(const uint8_t *)frozen.contents+offset,rowBytes);
+            lowEvent.signaledValue = value;
+            if (publishedFrom) {
+                ++_profile.exact_recovery_layer_steps;
+                _profile.exact_low_publication_ns += [self profileClock]-publishedFrom;
+            }
+        }
+    } @finally {
+        /* On an IO error, unpublished rows retain the invalid sentinel and
+         * bounded-bottom expert dispatches cannot read any low slot there.
+         * Drain the command before unpinning or returning the first error. */
+        if (lowEvent.signaledValue < end) lowEvent.signaledValue = end;
+        const uint64_t waiting = [self profileClock];
+        [cb waitUntilCompleted];
+        q4_bitcache_release(pins);
+        if (waiting) {
+            ++_profile.exact_recovery_buffers;
+            ++_profile.command_buffers;
+            ++_profile.gpu_host_waits;
+            _profile.gpu_host_wait_ns += [self profileClock]-waiting;
+            if (cb.status == MTLCommandBufferStatusCompleted) [self collectGPU:cb ranges:timing.ranges];
+        }
+    }
+    return staged && (cb.status == MTLCommandBufferStatusCompleted ||
+        reject(error,cb.error.localizedDescription ?: @"Metal event-gated recovery did not complete"));
+}
 - (BOOL)runTile:(Q4EdgeChunk *)chunk taps:(id<MTLBuffer>)taps logits:(BOOL)logits greedy:(BOOL)greedy
          verify:(BOOL)verify transaction:(BOOL)transaction recovery:(BOOL)recovery result:(tile_result *)result
         guarded:(BOOL *)guarded error:(NSError **)error {
     const hc_tile tile = {chunk.tokenCount,_edges.hiddenSize,_edges.rmsEpsilon};
+    const uint32_t widths = _options.exactRecoveryCBWidthMask ?: Q4_DECODER_EXACT_EVENT_WIDTH_MASK;
+    const unsigned segment = recovery && (verify || tile.tokens == 1) &&
+        tile.tokens < Q4_DECODER_EXACT_EVENT_WIDTH_COUNT && (widths & (1u << tile.tokens)) ?
+        _options.exactRecoveryCBLayers : 0;
+    id<MTLSharedEvent> routerEvent = nil, lowEvent = nil;
+    id<MTLBuffer> routeWork[Q4_DECODER_LAYERS];
+    unsigned segmentFirst = 0;
+    if (segment) {
+        routerEvent = [_device newSharedEvent]; lowEvent = [_device newSharedEvent];
+        if (!routerEvent || !lowEvent) return reject(error,@"Could not create exact recovery events");
+        memset(_exactReady.contents,0xff,_exactReady.length);
+    }
     q4_bitcache_command *snapshot = NULL;
     @try {
         if (_cache && !recovery) {
+            if (_options.commitOnlyLo2) {
+                /* Only committed predictions can be pending here. A draft
+                 * taking longer must not expose a different READY subset. */
+                const uint64_t joining = [self profileClock];
+                const int status = q4_bitcache_wait_io_idle(_cache);
+                if (joining) _profile.cache_join_ns += [self profileClock]-joining;
+                if (status) return cache_error(error,@"Fencing committed low-plane reads",status);
+            }
             snapshot = _prediction; _prediction = NULL;
             int status = snapshot ? 0 : q4_bitcache_begin(_cache,&snapshot);
             if (!status) status = q4_bitcache_freeze(snapshot,0,_layerCount);
@@ -756,17 +884,42 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                 read = (hc_slice){taps,tapSlot++*tap_stride(_tileLimit,tile.hidden)};
             const unsigned rangeID = Q4_DECODE_RANGE_LAYER0+layer;
             q4_layer_gpu_range range = [self range:rangeID timing:&timing];
-            if (recovery) {
+            if (segment) {
+                q4_layer_gpu_range routerRange = range;
+                routerRange.end = MTLCounterDontSample;
+                if (!q4_layer_encode_router(cb,&model,&frame,tile,_cursor,whole(_residual[cur]),read,routerRange,error)) return NO;
+                routeWork[layer] = frame.moe_work;
+                /* The router-to-low handshake owns the shared MoE scratch
+                 * until the CPU has gathered routes for every tile row. */
+                [cb encodeSignalEvent:routerEvent value:layer+1];
+                [cb encodeWaitForEvent:lowEvent value:layer+1];
+                moe_split_buffers split = [self splitAtLayer:layer ready:_exactReady];
+                /* Failed publication drains with no routed low or midpoint
+                 * reads, even in a heavy-exact research replay. */
+                split.policy = MOE_SPLIT_BOUNDED_BOTTOM;
+                split.high_present = nil;
+                split.high_present_offset = 0;
+                range.start = MTLCounterDontSample;
+                if (!q4_layer_encode_routed(cb,&model,&frame,tile,whole(_residual[cur^1]),&split,range,error)) return NO;
+                if (layer+1 != _layerCount && layer+1-segmentFirst == segment) {
+                    if (![self finishEventRecovery:cb routerEvent:routerEvent lowEvent:lowEvent first:segmentFirst
+                                               end:layer+1 work:routeWork tokens:tile.tokens timing:timing error:error]) return NO;
+                    segmentFirst = layer+1;
+                    timing = [self beginEncodeTiming];
+                    cb = [_queue commandBuffer];
+                    if (!cb) return reject(error,@"Could not create next event-gated command buffer");
+                }
+            } else if (recovery) {
                 if (!q4_layer_encode_router(cb,&model,&frame,tile,_cursor,whole(_residual[cur]),read,range,error) ||
                     ![self finishRecoveryCommand:cb snapshot:NULL timing:timing error:error] ||
-                    ![self sealRecoveryLayer:layer frame:&frame tokens:tile.tokens snapshot:&snapshot error:error]) return NO;
+                    ![self sealRecoveryLayer:layer work:frame.moe_work tokens:tile.tokens snapshot:&snapshot error:error]) return NO;
                 timing = [self beginEncodeTiming];
                 if (_profileEnabled) ++_profile.exact_recovery_layer_steps;
                 cb = [_queue commandBuffer];
                 if (!cb) return reject(error,@"Could not create exact expert command buffer");
                 const int status = q4_bitcache_encode_wait(cb,snapshot);
                 if (status) return cache_error(error,@"Binding exact layer snapshot",status);
-                const moe_split_buffers split = [self splitAtLayer:layer snapshot:snapshot];
+                const moe_split_buffers split = [self splitAtLayer:layer ready:q4_bitcache_ready_buffer(snapshot)];
                 range = [self range:rangeID timing:&timing];
                 if (!q4_layer_encode_routed(cb,&model,&frame,tile,whole(_residual[cur^1]),&split,range,error)) return NO;
                 if (layer+1 != _layerCount) {
@@ -778,7 +931,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                 }
             } else {
                 moe_split_buffers split;
-                if (snapshot) split = [self splitAtLayer:layer snapshot:snapshot];
+                if (snapshot) split = [self splitAtLayer:layer ready:q4_bitcache_ready_buffer(snapshot)];
                 if (!q4_layer_encode_mode(cb,&model,&frame,tile,_cursor,whole(_residual[cur]),whole(_residual[cur^1]),read,
                                           snapshot ? &split : NULL,_options.batchedMoE,range,error))
                     return NO;
@@ -790,9 +943,12 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
         if (![self encodeHead:cb tokens:tile.tokens logits:logits greedy:greedy verify:verify
                        result:result timing:&timing error:error]) return NO;
         _profile.b1_affine_head_range_dispatches += _profile.b1_affine_dispatches-affineBeforeHead;
-        const BOOL ok = recovery ? [self finishRecoveryCommand:cb snapshot:snapshot timing:timing error:error] :
-                                     [self finishCommand:cb snapshot:snapshot deferred:_options.deferredEngram ? chunk : nil
-                                                  timing:timing error:error];
+        const BOOL ok = segment ? [self finishEventRecovery:cb routerEvent:routerEvent lowEvent:lowEvent first:segmentFirst
+                                                       end:_layerCount work:routeWork tokens:tile.tokens timing:timing error:error] :
+                         recovery ? [self finishRecoveryCommand:cb snapshot:snapshot timing:timing error:error] :
+                                    [self finishCommand:cb snapshot:snapshot deferred:_options.deferredEngram ? chunk : nil
+                                                 timing:timing error:error];
+        if (ok && segment && _profileEnabled) ++_profile.exact_event_width_tiles[tile.tokens];
         if (ok && prefix && ![_txn sealPrefixAfterCommand:cb error:error]) return NO;
         return ok && (!_cache || [self inspectSplit:recovery ? NULL : snapshot tokens:tile.tokens
                                            recovery:recovery guarded:guarded error:error]);
@@ -836,6 +992,11 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     const BOOL previousBatch = q4_affine_set_batch_enabled(_options.batchedAffine);
     const q4_affine_b1_scope b1 = {_b1Affine, _profileEnabled ? &_profile.b1_affine_dispatches : NULL};
     const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope(n == 1 && _b1Affine ? &b1 : NULL);
+    const hc_b1_fusion_scope fusion = {
+        .pipeline={_b1HC[HC_B1_DOWN_INJECT_RANK],_b1HC[HC_B1_UP_MIX],_b1HC[HC_B1_COMBINE_NORM]},
+        .dispatches=_profileEnabled ? _profile.b1_hc_fusion_dispatches : NULL};
+    const hc_b1_fusion_scope *previousHC = hc_set_b1_fusion_scope(
+        n == 1 && _options.b1HCFusions ? &fusion : NULL);
     @try {
         const BOOL recoveringMode = _options.expertMode == Q4DecoderExpertSplitExact || _options.heavyExact;
         const BOOL transaction = targets || (recoveringMode && _cursor);
@@ -861,9 +1022,17 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
             chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL error:error];
             if (!chunk) return NO;
             result = (tile_result){0}; guarded = NO;
+            /* runTile rebuilds the frame after rollback; keep the same HC
+             * scope for the replay, but distinguish the second dispatch dose. */
+            const BOOL countHCReplay = heavyReplay && n == 1 && _options.b1HCFusions && _profileEnabled;
+            uint64_t hcBefore[HC_B1_FUSION_COUNT];
+            if (countHCReplay) memcpy(hcBefore,_profile.b1_hc_fusion_dispatches,sizeof hcBefore);
             if (![self runTile:chunk taps:taps logits:logits != NULL greedy:greedy != NULL verify:targets != NULL
                    transaction:transaction recovery:YES result:&result guarded:&guarded error:error]) return NO;
             if (guarded) return reject(error,@"Exact split recovery still needs replay");
+            if (countHCReplay)
+                for (unsigned i=0; i<HC_B1_FUSION_COUNT; ++i)
+                    _profile.b1_hc_heavy_replay_dispatches[i] += _profile.b1_hc_fusion_dispatches[i]-hcBefore[i];
         } else if (_cache && _profileEnabled && !forceExact) ++_profile.fast_split_tiles;
         if (targets) {
             memcpy(targets,result.decisions.contents,n*sizeof(*targets));
@@ -892,6 +1061,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     } @finally {
         q4_affine_set_batch_enabled(previousBatch);
         q4_affine_set_b1_scope(previousB1);
+        hc_set_b1_fusion_scope(previousHC);
         if (chunk) [_edges finishChunk:chunk success:NO error:NULL];
     }
 }
@@ -920,6 +1090,8 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
 
 - (BOOL)verifyInputs:(const uint32_t *)ids count:(uint32_t)n argmax:(uint32_t *)rows
                logits:(float *)logits error:(NSError **)error {
+    if (_options.commitOnlyLo2)
+        return reject(error,@"Commit-only low-plane cache requires canonical appends, not speculative verification");
     if (!_cursor || !_capacity || _pending || !rows || !ids || !n || n > Q4_SPARSE_ATTN_SPECULATION_MAX ||
         n > _tileLimit || n > _capacity-_cursor) return reject(error,@"Verify requires a committed prefix and room for 1–8 inputs");
     const uint64_t begin = [self profileClock];

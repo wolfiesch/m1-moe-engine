@@ -65,6 +65,11 @@ int q4_bitcache_io_error(const q4_bitcache *cache);
  * release pins. Returns the latched IO errno, or EINVAL for NULL. */
 int q4_bitcache_wait_io_idle(q4_bitcache *cache);
 
+/* Diagnostic only: drain committed reads and copy the complete READY LRU
+ * in MRU-first order as dense layer*experts_per_layer+expert keys.
+ * Allocate capacity >= low.slots; issue no concurrent requests. No touches. */
+int q4_bitcache_copy_ready_lru(q4_bitcache *cache, uint32_t *keys, size_t capacity, size_t *count);
+
 /* Freeze one immutable global [layer][expert] uint32_t table; UINT32_MAX
  * means not READY (or outside this interval). Pins every published slot.
  * No subsequent reads can change the table until the command is released

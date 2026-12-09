@@ -8,14 +8,12 @@
  * greedy verdict (spec_verify.h) -> ledger resolve(keep) -> emit. Executors
  * are callbacks so the same driver runs a host toy model in tests and Metal /
  * ANE executors in an engine. Rejected inputs are rolled back through the
- * ledger registered by the caller (spec_state.h); the emitted token stream is
- * the target's own greedy stream whatever the draft proposes.
+ * ledger registered by the caller (spec_state.h).
  *
- * There is no fallback: a failed callback, an incompatible draft or a ledger
- * failure aborts the round (restoring committed state) and is returned. A NULL
- * draft is plain greedy decoding (k = 0 rounds, one target input per round),
- * a request the caller makes explicitly, never a substitute for a draft that
- * failed.
+ * An optional causal mode advances only inputs already known to be greedy,
+ * one at a time, for targets whose side effects cannot be rolled back.
+ * Optional adaptive K can schedule no-draft rounds on low acceptance, but
+ * errors never silently fall back to greedy. A NULL draft is plain greedy.
  */
 
 #include <stddef.h>
@@ -68,11 +66,12 @@ typedef struct {
 } sd_draft;
 
 typedef struct {
-    uint64_t rounds;          /* target passes */
-    uint64_t drafted;         /* draft tokens verified */
+    uint64_t rounds;          /* completed draft/target cycles */
+    uint64_t drafted;         /* proposed draft tokens after draft-EOS clipping */
     uint64_t matched;         /* draft tokens that equalled the target */
     uint64_t emitted;         /* tokens emitted by rounds (first token excluded) */
-    uint64_t verified_inputs; /* target inputs consumed, rejected ones included */
+    uint64_t verified_inputs; /* physical target inputs (tentative rows included for batch verify) */
+    uint64_t adaptive_fallbacks, adaptive_b1_rounds, adaptive_probe_rounds, adaptive_reenables;
 } sd_decode_stats;
 
 typedef struct {
@@ -94,16 +93,26 @@ typedef struct {
     uint64_t committed;       /* positions committed by prefill */
     int32_t *out;             /* capacity >= limits.max_new; out[0] = first_token */
     size_t out_capacity;
+    /* An opt-in alternative to target.verify and the ledger (which must be
+     * NULL). Append one already-canonical input and return its greedy next ID.
+     * No rollback on callback failure; successful earlier appends are reported.
+     * A draft used in this mode must consume zero proposal-state rows. */
+    int (*advance_committed)(void *target_ctx, int32_t input, int32_t *next);
+    /* Optional observer of successful cycles. In causal mode decisions[]
+     * contains only B1 results; in batch mode it includes tentative rows. */
+    void (*observe_round)(void *target_ctx, uint64_t committed, int32_t pending,
+                          const int32_t *drafts, const int32_t *decisions, uint32_t n,
+                          const sd_verdict *verdict);
+    int adaptive_k; /* after 2 zero-match rounds: 3 K=0 rounds, then a K=1 probe */
 } sd_decode_args;
 
 /* Checks that the draft artifact names this target and carries a digest;
  * SD_ERR_INCOMPATIBLE otherwise. */
 int sd_draft_check(const sd_target *target, const sd_draft *draft);
 
-/* Runs rounds until a stop (EOS, max_new, context), an error, or the first
- * token already stops. On error committed state is restored to the start of the
- * failing round, `result` still reports what was emitted before it, and the
- * code is returned. */
+/* Runs until a stop or an error. Batch failure aborts the open ledger round
+ * when possible; causal failure reports every earlier successful append.
+ * `result` always reports the prefix published before the error. */
 int sd_decode(const sd_decode_args *args, sd_decode_result *result);
 
 #ifdef __cplusplus

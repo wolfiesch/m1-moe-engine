@@ -273,6 +273,26 @@ int q4_bitcache_wait_io_idle(q4_bitcache *cache) {
     return err;
 }
 
+int q4_bitcache_copy_ready_lru(q4_bitcache *cache, uint32_t *keys, size_t capacity, size_t *count) {
+    if (!cache || !keys || !count) return EINVAL;
+    *count = 0;
+    if (capacity < cache->sizes.low.slots) return ENOSPC;
+    if (cache->keys - 1 > UINT32_MAX) return EOVERFLOW;
+    q4_slab *s = cache->slab;
+    pthread_mutex_lock(&s->lock);
+    while (s->io_pending) pthread_cond_wait(&s->changed, &s->lock);
+    const int err = q4_bitcache_io_error(cache);
+    if (!err) {
+        for (uint32_t i = s->lru_head; i != NONE; i = s->slots[i].next) {
+            const struct slot *slot = &s->slots[i];
+            if (slot->state == SLOT_READY)
+                keys[(*count)++] = (uint32_t)key_at(cache, (q4_bitcache_key){slot->key.layer, slot->key.expert});
+        }
+    }
+    pthread_mutex_unlock(&s->lock);
+    return err;
+}
+
 int q4_bitcache_wait_reads(q4_bitcache_command *cmd) {
     if (!cmd || !cmd->held) return EINVAL;
     q4_slab *s = cmd->owner->slab;

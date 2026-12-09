@@ -16,7 +16,8 @@ HOOKS = {
         ('    stats->prefill_s = now_s() - t0;\n', '    dflash2_timing_ready(1);\n'),
     ),
     'src/draft/spec_loop.c': (
-        ('        prog.generated += v.emitted;\n', '        dflash2_timing_ready(prog.generated);\n'),
+        ('        out[v->emitted++] = next;\n', '        dflash2_timing_ready(prog->generated + v->emitted);\n'),
+        ('        prog.generated += v.emitted;\n', '        if (!causal) dflash2_timing_ready(prog.generated);\n'),
     ),
 }
 

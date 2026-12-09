@@ -68,11 +68,18 @@ static id<MTLComputeCommandEncoder> encode_attention(id<MTLCommandBuffer> comman
             return nil;
         }
     }
-    if (!bad && !hc_encode_combine(m->hc, e, tile, residual, base(f->block), base(f->inject), base(f->mid)))
+    /* Attention residual and MoE norm share this encoder and workspace. No
+     * normalized scratch is carried across a layer/encoder/PLE boundary. */
+    const BOOL norm_ready = !bad && hc_encode_combine_norm(m->hc,e,tile,residual,base(f->block),
+        base(f->inject),base(f->mid),&m->mlp_mix,base(f->hc_work));
+    if (!bad && !norm_ready && !hc_encode_combine(m->hc, e, tile, residual, base(f->block), base(f->inject), base(f->mid)))
         bad = @"Attention residual";
-    if (!bad && !hc_encode_mix(m->hc, e, tile, &m->mlp_mix, base(f->mid), base(f->mixed), base(f->inject),
-                               base(f->hc_work)))
-        bad = @"MoE hyper-connection";
+    if (!bad) {
+        BOOL (*mix)(Q4HCMetal *, id<MTLComputeCommandEncoder>, hc_tile, const hc_mix_weights *,
+                    hc_slice, hc_slice, hc_slice, hc_slice) = norm_ready ? hc_encode_mix_from_norm : hc_encode_mix;
+        if (!mix(m->hc,e,tile,&m->mlp_mix,base(f->mid),base(f->mixed),base(f->inject),base(f->hc_work)))
+            bad = @"MoE hyper-connection";
+    }
     if (bad) {
         [e endEncoding];
         invalid(bad, error);

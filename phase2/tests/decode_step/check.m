@@ -56,6 +56,8 @@ static NSDictionary *profile(const q4_decoder_profile *p) {
         @"cpu_low_io_join_ns":@(p->cache_join_ns), @"gpu_done_host_wait_ns":@(p->gpu_host_wait_ns),
         @"deferred_buffers":@(p->deferred_buffers), @"deferred_submit_delay_ns":@(p->deferred_submit_delay_ns),
         @"b1_affine_dispatches":@(p->b1_affine_dispatches),
+        @"b1_hc_fusion_dispatches":u64s(p->b1_hc_fusion_dispatches, HC_B1_FUSION_COUNT),
+        @"b1_hc_heavy_replay_dispatches":u64s(p->b1_hc_heavy_replay_dispatches, HC_B1_FUSION_COUNT),
         @"b1_affine_head_range_dispatches":@(p->b1_affine_head_range_dispatches),
         @"gpu_elapsed_ns":@(p->gpu_elapsed_ns), @"gpu_timestamped_buffers":@(p->gpu_timestamped_buffers),
         @"command_buffers":@(p->command_buffers), @"gpu_done_host_waits":@(p->gpu_host_waits),
@@ -116,10 +118,19 @@ static void check_cadence(const q4_decoder_profile *p, Q4DecoderExpertMode mode,
 int main(int argc, const char *argv[]) { @autoreleasepool {
     const BOOL legacyMidpointGain = argc > 1 && !strcmp(argv[argc-1],"--legacy-midpoint-gain");
     if (legacyMidpointGain) --argc;
-    need(argc==10 || argc==13,@"usage: decode_step PACK MODE TILE SCENARIO PROMPTS_JSON KEY REPEATS WARMUPS RANGES [SPLIT BUDGET_MIB STATE_RESERVE_MIB] [--legacy-midpoint-gain]");
+    need(argc==10 || argc==13,@"usage: decode_step PACK MODE[+hc-down][+hc-up][+hc-combine-norm] TILE SCENARIO PROMPTS_JSON KEY REPEATS WARMUPS RANGES [SPLIT BUDGET_MIB STATE_RESERVE_MIB] [--legacy-midpoint-gain]");
     NSString *mode = text(argv[2]), *scenario = text(argv[4]), *key = text(argv[6]);
-    const BOOL deferred = [mode hasSuffix:@"-deferred"];
-    NSString *schedulingMode = deferred ? [mode substringToIndex:mode.length-9] : mode;
+    NSArray<NSString *> *modeParts = [mode componentsSeparatedByString:@"+"];
+    uint32_t hcFusions = 0;
+    NSArray<NSString *> *fusionNames = @[@"hc-down",@"hc-up",@"hc-combine-norm"];
+    for (NSUInteger i=1; i<modeParts.count; ++i) {
+        NSUInteger f = [fusionNames indexOfObject:modeParts[i]];
+        need(f != NSNotFound && !(hcFusions & (1u << f)),@"Bad or duplicate HC fusion");
+        hcFusions |= 1u << f;
+    }
+    NSString *backendMode = modeParts[0];
+    const BOOL deferred = [backendMode hasSuffix:@"-deferred"];
+    NSString *schedulingMode = deferred ? [backendMode substringToIndex:backendMode.length-9] : backendMode;
     const BOOL b1Affine = [schedulingMode hasSuffix:@"-b1-affine"];
     if (b1Affine) schedulingMode = [schedulingMode substringToIndex:schedulingMode.length-10];
     const BOOL grouped = [schedulingMode hasSuffix:@"-grouped"];
@@ -146,6 +157,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     const q4_decoder_options options = {.expertMode=research ? Q4DecoderExpertSplitResearchMidpoint :
                                                    exact ? Q4DecoderExpertSplitExact : Q4DecoderExpertResident,
         .batchedMoE=grouped, .batchedAffine=dense || grouped, .deferredEngram=deferred, .b1Affine=b1Affine, .tileLimit=tile,
+        .b1HCFusions=hcFusions,
         .legacyMidpointGain=legacyMidpointGain,
         .splitMemoryBudgetBytes=argc==13 ? number(argv[11],UINT64_MAX>>20)<<20 : 0,
         .splitStateReserveBytes=argc==13 ? number(argv[12],UINT64_MAX>>20)<<20 : 0};
@@ -177,6 +189,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             @"mode":mode, @"scenario":scenario, @"prompt_key":key, @"prompt_ids_sha256_u32le":sha256(input),
             @"batched_affine":@(options.batchedAffine), @"batched_moe":@(options.batchedMoE),
             @"b1_affine":@(options.b1Affine),
+            @"b1_hc_fusions":@(options.b1HCFusions),
             @"legacy_midpoint_gain":@(options.legacyMidpointGain),
             @"deferred_engram":@(deferred),
             @"prefix_tokens":@(prefix), @"measured_tokens":@(n), @"requested_tile_limit":@(tile), @"gpu_ranges":@(ranges),
@@ -222,8 +235,14 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         if (n==1 && options.expertMode==Q4DecoderExpertResident) {
             // Short native context: 30*5 DeltaNet, 10*5 dense attention,
             // 40*6 HC, 2 PLE, and 2 final HC + 1 full native LM head.
-            need(p.b1_affine_dispatches==(b1Affine ? 445u : 0) &&
-                 p.b1_affine_head_range_dispatches==(b1Affine ? 3u : 0),@"Wrong native B1 affine dispatch counts");
+            const BOOL down = (hcFusions & (1u << HC_B1_DOWN_INJECT_RANK)) != 0;
+            const BOOL up = (hcFusions & (1u << HC_B1_UP_MIX)) != 0;
+            const BOOL combine = (hcFusions & (1u << HC_B1_COMBINE_NORM)) != 0;
+            need(p.b1_affine_dispatches==(b1Affine ? 445u-161u*down-81u*up : 0) &&
+                 p.b1_affine_head_range_dispatches==(b1Affine ? 3u-down-up : 0),@"Wrong native B1 affine dispatch counts");
+            need(p.b1_hc_fusion_dispatches[HC_B1_DOWN_INJECT_RANK]==81u*down &&
+                 p.b1_hc_fusion_dispatches[HC_B1_UP_MIX]==81u*up &&
+                 p.b1_hc_fusion_dispatches[HC_B1_COMBINE_NORM]==40u*combine,@"Wrong native B1 HC fusion counts");
             if (i) need(out[0]==b1Greedy,@"Repeated native B1 step changed greedy ID");
             b1Greedy = out[0];
         }

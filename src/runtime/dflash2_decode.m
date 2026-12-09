@@ -30,7 +30,7 @@ static NSError *where(NSError *e, NSString *context) {
     /* state of one generation */
     const int32_t *_prompt, *_emitted;
     size_t _nPrompt, _nEmitted;
-    uint32_t _committed;   /* committed target positions as of the last resolve; sync only runs on rounds that draft */
+    uint32_t _committed;   /* target positions committed by the last resolve or causal append */
     BOOL _captureOn;       /* this run turned the target's tap capture on */
     Q4DFlash2Stats *_stats;
     NSError *_cbError;
@@ -89,17 +89,42 @@ static NSError *where(NSError *e, NSString *context) {
     _stats->verify_wall_s[n] += elapsed;
     for (uint32_t i = 0; i < n; ++i) argmax[i] = (int32_t)rows[i];
     *consumed = n;
-    uint32_t matched = 0;
-    while (matched + 1 < n && inputs[matched + 1] == argmax[matched]) ++matched;
-    if (n > 1) _stats->matched_hist[matched]++; else _stats->no_draft_rounds++;
-    if (_tracing) {
-        NSMutableArray *drafts = [NSMutableArray array], *tgt = [NSMutableArray array];
-        for (uint32_t i = 1; i < n; ++i) [drafts addObject:@(inputs[i])];
-        for (uint32_t i = 0; i < n; ++i) [tgt addObject:@(argmax[i])];
-        [_trace addObject:@{@"committed": @(_committed), @"pending": @(inputs[0]),
-                            @"drafts": drafts, @"target": tgt, @"matched": @(matched)}];
-    }
     return 0;
+}
+
+- (int)advanceCausal:(int32_t)input next:(int32_t *)next {
+    NSError *err = nil;
+    /* The target publishes at most one tile. Read the previous committed
+     * tile before the next B1 append can overwrite it, even at K=0 or
+     * between matching proposals within one causal cycle. */
+    if (_draft.contextLength != _committed &&
+        ![self ingestCommittedTaps:_committed stage:@"causal sync" error:&err]) {
+        _cbError = err; return 1;
+    }
+    uint32_t token = (uint32_t)input, greedy;
+    const double start = now_s();
+    const BOOL ok = [_target append:&token count:1 logits:NULL greedy:&greedy error:&err];
+    const double elapsed = now_s() - start;
+    _stats->target_verify_s += elapsed;
+    if (!ok) { _cbError = where(err, [NSString stringWithFormat:@"causal B1 append at committed %u", _committed]); return 1; }
+    ++_committed;
+    ++_stats->target_decode_passes;
+    ++_stats->verify_count[1];
+    _stats->verify_wall_s[1] += elapsed;
+    *next = (int32_t)greedy;
+    return 0;
+}
+
+- (void)recordRound:(uint64_t)committed pending:(int32_t)pending drafts:(const int32_t *)drafts
+          decisions:(const int32_t *)decisions count:(uint32_t)n verdict:(const sd_verdict *)v {
+    if (v->drafted) _stats->matched_hist[v->matched]++; else _stats->no_draft_rounds++;
+    if (_tracing) {
+        NSMutableArray *proposed = [NSMutableArray array], *target = [NSMutableArray array];
+        for (uint32_t i = 0; i < v->drafted; ++i) [proposed addObject:@(drafts[i])];
+        for (uint32_t i = 0; i < n; ++i) [target addObject:@(decisions[i])];
+        [_trace addObject:@{@"committed": @(committed), @"pending": @(pending),
+                            @"drafts": proposed, @"target": target, @"matched": @(v->matched)}];
+    }
 }
 
 /* Before every drafting round: the committed sequence is prompt + emitted (the pending token excluded). The
@@ -151,6 +176,13 @@ static int cb_sync(void *ctx, const int32_t *p, size_t np, const int32_t *e, siz
 static int cb_propose(void *ctx, int32_t pending, uint32_t maxK, int32_t *out, uint32_t *n, uint32_t *consumed) {
     return [(__bridge Q4DFlash2Runner *)ctx propose:pending maxK:maxK out:out count:n consumed:consumed];
 }
+static int cb_advance(void *ctx, int32_t input, int32_t *next) {
+    return [(__bridge Q4DFlash2Runner *)ctx advanceCausal:input next:next];
+}
+static void cb_observe(void *ctx, uint64_t committed, int32_t pending, const int32_t *drafts,
+                       const int32_t *decisions, uint32_t n, const sd_verdict *v) {
+    [(__bridge Q4DFlash2Runner *)ctx recordRound:committed pending:pending drafts:drafts decisions:decisions count:n verdict:v];
+}
 
 #pragma mark - ledger component
 
@@ -185,6 +217,24 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
 - (BOOL)generate:(const uint32_t *)prompt count:(uint32_t)count options:(Q4SpecOptions)o
           output:(uint32_t *)out stats:(Q4DFlash2Stats *)stats error:(NSError **)error {
     if (![self checkRequest:prompt count:count options:o output:out stats:stats error:error]) return NO;
+    if (o.causalTarget && o.adaptiveK) {
+        /* A confirmed proposal still costs one canonical B1 append. There is
+         * no target work to amortize, even at perfect acceptance. Use the
+         * ordinary loop; do not enable taps, sync, or call the draft. */
+        memset(stats, 0, sizeof *stats);
+        [_trace removeAllObjects];
+        Q4SpecRunner *plain = [[Q4SpecRunner alloc] initWithTarget:_target draft:nil
+            targetIdentity:_targetIdentity draftIdentity:_draftIdentity draftName:_draftName artifactSHA256:_sha];
+        Q4SpecStats s;
+        if (![plain generatePlain:prompt count:count options:o output:out stats:&s error:error]) return NO;
+        stats->stop = s.stop; stats->n_tokens = s.n_tokens;
+        stats->rounds = stats->no_draft_rounds = stats->adaptive_b1_rounds = s.target_decode_passes;
+        stats->target_prefill_passes = s.target_prefill_passes;
+        stats->target_decode_passes = stats->verified_inputs = stats->verify_count[1] = s.target_decode_passes;
+        stats->emitted = s.n_tokens - 1;
+        stats->prefill_s = s.prefill_s; stats->decode_s = s.decode_s;
+        return YES;
+    }
     memset(stats, 0, sizeof *stats); [_trace removeAllObjects]; _tracing = o.trace;
     _stats = stats; _cbError = nil; _nPrompt = _nEmitted = 0; _prompt = _emitted = NULL; _committed = count;
     BOOL ok = [self runSpeculative:prompt count:count options:o output:out error:error];
@@ -215,7 +265,8 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     _captureOn = YES;
     if (![_draft resetWithError:&err]) { if (error) *error = where(err, @"drafter reset"); return NO; }
     uint32_t first = 0;
-    const uint32_t tile = MIN((uint32_t)Q4_SPEC_PREFILL_TILE, _target.prefillTileLimit);
+    const uint32_t tile = o.causalTarget ? _target.prefillTileLimit :
+        MIN((uint32_t)Q4_SPEC_PREFILL_TILE, _target.prefillTileLimit);
     for (uint32_t s = 0; s < count;) {
         const uint32_t n = MIN(tile, count - s); const BOOL last = s + n == count;
         if (![_target append:prompt + s count:n logits:NULL greedy:last ? &first : NULL error:&err]) { if (error) *error = where(err, [NSString stringWithFormat:@"target prefill chunk at %u", s]); return NO; }
@@ -233,14 +284,16 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     for (uint32_t i = 0; i < count; ++i) prompt32[i] = (int32_t)prompt[i];
 
     static const sd_component_ops target_ops = {.begin = NULL, .resolve = ops_resolve_target};
-    sd_ledger *ledger = sd_ledger_create();
-    status = ledger ? sd_ledger_add(ledger, "target", SD_ROLE_TARGET, &target_ops, (__bridge void *)self) : SD_ERR_STATE;
+    sd_ledger *ledger = o.causalTarget ? NULL : sd_ledger_create();
+    status = o.causalTarget ? SD_OK :
+        ledger ? sd_ledger_add(ledger, "target", SD_ROLE_TARGET, &target_ops, (__bridge void *)self) : SD_ERR_STATE;
     sd_decode_result res = {0};
     if (status == SD_OK) {
         sd_decode_args args = {.target = &target, .draft = &draft, .ledger = ledger,
             .limits = {.eos = o.eos, .n_eos = o.n_eos, .max_new = o.max_new, .max_positions = capacity},
             .k = o.k, .prompt = prompt32, .n_prompt = count, .first_token = (int32_t)first, .committed = count,
-            .out = out32, .out_capacity = o.max_new};
+            .out = out32, .out_capacity = o.max_new,
+            .advance_committed = o.causalTarget ? cb_advance : NULL, .observe_round = cb_observe, .adaptive_k = o.adaptiveK};
         t0 = now_s();
         status = sd_decode(&args, &res);
         stats->decode_s = now_s() - t0;
@@ -252,6 +305,10 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     stats->stop = res.stop; stats->n_tokens = res.n_tokens;
     stats->rounds = res.stats.rounds; stats->drafted = res.stats.drafted; stats->matched = res.stats.matched;
     stats->emitted = res.stats.emitted; stats->verified_inputs = res.stats.verified_inputs;
+    stats->adaptive_fallbacks = res.stats.adaptive_fallbacks;
+    stats->adaptive_b1_rounds = res.stats.adaptive_b1_rounds;
+    stats->adaptive_probe_rounds = res.stats.adaptive_probe_rounds;
+    stats->adaptive_reenables = res.stats.adaptive_reenables;
     stats->context_length = _draft.contextLength;
     for (uint64_t i = 0; i < res.n_tokens; ++i) out[i] = (uint32_t)out32[i];
     free(buf);
