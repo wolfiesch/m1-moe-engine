@@ -139,8 +139,15 @@ static void update_rows(device const float *qkv, device const float *gates, devi
     }
 }
 
-// Eight lanes own consecutive 16-key slices of one column. Pass the running
-// accumulator between slices rather than summing independently rounded dots.
+static inline float shard_sum(float x) {
+    x += simd_shuffle_xor(x, ushort(4));
+    x += simd_shuffle_xor(x, ushort(8));
+    return x + simd_shuffle_xor(x, ushort(16));
+}
+
+// Eight lanes own consecutive 16-key slices of one column. Each slice forms
+// its own dot; a butterfly over lanes 4, 8 and 16 apart sums the slices, so
+// every shard holds the same bits for the update and the output.
 template <bool Capture>
 static void update_sharded(device const float *qkv, device const float *gates, device float *state,
                            device float *core, constant q4_deltanet_shape &s, uint tokens,
@@ -164,11 +171,9 @@ static void update_sharded(device const float *qkv, device const float *gates, d
         const ulong gate = 2 * (ulong(t) * s.value_heads + h);
         const float decay = gates[gate + 1];
         float kv = 0;
-        for (uint part = 0; part < 8; ++part) {
 #define DOT(i) kv = fma(local[i] * decay, k[i], kv);
-            if (shard == part) { D16(DOT) }
-            kv = simd_shuffle(kv, ushort(4 * part + lane % 4));
-        }
+        D16(DOT)
+        kv = shard_sum(kv);
         const float d = (row[2 * keyWidth + col] - kv) * gates[gate];
 #define NEXT(i) local[i] = fma(k[i], d, local[i] * decay);
         D16(NEXT)
@@ -178,12 +183,10 @@ static void update_sharded(device const float *qkv, device const float *gates, d
             D16(SNAP)
         }
         float y = 0;
-        for (uint part = 0; part < 8; ++part) {
 #define OUT(i) y = fma(local[i], q[i], y);
-            if (shard == part) { D16(OUT) }
-            y = simd_shuffle(y, ushort(4 * part + lane % 4));
-        }
-        if (shard == 7) core[ulong(t) * valueWidth + col] = y;
+        D16(OUT)
+        y = shard_sum(y);
+        if (shard == 0) core[ulong(t) * valueWidth + col] = y;
     }
 #define STORE(i) state[base + ulong(i) * s.value_dim] = local[i];
     D16(STORE)
