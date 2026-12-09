@@ -17,11 +17,13 @@
  * it is exposed. Payload is never scanned at open. */
 enum {
     PLANE_ALIGN = 256, MAX_LAYERS = 1024, MAX_EXPERTS = 1 << 16, MAX_DIM = 1 << 20,
-    PLANE_CHUNK = 16384, FIXED_HEADER = 56, JSON_BASE_LIMIT = 16 * 1024 * 1024
+    PLANE_CHUNK = 16384, FIXED_HEADER = 56, JSON_BASE_LIMIT = 16 * 1024 * 1024,
+    SPLIT_V1 = 1, SPLIT_V2 = 2, BASE_VERSION = 1, BASE_KIND_EXPERTS = 2
 };
 static const char FORMAT_NAME[] = "m1moe-bitplanes";
 static const char BASE_FORMAT_NAME[] = "m1moe-pack";
 static const unsigned char MAGIC[8] = {'M', '1', 'M', 'O', 'E', 'B', 'P', 0};
+static const unsigned char BASE_MAGIC[8] = {'M', '1', 'M', 'O', 'E', 'P', 'K', 0};
 
 struct layer {
     uint32_t layer, mtp, present;
@@ -36,7 +38,7 @@ struct q4bp {
 };
 struct ctx { char *err; size_t err_size; };
 struct expect {
-    uint32_t layer, mtp, slot, present;
+    uint32_t layer, mtp, slot, present, version;
     const uint32_t *ids;
     const char *base_file;
     char base_pack_hex[33];
@@ -95,15 +97,24 @@ static uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
 /* --------------------------------------------------------------------------------------- geometry */
 
-static bool derive(uint32_t hidden, uint32_t inter, uint32_t experts, q4bp_geometry *g) {
+static q4bp_range append_plane(uint64_t *end, uint64_t bytes) {
+    const uint64_t offset = align_up(*end, PLANE_ALIGN);
+    *end = offset + bytes;
+    return (q4bp_range){offset, bytes};
+}
+
+static bool derive(uint32_t version, uint32_t hidden, uint32_t inter, uint32_t experts, q4bp_geometry *g) {
     memset(g, 0, sizeof *g);
     if (!hidden || !inter || !experts || hidden > MAX_DIM || inter > MAX_DIM || experts > MAX_EXPERTS ||
         hidden % Q4BP_GROUP_SIZE || inter % Q4BP_GROUP_SIZE) return false;
+    const bool compact = version == SPLIT_V2;
     g->experts = experts;
     g->hidden = hidden;
     g->inter = inter;
     g->group = Q4BP_GROUP_SIZE;
     g->plane_bits = Q4BP_PLANE_BITS;
+    g->lo_bits = compact ? 1 : 2;
+    g->scale_format = compact ? Q4BP_SCALE_U8_SUPERSCALE : Q4BP_SCALE_F16;
     q4bp_matrix *const mats[2] = {&g->gate_up, &g->down};
     const uint32_t rows[2] = {2 * inter, hidden}, cols[2] = {hidden, inter};
     uint64_t hi = 0, lo = 0, base = 0;
@@ -112,31 +123,26 @@ static bool derive(uint32_t hidden, uint32_t inter, uint32_t experts, q4bp_geome
         m->rows = rows[i];
         m->cols = cols[i];
         const uint64_t plane = (uint64_t)rows[i] * cols[i] / 4;
-        const uint64_t sb = (uint64_t)rows[i] * (cols[i] / Q4BP_GROUP_SIZE) * 2;
-        hi = align_up(hi, PLANE_ALIGN);
-        m->hi = (q4bp_range){hi, plane};
-        hi += plane;
-        hi = align_up(hi, PLANE_ALIGN);
-        m->scale = (q4bp_range){hi, sb};
-        hi += sb;
-        hi = align_up(hi, PLANE_ALIGN);
-        m->bias = (q4bp_range){hi, sb};
-        hi += sb;
-        m->lo = (q4bp_range){lo, plane};
-        lo += plane;
-        base = align_up(base, PLANE_ALIGN);
-        g->base_q[i] = (q4bp_range){base, 2 * plane};
-        base += 2 * plane;
-        base = align_up(base, PLANE_ALIGN);
-        g->base_scale[i] = (q4bp_range){base, sb};
-        base += sb;
-        base = align_up(base, PLANE_ALIGN);
-        g->base_bias[i] = (q4bp_range){base, sb};
-        base += sb;
+        const uint64_t groups = (uint64_t)rows[i] * (cols[i] / Q4BP_GROUP_SIZE);
+        const uint64_t sb = groups * (compact ? 1 : 2);
+        m->hi = append_plane(&hi, plane);
+        m->scale = append_plane(&hi, sb);
+        m->bias = append_plane(&hi, sb);
+        if (compact) {
+            m->scale_max = append_plane(&hi, 2 * (uint64_t)rows[i]);
+            m->bias_max = append_plane(&hi, 2 * (uint64_t)rows[i]);
+        }
+        m->lo = (q4bp_range){lo, compact ? plane / 2 : plane};
+        lo += m->lo.bytes;
+        g->base_q[i] = append_plane(&base, 2 * plane);
+        g->base_scale[i] = append_plane(&base, 2 * groups);
+        g->base_bias[i] = append_plane(&base, 2 * groups);
     }
     g->hi_first = g->lo_first = Q4BP_PAGE_BYTES;
     g->hi_record_bytes = align_up(hi, PLANE_ALIGN);
-    g->hi_stride = align_up(g->hi_record_bytes, Q4BP_PAGE_BYTES);
+    g->expert_align = compact && (experts * g->hi_record_bytes) % Q4BP_PAGE_BYTES == 0 ?
+        PLANE_ALIGN : Q4BP_PAGE_BYTES;
+    g->hi_stride = align_up(g->hi_record_bytes, g->expert_align);
     g->lo_blob_bytes = lo;
     g->lo_stride = align_up(lo, Q4BP_PAGE_BYTES);
     g->base_blob_bytes = align_up(base, PLANE_ALIGN);
@@ -144,11 +150,27 @@ static bool derive(uint32_t hidden, uint32_t inter, uint32_t experts, q4bp_geome
     return true;
 }
 
+/* Both sidecar headers and the manifest geometry repeat the same encoding. v1 omits these fields. */
+static bool encoding_matches(const mj_doc *d, const mj_token *obj, const q4bp_geometry *g) {
+    if (!eq(d, obj, "plane_bits", g->plane_bits)) return false;
+    if (g->scale_format == Q4BP_SCALE_U8_SUPERSCALE)
+        return eq(d, obj, "hi_bits", g->plane_bits) && eq(d, obj, "lo_bits", g->lo_bits) &&
+               streq(d, obj, "scale_format", "u8_superscale") && eq(d, obj, "expert_align", g->expert_align);
+    return !mj_key(d, obj, "hi_bits") && !mj_key(d, obj, "lo_bits") &&
+           !mj_key(d, obj, "scale_format") && !mj_key(d, obj, "expert_align");
+}
+
+static bool hi_ranges_match(const mj_doc *d, const mj_token *obj, const q4bp_matrix *m, bool compact) {
+    return pair_eq(d, obj, "hi", m->hi) && pair_eq(d, obj, "scale", m->scale) && pair_eq(d, obj, "bias", m->bias) &&
+           (!compact || (pair_eq(d, obj, "scale_max", m->scale_max) && pair_eq(d, obj, "bias_max", m->bias_max)));
+}
+
 static bool geometry_matches(const mj_doc *d, const mj_token *geo, const q4bp_geometry *g) {
     const mj_token *hi = mj_key(d, geo, "hi"), *lo = mj_key(d, geo, "lo"), *ts = mj_key(d, geo, "tensors");
     const mj_token *base = mj_key(d, geo, "base"), *bts = mj_key(d, base, "tensors");
+    const bool compact = g->scale_format == Q4BP_SCALE_U8_SUPERSCALE;
     if (!mj_is(geo, MJ_OBJECT) || !mj_is(ts, MJ_OBJECT) || ts->size != 2 || !mj_is(bts, MJ_OBJECT) || bts->size != 2 ||
-        !eq(d, geo, "plane_bits", g->plane_bits) || !eq(d, geo, "group", g->group) ||
+        !encoding_matches(d, geo, g) || !eq(d, geo, "group", g->group) ||
         !eq(d, geo, "hidden", g->hidden) || !eq(d, geo, "inter", g->inter) || !eq(d, geo, "experts", g->experts) ||
         !eq(d, hi, "first", g->hi_first) || !eq(d, hi, "record_bytes", g->hi_record_bytes) ||
         !eq(d, hi, "stride", g->hi_stride) || !eq(d, hi, "file_bytes", g->hi_first + (uint64_t)g->experts * g->hi_stride) ||
@@ -159,9 +181,9 @@ static bool geometry_matches(const mj_doc *d, const mj_token *geo, const q4bp_ge
     const q4bp_matrix *const mats[2] = {&g->gate_up, &g->down};
     for (int i = 0; i < 2; ++i) {
         const mj_token *t = mj_key(d, ts, names[i]), *b = mj_key(d, bts, names[i]);
-        if (!mj_is(t, MJ_OBJECT) || t->size != 6 || !eq(d, t, "rows", mats[i]->rows) || !eq(d, t, "cols", mats[i]->cols) ||
-            !pair_eq(d, t, "hi", mats[i]->hi) || !pair_eq(d, t, "scale", mats[i]->scale) ||
-            !pair_eq(d, t, "bias", mats[i]->bias) || !pair_eq(d, t, "lo", mats[i]->lo) ||
+        if (!mj_is(t, MJ_OBJECT) || t->size != (compact ? 8u : 6u) ||
+            !eq(d, t, "rows", mats[i]->rows) || !eq(d, t, "cols", mats[i]->cols) ||
+            !hi_ranges_match(d, t, mats[i], compact) || !pair_eq(d, t, "lo", mats[i]->lo) ||
             !mj_is(b, MJ_OBJECT) || b->size != 3 || !pair_eq(d, b, "q", g->base_q[i]) ||
             !pair_eq(d, b, "scale", g->base_scale[i]) || !pair_eq(d, b, "bias", g->base_bias[i])) return false;
     }
@@ -173,10 +195,11 @@ static bool geometry_matches(const mj_doc *d, const mj_token *geo, const q4bp_ge
 static bool header_meta_matches(const mj_doc *d, uint32_t kind, const struct expect *x, const q4bp_geometry *g) {
     const mj_token *root = d->tokens;
     const bool hi = kind == Q4BP_KIND_HI;
+    const bool compact = g->scale_format == Q4BP_SCALE_U8_SUPERSCALE;
     const mj_token *ts = mj_key(d, root, "tensors"), *ids = mj_key(d, root, "expert_ids");
     if (!mj_is(root, MJ_OBJECT) || !eq(d, root, "layer", x->layer) || !bool_is(mj_key(d, root, "mtp"), x->mtp != 0) ||
         !eq(d, root, "slot", x->slot) || !eq(d, root, "experts", g->experts) || !eq(d, root, "hidden", g->hidden) ||
-        !eq(d, root, "inter", g->inter) || !eq(d, root, "group", g->group) || !eq(d, root, "plane_bits", g->plane_bits) ||
+        !eq(d, root, "inter", g->inter) || !eq(d, root, "group", g->group) || !encoding_matches(d, root, g) ||
         !eq(d, root, "first_offset", hi ? g->hi_first : g->lo_first) ||
         !eq(d, root, "stride", hi ? g->hi_stride : g->lo_stride) ||
         !eq(d, root, hi ? "record_bytes" : "blob_bytes", hi ? g->hi_record_bytes : g->lo_blob_bytes) ||
@@ -191,13 +214,28 @@ static bool header_meta_matches(const mj_doc *d, uint32_t kind, const struct exp
     const q4bp_matrix *const mats[2] = {&g->gate_up, &g->down};
     for (int i = 0; i < 2; ++i) {
         const mj_token *t = mj_key(d, ts, names[i]);
-        if (!mj_is(t, MJ_OBJECT) || t->size != (hi ? 5u : 3u) || !eq(d, t, "rows", mats[i]->rows) ||
-            !eq(d, t, "cols", mats[i]->cols)) return false;
-        if (hi ? !pair_eq(d, t, "hi", mats[i]->hi) || !pair_eq(d, t, "scale", mats[i]->scale) ||
-                 !pair_eq(d, t, "bias", mats[i]->bias)
-               : !pair_eq(d, t, "lo", mats[i]->lo)) return false;
+        if (!mj_is(t, MJ_OBJECT) || t->size != (hi ? (compact ? 7u : 5u) : 3u) ||
+            !eq(d, t, "rows", mats[i]->rows) || !eq(d, t, "cols", mats[i]->cols)) return false;
+        if (!(hi ? hi_ranges_match(d, t, mats[i], compact) : pair_eq(d, t, "lo", mats[i]->lo))) return false;
     }
     return true;
+}
+
+static int read_header_page(const struct ctx *c, const char *rel, int fd, uint64_t actual,
+                            const unsigned char magic[8], uint32_t version, uint32_t kind,
+                            const unsigned char id[16], unsigned char header[Q4BP_PAGE_BYTES]) {
+    int rc = pf_pread(fd, header, Q4BP_PAGE_BYTES, 0);
+    if (rc) return fail(c, rc, "%s: cannot read the header page", rel);
+    const size_t crc_pos = Q4BP_PAGE_BYTES - 4;
+    if (crc32(0, header, (uInt)crc_pos) != le32(header + crc_pos)) return fail(c, Q4BP_CHECKSUM, "%s: header CRC mismatch", rel);
+    const uint32_t len = le32(header + 48);
+    if (memcmp(header, magic, 8) || le32(header + 8) != version || le32(header + 12) != kind ||
+        memcmp(header + 16, id, 16) || le64(header + 32) != actual || le64(header + 40) != Q4BP_PAGE_BYTES ||
+        !len || len > crc_pos - FIXED_HEADER || le32(header + 52))
+        return fail(c, Q4BP_INVALID, "%s: header magic, version, kind, ID, size or metadata length is wrong", rel);
+    for (size_t z = FIXED_HEADER + len; z < crc_pos; ++z)
+        if (header[z]) return fail(c, Q4BP_INVALID, "%s: header padding is not zero", rel);
+    return Q4BP_OK;
 }
 
 static int open_data(const struct ctx *c, int dirfd, const char *rel, uint32_t kind, uint64_t expected,
@@ -208,19 +246,10 @@ static int open_data(const struct ctx *c, int dirfd, const char *rel, uint32_t k
     if (actual != expected) return fail(c, Q4BP_INVALID, "%s: size %llu != expected %llu", rel,
                                         (unsigned long long)actual, (unsigned long long)expected);
     unsigned char header[Q4BP_PAGE_BYTES];
-    rc = pf_pread(*fd, header, sizeof header, 0);
-    if (rc) return fail(c, rc, "%s: cannot read the header page", rel);
-    const size_t crc_pos = sizeof header - 4;
-    if (crc32(0, header, (uInt)crc_pos) != le32(header + crc_pos)) return fail(c, Q4BP_CHECKSUM, "%s: header CRC mismatch", rel);
-    const uint32_t len = le32(header + 48);
-    if (memcmp(header, MAGIC, 8) || le32(header + 8) != Q4BP_VERSION || le32(header + 12) != kind ||
-        memcmp(header + 16, split_id, 16) || le64(header + 32) != actual || le64(header + 40) != Q4BP_PAGE_BYTES ||
-        !len || len > crc_pos - FIXED_HEADER || le32(header + 52))
-        return fail(c, Q4BP_INVALID, "%s: header magic, version, kind, split_id, size or metadata length is wrong", rel);
-    for (size_t z = FIXED_HEADER + len; z < crc_pos; ++z)
-        if (header[z]) return fail(c, Q4BP_INVALID, "%s: header padding is not zero", rel);
+    rc = read_header_page(c, rel, *fd, actual, MAGIC, x->version, kind, split_id, header);
+    if (rc) return rc;
     mj_doc meta = {0};
-    rc = mj_parse(&meta, (const char *)header + FIXED_HEADER, len);
+    rc = mj_parse(&meta, (const char *)header + FIXED_HEADER, le32(header + 48));
     if (rc) return fail(c, rc, "%s: header metadata is not valid JSON", rel);
     const bool ok = header_meta_matches(&meta, kind, x, g);
     mj_free(&meta);
@@ -236,7 +265,7 @@ static bool name_eq(const mj_doc *d, const mj_token *obj, const char *key, const
 }
 
 static int load_layer(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *d, const mj_token *files,
-                      const mj_token *e, uint32_t index, const unsigned char split_id[16]) {
+                      const mj_token *e, uint32_t index, uint32_t version, const unsigned char split_id[16]) {
     const q4bp_geometry *g = &sc->info.geometry;
     struct layer *L = &sc->layers[index];
     L->hi_fd = L->lo_fd = -1;
@@ -285,7 +314,7 @@ static int load_layer(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *d,
     char rel[2][64];
     snprintf(rel[0], sizeof rel[0], "hi/%s_%02u.bin", mtp ? "mtp" : "layer", layer);
     snprintf(rel[1], sizeof rel[1], "lo/%s_%02u.bin", mtp ? "mtp" : "layer", layer);
-    struct expect x = {.layer = layer, .mtp = mtp, .slot = slot, .present = present, .ids = ids};
+    struct expect x = {.layer = layer, .mtp = mtp, .slot = slot, .present = present, .version = version, .ids = ids};
     char base_file[64];
     snprintf(base_file, sizeof base_file, "experts/%s_%02u.bin", mtp ? "mtp" : "layer", layer);
     x.base_file = base_file;
@@ -348,7 +377,7 @@ static int bind_base(const struct ctx *c, q4bp *sc, const mj_doc *m, const mj_to
     const mj_token *root = b.tokens, *model = mj_key(&b, root, "model"), *ex = mj_key(&b, root, "experts");
     const mj_token *list = mj_key(&b, ex, "files");
     unsigned char id[16];
-    if (!streq(&b, root, "format", BASE_FORMAT_NAME) || !eq(&b, root, "format_version", 1) ||
+    if (!streq(&b, root, "format", BASE_FORMAT_NAME) || !eq(&b, root, "format_version", BASE_VERSION) ||
         !mj_is(mj_key(&b, root, "complete"), MJ_TRUE) || !mj_hex(mj_key(&b, root, "pack_id"), id, 16) ||
         memcmp(id, sc->info.base_pack_id, 16) || !eq(&b, model, "hidden", g->hidden) ||
         !eq(&b, model, "moe_intermediate", g->inter) || !eq(&b, model, "experts", g->experts) ||
@@ -380,9 +409,16 @@ static int bind_base(const struct ctx *c, q4bp *sc, const mj_doc *m, const mj_to
         uint64_t actual;
         rc = pf_open_regular(dirfd, name->text, &base_fd, &actual);
         if (rc) { rc = fail(c, rc, "%s: base expert file cannot be opened", name->text); goto done; }
-        close(base_fd);
         if (actual != Q4BP_PAGE_BYTES + (uint64_t)g->experts * g->base_stride) {
+            close(base_fd);
             rc = fail(c, Q4BP_BASE_MISMATCH, "%s: base expert file size %llu differs", name->text, (unsigned long long)actual);
+            goto done;
+        }
+        unsigned char header[Q4BP_PAGE_BYTES];
+        rc = read_header_page(NULL, name->text, base_fd, actual, BASE_MAGIC, BASE_VERSION, BASE_KIND_EXPERTS, id, header);
+        close(base_fd);
+        if (rc) {
+            rc = fail(c, rc == Q4BP_IO ? rc : Q4BP_BASE_MISMATCH, "%s: invalid base expert file v1 header", name->text);
             goto done;
         }
         if (!u32_array(&b, mj_key(&b, file, "blob_crc32"), g->experts, crc)) {
@@ -413,9 +449,10 @@ static int load(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *m, const
     const mj_token *root = m->tokens, *base = mj_key(m, root, "base"), *model = mj_key(m, root, "model");
     const mj_token *layers = mj_key(m, root, "layers"), *files = mj_key(m, root, "files"), *inv = mj_key(m, root, "inventory");
     q4bp_info *info = &sc->info;
-    uint32_t hidden, inter, experts, base_layers, base_files;
+    uint32_t version, hidden, inter, experts, base_layers, base_files;
     unsigned char split_id[16];
-    if (!mj_is(root, MJ_OBJECT) || !streq(m, root, "format", FORMAT_NAME) || !eq(m, root, "format_version", Q4BP_VERSION) ||
+    if (!mj_is(root, MJ_OBJECT) || !streq(m, root, "format", FORMAT_NAME) ||
+        !get32(m, root, "format_version", &version) || (version != SPLIT_V1 && version != SPLIT_V2) ||
         !mj_is(mj_key(m, root, "complete"), MJ_TRUE) || !mj_hex(mj_key(m, root, "split_id"), split_id, 16) ||
         !mj_hex(mj_key(m, base, "pack_id"), info->base_pack_id, 16) || !get32(m, model, "hidden", &hidden) ||
         !get32(m, model, "moe_intermediate", &inter) || !get32(m, model, "experts", &experts) ||
@@ -424,8 +461,9 @@ static int load(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *m, const
         !mj_is(files, MJ_OBJECT) || files->size != 2 * layers->size || !mj_is(inv, MJ_OBJECT) ||
         !get32(m, inv, "base_expert_files", &base_files) || !eq(m, inv, "covered_expert_files", layers->size) ||
         !eq(m, inv, "base_main_layers", base_layers) || !eq(m, inv, "experts_per_base_file", experts))
-        return fail(c, Q4BP_INVALID, "split_manifest.json: not a complete %s v%d manifest", FORMAT_NAME, Q4BP_VERSION);
-    if (!derive(hidden, inter, experts, &info->geometry) || !geometry_matches(m, mj_key(m, root, "geometry"), &info->geometry))
+        return fail(c, Q4BP_INVALID, "split_manifest.json: not a complete %s v1 or v2 manifest", FORMAT_NAME);
+    if (!derive(version, hidden, inter, experts, &info->geometry) ||
+        !geometry_matches(m, mj_key(m, root, "geometry"), &info->geometry))
         return fail(c, Q4BP_INVALID, "split_manifest.json: geometry differs from the one derived from hidden/inter/experts");
     memcpy(info->split_id, split_id, 16);
     info->layer_count = (uint32_t)layers->size;
@@ -445,7 +483,7 @@ static int load(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *m, const
     const mj_token *e = mj_first(m, layers);
     uint32_t main_count = 0, full = 0;
     for (uint32_t i = 0; i < info->layer_count; ++i, e = mj_next(m, e)) {
-        int rc = load_layer(c, sc, dirfd, m, files, e, i, split_id);
+        int rc = load_layer(c, sc, dirfd, m, files, e, i, version, split_id);
         if (rc) return rc;
         const struct layer *L = &sc->layers[i];
         if (i && (L->mtp < sc->layers[i - 1].mtp || (L->mtp == sc->layers[i - 1].mtp && L->layer <= sc->layers[i - 1].layer)))
@@ -561,6 +599,10 @@ static q4bp_matrix place(const q4bp_matrix *rel, uint64_t hi_base, uint64_t lo_b
     m.hi.offset += hi_base;
     m.scale.offset += hi_base;
     m.bias.offset += hi_base;
+    if (m.scale_max.bytes) {
+        m.scale_max.offset += hi_base;
+        m.bias_max.offset += hi_base;
+    }
     m.lo.offset += lo_base;
     return m;
 }
@@ -647,7 +689,11 @@ static void emit_zeros(struct sink *s, uint64_t n) {
 }
 
 static int rebuild(const q4bp_expert_view *view, const q4bp_geometry *g, struct sink *s) {
-    if (!view || !g || view->hi_fd < 0 || view->lo_fd < 0) return Q4BP_INVALID;
+    if (!view || !g || view->hi_fd < 0 || view->lo_fd < 0 ||
+        g->group != Q4BP_GROUP_SIZE || g->plane_bits != Q4BP_PLANE_BITS) return Q4BP_INVALID;
+    if (g->lo_bits == 1 && g->scale_format == Q4BP_SCALE_U8_SUPERSCALE) return Q4BP_LOSSY;
+    if ((g->lo_bits && g->lo_bits != 2) || (g->scale_format && g->scale_format != Q4BP_SCALE_F16) ||
+        (g->expert_align && g->expert_align != Q4BP_PAGE_BYTES)) return Q4BP_INVALID;
     const q4bp_matrix *const mats[2] = {&view->gate_up, &view->down};
     const q4bp_matrix *const rel[2] = {&g->gate_up, &g->down};
     for (int i = 0; i < 2; ++i) {

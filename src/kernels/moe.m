@@ -284,14 +284,21 @@ static BOOL split_plane(q4bp_range r, q4_u64 bytes, q4_u64 alignment, q4_u64 *en
     return r.offset >= *end && plane((q4_range){r.offset, r.bytes}, bytes, alignment, end);
 }
 
-static BOOL split_matrix(q4bp_matrix m, q4_u32 rows, q4_u32 cols, q4_u64 *hi_end, q4_u64 *lo_end) {
+static BOOL split_matrix(q4bp_matrix m, q4_u32 rows, q4_u32 cols, BOOL superscale,
+                         q4_u64 *hi_end, q4_u64 *lo_end) {
     if (m.rows != rows || m.cols != cols) return NO;
     q4_u64 elements = (q4_u64)rows * cols;
-    q4_u64 meta = elements / Q4BP_GROUP_SIZE * sizeof(q4_f16_bits);
-    return split_plane(m.hi, elements / 4, sizeof(uint16_t), hi_end) &&
-           split_plane(m.scale, meta, sizeof(q4_f16_bits), hi_end) &&
-           split_plane(m.bias, meta, sizeof(q4_f16_bits), hi_end) &&
-           split_plane(m.lo, elements / 4, sizeof(uint16_t), lo_end);
+    q4_u64 meta = elements / Q4BP_GROUP_SIZE;
+    q4_u64 align = superscale ? 256 : sizeof(q4_f16_bits);
+    if (!split_plane(m.hi, elements / 4, align, hi_end) ||
+        !split_plane(m.scale, superscale ? meta : meta * sizeof(q4_f16_bits), align, hi_end) ||
+        !split_plane(m.bias, superscale ? meta : meta * sizeof(q4_f16_bits), align, hi_end) ||
+        !split_plane(m.lo, elements / (superscale ? 8 : 4), superscale ? 1 : sizeof(uint16_t), lo_end))
+        return NO;
+    if (superscale)
+        return split_plane(m.scale_max, (q4_u64)rows * sizeof(q4_f16_bits), align, hi_end) &&
+               split_plane(m.bias_max, (q4_u64)rows * sizeof(q4_f16_bits), align, hi_end);
+    return !(m.scale_max.offset || m.scale_max.bytes || m.bias_max.offset || m.bias_max.bytes);
 }
 
 static BOOL check_split_buffers(M1MoE *moe, const moe_split_buffers *split, q4_u32 tokens) {
@@ -306,13 +313,30 @@ static BOOL check_split_buffers(M1MoE *moe, const moe_split_buffers *split, q4_u
         !contains(split->high_present.length, split->high_present_offset, s.experts * sizeof(q4_u32))))
         return NO;
     const q4bp_geometry *g = split->geometry;
+    BOOL superscale = g->scale_format == Q4BP_SCALE_U8_SUPERSCALE;
+    q4_u64 expert_align = Q4BP_PAGE_BYTES;
+    if (superscale) {
+        if (split->policy != MOE_SPLIT_RESEARCH_ACTUAL_MISSES) return NO;
+        // Records have 256-byte plane alignment, but the whole high layer
+        // must still have a page-sized mapping length.
+        if (g->hi_record_bytes % 256) return NO;
+        if ((g->hi_record_bytes % Q4BP_PAGE_BYTES) * s.experts % Q4BP_PAGE_BYTES == 0)
+            expert_align = 256;
+        if (g->lo_bits != 1 || g->expert_align != expert_align ||
+            g->hi_stride < g->hi_record_bytes || g->hi_stride - g->hi_record_bytes >= expert_align)
+            return NO;
+    } else if (!(g->scale_format == Q4BP_SCALE_F16 && g->lo_bits == Q4BP_PLANE_BITS &&
+                 g->expert_align == Q4BP_PAGE_BYTES) &&
+               (g->scale_format || g->lo_bits || g->expert_align)) {
+        return NO;
+    }
     q4_u64 hi_end = 0, lo_end = 0;
     if (g->experts != s.experts || g->hidden != s.hidden || g->inter != s.intermediate ||
         g->group != Q4BP_GROUP_SIZE || g->plane_bits != Q4BP_PLANE_BITS ||
-        !g->hi_stride || g->hi_stride % Q4BP_PAGE_BYTES ||
+        !g->hi_stride || g->hi_stride % expert_align ||
         !g->lo_stride || g->lo_stride % Q4BP_PAGE_BYTES ||
-        !split_matrix(g->gate_up, 2 * s.intermediate, s.hidden, &hi_end, &lo_end) ||
-        !split_matrix(g->down, s.hidden, s.intermediate, &hi_end, &lo_end) ||
+        !split_matrix(g->gate_up, 2 * s.intermediate, s.hidden, superscale, &hi_end, &lo_end) ||
+        !split_matrix(g->down, s.hidden, s.intermediate, superscale, &hi_end, &lo_end) ||
         hi_end > g->hi_record_bytes || g->hi_record_bytes > g->hi_stride ||
         lo_end > g->lo_blob_bytes || g->lo_blob_bytes > g->lo_stride ||
         split->high_offset % Q4BP_PAGE_BYTES || split->high_offset > split->high.length ||

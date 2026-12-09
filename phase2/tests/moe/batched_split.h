@@ -6,7 +6,8 @@
 static q4bp_matrix make_planes(q4_affine_view m, NSUInteger *hi, NSUInteger *lo) {
     q4_range h = reserve(hi, m.q.bytes/2, 256), s = reserve(hi, m.scale.bytes, 256);
     q4_range b = reserve(hi, m.bias.bytes, 256), l = reserve(lo, m.q.bytes/2, 256);
-    return (q4bp_matrix){m.rows, m.cols, {h.offset,h.bytes}, {s.offset,s.bytes}, {b.offset,b.bytes}, {l.offset,l.bytes}};
+    return (q4bp_matrix){.rows=m.rows, .cols=m.cols, .hi={h.offset,h.bytes},
+                        .scale={s.offset,s.bytes}, .bias={b.offset,b.bytes}, .lo={l.offset,l.bytes}};
 }
 
 static void pack_planes(const uint8_t *src, q4_affine_view m, uint8_t *high, uint8_t *low, q4bp_matrix p) {

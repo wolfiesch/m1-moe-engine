@@ -8,8 +8,10 @@ static const q4bp_geometry geometry = {
     .experts = 256, .hidden = 2048, .inter = 512, .group = 64, .plane_bits = 2,
     .hi_first = Q4BP_PAGE_BYTES, .hi_stride = 983040, .hi_record_bytes = 983040,
     .lo_first = Q4BP_PAGE_BYTES, .lo_stride = 786432, .lo_blob_bytes = 786432,
-    .gate_up = {1024, 2048, {0, 524288}, {524288, 65536}, {589824, 65536}, {0, 524288}},
-    .down = {2048, 512, {655360, 262144}, {917504, 32768}, {950272, 32768}, {524288, 262144}},
+    .gate_up = {.rows=1024, .cols=2048, .hi={0, 524288}, .scale={524288, 65536},
+                .bias={589824, 65536}, .lo={0, 524288}},
+    .down = {.rows=2048, .cols=512, .hi={655360, 262144}, .scale={917504, 32768},
+             .bias={950272, 32768}, .lo={524288, 262144}},
 };
 
 enum { BOTTOM = 1u << (Q4_ROUTER_K - 1) };

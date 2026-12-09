@@ -1,15 +1,16 @@
-# m1moe-bitplanes v1: split storage for the P2 bit-plane opt-in
+# m1moe-bitplanes: split storage for the bit-plane opt-in
 
-A **split** is a sidecar derived from one immutable `m1moe-pack` base pack (`FORMAT.md`). It stores every
-expert's 4-bit weight codes as two 2-bit planes in two different files, so a hot path can keep the **hi2**
-plane resident (plus scales and biases) and stream the **lo2** plane only when it needs the exact weight.
+A **split** is a sidecar derived from one immutable `m1moe-pack` base pack (`FORMAT.md`). It keeps **hi2**
+and affine metadata in one file and streams a refinement plane from another. The default **v1** stores
+**lo2** with the original F16 metadata and can reconstruct the base expert exactly. Opt-in **v2** stores
+**lo1** with compact affine metadata; even with refinement it is lossy.
 The base pack is never modified, rewritten or moved; a split is a separate directory that can be deleted
 and rebuilt at any time. Nothing here changes the base pack's identity or its readers.
 
 Writer and verifier: `phase1/pack/split.py`. C reader: `src/packfmt/bitplanes.c` behind
-`include/q4_bitplanes.h` (frozen ABI v1, `q4bp_*`).
+`include/q4_bitplanes.h` (`q4bp_*`).
 
-## Encoding
+## v1 encoding (default)
 
 Per element, the base pack stores one q4 code `c` (0..15; even element = low nibble). The split writes
 `hi2 = c >> 2` and `lo2 = c & 3`. Each plane is 2-bit packed, least significant bits first, in element
@@ -25,25 +26,45 @@ has one `rows x cols/4` byte hi plane and one lo plane of the same size. Scales 
 `exact` reproduces the base pack's dequantized weight bit for bit. `hi_only` is an approximation owned by the
 consumer; the split only provides the planes.
 
+## v2 encoding (lossy)
+
+The hi2 plane is unchanged. `lo1 = (c >> 1) & 1` drops the lowest q4 bit; element `k` is bit
+`k % 8` of byte `k / 8`, with `cols / 8` bytes per row. V2 compresses each row's F16 group metadata
+using the F16 row maxima `scale_max = max(scale)` and `bias_max = max(abs(bias))`. Scales must be
+finite and nonnegative, and biases must be finite.
+
+| plane | stored group code | reconstructed metadata (fp32) |
+|-------|-------------------|-------------------------------|
+| scale | `u8(clip(rint(255 * scale / scale_max), 0, 255))` | `scale_u8 * (scale_max / 255)` |
+| bias  | `i8(clip(rint(127 * bias / bias_max), -127, 127))` | `bias_i8 * (bias_max / 127)` |
+
+`rint` rounds ties to even. A zero maximum (including an all-negative-zero row) is stored as F16
+positive zero, and its group codes are all zero; no division is performed. The two maxima planes
+have one little-endian F16 value per row. With the reconstructed scale and bias, v2 uses
+`(4 * hi2 + 2 * lo1 + 0.5) * scale + bias` when lo1 is present (`refined`) and
+`(4 * hi2 + 1.5) * scale + bias` otherwise (`hi_only`). Neither mode reconstructs base Q4 exactly.
+
 ## Files
 
 ```
 <split>/split_manifest.json
-<split>/hi/layer_LL.bin   <split>/hi/mtp_00.bin      resident side: hi2 + scale + bias, per expert
-<split>/lo/layer_LL.bin   <split>/lo/mtp_00.bin      streamed side: pure lo2, per expert
+<split>/hi/layer_LL.bin   <split>/hi/mtp_00.bin      hi2 + affine metadata, per expert
+<split>/lo/layer_LL.bin   <split>/lo/mtp_00.bin      pure lo2 (v1) or lo1 (v2), per expert
 ```
 
 One hi and one lo file per covered base expert file (`layer_LL` main layers, `mtp_00` the MTP block). Both
-use the base pack's file discipline: a 16384-byte header page (magic `M1MOEBP\0`, version 1, `kind` 4 = hi /
-5 = lo, `split_id` in the id slot, declared file size, JSON metadata, zero fill, trailing CRC32 of the page),
-then `experts` page-aligned slots starting at byte 16384. Expert `e` of a file lives at
-`16384 + e * stride`, so any expert is one `pread` (`stride` is a multiple of 16384 for mmap and direct I/O).
-Bytes between a record and the end of its slot are zero. In a sparse split the slots of absent experts stay
-zero (file holes) and have no checksums.
+use the base pack's file discipline: a 16384-byte header page (magic `M1MOEBP\0`, `kind` 4 = hi /
+5 = lo, `split_id` in the id slot, declared file size, JSON metadata, zero fill, trailing CRC32 of the page).
+The header version must match the manifest version. Expert `e` lives at `16384 + e * stride`.
+The whole expert region is page-aligned in both versions; strides are page multiples in v1 and for lo
+in v2. The v2 hi stride uses 256-byte alignment when `experts * hi_record_bytes` is a multiple of 16384,
+otherwise it rounds up to 16384. Here `hi_record_bytes` already includes final 256-byte rounding.
+Bytes between planes or after the record within its slot are zero. Absent expert slots stay zero
+(file holes) and have no checksums, but still count toward the logical file size.
 
 Per-expert layout, derived from `hidden`, `moe_intermediate` and `experts` (nothing is read from disk to
 derive it; the manifest repeats it and readers refuse a mismatch). Real model (`hidden` 2048, `inter` 512,
-256 experts):
+256 experts), v1:
 
 | item                            | hi record (`record_bytes` 983040, stride 983040)       | lo blob (`blob_bytes` 786432, stride 786432) |
 |---------------------------------|---------------------------------------------------------|-----------------------------------------------|
@@ -55,12 +76,30 @@ is `40 * (251674624 + 201342976)` = 18120704000 bytes (16.9 GiB) plus MTP when t
 453017600 bytes. Rebuilding the base blob from `hi + scale + bias` and `lo` reproduces the base's
 `stride`-byte expert blob exactly, padding included.
 
+The v2 hi tensor ranges occur in order `hi`, `scale`, `bias`, `scale_max`, `bias_max`, first for
+`gate_up`, then `down`. Every hi range starts on a 256-byte boundary; lo ranges are concatenated.
+For the same model:
+
+| item | hi record (`record_bytes` 897024, stride 897024) | lo blob (`blob_bytes` 393216, stride 393216) |
+|------|--------------------------------------------------|---------------------------------------------|
+| gate_up (1024 x 2048) | hi 0 / 524288, scale 524288 / 32768, bias 557056 / 32768, scale_max 589824 / 2048, bias_max 591872 / 2048 | lo 0 / 262144 |
+| down (2048 x 512) | hi 593920 / 262144, scale 856064 / 16384, bias 872448 / 16384, scale_max 888832 / 4096, bias_max 892928 / 4096 | lo 262144 / 131072 |
+
+The v2 hi and lo files are 229654528 and 100679680 bytes per layer including header pages. A full
+40-layer v2 split is 13213368320 bytes of layer files, plus MTP when present.
+
 ## split_manifest.json
 
 Canonical JSON written last (atomic rename), so a directory without it is incomplete. Keys: `format`
 (`m1moe-bitplanes`), `format_version`, `complete`, `split_id`, `scope`, `inventory`, `base`, `model`,
 `alignment`, `planes` (bit order, decode rules), `geometry`, `files` (`bytes`, `kind`, `sha256` per file),
 `layers`, `build` (informational, excluded from identity).
+
+In v2, `geometry` and both layer header JSON objects add `hi_bits: 2`, `lo_bits: 1`,
+`scale_format: "u8_superscale"`, and `expert_align: 256` or `16384`. They retain `plane_bits: 2`.
+The v2 geometry and hi headers include `scale_max` and `bias_max` tensor ranges; lo headers only
+describe the lo ranges. The v2 `planes` object describes `refined` and `hi_only` and has no `exact` rule.
+V1 does not gain any of these fields, and its wire layout and `split_id` are unchanged.
 
 `layers[]` is ordered main layers ascending, then `mtp_00`: `layer`, `mtp`, `slot` (index in this list),
 `hi_file`, `lo_file`, `expert_ids` (strictly ascending), `experts_present`, `hi_crc32[]` / `lo_crc32[]`
@@ -98,34 +137,39 @@ reports `base_verified = 0`. Neither re-hashes whole base files unless asked (`v
 ```
 split.py convert --pack <base pack dir> --out <new dir>
                  [--layers all|0,1,..] [--with-mtp] [--experts all|3,7,..] [--jobs N] [--min-free-gib G]
+                 [--scale-format f16|u8_superscale] [--lo-bits 2|1]
 split.py verify  --pack <base pack dir> --split <split dir>
                  [--experts-per-layer all|N] [--seed S] [--base-sha256] [--report report.json]
 ```
 
-`convert` reads the base only (one expert blob per `pread`), checks each blob against the base manifest CRC32
-before use, proves its rebuild equals that CRC32 before writing, writes `*.partial` then renames, fsyncs, and
-refuses a non-empty `--out` or a volume with less than the output size plus `--min-free-gib` (default 50).
-A failed run leaves `*.partial` files and no `split_manifest.json`; delete the directory and rerun. Output
-bytes do not depend on `--jobs`. `--layers` selects main layers (`--with-mtp` adds `mtp_00`); with
-`--layers all` the MTP file follows the base. `--experts` makes sparse files (`expert_subset`).
+`convert` reads the base only (one expert blob per `pread`) and checks each blob against the base manifest
+CRC32 before use. V1 also checks the CRC32 of the rebuilt blob before writing. Use
+`--scale-format u8_superscale --lo-bits 1` to opt into v2; the default is `--scale-format f16 --lo-bits 2`,
+and mixed profiles are rejected. `convert` writes `*.partial`, fsyncs and renames, and refuses a non-empty
+`--out`. The disk guard budgets both header pages per layer and the slot strides of present experts plus
+`--min-free-gib` (default 50); the command reports logical layer-file bytes, including sparse holes.
+A failed run lacks a complete `split_manifest.json`. Layer-file bytes do not depend on `--jobs`.
+`--layers` selects main layers (`--with-mtp` adds `mtp_00`); with `--layers all` the MTP file follows
+the base. `--experts` makes sparse files (`expert_subset`).
 
-`verify` checks: base manifest validity; geometry re-derived from `hidden`/`inter`; scope and inventory;
-base binding; `split_id` re-derived; file inventory (no stray, missing or `.partial` files); per file size,
-header CRC, kind, `split_id`, layer and expert list; per expert hi/lo CRC32; zero page padding and zero
-holes; and a byte-exact rebuild of each base blob with an independent bit-arithmetic unpacker (no shared
-tables with the writer), compared with the base file bytes and the base manifest CRC32. Exit 0 = all pass,
-1 = a check failed, 2 = unusable input.
+`verify` checks the manifest and base bindings, re-derived geometry and `split_id`, file inventory, each
+file header (including version and geometry), selected expert hi/lo CRC32s, record and stride padding,
+and zero holes. V1 byte-exactly rebuilds selected base blobs with an independent unpacker. V2 instead
+checks the base blob's CRC32 and verifies both bit planes against source nibbles and the compact metadata
+against the source F16 groups with independent integer round-to-even arithmetic. This detects payloads
+that have fresh checksums but do not match the bound source. Exit 0 = all pass, 1 = a check failed,
+2 = unusable input.
 
 ## C reader (`include/q4_bitplanes.h`)
 
 `q4bp_open` validates the manifest, every file header page, size, kind, `split_id` and the full geometry
 before exposing an offset, and never scans payload. Views expose borrowed `pread`-only fds and absolute
-page-aligned ranges: `q4bp_layer` (whole-file expert regions for mmap), `q4bp_expert` (one hi record, one lo
-blob, matrix offsets, stored CRC32s), `q4bp_expert_by_key` / `q4bp_key` (dense key `slot * experts + expert`),
-`q4bp_has_expert`, `q4bp_metadata_bytes`. `q4bp_verify_expert`, `q4bp_rebuild_base_expert` and
-`q4bp_verify_roundtrip` are bounded `pread` checks (scratch at most 1 MiB). Error codes below 6 match
-`PACKFMT_*`; `Q4BP_BASE_MISMATCH` (6) means the split was not derived from the given base pack. The inline
-helpers `q4bp_code`, `q4bp_spread2` and `q4bp_merge4` define the bit order for shader and CPU ports.
+ranges: `q4bp_layer` (page-aligned expert regions for mmap), `q4bp_expert` (one hi record, one lo blob,
+matrix offsets, stored CRC32s), `q4bp_expert_by_key` / `q4bp_key` (dense key `slot * experts + expert`),
+`q4bp_has_expert`, and `q4bp_metadata_bytes`. A v2 hi expert offset need not be page-aligned.
+`q4bp_verify_expert` checks stored CRC32s. `q4bp_rebuild_base_expert` and `q4bp_verify_roundtrip` are
+v1-only and return `Q4BP_LOSSY` for v2. `Q4BP_BASE_MISMATCH` means the split was not derived
+from the given base pack. Inline bit helpers in `q4_bitplanes.h` define the bit order for shader and CPU ports.
 
 The Metal bitcache maps each validated `hi_experts` region read-only as one
 buffer per dense sidecar slot, with expert 0 at buffer offset 0. It does not
