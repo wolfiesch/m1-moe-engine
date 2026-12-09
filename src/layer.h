@@ -69,11 +69,12 @@ BOOL q4_layer_encode_mode(id<MTLCommandBuffer> command, const q4_layer_model *mo
     q4_layer_gpu_range range, NSError **error);
 
 /* Exact split recovery: stop after actual routing. Keep the same frame
- * resources untouched through completion and q4_layer_encode_routed. */
+ * resources untouched through completion and q4_layer_encode_routed, whose
+ * batched candidate applies to tiles of at least four rows. */
 BOOL q4_layer_encode_router(id<MTLCommandBuffer> command, const q4_layer_model *model,
     const q4_layer_frame *frame, hc_tile tile, q4_u32 first_token, hc_slice input,
     hc_slice attention_read, q4_layer_gpu_range range, NSError **error);
 BOOL q4_layer_encode_routed(id<MTLCommandBuffer> command, const q4_layer_model *model,
     const q4_layer_frame *frame, hc_tile tile, hc_slice output, const moe_split_buffers *split,
-    q4_layer_gpu_range range, NSError **error);
+    BOOL batched, q4_layer_gpu_range range, NSError **error);
 #endif

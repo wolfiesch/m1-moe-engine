@@ -912,7 +912,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                 split.high_present = nil;
                 split.high_present_offset = 0;
                 range.start = MTLCounterDontSample;
-                if (!q4_layer_encode_routed(cb,&model,&frame,tile,whole(_residual[cur^1]),&split,range,error)) return NO;
+                if (!q4_layer_encode_routed(cb,&model,&frame,tile,whole(_residual[cur^1]),&split,_options.batchedMoE,range,error)) return NO;
                 if (layer+1 != _layerCount && layer+1-segmentFirst == segment) {
                     if (![self finishEventRecovery:cb routerEvent:routerEvent lowEvent:lowEvent first:segmentFirst
                                                end:layer+1 work:routeWork tokens:tile.tokens timing:timing error:error]) return NO;
@@ -933,7 +933,7 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                 if (status) return cache_error(error,@"Binding exact layer snapshot",status);
                 const moe_split_buffers split = [self splitAtLayer:layer ready:q4_bitcache_ready_buffer(snapshot)];
                 range = [self range:rangeID timing:&timing];
-                if (!q4_layer_encode_routed(cb,&model,&frame,tile,whole(_residual[cur^1]),&split,range,error)) return NO;
+                if (!q4_layer_encode_routed(cb,&model,&frame,tile,whole(_residual[cur^1]),&split,_options.batchedMoE,range,error)) return NO;
                 if (layer+1 != _layerCount) {
                     if (![self finishRecoveryCommand:cb snapshot:snapshot timing:timing error:error]) return NO;
                     q4_bitcache_release(snapshot); snapshot = NULL;

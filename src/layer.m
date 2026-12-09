@@ -134,12 +134,15 @@ BOOL q4_layer_encode_router(id<MTLCommandBuffer> command, const q4_layer_model *
 }
 
 BOOL q4_layer_encode_routed(id<MTLCommandBuffer> command, const q4_layer_model *m, const q4_layer_frame *f,
-    hc_tile tile, hc_slice output, const moe_split_buffers *split, q4_layer_gpu_range range, NSError **error) {
+    hc_tile tile, hc_slice output, const moe_split_buffers *split, BOOL batched, q4_layer_gpu_range range,
+    NSError **error) {
     id<MTLComputeCommandEncoder> e = q4_layer_compute_encoder(command, range, YES, YES);
     if (!e) return invalid(@"Could not begin exact recovery expert encoder", error);
     moe_buffers io = moe_io(f);
-    return finish_layer(e, m, f, tile, output,
-                        moe_encode_split_experts(m->moe, e, m->moe_resident, split, &io, tile.tokens), error);
+    const BOOL ok = batched && tile.tokens >= 4
+        ? moe_encode_batched_split_experts(m->moe, e, m->moe_resident, split, &io, tile.tokens)
+        : moe_encode_split_experts(m->moe, e, m->moe_resident, split, &io, tile.tokens);
+    return finish_layer(e, m, f, tile, output, ok, error);
 }
 
 BOOL q4_layer_encode_with_attention_read(id<MTLCommandBuffer> command, const q4_layer_model *m,
