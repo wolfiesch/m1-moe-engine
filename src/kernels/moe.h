@@ -190,7 +190,9 @@ BOOL moe_encode_batched(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTL
 BOOL moe_encode_batched_split(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
                               const moe_split_buffers *split, const moe_buffers *buffers, q4_u32 tokens);
 /* Experts-only form after moe_encode_router, bitwise equal to
- * moe_encode_split_experts for the same routes and readiness. */
+ * moe_encode_split_experts for the same routes and readiness when every
+ * projection row spans at least 256 columns (all 32 SIMD lanes, as in the
+ * model); narrower rows sum in a different order. */
 BOOL moe_encode_batched_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
                                       const moe_split_buffers *split, const moe_buffers *buffers, q4_u32 tokens);
 

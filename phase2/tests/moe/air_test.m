@@ -284,9 +284,15 @@ static void check_projections(id<MTLDevice> device, id<MTLCommandQueue> queue, i
         NSData *exact = fixture_data(dir, @"exact-gold", gold_bytes);
         M1MoE *hybrid = moe_create_hybrid(device, lib, &views, I, &error);
         require(hybrid != nil, "hybrid pipeline: %s", error.localizedDescription.UTF8String ?: "unknown error");
+        // Batched models are split or resident; the native grouped path needs its own.
+        M1MoE *grouped = moe_create_batched(device, lib, &views, I, NO, &error);
+        require(grouped != nil, "grouped pipeline: %s", error.localizedDescription.UTF8String ?: "unknown error");
+        moe_workspace gw;
+        require(moe_batched_workspace_layout(grouped, B, &gw) && gw.bytes <= w.bytes,
+                "grouped workspace exceeds the split workspace");
         for (unsigned tokens = 1; tokens <= B; tokens += B - 1) {
             check_projection(c, m, @"native scalar", exact, tokens, moe_encode, NULL, 0);
-            check_projection(c, m, @"native grouped", exact, tokens, moe_encode_batched, NULL, 0);
+            check_projection(c, grouped, @"native grouped", exact, tokens, moe_encode_batched, NULL, 0);
             check_projection(c, hybrid, @"native hybrid", exact, tokens, moe_encode_hybrid, NULL, 0);
         }
         q4bp_geometry v1 = geometry(false, experts), legacy = v1;

@@ -357,11 +357,12 @@ int main(int argc, const char *argv[]) {
             return 0;
         }
         require(argc == 5 && (!strcmp(argv[1], "test") || !strcmp(argv[1], "bench") ||
-                !strcmp(argv[1], "hybrid-test") || !strcmp(argv[1], "hybrid-bench") || !strcmp(argv[1], "attrib")),
-                "usage: batched-test {cpu | split-test METALLIB | {test|bench|hybrid-test|hybrid-bench|attrib} METALLIB SOURCE_FIXTURE PACKED_ORACLE}");
-        bool attribution = !strcmp(argv[1], "attrib");
+                !strcmp(argv[1], "hybrid-test") || !strcmp(argv[1], "hybrid-bench") || !strcmp(argv[1], "attrib") ||
+                !strcmp(argv[1], "split-bench")),
+                "usage: batched-test {cpu | split-test METALLIB | {test|bench|hybrid-test|hybrid-bench|attrib|split-bench} METALLIB SOURCE_FIXTURE PACKED_ORACLE}");
+        bool attribution = !strcmp(argv[1], "attrib"), split_bench = !strcmp(argv[1], "split-bench");
         native_path path = !strncmp(argv[1], "hybrid-", sizeof("hybrid-") - 1) ? HYBRID : GROUPED;
-        bool timing = !strcmp(argv[1], path == HYBRID ? "hybrid-bench" : "bench");
+        bool timing = split_bench || !strcmp(argv[1], path == HYBRID ? "hybrid-bench" : "bench");
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         id<MTLLibrary> lib = load_library(device, argv[2]);
         id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -369,7 +370,10 @@ int main(int argc, const char *argv[]) {
         NSProcessInfo *p = NSProcessInfo.processInfo;
         printf("device=%s timing=%d thermal_state=%ld low_power=%d command_timeout_s=5 case_timeout_s=25\n",
                device.name.UTF8String, timing, (long)p.thermalState, p.lowPowerModeEnabled);
-        if (timing) {
+        if (split_bench) {
+            puts("scope=whole MoE call per path, all experts present, one command buffer, no provisioning or I/O; four warmup plus eight paired AB/BA samples per shape");
+            puts("phase,scenario,rows,pair,variant,slot,gpu_ns,host_ns");
+        } else if (timing) {
             puts("scope=whole synthetic or single-fixture MoE call; one command buffer, no provisioning or I/O; no cache flush/cold claim, four warmup plus eight paired AB/BA samples per shape");
             puts("byte_rate=logical Q/FP16 metadata for each projected token row/GPU time, not physical DRAM traffic");
             puts("phase,scenario,rows,pair,variant,slot,gpu_ns,host_ns,logical_weight_bytes,logical_GB_s");
@@ -380,9 +384,13 @@ int main(int argc, const char *argv[]) {
         const moe_shape s = {2048, 512, 512, 256};
         for (unsigned overlap = 0; overlap < 2; ++overlap) {
             @autoreleasepool {
-                unsigned max_rows = attribution ? 8 : MOE_BATCH_MAX_TOKENS;
+                unsigned max_rows = attribution || split_bench ? 8 : MOE_BATCH_MAX_TOKENS;
                 BatchCase *c = make_case(device, s, NULL, NULL, max_rows, overlap,
                                           overlap ? "seeded-collision" : "seeded-disjoint-first32");
+                if (split_bench) {
+                    bench_batched_split(device, queue, lib, c);
+                    continue;
+                }
                 if (attribution) {
                     run_attribution(device, queue, lib, c, 8);
                     continue;
@@ -400,7 +408,8 @@ int main(int argc, const char *argv[]) {
         fixture_identity f = fixture_get_identity(source), o = fixture_get_identity(oracle);
         require(f.layer == 0 && o.layer == 0 && !memcmp(f.pack_id, o.pack_id, sizeof f.pack_id), "wrong L00 pack pair");
         BatchCase *real = make_case(device, s, source, oracle, REAL_ROWS, false, "real-L00-natural");
-        if (attribution) run_attribution(device, queue, lib, real, REAL_ROWS);
+        if (split_bench) bench_batched_split(device, queue, lib, real);
+        else if (attribution) run_attribution(device, queue, lib, real, REAL_ROWS);
         else {
             if (path == HYBRID) run_case(device, queue, lib, real, 1, path, timing, false, oracle);
             run_case(device, queue, lib, real, REAL_ROWS, path, timing, false, oracle);
