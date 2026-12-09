@@ -262,6 +262,9 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     if (options.legacyMidpointGain && options.expertMode != Q4DecoderExpertSplitResearchMidpoint) {
         reject(error,@"Legacy midpoint gain requires research split mode"); return nil;
     }
+    if (options.denseMMA && (!options.batchedAffine || options.expertMode != Q4DecoderExpertResident)) {
+        reject(error,@"Dense MMA requires resident batched affine"); return nil;
+    }
     _maxPositions = [cfg[@"max_position_embeddings"] unsignedIntValue];
     _layerCount = [cfg[@"num_hidden_layers"] unsignedIntValue];
     _options = options;
@@ -1002,10 +1005,9 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
                                            deferredRows:_options.deferredEngram && !forceExact error:error];
     if (!chunk) return NO; /* Engram I/O starts before any encoder. */
     const BOOL previousBatch = q4_affine_set_batch_enabled(_options.batchedAffine);
-    /* Only the resident target owns this approximation. MTP and split recovery
-     * use the same layer encoders but retain their existing projections. */
-    const BOOL previousDense = q4_affine_set_dense_mma_enabled(
-        n >= 4 && n <= 8 && _options.expertMode == Q4DecoderExpertResident);
+    /* Only the resident target owns this opt-in approximation. MTP and split
+     * recovery use the same layer encoders but retain their existing projections. */
+    const BOOL previousDense = q4_affine_set_dense_mma_enabled(_options.denseMMA && n >= 4 && n <= 8);
     const q4_affine_b1_scope b1 = {_b1Affine, _profileEnabled ? &_profile.b1_affine_dispatches : NULL};
     const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope(n == 1 && _b1Affine ? &b1 : NULL);
     const hc_b1_fusion_scope fusion = {

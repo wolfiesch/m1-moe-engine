@@ -118,12 +118,14 @@ static void check_cadence(const q4_decoder_profile *p, Q4DecoderExpertMode mode,
 int main(int argc, const char *argv[]) { @autoreleasepool {
     const BOOL legacyMidpointGain = argc > 1 && !strcmp(argv[argc-1],"--legacy-midpoint-gain");
     if (legacyMidpointGain) --argc;
-    need(argc==10 || argc==13,@"usage: decode_step PACK MODE[+hc-down][+hc-up][+hc-combine-norm] TILE SCENARIO PROMPTS_JSON KEY REPEATS WARMUPS RANGES [SPLIT BUDGET_MIB STATE_RESERVE_MIB] [--legacy-midpoint-gain]");
+    need(argc==10 || argc==13,@"usage: decode_step PACK MODE[+hc-down][+hc-up][+hc-combine-norm][+dense-mma] TILE SCENARIO PROMPTS_JSON KEY REPEATS WARMUPS RANGES [SPLIT BUDGET_MIB STATE_RESERVE_MIB] [--legacy-midpoint-gain]");
     NSString *mode = text(argv[2]), *scenario = text(argv[4]), *key = text(argv[6]);
     NSArray<NSString *> *modeParts = [mode componentsSeparatedByString:@"+"];
     uint32_t hcFusions = 0;
     NSArray<NSString *> *fusionNames = @[@"hc-down",@"hc-up",@"hc-combine-norm"];
+    BOOL denseMMA = NO;
     for (NSUInteger i=1; i<modeParts.count; ++i) {
+        if ([modeParts[i] isEqualToString:@"dense-mma"] && !denseMMA) { denseMMA = YES; continue; }
         NSUInteger f = [fusionNames indexOfObject:modeParts[i]];
         need(f != NSNotFound && !(hcFusions & (1u << f)),@"Bad or duplicate HC fusion");
         hcFusions |= 1u << f;
@@ -156,8 +158,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     need(repeats>0,@"At least one observed sample is required");
     const q4_decoder_options options = {.expertMode=research ? Q4DecoderExpertSplitResearchMidpoint :
                                                    exact ? Q4DecoderExpertSplitExact : Q4DecoderExpertResident,
-        .batchedMoE=grouped, .batchedAffine=dense || grouped, .deferredEngram=deferred, .b1Affine=b1Affine, .tileLimit=tile,
-        .b1HCFusions=hcFusions,
+        .batchedMoE=grouped, .batchedAffine=dense || grouped, .denseMMA=denseMMA, .deferredEngram=deferred,
+        .b1Affine=b1Affine, .tileLimit=tile, .b1HCFusions=hcFusions,
         .legacyMidpointGain=legacyMidpointGain,
         .splitMemoryBudgetBytes=argc==13 ? number(argv[11],UINT64_MAX>>20)<<20 : 0,
         .splitStateReserveBytes=argc==13 ? number(argv[12],UINT64_MAX>>20)<<20 : 0};
@@ -187,7 +189,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     emit(@{@"kind":@"identity", @"build":read_json([dir.path stringByAppendingPathComponent:@"build.json"]),
             @"device":gpu.name, @"os":NSProcessInfo.processInfo.operatingSystemVersionString,
             @"mode":mode, @"scenario":scenario, @"prompt_key":key, @"prompt_ids_sha256_u32le":sha256(input),
-            @"batched_affine":@(options.batchedAffine), @"batched_moe":@(options.batchedMoE),
+            @"batched_affine":@(options.batchedAffine), @"batched_moe":@(options.batchedMoE), @"dense_mma":@(options.denseMMA),
             @"b1_affine":@(options.b1Affine),
             @"b1_hc_fusions":@(options.b1HCFusions),
             @"legacy_midpoint_gain":@(options.legacyMidpointGain),

@@ -360,7 +360,7 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
@@ -381,6 +381,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         const char *a = argv[i]; BOOL more = i + 1 < argc;
         if (!strcmp(a, "--trace")) trace = YES;
         else if (!strcmp(a, "--target-dense")) targetOptions.batchedAffine = YES;
+        else if (!strcmp(a, "--target-dense-mma")) targetOptions.denseMMA = YES;
+        else if (!strcmp(a, "--target-batched-moe")) targetOptions.batchedMoE = YES;
         else if (!strcmp(a, "--target-split") && argc - i > 4) {
             NSString *mode = @(argv[++i]); splitDir = @(argv[++i]);
             if ([mode isEqualToString:@"exact"]) targetOptions.expertMode = Q4DecoderExpertSplitExact;
@@ -611,7 +613,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                       @"prompt_file_sha256":promptFileSha ?: (id)NSNull.null, @"k": arm && !loadDraft ? @[@0] : ks,
                       @"max_new": @(maxNew), @"repeats": @(repeats), @"eos": eosArg ?: @"none (fixed-count, no logits mask)",
                       @"stop_ids": u32_array((const uint32_t *)eosIds,nEos), @"trace": @(trace)},
-        @"target_options":@{@"batched_affine":@(targetOptions.batchedAffine), @"deferred_engram":@(targetOptions.deferredEngram),
+        @"target_options":@{@"batched_affine":@(targetOptions.batchedAffine), @"dense_mma":@(targetOptions.denseMMA),
+                            @"batched_moe":@(targetOptions.batchedMoE),
+                            @"deferred_engram":@(targetOptions.deferredEngram),
                             @"prefix_commit":@(targetOptions.prefixCommit), @"b1_affine":@(targetOptions.b1Affine),
                             @"b1_hc_fusions":@(targetOptions.b1HCFusions),
                             @"final_tail_mma":@(targetOptions.finalTailMMA), @"final_tail_mma_available":@(dec.finalTailMMAAvailable),
