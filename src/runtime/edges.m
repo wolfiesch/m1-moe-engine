@@ -213,6 +213,13 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
     return rc;
 }
 
+static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong *slot, NSUInteger bytes) {
+    if (*slot && (*slot).length >= bytes) return *slot;
+    id<MTLBuffer> buffer = [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (buffer) *slot = buffer;
+    return buffer;
+}
+
 @implementation Q4NativeEdges {
     const packfmt *_pack;
     id<MTLDevice> _device;
@@ -227,6 +234,7 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
     Q4EdgeChunk *_active;
     NSData *_tail;
     uint32_t _tailCapacity, _eos;
+    id<MTLBuffer> _mixScratch, _mixWorkScratch, _argmaxPartialScratch, _logitsScratch, _selectedScratch;
 }
 
 - (instancetype)initWithPack:(const packfmt *)pack device:(id<MTLDevice>)device
@@ -598,9 +606,8 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
     if (!workBytes || workBytes > _device.maxBufferLength) {
         failure(error,PACKFMT_INVALID,@"Invalid final mixer workspace size"); return nil;
     }
-    id<MTLBuffer> mixed = [_device newBufferWithLength:(NSUInteger)count*_hiddenSize*sizeof(float)
-                                               options:MTLResourceStorageModePrivate];
-    id<MTLBuffer> work = [_device newBufferWithLength:workBytes options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> mixed = ensure_private(_device,&_mixScratch,(NSUInteger)count*_hiddenSize*sizeof(float));
+    id<MTLBuffer> work = ensure_private(_device,&_mixWorkScratch,workBytes);
     if (!mixed || !work) { failure(error,PACKFMT_NOMEM,@"Cannot allocate final mixer workspace"); return nil; }
     /* The final mixer is the output norm (phase1/reference/golden.py:176–186).
      * Its RMSNorm lives inside the four-stream no-inject mix, never after it. */
@@ -625,7 +632,7 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
         failure(error,PACKFMT_INVALID,@"Greedy reduction exceeds Metal buffer size"); return nil;
     }
     id<MTLBuffer> ids = [_device newBufferWithLength:(NSUInteger)count*sizeof(uint32_t) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> partial = [_device newBufferWithLength:partialBytes options:MTLResourceStorageModePrivate];
+    id<MTLBuffer> partial = ensure_private(_device,&_argmaxPartialScratch,partialBytes);
     if (!ids || !partial) { failure(error,PACKFMT_NOMEM,@"Cannot allocate greedy reduction"); return nil; }
     [enc setComputePipelineState:_argmaxPartial];
     [enc setBuffer:logits.buffer offset:logits.offset atIndex:0]; [enc setBuffer:partial offset:0 atIndex:1];
@@ -655,8 +662,9 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
         !slice_fits(hidden,(NSUInteger)count*width*sizeof(float))) {
         failure(error,PACKFMT_INVALID,@"Invalid greedy output tile"); return nil;
     }
-    const MTLResourceOptions storage = capturedLogits ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
-    id<MTLBuffer> logits = [_device newBufferWithLength:(NSUInteger)count*rowBytes options:storage];
+    id<MTLBuffer> logits = capturedLogits
+        ? [_device newBufferWithLength:(NSUInteger)count*rowBytes options:MTLResourceStorageModeShared]
+        : ensure_private(_device,&_logitsScratch,(NSUInteger)count*rowBytes);
     if (!logits) { failure(error,PACKFMT_NOMEM,@"Cannot allocate temporary greedy logits"); return nil; }
     BOOL usedUpMMA = NO;
     id<MTLBuffer> mixed = [self encodeFinalMixer:enc hidden:hidden count:count
@@ -703,21 +711,31 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
     }
     Q4EdgeResult *result = [Q4EdgeResult new];
     if (count) result.logits = [_device newBufferWithLength:(NSUInteger)count*rowBytes options:MTLResourceStorageModeShared];
-    id<MTLBuffer> extra = addGreedy ? [_device newBufferWithLength:rowBytes options:MTLResourceStorageModePrivate] : nil;
+    id<MTLBuffer> extra = addGreedy ? ensure_private(_device,&_logitsScratch,rowBytes) : nil;
     if ((count && !result.logits) || (addGreedy && !extra)) {
         failure(error,PACKFMT_NOMEM,@"Cannot allocate logit rows"); return nil;
     }
     id<MTLBuffer> selected = nil;
     hc_slice input = {hidden.buffer,hidden.offset+(NSUInteger)first*width*sizeof(float)};
     if (!contiguous) {
-        id<MTLBuffer> indices = [_device newBufferWithLength:(NSUInteger)rows*sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        selected = [_device newBufferWithLength:(NSUInteger)rows*width*sizeof(float) options:MTLResourceStorageModePrivate];
-        if (!indices || !selected) { failure(error,PACKFMT_NOMEM,@"Cannot allocate selected final rows"); return nil; }
-        memcpy(indices.contents,requested,(NSUInteger)count*sizeof(uint32_t));
-        if (addGreedy) ((uint32_t *)indices.contents)[count] = last;
+        const NSUInteger indexBytes = (NSUInteger)rows*sizeof(uint32_t);
+        selected = ensure_private(_device,&_selectedScratch,(NSUInteger)rows*width*sizeof(float));
+        if (!selected) { failure(error,PACKFMT_NOMEM,@"Cannot allocate selected final rows"); return nil; }
         [enc setComputePipelineState:_select];
         [enc setBuffer:hidden.buffer offset:hidden.offset atIndex:0];
-        [enc setBuffer:indices offset:0 atIndex:1]; [enc setBuffer:selected offset:0 atIndex:2];
+        if (indexBytes <= 4096) {
+            uint32_t stackIndices[1024];
+            if (count) memcpy(stackIndices,requested,(NSUInteger)count*sizeof(uint32_t));
+            if (addGreedy) stackIndices[count] = last;
+            [enc setBytes:stackIndices length:indexBytes atIndex:1];
+        } else {
+            id<MTLBuffer> indices = [_device newBufferWithLength:indexBytes options:MTLResourceStorageModeShared];
+            if (!indices) { failure(error,PACKFMT_NOMEM,@"Cannot allocate selected final rows"); return nil; }
+            if (count) memcpy(indices.contents,requested,(NSUInteger)count*sizeof(uint32_t));
+            if (addGreedy) ((uint32_t *)indices.contents)[count] = last;
+            [enc setBuffer:indices offset:0 atIndex:1];
+        }
+        [enc setBuffer:selected offset:0 atIndex:2];
         [enc setBytes:&width length:sizeof(width) atIndex:3];
         [enc dispatchThreads:MTLSizeMake(width,rows,1) threadsPerThreadgroup:MTLSizeMake(_select.threadExecutionWidth,1,1)];
         input = (hc_slice){selected,0};
