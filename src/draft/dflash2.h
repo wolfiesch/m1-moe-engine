@@ -3,6 +3,7 @@
 #import <Metal/Metal.h>
 
 #import "../runtime/decoder.h" /* q4_dflash2_target_taps, Q4Decoder */
+#include "df2_walk.h" /* q4_dflash2_greedy_walk: the host-side selector walk */
 #include "dflash2_weights.h"
 
 NS_ASSUME_NONNULL_BEGIN
@@ -11,8 +12,9 @@ NS_ASSUME_NONNULL_BEGIN
  * transformer with dynamic depthwise "attention_conv"/"mlp_conv" mixers and a rank-256 candidate
  * selector. Everything after the committed target taps lives on the GPU: fc inject, per-layer
  * K/V rings, the 8-row block pass, the target-lm_head logits, top-16, selector scores and the
- * greedy predecessor walk. There is no CPU forward; the host only builds RoPE tables
- * (double -> float) and reads the proposed token ids back.
+ * greedy predecessor walk. There is no CPU forward; the host builds RoPE tables (double ->
+ * float), runs the 7-step greedy predecessor walk over the 7x16x16 selector scores after the
+ * command buffer completes, and reads the proposed token ids back.
  *
  * Draft weights live in one shared no-copy buffer: either the raw BF16 checkpoint or a packed
  * payload with affine dense projections and raw BF16 norms, conv bases and selector codebooks.
@@ -34,7 +36,8 @@ NS_ASSUME_NONNULL_BEGIN
  * drafter context that begins at that tile (earlier positions absent, NOT a trained condition;
  * acceptance impact unmeasured). Later appends must be contiguous.
  *
- * All calls encode one command buffer on the supplied queue and wait. Use the target decoder's
+ * All calls encode one command buffer on the supplied queue and wait (a combined
+ * appendContext:thenProposeAnchor: encodes both in one). Use the target decoder's
  * queue so the borrowed tap buffers are ordered against decoder work. After any failure the
  * object is unusable until resetWithError:. Not thread safe. */
 @interface Q4DFlash2 : NSObject
@@ -108,6 +111,34 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) BOOL floatMMAHead;
 @property(nonatomic, readonly) BOOL floatMMAHeadAvailable;
 @property(nonatomic, readonly) uint64_t floatMMAHeadDispatches;
+/* Dispatches the fused gate/up/SiLU kernel replaced (packed variants only): each one is counted
+ * in packedProjectionDispatches and batchedPackedProjectionDispatches twice, as the gate and the
+ * up projection it contains. */
+@property(nonatomic, readonly) uint64_t fusedGateUpSiluDispatches;
+
+/* Packed variants only (ignored for the raw BF16 weights): compute silu(gate x) * (up x) of the
+ * 8-row block pass as one fused dispatch (YES, default) instead of two projections and an
+ * elementwise multiply. Bit-identical results. */
+@property(nonatomic) BOOL fusedGateUp;
+/* YES (default): a pass encodes into one concurrent compute encoder; independent dispatches may
+ * overlap, ordered by barriers derived from the byte ranges each dispatch reads and writes (see
+ * df2_dag.h). NO: every dispatch in program order on a serial encoder. Bit-identical results. */
+@property(nonatomic) BOOL concurrentDispatch;
+/* Append rows (committed tap rows not already held) up to this many share the command buffer of
+ * a combined append + propose; larger tiles run as a standalone append first. */
+@property(nonatomic, readonly) uint32_t maxFusedAppendRows;
+/* Dispatch count, dependency levels (the critical path, in dispatches) and explicit memory barriers of the most recent
+ * recorded pass: serial runs have levels == dispatches and no explicit barrier (the serial encoder orders every dispatch);
+ * concurrent runs have barriers == levels - 1. All 0 after a standalone append of more than maxFusedAppendRows rows.
+ * The total* counters sum the same three over every recorded pass and count those passes (one command buffer each), so a
+ * span of calls reads off as a delta. */
+@property(nonatomic, readonly) uint32_t lastPassDispatches;
+@property(nonatomic, readonly) uint32_t lastPassLevels;
+@property(nonatomic, readonly) uint32_t lastPassBarriers;
+@property(nonatomic, readonly) uint64_t totalPassDispatches;
+@property(nonatomic, readonly) uint64_t totalPassLevels;
+@property(nonatomic, readonly) uint64_t totalPassBarriers;
+@property(nonatomic, readonly) uint64_t totalPasses;
 
 @property(nonatomic, readonly) uint32_t vocabSize;
 /* Next position (one past the last committed context row) and the first position held. */
@@ -132,6 +163,20 @@ NS_ASSUME_NONNULL_BEGIN
  * walk's tokens for positions contextLength+1 ... +count. Requires contextLength > 0. The block
  * leaves rings and context untouched. */
 - (BOOL)proposeAnchor:(uint32_t)anchor
+                count:(uint32_t)count
+               tokens:(uint32_t *)tokens
+                error:(NSError *_Nullable *_Nullable)error;
+
+/* appendContext: and proposeAnchor:count: in ONE command buffer. Same validation and
+ * semantics as calling them back to back, except that everything (tap tile and propose
+ * arguments) is validated before anything changes. A tile whose rows are all already held is
+ * a no-op append; the propose then runs on the existing context (which must exist). The
+ * propose block sits at the position after the rows appended. More than maxFusedAppendRows
+ * new rows run as a standalone append first. *appended (optional) reports the rows added.
+ * lastProposeGPUSeconds covers the whole command buffer and lastAppendGPUSeconds is 0. */
+- (BOOL)appendContext:(const q4_dflash2_target_taps *)taps
+             appended:(uint32_t *_Nullable)appended
+    thenProposeAnchor:(uint32_t)anchor
                 count:(uint32_t)count
                tokens:(uint32_t *)tokens
                 error:(NSError *_Nullable *_Nullable)error;

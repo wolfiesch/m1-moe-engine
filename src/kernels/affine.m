@@ -77,17 +77,20 @@ static NSUInteger width(uint32_t kind) {
 static BOOL activation(NSUInteger total, NSUInteger off, NSUInteger bytes, uint64_t elements) {
     return bytes && off % bytes == 0 && off <= total && elements <= (total - off) / bytes;
 }
+/* Native group-64 view whose three planes lie inside a buffer of `total` bytes. */
+static BOOL view_valid(NSUInteger total, q4_affine_view v) {
+    if (!v.rows || !v.cols || v.group != Q4_GROUP_SIZE || v.cols % Q4_GROUP_SIZE || (v.bits != 4 && v.bits != 8)) return NO;
+    const uint64_t count = (uint64_t)v.rows * v.cols, sb = count / Q4_GROUP_SIZE * 2;
+    return span(total, v.q, count / 8 * v.bits) && span(total, v.scale, sb) && span(total, v.bias, sb) &&
+           !((v.scale.offset | v.bias.offset) & 1);
+}
 typedef enum { BaselineDispatch, BatchDispatch, B1Dispatch, TailMMADispatch } AffineDispatch;
 
 static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p, AffineDispatch dispatch,
                    id<MTLBuffer> weights, q4_affine_view v,
                    id<MTLBuffer> input, NSUInteger inputOffset, id<MTLBuffer> output, NSUInteger outputOffset,
                    uint32_t tokens, uint32_t inputDtype, uint32_t outputDtype) {
-    if (!enc || !p || !weights || !input || !output || !tokens || !v.rows || !v.cols ||
-        v.group != Q4_GROUP_SIZE || v.cols % Q4_GROUP_SIZE || (v.bits != 4 && v.bits != 8)) return NO;
-    uint64_t count = (uint64_t)v.rows * v.cols, sb = count / Q4_GROUP_SIZE * 2;
-    if (!span(weights.length, v.q, count / 8 * v.bits) || !span(weights.length, v.scale, sb) ||
-        !span(weights.length, v.bias, sb) || ((v.scale.offset | v.bias.offset) & 1) ||
+    if (!enc || !p || !weights || !input || !output || !tokens || !view_valid(weights.length, v) ||
         !activation(input.length, inputOffset, width(inputDtype), (uint64_t)tokens * v.cols) ||
         !activation(output.length, outputOffset, width(outputDtype), (uint64_t)tokens * v.rows)) return NO;
     uint64_t offsets[] = {inputOffset, outputOffset}; uint32_t types[] = {inputDtype, outputDtype};
@@ -161,4 +164,36 @@ BOOL q4_affine_encode_tail_mma_f32(id<MTLComputeCommandEncoder> enc, id<MTLCompu
                                    id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens) {
     return tokens >= 4 && tokens <= 8 && q4_affine_tail_mma_shape(v) &&
            encode(enc,p,TailMMADispatch,weights,v,input,inputOffset,output,outputOffset,tokens,Q4_DTYPE_F32,Q4_DTYPE_F32);
+}
+
+id<MTLComputePipelineState> q4_affine_gate_up_silu_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, NSError **error) {
+    id<MTLComputePipelineState> p = pipeline(device, lib, @"q4_affine_project_gate_up_silu_tile", error);
+    if (!p) return nil;
+    if (p.maxTotalThreadsPerThreadgroup < Q4_AFFINE_BATCH_ROWS * p.threadExecutionWidth) {
+        if (error) *error = [NSError errorWithDomain:@"m1moe.affine" code:4
+                                           userInfo:@{NSLocalizedDescriptionKey:@"Metal affine gate/up/silu tile cannot fit four SIMD-groups"}];
+        return nil;
+    }
+    return p;
+}
+
+BOOL q4_affine_encode_gate_up_silu_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
+                                       id<MTLBuffer> weights, q4_affine_view gate, q4_affine_view up,
+                                       id<MTLBuffer> input, NSUInteger inputOffset,
+                                       id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens) {
+    if (!enc || !p || !weights || !input || !output || tokens < 4 ||
+        !view_valid(weights.length, gate) || !view_valid(weights.length, up) ||
+        gate.rows != up.rows || gate.cols != up.cols ||
+        !activation(input.length, inputOffset, sizeof(float), (uint64_t)tokens * gate.cols) ||
+        !activation(output.length, outputOffset, sizeof(float), (uint64_t)tokens * gate.rows)) return NO;
+    const uint64_t offsets[] = {inputOffset, outputOffset};
+    [enc setComputePipelineState:p];
+    [enc setBuffer:weights offset:0 atIndex:0]; [enc setBuffer:input offset:0 atIndex:1]; [enc setBuffer:output offset:0 atIndex:2];
+    [enc setBytes:&gate length:sizeof gate atIndex:3]; [enc setBytes:offsets length:sizeof offsets atIndex:4];
+    [enc setBytes:&tokens length:sizeof tokens atIndex:5]; [enc setBytes:&up length:sizeof up atIndex:6];
+    const NSUInteger rows = ((NSUInteger)gate.rows + Q4_AFFINE_BATCH_ROWS - 1) / Q4_AFFINE_BATCH_ROWS;
+    const NSUInteger tiles = ((NSUInteger)tokens + Q4_AFFINE_BATCH_TOKENS - 1) / Q4_AFFINE_BATCH_TOKENS;
+    [enc dispatchThreadgroups:MTLSizeMake(rows, tiles, 1)
+         threadsPerThreadgroup:MTLSizeMake(Q4_AFFINE_BATCH_ROWS * p.threadExecutionWidth, 1, 1)];
+    return YES;
 }

@@ -1,7 +1,8 @@
 /* Q4DFlash2 device witness (pure Metal drafter) - GPU side.
  *
- * usage: check METALLIB PACK_DIR DFLASH2_DIR DATA_DIR OUT_DIR [verify_sha=1 [scalar-head]]
- * (the default runs the production FP32 MMA head; `scalar-head` runs the exact pre-MMA scalar head as the control)
+ * usage: check METALLIB PACK_DIR DFLASH2_DIR DATA_DIR OUT_DIR [verify_sha=1 [HEAD_MODE [PACKED_DRAFT_DIR BITS]]]
+ * (HEAD_MODE: `default` (FP32 MMA head) or `scalar-head` (pre-MMA control);
+ * PACKED_DRAFT_DIR BITS also run the fused gate/up checks on that packed draft)
  *
  * DATA_DIR comes from `compare.py gen`: scenarios.json + one tap-feature file per scenario
  * ([tap 5][T][2048] FP32, tap order = target layers 20,24,28,32,36). This program
@@ -161,6 +162,13 @@ static void dump(NSString *dir, NSString *file, const void *p, size_t n) {
     }
 }
 
+/* The witnesses of a propose, with the byte count of the part a propose with 7 proposals defines. */
+static const struct { const char *key; size_t bytes; } kDump[] = {
+    {"ring_k", (size_t)5 * 2048 * 256 * 4}, {"ring_v", (size_t)5 * 2048 * 256 * 4}, {"layer_x", (size_t)5 * 8 * H * 4},
+    {"final", (size_t)8 * H * 4},           {"logits", (size_t)7 * Vocab * 4},        {"cand_ids", 7 * 16 * 4},
+    {"cand_logits", 7 * 16 * 4},            {"gate", 7 * 256 * 4},                    {"scores", (size_t)7 * 16 * 16 * 4},
+    {"walk", 16 * 4},                       {"status", 16},                           {"emb", (size_t)8 * H * 4}};
+
 /* ---------------------------------------------------------------- scenarios -> dumps */
 
 static void run_scenario(Q4DFlash2 *d, NSDictionary *sc, NSString *dataDir) {
@@ -208,11 +216,6 @@ static void run_scenario(Q4DFlash2 *d, NSDictionary *sc, NSString *dataDir) {
 
     NSString *dir = [g_out stringByAppendingPathComponent:name];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    static const struct { const char *key; size_t bytes; } kDump[] = {
-        {"ring_k", (size_t)5 * 2048 * 256 * 4}, {"ring_v", (size_t)5 * 2048 * 256 * 4}, {"layer_x", (size_t)5 * 8 * H * 4},
-        {"final", (size_t)8 * H * 4},           {"logits", (size_t)7 * Vocab * 4},        {"cand_ids", 7 * 16 * 4},
-        {"cand_logits", 7 * 16 * 4},            {"gate", 7 * 256 * 4},                    {"scores", (size_t)7 * 16 * 16 * 4},
-        {"walk", 16 * 4},                       {"status", 16},                           {"emb", (size_t)8 * H * 4}};
     for (size_t i = 0; i < sizeof kDump / sizeof kDump[0]; ++i) {
         id<MTLBuffer> b = d.debugBuffers[@(kDump[i].key)];
         CHECK(b && b.length >= kDump[i].bytes, "debug buffer %s missing or short", kDump[i].key);
@@ -376,6 +379,214 @@ static void host_contract(void) {
     }
 }
 
+/* ---------------------------------------------------------------- round fusion, concurrent dispatch, fused gate/up */
+
+static uint64_t witness_hash(Q4DFlash2 *d) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < sizeof kDump / sizeof kDump[0]; ++i) {
+        const uint64_t *p = d.debugBuffers[@(kDump[i].key)].contents;
+        for (size_t j = 0; j < kDump[i].bytes / 8; ++j) h = (h ^ p[j]) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+enum { FBase = 100, FBaseRows = 50 };
+
+typedef struct {
+    uint64_t ring, witness;
+    uint32_t tokens[8], appended, start, length, dispatches, levels;
+    uint64_t fused, projections;
+} Round;
+
+/* Reset, append rows [100,150), then rows [first, first+n) and a propose: either as two calls or as one combined call. */
+static BOOL do_round(Q4DFlash2 *d, NSArray *base, NSArray *extra, uint32_t first, uint32_t n, uint32_t anchor, uint32_t count,
+                     BOOL combined, BOOL wantAppended, Round *r) {
+    NSError *err = nil;
+    memset(r, 0, sizeof *r);
+    uint32_t ap = 0;
+    q4_dflash2_target_taps tb = make_taps(base, FBase, FBaseRows);
+    if (![d resetWithError:&err] || ![d appendContext:&tb appended:&ap error:&err] || ap != FBaseRows) {
+        CHECK(NO, "round setup: %s", err.localizedDescription.UTF8String);
+        return NO;
+    }
+    const uint64_t fusedBefore = d.fusedGateUpSiluDispatches, projBefore = d.packedProjectionDispatches;
+    q4_dflash2_target_taps tx = make_taps(extra, first, n);
+    uint32_t *appended = wantAppended ? &r->appended : NULL;
+    BOOL ok;
+    if (combined) {
+        ok = [d appendContext:&tx appended:appended thenProposeAnchor:anchor count:count tokens:r->tokens error:&err];
+    } else {
+        ok = [d appendContext:&tx appended:appended error:&err];
+        if (ok) ok = [d proposeAnchor:anchor count:count tokens:r->tokens error:&err];
+    }
+    CHECK(ok, "%s round (first %u, %u rows): %s", combined ? "combined" : "sequential", first, n, err.localizedDescription.UTF8String);
+    if (!ok) return NO;
+    r->start = d.contextStart;
+    r->length = d.contextLength;
+    r->dispatches = d.lastPassDispatches;
+    r->levels = d.lastPassLevels;
+    r->fused = d.fusedGateUpSiluDispatches - fusedBefore;
+    r->projections = d.packedProjectionDispatches - projBefore;
+    r->ring = ring_hash(d);
+    r->witness = witness_hash(d);
+    return YES;
+}
+
+static void expect_reject_combined(Q4DFlash2 *d, const q4_dflash2_target_taps *t, uint32_t anchor, uint32_t count, const char *label,
+                                   NSString *needle) {
+    const uint32_t len = d.contextLength, st = d.contextStart;
+    const uint64_t ring = ring_hash(d), wit = witness_hash(d);
+    uint32_t tok[8] = {0}, ap = 77;
+    NSError *err = nil;
+    const BOOL ok = [d appendContext:t appended:&ap thenProposeAnchor:anchor count:count tokens:tok error:&err];
+    CHECK(!ok && err, "combined %s: expected rejection", label);
+    CHECK(ap == 0, "combined %s: appended = %u after rejection", label, ap);
+    CHECK(d.contextLength == len && d.contextStart == st, "combined %s: context moved to [%u,%u)", label, d.contextStart, d.contextLength);
+    CHECK(ring_hash(d) == ring && witness_hash(d) == wit, "combined %s: a rejected call touched the rings or witnesses", label);
+    if (needle) CHECK([err.localizedDescription containsString:needle], "combined %s: message '%s' lacks '%s'", label,
+                      err.localizedDescription.UTF8String, needle.UTF8String);
+    printf("    rejected combined %-30s -> %s\n", label, err.localizedDescription.UTF8String);
+}
+
+static void fusion_contract(Q4DFlash2 *d, const char *variant, BOOL packed) {
+    printf("== round fusion / concurrent dispatch%s (%s)\n", packed ? " / fused gate-up" : "", variant);
+    NSArray *base = random_taps(FBaseRows), *extra = random_taps(80);
+    static const struct { const char *name; uint32_t first, n; } kCases[] = {
+        {"1 row", 150, 1},       {"2 rows", 150, 2},      {"7 rows", 150, 7},       {"8 rows", 150, 8},      {"9 rows", 150, 9},
+        {"33 rows", 150, 33},    {"64 rows", 150, 64},    {"65 rows (standalone first)", 150, 65},
+        {"20 rows, 10 held", 140, 20},                    {"20 rows, all held", 120, 20}};
+    enum { NCases = sizeof kCases / sizeof kCases[0], Nine = 4 };
+    const uint32_t anchor = 760;
+    Round ref[NCases];
+    uint32_t fusedBound = d.maxFusedAppendRows;
+    CHECK(fusedBound == 64, "maxFusedAppendRows %u", fusedBound);
+    d.concurrentDispatch = YES;
+    d.fusedGateUp = YES;
+
+    /* Reference: two calls, concurrent, fused gate/up. Every other variant must match it bitwise. */
+    for (int c = 0; c < NCases; ++c) {
+        if (!do_round(d, base, extra, kCases[c].first, kCases[c].n, anchor, 7, NO, YES, &ref[c])) return;
+        const uint32_t end = kCases[c].first + kCases[c].n, expectedRows = end > 150 ? end - 150 : 0;
+        CHECK(ref[c].appended == expectedRows && ref[c].length == (end > 150 ? end : 150) && ref[c].start == FBase,
+              "%s: appended %u (expected %u), context [%u,%u)", kCases[c].name, ref[c].appended, expectedRows, ref[c].start, ref[c].length);
+        CHECK(ref[c].dispatches > 0 && ref[c].levels > 0 && ref[c].levels < ref[c].dispatches,
+              "%s: propose pass has %u dispatches in %u levels, expected overlap", kCases[c].name, ref[c].dispatches, ref[c].levels);
+        CHECK(ref[c].fused == (packed ? 5u : 0u), "%s: %llu fused gate/up dispatches", kCases[c].name, ref[c].fused);
+    }
+    printf("    propose pass: %u dispatches in %u dependency levels (concurrent)\n", ref[Nine].dispatches, ref[Nine].levels);
+
+    uint32_t combinedDispatches = 0;
+    for (int conc = 1; conc >= 0; --conc) {
+        for (int fused = 1; fused >= (packed ? 0 : 1); --fused) {
+            d.concurrentDispatch = conc;
+            d.fusedGateUp = fused;
+            for (int c = 0; c < NCases; ++c) {
+                for (int combined = 0; combined < 2; ++combined) {
+                    Round r;
+                    if (!do_round(d, base, extra, kCases[c].first, kCases[c].n, anchor, 7, combined, YES, &r)) continue;
+                    const char *nm = kCases[c].name;
+                    CHECK(!memcmp(r.tokens, ref[c].tokens, 7 * 4), "%s conc=%d fused=%d combined=%d: tokens differ", nm, conc, fused, combined);
+                    CHECK(r.ring == ref[c].ring, "%s conc=%d fused=%d combined=%d: ring contents differ", nm, conc, fused, combined);
+                    CHECK(r.witness == ref[c].witness, "%s conc=%d fused=%d combined=%d: witnesses differ bitwise", nm, conc, fused, combined);
+                    CHECK(r.appended == ref[c].appended && r.start == ref[c].start && r.length == ref[c].length,
+                          "%s conc=%d fused=%d combined=%d: appended %u [%u,%u) vs %u [%u,%u)", nm, conc, fused, combined, r.appended, r.start,
+                          r.length, ref[c].appended, ref[c].start, ref[c].length);
+                    if (!conc) CHECK(r.levels == r.dispatches, "%s serial: %u levels for %u dispatches", nm, r.levels, r.dispatches);
+                    if (packed) {
+                        CHECK(r.fused == (fused ? 5u : 0u), "%s fused=%d: %llu fused dispatches", nm, fused, r.fused);
+                        CHECK(r.projections == ref[c].projections, "%s fused=%d: %llu packed projections vs %llu", nm, fused, r.projections,
+                              ref[c].projections);
+                    }
+                    if (combined && conc && fused && kCases[c].n == 9) combinedDispatches = r.dispatches;
+                }
+            }
+        }
+    }
+    printf("    combined 9-row round pass: %u dispatches (propose alone %u); %d cases x concurrent/serial%s x one/two calls bitwise equal\n",
+           combinedDispatches, ref[Nine].dispatches, (int)NCases, packed ? " x fused/unfused" : "");
+    CHECK(combinedDispatches > ref[Nine].dispatches, "combined pass %u dispatches is not larger than a propose %u", combinedDispatches,
+          ref[Nine].dispatches);
+
+    /* The propose count: one call or two, tokens are the first `count` of the 7-proposal walk. */
+    d.concurrentDispatch = YES;
+    d.fusedGateUp = YES;
+    for (uint32_t cnt = 1; cnt <= 7; ++cnt)
+        for (int combined = 0; combined < 2; ++combined) {
+            Round r;
+            if (do_round(d, base, extra, 150, 9, anchor, cnt, combined, NO, &r))
+                CHECK(!memcmp(r.tokens, ref[Nine].tokens, cnt * 4) && r.length == 159, "count %u combined=%d: tokens or context differ", cnt, combined);
+        }
+
+    /* Repeated identical rounds: any race between concurrent dispatches shows up as a differing witness. */
+    {
+        int bad = 0;
+        for (int i = 0; i < 24; ++i) {
+            Round r;
+            if (!do_round(d, base, extra, 150, 9, anchor, 7, i & 1, YES, &r)) break;
+            bad += r.witness != ref[Nine].witness || r.ring != ref[Nine].ring || memcmp(r.tokens, ref[Nine].tokens, 28);
+        }
+        CHECK(!bad, "%d of 24 repeated concurrent rounds differ from the reference", bad);
+    }
+
+    /* A rejected combined call changes nothing, including the append it carries. */
+    {
+        Round r;
+        if (!do_round(d, base, extra, 150, 9, anchor, 7, NO, YES, &r)) return;
+        q4_dflash2_target_taps t = make_taps(extra, 159, 9);
+        expect_reject_combined(d, &t, anchor, 0, "count 0", nil);
+        expect_reject_combined(d, &t, anchor, 8, "count 8", nil);
+        expect_reject_combined(d, &t, Vocab, 7, "anchor == vocab", nil);
+        t = make_taps(extra, 159, 9); t.feature = 0;
+        expect_reject_combined(d, &t, anchor, 7, "feature != HC mixed attn read", @"feature");
+        t = make_taps(extra, 159, 9); t.committed = NO;
+        expect_reject_combined(d, &t, anchor, 7, "tentative (committed == NO)", @"tentative");
+        t = make_taps(extra, 159, 9); t.hiddenSize = 1024;
+        expect_reject_combined(d, &t, anchor, 7, "hiddenSize 1024", @"hidden size");
+        t = make_taps(extra, 159, 9); t.tokenCount = 0;
+        expect_reject_combined(d, &t, anchor, 7, "tokenCount 0", @"empty");
+        t = make_taps(extra, 159, 9); t.layers[4] = 35;
+        expect_reject_combined(d, &t, anchor, 7, "layers[4] = 35", @"layer");
+        t = make_taps(extra, 159, 9); t.reads[3].buffer = nil;
+        expect_reject_combined(d, &t, anchor, 7, "null read buffer (slot 3)", @"slot 3");
+        t = make_taps(extra, 161, 9);
+        expect_reject_combined(d, &t, anchor, 7, "gap: first 161, context ends 159", @"gap");
+        t = make_taps(extra, 99, 20);
+        expect_reject_combined(d, &t, anchor, 7, "starts before contextStart", @"before");
+        expect_reject_combined(d, NULL, anchor, 7, "NULL taps", @"taps");
+        /* Validation failures leave the object usable: the same combined call now succeeds, on tap rows 9...17. */
+        t = make_taps(extra, 159, 9);
+        for (int k = 0; k < NTap; ++k) t.reads[k].offset = (NSUInteger)9 * H * 4;
+        uint32_t tok[8] = {0}, ap = 0;
+        NSError *err = nil;
+        CHECK([d appendContext:&t appended:&ap thenProposeAnchor:anchor count:7 tokens:tok error:&err] && ap == 9 && d.contextLength == 168,
+              "combined after rejections: %s", err.localizedDescription.UTF8String);
+        const uint64_t afterRing = ring_hash(d), afterWitness = witness_hash(d);
+        /* the same 18 rows [150,168) in one two-call round must give the same rings, witnesses and tokens */
+        Round seq;
+        if (do_round(d, base, extra, 150, 18, anchor, 7, NO, YES, &seq))
+            CHECK(!memcmp(seq.tokens, tok, 28) && seq.ring == afterRing && seq.witness == afterWitness,
+                  "combined after rejections differs from one 18-row two-call round");
+        /* An empty drafter holds no rows, so no tile can be all-held there: the tile starts the context, and the combined call
+         * must equal reset + appendContext + proposeAnchor exactly. The propose alone still needs a context. */
+        CHECK([d resetWithError:&err], "reset");
+        t = make_taps(extra, 100, 9);
+        uint32_t tokC[8] = {0}, apC = 77, tokS[8] = {0}, apS = 77, tokN[8] = {0};
+        CHECK(![d proposeAnchor:anchor count:7 tokens:tokN error:&err] && err, "propose on an empty drafter: expected rejection");
+        CHECK([d appendContext:&t appended:&apC thenProposeAnchor:anchor count:7 tokens:tokC error:&err] && apC == 9 &&
+                  d.contextStart == 100 && d.contextLength == 109,
+              "combined on an empty drafter: %s appended %u context [%u,%u)", err.localizedDescription.UTF8String, apC, d.contextStart,
+              d.contextLength);
+        const uint64_t emptyRing = ring_hash(d), emptyWitness = witness_hash(d);
+        CHECK([d resetWithError:&err], "reset");
+        CHECK([d appendContext:&t appended:&apS error:&err] && [d proposeAnchor:anchor count:7 tokens:tokS error:&err] && apS == 9,
+              "two calls on an empty drafter: %s", err.localizedDescription.UTF8String);
+        CHECK(!memcmp(tokS, tokC, 28) && ring_hash(d) == emptyRing && witness_hash(d) == emptyWitness,
+              "combined call on an empty drafter differs from reset + append + propose");
+    }
+    d.concurrentDispatch = YES;
+    d.fusedGateUp = YES;
+}
+
 /* ---------------------------------------------------------------- df2_attention visibility probe */
 
 static void probe_case(id<MTLComputePipelineState> pso, const char *label, uint32_t pos0, uint32_t cstart, const uint32_t *keys,
@@ -512,7 +723,7 @@ static void attention_probe(void) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 6) {
-            fprintf(stderr, "usage: check METALLIB PACK_DIR DFLASH2_DIR DATA_DIR OUT_DIR [verify_sha=1 [scalar-head]]\n");
+            fprintf(stderr, "usage: check METALLIB PACK_DIR DFLASH2_DIR DATA_DIR OUT_DIR [verify_sha=1 [HEAD_MODE [PACKED_DRAFT_DIR BITS]]]\n");
             return 2;
         }
         if (argc > 6) g_sha = atoi(argv[6]) != 0;
@@ -569,10 +780,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Q4DFlash2 init: %s\n", err.localizedDescription.UTF8String);
             return 1;
         }
-        /* argv[7]: omitted = the default FP32 MMA head; "scalar-head" = the pre-MMA scalar control. */
+        /* argv[7]: omitted or "default" = the default FP32 MMA head; "scalar-head" = the pre-MMA scalar control. */
         const BOOL scalarHead = argc > 7 && !strcmp(argv[7], "scalar-head");
-        if (argc > 7 && !scalarHead) {
-            fprintf(stderr, "unknown head mode '%s' (expected scalar-head)\n", argv[7]);
+        if (argc > 7 && !scalarHead && strcmp(argv[7], "default")) {
+            fprintf(stderr, "unknown head mode '%s' (expected default or scalar-head)\n", argv[7]);
             return 2;
         }
         const BOOL floatHead = !scalarHead;
@@ -590,6 +801,19 @@ int main(int argc, char **argv) {
               "FP32 MMA head dispatches after the scenarios: %llu", (unsigned long long)d.floatMMAHeadDispatches);
         printf("FP32 MMA head dispatches over the scenarios: %llu\n", (unsigned long long)d.floatMMAHeadDispatches);
         host_contract();
+        fusion_contract(d, "BF16 weights", NO);
+        if (argc > 9) {
+            Q4DFlash2 *pd = [[Q4DFlash2 alloc] initWithDevice:g_dev queue:[g_dev newCommandQueue] library:g_lib weightsDirectory:nil
+                                                 verifySHA256:NO packedDirectory:@(argv[8]) bits:(unsigned)atoi(argv[9]) batchedHead:NO
+                                                    embedding:g_resident embedView:g_ev lmHead:g_resident lmHeadView:g_lv error:&err];
+            if (!pd) {
+                fprintf(stderr, "packed Q4DFlash2 init: %s\n", err.localizedDescription.UTF8String);
+                return 1;
+            }
+            fusion_contract(pd, [NSString stringWithFormat:@"packed %s-bit weights", argv[9]].UTF8String, YES);
+        } else {
+            printf("== SKIP packed fused gate/up checks: no PACKED_DRAFT_DIR BITS given\n");
+        }
         attention_probe();
         printf("%d checks, %d failures\n", g_checks, g_failures);
         packfmt_close(pack);

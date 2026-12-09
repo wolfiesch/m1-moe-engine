@@ -64,6 +64,17 @@ BOOL q4_affine_encode_tail_mma_f32(id<MTLComputeCommandEncoder> enc, id<MTLCompu
                                    id<MTLBuffer> input, NSUInteger inputOffset,
                                    id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens);
 
+/* Gate and up projections of one SwiGLU MLP in one dispatch: output[t, r] = silu(g) * u with
+ * g = gate[r, :] . input[t, :] and u = up[r, :] . input[t, :], FP32 in and out. Bit-identical to
+ * two q4_affine_encode_tile_f32 dispatches followed by act = g / (1 + exp(-g)) * u. Four or more
+ * token rows; gate and up share one weights buffer, rows and cols. Leaves the encoder untouched
+ * on NO. */
+id<MTLComputePipelineState> q4_affine_gate_up_silu_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, NSError **error);
+BOOL q4_affine_encode_gate_up_silu_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
+                                       id<MTLBuffer> weights, q4_affine_view gate, q4_affine_view up,
+                                       id<MTLBuffer> input, NSUInteger inputOffset,
+                                       id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens);
+
 /* Borrowed on the calling thread until restored. This only selects B1 for
  * q4_affine_encode_batched calls with exactly one FP32 input/output row.
  * The owner keeps the pipeline and optional dispatch counter alive. NULL

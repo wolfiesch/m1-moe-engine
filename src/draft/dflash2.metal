@@ -437,25 +437,6 @@ kernel void df2_scores(device const uchar *w [[buffer(0)]], device const float *
     if (lane == 0) score[gid] = cand_v[i * kTopK + c] + s;
 }
 
-/* Greedy walk: idx_0 = argmax_c score[0][0][c]; idx_i = argmax_c score[i][idx_{i-1}][c] (first max).
- * walk[i] = idx_i, walk[8 + i] = cand_id[i][idx_i]. */
-kernel void df2_walk(device const float *score [[buffer(0)]], device const uint *cand_id [[buffer(1)]],
-                     device uint *walk [[buffer(2)]], constant uint &rows [[buffer(3)]],
-                     uint tid [[thread_position_in_grid]]) {
-    if (tid != 0) return;
-    uint prev = 0;
-    for (uint i = 0; i < rows; ++i) {
-        const uint p = i == 0 ? 0 : prev;
-        device const float *s = score + (i * kTopK + p) * kTopK;
-        uint best = 0;
-        for (uint c = 1; c < kTopK; ++c)
-            if (s[c] > s[best]) best = c;
-        walk[i] = best;
-        walk[8 + i] = cand_id[i * kTopK + best];
-        prev = best;
-    }
-}
-
 /* Draft lm_head over 4...8 rows (Q4 group 64): simdgroup_float8x8 multiply-accumulate with FP32 activations, FP32
  * reconstructed weights fma(code, scale, bias) (the baseline kernel's decode) and FP32 accumulation. Each 128-thread group
  * covers 64 rows (four SIMD32 groups, two 8-row fragments each); fragment lanes follow the shared 8x8 layout probe.

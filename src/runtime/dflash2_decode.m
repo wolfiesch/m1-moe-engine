@@ -34,6 +34,10 @@ static NSError *where(NSError *e, NSString *context) {
     BOOL _captureOn;       /* this run turned the target's tap capture on */
     Q4DFlash2Stats *_stats;
     NSError *_cbError;
+    BOOL _combinedRoundAppend, _fuseRound;   /* property; this run fuses round syncs into propose */
+    q4_dflash2_target_taps _held;
+    BOOL _haveHeld;
+    uint32_t _heldExpected;
 }
 
 - (instancetype)initWithTarget:(id<Q4DFlash2Target>)target draft:(id<Q4DFlash2Draft>)draft
@@ -44,6 +48,7 @@ static NSError *where(NSError *e, NSString *context) {
     _targetIdentity = [targetIdentity copy]; _draftIdentity = [draftIdentity copy];
     _draftName = [draftName copy]; _sha = [artifactSHA256 copy];
     _trace = [NSMutableArray array];
+    _combinedRoundAppend = YES;
     return self;
 }
 - (NSArray<NSDictionary *> *)roundTrace { return [_trace copy]; }
@@ -53,23 +58,40 @@ static NSError *where(NSError *e, NSString *context) {
 /* Hands the drafter the committed taps and checks they end exactly at `expected` committed positions (the position
  * of the pending token / next prefill chunk). Tentative taps, a gap, a tile that stops short or a drafter that did
  * not advance are errors: there is no recovery that would still be the trained condition. */
-- (BOOL)ingestCommittedTaps:(uint32_t)expected stage:(NSString *)stage error:(NSError **)error {
-    q4_dflash2_target_taps taps;
-    if (![_target getDFlash2TargetTaps:&taps]) return fail(error, [NSString stringWithFormat:@"%@: the target holds no DFlash2 taps (capture off or nothing appended)", stage]);
-    if (!taps.committed) return fail(error, [NSString stringWithFormat:@"%@: the target's newest taps are tentative", stage]);
-    if (taps.firstToken > _draft.contextLength)
+- (BOOL)checkedTaps:(uint32_t)expected stage:(NSString *)stage out:(q4_dflash2_target_taps *)taps error:(NSError **)error {
+    if (![_target getDFlash2TargetTaps:taps]) return fail(error, [NSString stringWithFormat:@"%@: the target holds no DFlash2 taps (capture off or nothing appended)", stage]);
+    if (!taps->committed) return fail(error, [NSString stringWithFormat:@"%@: the target's newest taps are tentative", stage]);
+    if (taps->firstToken > _draft.contextLength)
         return fail(error, [NSString stringWithFormat:@"%@: missing taps at position %u", stage, _draft.contextLength]);
-    if (taps.firstToken > expected || taps.tokenCount > expected - taps.firstToken || taps.firstToken + taps.tokenCount != expected)
-        return fail(error, [NSString stringWithFormat:@"%@: taps cover positions %u..%u but %u are committed", stage, taps.firstToken,
-                            taps.firstToken + taps.tokenCount, expected]);
+    if (taps->firstToken > expected || taps->tokenCount > expected - taps->firstToken || taps->firstToken + taps->tokenCount != expected)
+        return fail(error, [NSString stringWithFormat:@"%@: taps cover positions %u..%u but %u are committed", stage, taps->firstToken,
+                            taps->firstToken + taps->tokenCount, expected]);
+    return YES;
+}
+
+- (BOOL)appendTaps:(const q4_dflash2_target_taps *)taps expected:(uint32_t)expected stage:(NSString *)stage error:(NSError **)error {
     uint32_t added = 0; NSError *err = nil; double t0 = now_s();
-    BOOL ok = [_draft appendContext:&taps appended:&added error:&err];
+    BOOL ok = [_draft appendContext:taps appended:&added error:&err];
     _stats->context_s += now_s() - t0;
-    if (!ok) { if (error) *error = where(err, [NSString stringWithFormat:@"%@: drafter context append of positions %u..%u", stage, taps.firstToken, expected]); return NO; }
+    if (!ok) { if (error) *error = where(err, [NSString stringWithFormat:@"%@: drafter context append of positions %u..%u", stage, taps->firstToken, expected]); return NO; }
     if (added) { _stats->context_appends++; _stats->context_rows += added; }
     if (_draft.contextLength != expected)
         return fail(error, [NSString stringWithFormat:@"%@: drafter context ends at %u, expected %u", stage, _draft.contextLength, expected]);
     return YES;
+}
+
+- (BOOL)ingestCommittedTaps:(uint32_t)expected stage:(NSString *)stage error:(NSError **)error {
+    q4_dflash2_target_taps taps;
+    if (![self checkedTaps:expected stage:stage out:&taps error:error]) return NO;
+    return [self appendTaps:&taps expected:expected stage:stage error:error];
+}
+
+/* Taps held by the round sync for the propose callback's combined call. They alias the target's tap buffers, so any
+ * target work first flushes them through a standalone append (nothing else may run in between). */
+- (BOOL)flushHeldTapsWithError:(NSError **)error {
+    if (!_haveHeld) return YES;
+    _haveHeld = NO;
+    return [self appendTaps:&_held expected:_heldExpected stage:@"round sync" error:error];
 }
 
 #pragma mark - sd_target / sd_draft callbacks
@@ -79,7 +101,9 @@ static NSError *where(NSError *e, NSString *context) {
     uint32_t ids[Q4_SPEC_MAX_BATCH], rows[Q4_SPEC_MAX_BATCH];
     if (!n || n > Q4_SPEC_MAX_BATCH) { _cbError = [NSError errorWithDomain:@"m1moe.dflash2_decode" code:2 userInfo:@{NSLocalizedDescriptionKey:@"verify batch outside 1...8"}]; return 1; }
     for (uint32_t i = 0; i < n; ++i) ids[i] = (uint32_t)inputs[i];
-    NSError *err = nil; double t0 = now_s();
+    NSError *err = nil;
+    if (![self flushHeldTapsWithError:&err]) { _cbError = where(err, [NSString stringWithFormat:@"before target verify of %u rows", n]); return 1; }
+    double t0 = now_s();
     BOOL ok = [_target verifyInputs:ids count:n argmax:rows error:&err];
     double elapsed = now_s() - t0;
     _stats->target_verify_s += elapsed;
@@ -94,6 +118,7 @@ static NSError *where(NSError *e, NSString *context) {
 
 - (int)advanceCausal:(int32_t)input next:(int32_t *)next {
     NSError *err = nil;
+    if (![self flushHeldTapsWithError:&err]) { _cbError = err; return 1; }
     /* The target publishes at most one tile. Read the previous committed
      * tile before the next B1 append can overwrite it, even at K=0 or
      * between matching proposals within one causal cycle. */
@@ -141,6 +166,13 @@ static NSError *where(NSError *e, NSString *context) {
         return 1;
     }
     NSError *err = nil;
+    if (_fuseRound) {
+        /* The propose callback appends these in the same drafter submission; the target is untouched until then. */
+        q4_dflash2_target_taps taps;
+        if (![self checkedTaps:c stage:@"round sync" out:&taps error:&err]) { _cbError = err; return 1; }
+        _held = taps; _haveHeld = YES; _heldExpected = c;
+        return 0;
+    }
     if (![self ingestCommittedTaps:c stage:@"round sync" error:&err]) { _cbError = err; return 1; }
     return 0;
 }
@@ -148,16 +180,36 @@ static NSError *where(NSError *e, NSString *context) {
 - (int)propose:(int32_t)pending maxK:(uint32_t)maxK out:(int32_t *)out count:(uint32_t *)count consumed:(uint32_t *)consumed {
     *count = 0; *consumed = 0;
     const uint32_t c = (uint32_t)(_nPrompt + _nEmitted);   /* committed target positions; the pending token sits at c */
-    if (_draft.contextLength != c || !maxK || maxK > Q4_SPEC_MAX_DRAFT) {
+    const BOOL fused = _haveHeld;
+    if ((fused ? _heldExpected : _draft.contextLength) != c || !maxK || maxK > Q4_SPEC_MAX_DRAFT) {
         _cbError = [NSError errorWithDomain:@"m1moe.dflash2_decode" code:3 userInfo:@{NSLocalizedDescriptionKey:
-            [NSString stringWithFormat:@"drafter context ends at %u, propose needs the committed %u (k=%u)", _draft.contextLength, c, maxK]}];
+            [NSString stringWithFormat:@"drafter context ends at %u, propose needs the committed %u (k=%u)", fused ? _heldExpected : _draft.contextLength, c, maxK]}];
         return 1;
     }
-    uint32_t tokens[Q4_SPEC_MAX_DRAFT]; NSError *err = nil; double t0 = now_s();
-    BOOL ok = [_draft proposeAnchor:(uint32_t)pending count:maxK tokens:tokens error:&err];
+    uint32_t tokens[Q4_SPEC_MAX_DRAFT]; NSError *err = nil; uint32_t added = 0; double t0 = now_s();
+    BOOL ok;
+    if (fused) {
+        _haveHeld = NO;
+        ok = [_draft appendContext:&_held appended:&added thenProposeAnchor:(uint32_t)pending count:maxK tokens:tokens error:&err];
+    } else {
+        ok = [_draft proposeAnchor:(uint32_t)pending count:maxK tokens:tokens error:&err];
+    }
     double elapsed = now_s() - t0;
     _stats->propose_s += elapsed;
-    if (!ok) { _cbError = where(err, [NSString stringWithFormat:@"drafter propose of %u tokens at committed %u", maxK, c]); return 1; }
+    if (!ok) {
+        _cbError = where(err, fused ? [NSString stringWithFormat:@"round sync: drafter context append of positions %u..%u and propose of %u tokens at committed %u", _held.firstToken, c, maxK, c]
+                                    : [NSString stringWithFormat:@"drafter propose of %u tokens at committed %u", maxK, c]);
+        return 1;
+    }
+    if (fused) {
+        if (added) { _stats->context_appends++; _stats->context_rows += added; }
+        _stats->fused_calls++; _stats->fused_s += elapsed;
+        if (_draft.contextLength != c) {
+            _cbError = [NSError errorWithDomain:@"m1moe.dflash2_decode" code:3 userInfo:@{NSLocalizedDescriptionKey:
+                [NSString stringWithFormat:@"round sync: drafter context ends at %u, expected %u", _draft.contextLength, c]}];
+            return 1;
+        }
+    }
     _stats->propose_calls++;
     _stats->propose_count[maxK]++;
     _stats->propose_wall_s[maxK] += elapsed;
@@ -263,6 +315,8 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     if (![_target resetWithCapacity:capacity error:&err]) { if (error) *error = where(err, @"target reset"); return NO; }
     if (![_target setDFlash2TapCaptureEnabled:YES error:&err]) { if (error) *error = where(err, @"tap capture on"); return NO; }
     _captureOn = YES;
+    _haveHeld = NO;
+    _fuseRound = _combinedRoundAppend && [_draft respondsToSelector:@selector(appendContext:appended:thenProposeAnchor:count:tokens:error:)];
     if (![_draft resetWithError:&err]) { if (error) *error = where(err, @"drafter reset"); return NO; }
     uint32_t first = 0;
     const uint32_t tile = o.causalTarget ? _target.prefillTileLimit :
@@ -276,6 +330,7 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
         s += n;
     }
     stats->context_start = _draft.contextStart;
+    stats->prefill_context_s = stats->context_s;
     stats->prefill_s = now_s() - t0;
 
     int32_t *buf = malloc(((size_t)count + o.max_new) * 2 * sizeof *buf);

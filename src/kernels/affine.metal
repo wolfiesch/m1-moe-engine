@@ -143,6 +143,72 @@ kernel void q4_affine_project_tile(device const uchar *w [[buffer(0)]], device c
         }
     }
 }
+
+// Gate and up projections of one SwiGLU MLP in a single dispatch: act = silu(gate) * up. Each
+// SIMD-group owns one output row of BOTH matrices and runs the tile kernel's lane-to-column
+// assignment and ascending K order for each, so gate[t, r] and up[t, r] are bit-identical to two
+// separate q4_affine_project_tile dispatches. The epilogue is df2_silu_mul's expression on those
+// values, so act is bit-identical to the unfused three-dispatch sequence. F32 in, F32 out, the two
+// views share one weights buffer and one input; both gate and up have the same rows and cols.
+kernel void q4_affine_project_gate_up_silu_tile(device const uchar *w [[buffer(0)]], device const uchar *x [[buffer(1)]],
+                                                device uchar *y [[buffer(2)]], constant q4_affine_view &vg [[buffer(3)]],
+                                                constant ulong2 &offsets [[buffer(4)]], constant uint &tokens [[buffer(5)]],
+                                                constant q4_affine_view &vu [[buffer(6)]],
+                                                uint2 pos [[threadgroup_position_in_grid]],
+                                                uint tid [[thread_index_in_threadgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                                                uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]) {
+    threadgroup float input_tile[Q4_AFFINE_BATCH_TOKENS][AFFINE_K_TILE];
+    const ulong row = ulong(pos.x) * Q4_AFFINE_BATCH_ROWS + simd;
+    const ulong token = ulong(pos.y) * Q4_AFFINE_BATCH_TOKENS;
+    const uint count = uint(min(ulong(Q4_AFFINE_BATCH_TOKENS), ulong(tokens) - token));
+    const bool live_row = row < vg.rows;
+    const ulong physical_row = live_row ? row : 0;
+    const ulong groups = vg.cols / Q4_GROUP_SIZE;
+    const device uchar *qg = w + vg.q.offset + physical_row * (vg.cols / 8) * vg.bits;
+    const device half *scale_g = reinterpret_cast<device const half *>(w + vg.scale.offset) + physical_row * groups;
+    const device half *bias_g = reinterpret_cast<device const half *>(w + vg.bias.offset) + physical_row * groups;
+    const device uchar *qu = w + vu.q.offset + physical_row * (vu.cols / 8) * vu.bits;
+    const device half *scale_u = reinterpret_cast<device const half *>(w + vu.scale.offset) + physical_row * groups;
+    const device half *bias_u = reinterpret_cast<device const half *>(w + vu.bias.offset) + physical_row * groups;
+    const device float *in = reinterpret_cast<device const float *>(x + offsets.x);
+    float acc_g[Q4_AFFINE_BATCH_TOKENS] = {};
+    float acc_u[Q4_AFFINE_BATCH_TOKENS] = {};
+    for (ulong base = 0; base < vg.cols; base += AFFINE_K_TILE) {
+        const uint k = uint(min(ulong(AFFINE_K_TILE), vg.cols - base));
+        for (uint i = tid; i < Q4_AFFINE_BATCH_TOKENS * AFFINE_K_TILE; i += lanes * Q4_AFFINE_BATCH_ROWS) {
+            const uint t = i / AFFINE_K_TILE, c = i % AFFINE_K_TILE;
+            float input = 0;
+            if (t < count && c < k) input = in[(token + t) * vg.cols + base + c];
+            input_tile[t][c] = input;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (live_row) {
+            for (uint c = lane; c < k; c += lanes) {
+                const uint at = uint(base) + c;
+                const uint code_g = vg.bits == 4 ? q4_nibble(qg[at >> 1], at) : qg[at];
+                const uint code_u = vu.bits == 4 ? q4_nibble(qu[at >> 1], at) : qu[at];
+                const float decoded_g = fma(float(code_g), float(scale_g[at / Q4_GROUP_SIZE]), float(bias_g[at / Q4_GROUP_SIZE]));
+                const float decoded_u = fma(float(code_u), float(scale_u[at / Q4_GROUP_SIZE]), float(bias_u[at / Q4_GROUP_SIZE]));
+                #pragma unroll
+                for (uint t = 0; t < Q4_AFFINE_BATCH_TOKENS; ++t) {
+                    acc_g[t] = fma(input_tile[t][c], decoded_g, acc_g[t]);
+                    acc_u[t] = fma(input_tile[t][c], decoded_u, acc_u[t]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (live_row) {
+        device float *out = reinterpret_cast<device float *>(y + offsets.y);
+        #pragma unroll
+        for (uint t = 0; t < Q4_AFFINE_BATCH_TOKENS; ++t) {
+            if (t >= count) break;
+            const float g = simd_sum(acc_g[t]);
+            const float u = simd_sum(acc_u[t]);
+            if (lane == 0) out[(token + t) * vg.rows + row] = g / (1.0f + precise::exp(-g)) * u;
+        }
+    }
+}
 #endif
 
 #include "hc_b1_fused.inc"
