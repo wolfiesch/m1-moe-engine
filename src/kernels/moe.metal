@@ -556,17 +556,6 @@ kernel void moe_split_down(device const uchar *resident [[buffer(0)]],
     }
 }
 
-kernel void moe_batch_native_misses(device const q4_router_topk *topk [[buffer(0)]],
-                                    constant moe_expert_view *experts [[buffer(1)]],
-                                    device uint *missing [[buffer(2)]],
-                                    uint token [[thread_position_in_grid]]) {
-    uint mask = 0;
-    #pragma unroll
-    for (uint k = 0; k < Q4_ROUTER_K; ++k)
-        if (!present(experts[topk[token].ids[k]])) mask |= 1u << k;
-    missing[token] = mask;
-}
-
 // One SIMD per expert. Lanes inspect adjacent tokens; prefix positions
 // preserve token order and each natural top-k rank is kept in the list.
 kernel void moe_batch_lists(device const q4_router_topk *topk [[buffer(0)]],
@@ -893,264 +882,278 @@ kernel void moe_hybrid_down(device const uchar *resident [[buffer(0)]],
     }
 }
 
-// Grouped verify. Routed experts that at least MOE_MMA_MIN_ROWS tokens
-// select, and the shared expert, run as tiles of up to eight tokens on 8x8
-// FP32 simdgroup MMA; every other routed slot keeps the scalar per-token
-// kernel. Each weight is decoded once per tile instead of once per token.
-static inline uint mma_tiles(uint rows) {
-    return (rows + MOE_MMA_TILE_TOKENS - 1) / MOE_MMA_TILE_TOKENS;
+// Grouped verify, weights read once per tile of up to MOE_GROUP_TILE_TOKENS
+// rows of one expert. A SIMD owns row pairs (the gate and up rows of an
+// intermediate row, or two adjacent down rows). A lane owns code words of
+// eight columns, consecutive lanes on consecutive words so code and input
+// loads stay contiguous: it decodes each word once for every tile row and
+// folds its group's scale and bias in as scale * dot(q, x) + bias * sum(x).
+// A pair spans min(words, 32) lanes; a SIMD owns 32 / min(words, 32) pairs.
+static inline uint group_lanes(uint cols) {
+    return min(cols / 8, 32u);
 }
 
-static inline bool mma_owned(uint count) {
-    return count >= MOE_MMA_MIN_ROWS;
+// Code word w: Q4 in .x, Q8 in .xy. Plane offsets are only 4-byte aligned,
+// so Q8 words load as packed vectors.
+template <uint Bits>
+static inline uint2 group_load(device const uchar *codes, uint w) {
+    if (Bits == 4) return uint2(reinterpret_cast<device const uint *>(codes)[w], 0u);
+    return uint2(reinterpret_cast<device const packed_uint2 *>(codes)[w]);
 }
 
-// Same buffer contract as moe_batch_plan; shared tiles follow routed tiles.
-kernel void moe_mma_plan(device const uint *counts [[buffer(0)]],
-                         device moe_batch_tile *tiles [[buffer(1)]],
-                         device moe_batch_grid *grids [[buffer(2)]],
-                         constant uint &tokens [[buffer(3)]],
-                         constant uint &experts [[buffer(4)]],
-                         constant uint2 &row_groups [[buffer(5)]],
-                         uint expert [[thread_position_in_grid]]) {
-    uint offset = 0;
-    for (uint i = 0; i < expert; ++i) offset += mma_owned(counts[i]) ? mma_tiles(counts[i]) : 0;
-    uint rows = expert == experts ? tokens : mma_owned(counts[expert]) ? counts[expert] : 0;
-    for (uint first = 0; first < rows; first += MOE_MMA_TILE_TOKENS)
-        tiles[offset++] = {expert, first, min(uint(MOE_MMA_TILE_TOKENS), rows - first)};
-    if (expert == experts) {
-        grids[0] = {row_groups.x, offset, 1};
-        grids[1] = {row_groups.y, offset, 1};
+// Columns 8w .. 8w + 7, exact in FP32 (see code_dot_4_word).
+template <uint Bits>
+static inline void group_decode(uint2 c, thread float4 &lo, thread float4 &hi) {
+    if (Bits == 4) {
+        uint q = c.x, q8 = q >> 8;
+        half2 n04 = as_type<half2>((q  & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+        half2 n15 = as_type<half2>((q  & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+        half2 n26 = as_type<half2>((q8 & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+        half2 n37 = as_type<half2>((q8 & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+        lo = float4(n04.x, n15.x, n26.x, n37.x);
+        hi = float4(n04.y, n15.y, n26.y, n37.y);
+    } else {
+        lo = float4(as_type<uchar4>(c.x));
+        hi = float4(as_type<uchar4>(c.y));
     }
 }
 
-// A = activations [8 tokens x 8 k], B = codes^T [8 k x 8 rows]. Lane (m, n)
-// holds elements (m, n) and (m, n + 1) of each fragment, so it owns token m
-// and the output rows n and n + 1 of every block. Within a group, k index c
-// of MMA step j is column 8c + j: a lane loads one code word per row (word m)
-// and the sixteen activations of words n and n + 1 once per group.
-struct MMALane { uint m, n; };
+// Tile rows computed per pass. Larger passes hold more sums in registers and
+// cost occupancy; later passes re-read the tile's codes from cache, so DRAM
+// still sees them once per tile.
+constant constexpr uint GROUP_CHUNK = 2;
+typedef float GroupSums[GROUP_CHUNK];
 
-static inline MMALane mma_lane(uint lane) {
-    uint quad = lane / 4;
-    return {(quad & 4) + (lane / 2) % 4, (quad & 2) * 2 + (lane % 2) * 2};
-}
-
-// The eight codes of one column word: nibbles of .x for Q4, bytes for Q8.
-template <uint Bits>
-static inline uint2 mma_word(device const uchar *codes, uint word) {
-    if (Bits == 4) return uint2(reinterpret_cast<device const uint *>(codes)[word], 0u);
-    return reinterpret_cast<device const uint2 *>(codes)[word];
-}
-
-template <uint Bits>
-static inline float mma_code(uint2 w, uint j) {
-    if (Bits == 4) return float((w.x >> (4 * j)) & 15u);
-    return float(((j < 4 ? w.x : w.y) >> (8 * (j & 3))) & 255u);
-}
-
-// Rows a and b start block 0; block r adds r * step rows to both. SIMD slice
-// of MOE_MMA_SLICES projects only its share of the quantization groups.
-// Integer codes enter the MMA exactly. Each group then folds in as the scalar
-// dot does: sum = scale * dot(q, x) + (bias * sum(x) + sum).
-template <uint BitsA, uint BitsB>
-static inline void mma_project(AffineRow a, AffineRow b, uint step, uint blocks, uint slice,
-                               device const float *x, bool live, MMALane p,
-                               thread float2 (&sum)[MOE_MMA_ROW_BLOCKS]) {
-    device const float4 *xv = reinterpret_cast<device const float4 *>(x);
-    ulong a_stride = ulong(step) * a.groups * 8 * BitsA, b_stride = ulong(step) * b.groups * 8 * BitsB;
-    ulong meta_stride = ulong(step) * a.groups;
-    uint per = (a.groups + MOE_MMA_SLICES - 1) / MOE_MMA_SLICES;
-    uint begin = min(slice * per, a.groups), end = min(begin + per, a.groups);
+// Full sums of rows a and b for C tile rows in every lane of the pair;
+// offset[t] is row t's input start in float4 units. Entries past C hold zeros.
+template <uint BitsA, uint BitsB, uint C>
+static inline void group_rows(AffineRow a, AffineRow b, uint lanes, uint lane, device const float4 *x,
+                              thread const uint (&offset)[GROUP_CHUNK],
+                              thread GroupSums &ra, thread GroupSums &rb) {
     #pragma unroll
-    for (uint r = 0; r < MOE_MMA_ROW_BLOCKS; ++r) sum[r] = 0.0f;
-    for (uint g = begin; g < end; ++g) {
-        uint first = (g * Q4_GROUP_SIZE + 8 * p.n) / 4;
-        float4 x0 = live ? xv[first] : 0.0f, x1 = live ? xv[first + 1] : 0.0f;
-        float4 x2 = live ? xv[first + 2] : 0.0f, x3 = live ? xv[first + 3] : 0.0f;
-        uint2 wa[MOE_MMA_ROW_BLOCKS], wb[MOE_MMA_ROW_BLOCKS];
-        simdgroup_float8x8 part[MOE_MMA_ROW_BLOCKS];
+    for (uint t = 0; t < GROUP_CHUNK; ++t) ra[t] = rb[t] = 0.0f;
+    for (uint w = lane % lanes, words = a.groups * (Q4_GROUP_SIZE / 8); w < words; w += lanes) {
+        float4 a0, a1, b0, b1;
+        group_decode<BitsA>(group_load<BitsA>(a.codes, w), a0, a1);
+        group_decode<BitsB>(group_load<BitsB>(b.codes, w), b0, b1);
+        uint g = w / (Q4_GROUP_SIZE / 8);
+        float sa = a.scale[g], ba = a.bias[g], sb = b.scale[g], bb = b.bias[g];
         #pragma unroll
-        for (uint r = 0; r < MOE_MMA_ROW_BLOCKS; ++r) {
-            if (r >= blocks) break;
-            wa[r] = mma_word<BitsA>(a.codes + r * a_stride, g * 8 + p.m);
-            wb[r] = mma_word<BitsB>(b.codes + r * b_stride, g * 8 + p.m);
-            part[r] = simdgroup_float8x8(0.0f);
+        for (uint t = 0; t < C; ++t) {
+            uint i = offset[t] + 2 * w;
+            float4 x0 = x[i], x1 = x[i + 1];
+            float xs = dot(x0 + x1, float4(1.0f));
+            ra[t] = fma(sa, dot(a0, x0) + dot(a1, x1), fma(ba, xs, ra[t]));
+            rb[t] = fma(sb, dot(b0, x0) + dot(b1, x1), fma(bb, xs, rb[t]));
         }
-        #pragma unroll
-        for (uint j = 0; j < 8; ++j) {
-            simdgroup_float8x8 act;
-            act.thread_elements()[0] = j < 4 ? x0[j] : x1[j - 4];
-            act.thread_elements()[1] = j < 4 ? x2[j] : x3[j - 4];
-            #pragma unroll
-            for (uint r = 0; r < MOE_MMA_ROW_BLOCKS; ++r) {
-                if (r >= blocks) break;
-                simdgroup_float8x8 w;
-                w.thread_elements()[0] = mma_code<BitsA>(wa[r], j);
-                w.thread_elements()[1] = mma_code<BitsB>(wb[r], j);
-                simdgroup_multiply_accumulate(part[r], act, w, part[r]);
+    }
+    #pragma unroll
+    for (uint t = 0; t < C; ++t) {
+        if (lanes == 32) {
+            ra[t] = simd_sum(ra[t]);
+            rb[t] = simd_sum(rb[t]);
+        } else {
+            for (uint o = lanes / 2; o; o /= 2) {
+                ra[t] += simd_shuffle_xor(ra[t], o);
+                rb[t] += simd_shuffle_xor(rb[t], o);
             }
         }
-        // Lanes 1 and 8 apart hold the other columns of the same token.
-        float xs = dot(x0 + x1 + x2 + x3, float4(1.0f));
-        xs += simd_shuffle_xor(xs, 1);
-        xs += simd_shuffle_xor(xs, 8);
+    }
+}
+
+template <uint BitsA, uint BitsB>
+static inline void group_rows(AffineRow a, AffineRow b, uint count, uint lanes, uint lane, device const float4 *x,
+                              thread const uint (&offset)[GROUP_CHUNK],
+                              thread GroupSums &ra, thread GroupSums &rb) {
+    #define GROUP_ROWS(c) group_rows<BitsA, BitsB, (c < GROUP_CHUNK ? c : GROUP_CHUNK)>( \
+        a, b, lanes, lane, x, offset, ra, rb)
+    switch (count) {
+        case 1: GROUP_ROWS(1); break;
+        case 2: GROUP_ROWS(2); break;
+        case 3: GROUP_ROWS(3); break;
+        default: GROUP_ROWS(4); break;
+    }
+    #undef GROUP_ROWS
+}
+
+static inline void group_rows(AffineRow a, AffineRow b, uint count, uint lanes, uint lane, device const float4 *x,
+                              thread const uint (&offset)[GROUP_CHUNK],
+                              thread GroupSums &ra, thread GroupSums &rb) {
+    if (a.bits == 4 && b.bits == 4) group_rows<4, 4>(a, b, count, lanes, lane, x, offset, ra, rb);
+    else if (a.bits == 4) group_rows<4, 8>(a, b, count, lanes, lane, x, offset, ra, rb);
+    else if (b.bits == 4) group_rows<8, 4>(a, b, count, lanes, lane, x, offset, ra, rb);
+    else group_rows<8, 8>(a, b, count, lanes, lane, x, offset, ra, rb);
+}
+
+// Tile row i: (token, slot). Rows past the count repeat the last row.
+static inline uint2 group_route(device const uint *lists, moe_batch_tile tile, uint experts, uint tokens, uint i) {
+    i = min(i, tile.count - 1);
+    if (tile.expert == experts) return uint2(tile.first + i, Q4_ROUTER_K);
+    uint route = lists[tile.expert * tokens + tile.first + i];
+    return uint2(route / Q4_ROUTER_K, route % Q4_ROUTER_K);
+}
+
+// Tile row t's sums without dynamic register indexing.
+static inline float2 group_pick(thread const GroupSums &ra, thread const GroupSums &rb, uint t) {
+    float2 v = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < GROUP_CHUNK; ++i)
+        if (i == t) v = float2(ra[i], rb[i]);
+    return v;
+}
+
+// One SIMD per expert, then one for the shared expert. Each counts the
+// routes of lower experts to place its first tile, so misses, lists and the
+// plan take one dispatch. A token with a non-resident expert takes no routed
+// row; the shared SIMD records every token's miss mask for combine. Routed
+// tiles hold up to MOE_GROUP_TILE_TOKENS rows of an expert list in list
+// order; shared tiles cover all token positions.
+kernel void moe_group_route(device const q4_router_topk *topk [[buffer(0)]],
+                            constant moe_expert_view *experts [[buffer(1)]],
+                            device uint *missing [[buffer(2)]],
+                            device uint *lists [[buffer(3)]],
+                            device moe_batch_tile *tiles [[buffer(4)]],
+                            device moe_batch_grid *grids [[buffer(5)]],
+                            constant uint &tokens [[buffer(6)]],
+                            constant uint &expert_count [[buffer(7)]],
+                            constant uint2 &row_groups [[buffer(8)]],
+                            uint expert [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint size = MOE_GROUP_TILE_TOKENS;
+    threadgroup atomic_uint counts[MOE_MAX_EXPERTS];
+    for (uint i = lane; i < expert; i += 32) atomic_store_explicit(&counts[i], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint count = 0;
+    for (uint base = 0; base < tokens; base += 32) {
+        uint token = base + lane, rank = Q4_ROUTER_K;
+        if (token < tokens) {
+            uint mask = native_missing(experts, topk[token]);
+            if (expert == expert_count) missing[token] = mask;
+            if (!mask) {
+                #pragma unroll
+                for (uint k = 0; k < Q4_ROUTER_K; ++k) {
+                    uint id = topk[token].ids[k];
+                    if (id < expert) atomic_fetch_add_explicit(&counts[id], 1u, memory_order_relaxed);
+                    if (id == expert) rank = k;
+                }
+            }
+        }
+        uint matched = rank != Q4_ROUTER_K;
+        uint index = simd_prefix_exclusive_sum(matched);
+        if (matched) lists[expert * tokens + count + index] = token * Q4_ROUTER_K + rank;
+        count += simd_sum(matched);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint offset = 0;
+    for (uint i = lane; i < expert; i += 32)
+        offset += (atomic_load_explicit(&counts[i], memory_order_relaxed) + size - 1) / size;
+    offset = simd_sum(offset);
+    uint rows = expert == expert_count ? tokens : count;
+    for (uint j = lane; j * size < rows; j += 32) tiles[offset + j] = {expert, j * size, min(size, rows - j * size)};
+    if (expert == expert_count && lane == 0) {
+        uint total = offset + (tokens + size - 1) / size;
+        grids[0] = {row_groups.x, total, 1};
+        grids[1] = {row_groups.y, total, 1};
+    }
+}
+
+kernel void moe_group_gate_up(device const uchar *resident [[buffer(0)]],
+                              device const uchar *slab [[buffer(1)]],
+                              constant moe_expert_view *experts [[buffer(2)]],
+                              device const uint *lists [[buffer(3)]],
+                              device const float *input [[buffer(4)]],
+                              device float *activated [[buffer(5)]],
+                              constant moe_resident_views &views [[buffer(6)]],
+                              constant moe_shape &shape [[buffer(7)]],
+                              device const moe_batch_tile *tiles [[buffer(8)]],
+                              constant uint &tokens [[buffer(9)]],
+                              uint3 group [[threadgroup_position_in_grid]],
+                              uint3 threads [[threads_per_threadgroup]],
+                              uint simd [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    moe_batch_tile tile = tiles[group.y];
+    bool shared = tile.expert == shape.experts;
+    uint lanes = group_lanes(shape.hidden), pairs = 32 / lanes;
+    uint total = shared ? shape.shared_intermediate : shape.intermediate;
+    uint first = output_row(group.x, simd, threads.x) * pairs;
+    if (first >= total) return;
+    uint row = min(first + lane / lanes, total - 1);
+    bool writer = first + lane / lanes < total;
+    AffineRow g, u;
+    if (shared) {
+        g = affine_row(resident, views.shared_gate, row);
+        u = affine_row(resident, views.shared_up, row);
+    } else {
+        constant moe_expert_view &e = experts[tile.expert];
+        g = affine_row(slab, e.gate_up, 2 * row);
+        u = affine_row(slab, e.gate_up, 2 * row + 1);
+    }
+    device const float4 *x = reinterpret_cast<device const float4 *>(input);
+    for (uint base = 0; base < tile.count; base += GROUP_CHUNK) {
+        uint n = min(GROUP_CHUNK, tile.count - base), offset[GROUP_CHUNK];
         #pragma unroll
-        for (uint r = 0; r < MOE_MMA_ROW_BLOCKS; ++r) {
-            if (r >= blocks) break;
-            ulong meta = r * meta_stride + g;
-            sum[r].x = fma(float(a.scale[meta]), part[r].thread_elements()[0], fma(float(a.bias[meta]), xs, sum[r].x));
-            sum[r].y = fma(float(b.scale[meta]), part[r].thread_elements()[1], fma(float(b.bias[meta]), xs, sum[r].y));
+        for (uint t = 0; t < GROUP_CHUNK; ++t)
+            offset[t] = group_route(lists, tile, shape.experts, tokens, base + t).x * shape.hidden / 4;
+        GroupSums vg, vu;
+        if (shared) group_rows(g, u, n, lanes, lane, x, offset, vg, vu);
+        else group_rows<4, 4>(g, u, n, lanes, lane, x, offset, vg, vu);
+        uint t = lane % lanes;
+        if (t < n && writer) {
+            float2 v = group_pick(vg, vu, t);
+            uint2 to = group_route(lists, tile, shape.experts, tokens, base + t);
+            activated[activated_offset(shape, to.x, to.y) + row] = (v.x * sigmoid(v.x)) * v.y;
         }
     }
 }
 
-struct MMATile {
-    uint token, slot;
-    bool live, shared;
-};
-
-static inline MMATile mma_tile(device const uint *lists, moe_batch_tile tile, uint experts,
-                               uint tokens, uint m) {
-    uint t = min(m, tile.count - 1);
-    if (tile.expert == experts) return {tile.first + t, Q4_ROUTER_K, m < tile.count, true};
-    uint route = lists[tile.expert * tokens + tile.first + t];
-    return {route / Q4_ROUTER_K, route % Q4_ROUTER_K, m < tile.count, false};
-}
-
-// Every SIMD stores its slice; SIMD r then sums block r for its own lane in
-// slice order, so the reduction is deterministic.
-static_assert(MOE_MMA_SLICES >= MOE_MMA_ROW_BLOCKS, "one reducing SIMD per row block");
-typedef float2 MMAPartial[MOE_MMA_SLICES][MOE_MMA_ROW_BLOCKS][32];
-
-static inline float2 mma_reduce(threadgroup MMAPartial &partial, thread float2 (&sum)[MOE_MMA_ROW_BLOCKS],
-                                uint simd, uint lane) {
-    #pragma unroll
-    for (uint r = 0; r < MOE_MMA_ROW_BLOCKS; ++r) partial[simd][r][lane] = sum[r];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float2 total = 0.0f;
-    if (simd < MOE_MMA_ROW_BLOCKS)
-        for (uint s = 0; s < MOE_MMA_SLICES; ++s) total += partial[s][simd][lane];
-    return total;
-}
-
-// Threadgroup x owns blocks first .. first + MOE_MMA_ROW_BLOCKS - 1; block r
-// covers intermediate rows 4 * (first + r) .. +3, and lane rows n and n + 1
-// are the gate and up halves of one intermediate row.
-kernel void moe_mma_gate_up(device const uchar *resident [[buffer(0)]],
-                            device const uchar *slab [[buffer(1)]],
-                            constant moe_expert_view *experts [[buffer(2)]],
-                            device const uint *lists [[buffer(3)]],
-                            device const float *input [[buffer(4)]],
-                            device float *activated [[buffer(5)]],
-                            constant moe_resident_views &views [[buffer(6)]],
-                            constant moe_shape &shape [[buffer(7)]],
-                            device const moe_batch_tile *tiles [[buffer(8)]],
-                            constant uint &tokens [[buffer(9)]],
-                            uint3 group [[threadgroup_position_in_grid]],
-                            uint simd [[simdgroup_index_in_threadgroup]],
-                            uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup MMAPartial partial;
+kernel void moe_group_down(device const uchar *resident [[buffer(0)]],
+                           device const uchar *slab [[buffer(1)]],
+                           constant moe_expert_view *experts [[buffer(2)]],
+                           device const uint *lists [[buffer(3)]],
+                           device const float *activated [[buffer(4)]],
+                           device float *down [[buffer(5)]],
+                           device float *shared_out [[buffer(6)]],
+                           constant moe_shape &shape [[buffer(7)]],
+                           device const moe_batch_tile *tiles [[buffer(8)]],
+                           constant uint &tokens [[buffer(9)]],
+                           constant q4_affine_view &shared_view [[buffer(10)]],
+                           uint3 group [[threadgroup_position_in_grid]],
+                           uint3 threads [[threads_per_threadgroup]],
+                           uint simd [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
     moe_batch_tile tile = tiles[group.y];
-    MMALane p = mma_lane(lane);
-    MMATile t = mma_tile(lists, tile, shape.experts, tokens, p.m);
-    uint total = (t.shared ? shape.shared_intermediate : shape.intermediate) / 4;
-    uint first = group.x * MOE_MMA_ROW_BLOCKS;
+    bool shared = tile.expert == shape.experts;
+    uint lanes = group_lanes(shared ? shape.shared_intermediate : shape.intermediate), pairs = 32 / lanes;
+    uint total = shape.hidden / 2, first = output_row(group.x, simd, threads.x) * pairs;
     if (first >= total) return;
-    uint blocks = min(uint(MOE_MMA_ROW_BLOCKS), total - first), row = 4 * first + p.n / 2;
-    device const float *x = input + ulong(t.token) * shape.hidden;
-    float2 gu[MOE_MMA_ROW_BLOCKS];
-    if (t.shared) {
-        AffineRow g = affine_row(resident, views.shared_gate, row), u = affine_row(resident, views.shared_up, row);
-        if (g.bits == 4 && u.bits == 4) mma_project<4, 4>(g, u, 4, blocks, simd, x, t.live, p, gu);
-        else if (g.bits == 4) mma_project<4, 8>(g, u, 4, blocks, simd, x, t.live, p, gu);
-        else if (u.bits == 4) mma_project<8, 4>(g, u, 4, blocks, simd, x, t.live, p, gu);
-        else mma_project<8, 8>(g, u, 4, blocks, simd, x, t.live, p, gu);
+    uint pair = min(first + lane / lanes, total - 1);
+    bool writer = first + lane / lanes < total;
+    AffineRow a, b;
+    if (shared) {
+        a = affine_row(resident, shared_view, 2 * pair);
+        b = affine_row(resident, shared_view, 2 * pair + 1);
     } else {
         constant moe_expert_view &e = experts[tile.expert];
-        mma_project<4, 4>(affine_row(slab, e.gate_up, 2 * row), affine_row(slab, e.gate_up, 2 * row + 1),
-                          8, blocks, simd, x, t.live, p, gu);
+        a = affine_row(slab, e.down, 2 * pair);
+        b = affine_row(slab, e.down, 2 * pair + 1);
     }
-    float2 v = mma_reduce(partial, gu, simd, lane);
-    if (simd >= blocks || !t.live) return;
-    activated[activated_offset(shape, t.token, t.slot) + row + 4 * simd] = (v.x * sigmoid(v.x)) * v.y;
-}
-
-kernel void moe_mma_down(device const uchar *resident [[buffer(0)]],
-                         device const uchar *slab [[buffer(1)]],
-                         constant moe_expert_view *experts [[buffer(2)]],
-                         device const uint *lists [[buffer(3)]],
-                         device const float *activated [[buffer(4)]],
-                         device float *down [[buffer(5)]],
-                         device float *shared [[buffer(6)]],
-                         constant moe_shape &shape [[buffer(7)]],
-                         device const moe_batch_tile *tiles [[buffer(8)]],
-                         constant uint &tokens [[buffer(9)]],
-                         constant q4_affine_view &shared_view [[buffer(10)]],
-                         uint3 group [[threadgroup_position_in_grid]],
-                         uint simd [[simdgroup_index_in_threadgroup]],
-                         uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup MMAPartial partial;
-    moe_batch_tile tile = tiles[group.y];
-    MMALane p = mma_lane(lane);
-    MMATile t = mma_tile(lists, tile, shape.experts, tokens, p.m);
-    uint total = shape.hidden / 8, first = group.x * MOE_MMA_ROW_BLOCKS;
-    if (first >= total) return;
-    uint blocks = min(uint(MOE_MMA_ROW_BLOCKS), total - first), row = 8 * first + p.n;
-    device const float *x = activated + activated_offset(shape, t.token, t.slot);
-    float2 y[MOE_MMA_ROW_BLOCKS];
-    if (t.shared) {
-        AffineRow a = affine_row(resident, shared_view, row), b = affine_row(resident, shared_view, row + 1);
-        if (a.bits == 4) mma_project<4, 4>(a, b, 8, blocks, simd, x, t.live, p, y);
-        else mma_project<8, 8>(a, b, 8, blocks, simd, x, t.live, p, y);
-    } else {
-        constant moe_expert_view &e = experts[tile.expert];
-        mma_project<4, 4>(affine_row(slab, e.down, row), affine_row(slab, e.down, row + 1), 8, blocks, simd,
-                          x, t.live, p, y);
+    device const float4 *x = reinterpret_cast<device const float4 *>(activated);
+    for (uint base = 0; base < tile.count; base += GROUP_CHUNK) {
+        uint n = min(GROUP_CHUNK, tile.count - base), offset[GROUP_CHUNK];
+        #pragma unroll
+        for (uint t = 0; t < GROUP_CHUNK; ++t) {
+            uint2 to = group_route(lists, tile, shape.experts, tokens, base + t);
+            offset[t] = uint(activated_offset(shape, to.x, to.y) / 4);
+        }
+        GroupSums va, vb;
+        if (shared && a.bits == 8) group_rows<8, 8>(a, b, n, lanes, lane, x, offset, va, vb);
+        else group_rows<4, 4>(a, b, n, lanes, lane, x, offset, va, vb);
+        uint t = lane % lanes;
+        if (t < n && writer) {
+            uint2 to = group_route(lists, tile, shape.experts, tokens, base + t);
+            device float *out = shared ? shared_out + ulong(to.x) * shape.hidden
+                                       : down + (ulong(to.x) * Q4_ROUTER_K + to.y) * shape.hidden;
+            reinterpret_cast<device float2 *>(out + 2 * pair)[0] = group_pick(va, vb, t);
+        }
     }
-    float2 v = mma_reduce(partial, y, simd, lane);
-    if (simd >= blocks || !t.live) return;
-    device float *out = t.shared ? shared + ulong(t.token) * shape.hidden
-                                 : down + (ulong(t.token) * Q4_ROUTER_K + t.slot) * shape.hidden;
-    reinterpret_cast<device float2 *>(out + row + 8 * simd)[0] = v;
-}
-
-// Routed slots whose expert has no MMA tile, with moe_gate_up/moe_down's
-// per-token reduction and bindings plus the per-expert list counts.
-kernel void moe_rest_gate_up(device const uchar *slab [[buffer(1)]],
-                             constant moe_expert_view *experts [[buffer(2)]],
-                             device const q4_router_topk *topk [[buffer(3)]],
-                             device const float *input [[buffer(4)]],
-                             device float *activated [[buffer(5)]],
-                             constant moe_shape &shape [[buffer(7)]],
-                             device const uint *counts [[buffer(10)]],
-                             uint3 group [[threadgroup_position_in_grid]],
-                             uint3 threads [[threads_per_threadgroup]],
-                             uint simd [[simdgroup_index_in_threadgroup]],
-                             uint lane [[thread_index_in_simdgroup]]) {
-    uint row = output_row(group.x, simd, threads.x), id = topk[group.y].ids[group.z];
-    constant moe_expert_view &e = experts[id];
-    if (row >= shape.intermediate || mma_owned(counts[id]) || !present(e)) return;
-    float2 gu = affine_dot<true, true>(affine_row(slab, e.gate_up, 2 * row), affine_row(slab, e.gate_up, 2 * row + 1),
-                                       input + ulong(group.y) * shape.hidden, lane);
-    if (lane == 0) activated[activated_offset(shape, group.y, group.z) + row] = (gu.x * sigmoid(gu.x)) * gu.y;
-}
-
-kernel void moe_rest_down(device const uchar *slab [[buffer(1)]],
-                          constant moe_expert_view *experts [[buffer(2)]],
-                          device const q4_router_topk *topk [[buffer(3)]],
-                          device const float *activated [[buffer(4)]],
-                          device float *down [[buffer(5)]],
-                          constant moe_shape &shape [[buffer(8)]],
-                          device const uint *counts [[buffer(10)]],
-                          uint3 group [[threadgroup_position_in_grid]],
-                          uint3 threads [[threads_per_threadgroup]],
-                          uint simd [[simdgroup_index_in_threadgroup]],
-                          uint lane [[thread_index_in_simdgroup]]) {
-    uint row = output_row(group.x, simd, threads.x) * MOE_DOWN_ROWS_PER_SIMD, id = topk[group.y].ids[group.z];
-    constant moe_expert_view &e = experts[id];
-    if (row >= shape.hidden || mma_owned(counts[id]) || !present(e)) return;
-    float2 y = affine_dot<true, true>(affine_row(slab, e.down, row), affine_row(slab, e.down, row + 1),
-                                      activated + activated_offset(shape, group.y, group.z), lane);
-    if (lane == 0) reinterpret_cast<device float2 *>(down + (ulong(group.y) * Q4_ROUTER_K + group.z) * shape.hidden + row)[0] = y;
 }
