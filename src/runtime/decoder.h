@@ -25,9 +25,10 @@ typedef NS_ENUM(uint32_t, Q4DecoderExpertMode) {
 enum {
     Q4_DECODER_LAYERS = 40,
     Q4_DECODER_MAX_TILE = 512,
-    /* Exact event lane: bit N denotes a physical Bn tile. Multirow admission
-     * applies only to verify; prefill and partial-resolve replay stay legacy. */
-    Q4_DECODER_EXACT_EVENT_WIDTH_MASK = 1u << 1,
+    /* Exact event lane: bit N denotes a physical Bn tile (B1..B8 = 0x1FEu).
+     * Multirow admission applies only to verify; prefill and partial-resolve
+     * replay stay legacy. */
+    Q4_DECODER_EXACT_EVENT_WIDTH_MASK = 0x1FEu,
     Q4_DECODER_EXACT_EVENT_WIDTH_COUNT = 9,
     Q4_DECODE_RANGE_INGRESS = 0,
     Q4_DECODE_RANGE_LAYER0 = 1,
