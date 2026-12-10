@@ -801,9 +801,16 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         const BOOL denseActive = densePrefill && streamM >= 64;
         const uint64_t effTile = MIN((uint64_t)targetOptions.tileLimit, cap);
         const uint64_t extraTile = effTile > 8 ? effTile - 8 : 0;
-        /* Per-tile workspace beyond default tileLimit<=8: 10 sparse caches (~520 KB + 40*(cap/32) B/tok),
-         * bind shared scratch (~317 KB/tok), and decoder residuals (~66 KB/tok) = ~902 KB/tok. */
-        const uint64_t tileBytes = extraTile * (901748ull + 40ull * (cap / 32ull));
+        /* Match Q4SparseAttentionCache / Q4SparseAttentionScratch (CompressRatio=4, IndexBudget=2048 -> sparse_start=2051):
+         * 10 sparse caches (~497 KB/tok q_gate+gated+raw, ~41 KB/tok index_q+selected, 40*blocks B/tok scores),
+         * bind shared scratch (~317 KB/tok), decoder residuals (~66 KB/tok), plus shared stream score excess >4K cap. */
+        const uint64_t blocks = cap / 4ull;
+        const uint64_t sparseRows = cap > 2051ull ? MIN(effTile, cap - 2051ull) : 0;
+        const uint64_t extraSparse = sparseRows > 8 ? sparseRows - 8 : 0;
+        const uint64_t streamSparse = (streamM && cap > 2051ull) ? MIN(streamM, cap - 2051ull) : 0;
+        const uint64_t streamScoreExcess = blocks > 1024ull ? streamSparse * (blocks - 1024ull) * 4ull : 0;
+        const uint64_t tileBytes = extraTile * 878708ull + extraSparse * 40960ull +
+                                   sparseRows * blocks * 40ull + streamScoreExcess;
         const uint64_t tileMiB = (tileBytes + (1ull << 20) - 1ull) >> 20;
         /* Measured on M5 (8efc6d13): steady + runtime ~192 MiB + 0.041*cap MiB (FP32 KV+pooled) + 0.046*M MiB
          * (streaming macro buffers); dense prefill adds ~340 + 0.060*M MiB peak (GPU scratch + MPS + B=256 tile). */
