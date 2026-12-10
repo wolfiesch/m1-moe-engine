@@ -349,7 +349,7 @@ prompts; KL is within the Phase 1 budget; the tool-call suite parses.
 
 ### Phase 3: streaming on M4 Pro, with M1 compatibility
 
-Expert store, global LRU slab, pread pool and Engram on SSD. Run `--mem-budget`
+Expert store, S3-FIFO slab, pread pool and Engram on SSD. Run `--mem-budget`
 at 16 GB and 12 GB on `m4`; shrink under macOS pressure. Test the 4.5 GB
 budget on `m1-worker`. The 10 GB M1 budget needs a 16 GB host for real fit.
 
