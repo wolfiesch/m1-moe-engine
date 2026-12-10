@@ -799,10 +799,17 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         const uint64_t chunkCap = runsPlain ? 3072ull : 1536ull;
         const uint64_t streamM = (streamEligible && maxPrompt > targetOptions.tileLimit) ? MIN(maxPrompt, chunkCap) : 0;
         const BOOL denseActive = densePrefill && streamM >= 64;
+        const uint64_t effTile = MIN((uint64_t)targetOptions.tileLimit, cap);
+        const uint64_t extraTile = effTile > 8 ? effTile - 8 : 0;
+        /* Per-tile workspace beyond default tileLimit<=8: 10 sparse caches (~520 KB + 40*(cap/32) B/tok),
+         * bind shared scratch (~317 KB/tok), and decoder residuals (~66 KB/tok) = ~902 KB/tok. */
+        const uint64_t tileBytes = extraTile * (901748ull + 40ull * (cap / 32ull));
+        const uint64_t tileMiB = (tileBytes + (1ull << 20) - 1ull) >> 20;
         /* Measured on M5 (8efc6d13): steady + runtime ~192 MiB + 0.041*cap MiB (FP32 KV+pooled) + 0.046*M MiB
          * (streaming macro buffers); dense prefill adds ~340 + 0.060*M MiB peak (GPU scratch + MPS + B=256 tile). */
-        uint64_t autoMiB = 192 + (41 * cap + 999) / 1000 + (46 * streamM + 999) / 1000;
+        uint64_t autoMiB = 192 + (41 * cap + 999) / 1000 + (46 * streamM + 999) / 1000 + tileMiB;
         if (denseActive) autoMiB += 340 + (60 * streamM + 999) / 1000;
+        if (targetOptions.heavyExact) autoMiB += 64; /* 30 DeltaNet rollback snapshots */
         targetOptions.splitStateReserveBytes = autoMiB << 20;
         if (targetOptions.splitStateReserveBytes >= targetOptions.splitMemoryBudgetBytes)
             return die(@"Auto state reserve exhausts split budget");
