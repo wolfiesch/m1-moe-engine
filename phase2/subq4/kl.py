@@ -7,13 +7,18 @@ Each arm runs the whole CPU fp32 forward of `phase2.bitplane` with every routed 
     python -m phase2.subq4.kl --pack PACK --golden-final final.safetensors --prompts prompts.json \
         --config-dir DIR --out OUT --arms q4,n3,r3,r3/gu,r3/dn,r3@0-19,r3@20-39,r2
 
+`--store NAME=DIR` (repeatable) adds a candidate store written by `phase2.subq4.fit`; NAME is then a code an arm can
+name, e.g. `--store b3=fits/b3 --arms q4,b3,b3/gu`.
+
 Scores per arm: macro KL(golden || arm) (mean over prompts of the per-prompt mean), the added KL against the q4 arm with
 a paired prompt bootstrap, top-1 agreement with the golden, and the PLAN P2 tolerances of `phase2.bitplane.report`.
 """
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -31,7 +36,8 @@ from phase2.bitplane.model import build_layer, build_mixer
 from phase2.bitplane.pack import GROUP, ExpertFile, Pack, unpack_codes
 from phase2.bitplane.report import GATE, _bootstrap
 
-from .codes import PROJECTIONS, Q4, WEIGHTED, Arm, decode, parse_arm
+from .codes import BITS, PROJECTIONS, Q4, WEIGHTED, Arm, decode, parse_arm
+from .store import Store
 
 FORMAT = 'm1-subq4-kl-v1'
 LOGIT_CHUNK = 64
@@ -41,6 +47,25 @@ def log(msg: str):
     print(f'[{time.strftime("%H:%M:%S")}] {msg}', flush=True)
 
 
+def anon_gib() -> float:
+    """Anonymous resident memory of this process; mapped pack, store and stream files are page cache and not counted.
+
+    Where /proc is missing (macOS) this is the peak RSS instead.
+    """
+    try:
+        status = Path('/proc/self/status').read_text()
+    except OSError:
+        return ref.rss_gib()
+    return int(re.search(r'RssAnon:\s+(\d+)', status)[1]) / 2 ** 20
+
+
+def release_heap():
+    """Hand freed heap back to the OS: glibc otherwise keeps a dropped layer's decoded experts and anon never falls."""
+    trim = getattr(ctypes.CDLL(None), 'malloc_trim', None)       # glibc only
+    if trim:
+        trim(0)
+
+
 class CodedExperts(nn.Module):
     """Eager routed-expert loop (same arithmetic as `MissExperts`) with one code per expert projection.
 
@@ -48,7 +73,8 @@ class CodedExperts(nn.Module):
     `modes` do not name are dropped.
     """
 
-    def __init__(self, cfg, store: ExpertFile, cache_bytes: int, importance: dict[str, np.ndarray] | None = None):
+    def __init__(self, cfg, store: ExpertFile, cache_bytes: int, importance: dict[str, np.ndarray] | None = None,
+                 fitted: dict[str, Store] | None = None, layer: int = 0):
         super().__init__()
         if store.geo['bits'] != 4:
             raise ValueError('candidate codes are defined on 4-bit expert planes')
@@ -57,19 +83,23 @@ class CodedExperts(nn.Module):
         self.cache: dict[tuple[str, str], dict[int, torch.Tensor]] = {}
         self.modes = {p: Q4 for p in PROJECTIONS}
         self.importance = importance        # per projection: [experts, input columns], for the weighted refits
+        self.fitted, self.layer = fitted or {}, layer       # candidate stores by code name; this module's layer index
 
     def weight(self, e: int, proj: str) -> torch.Tensor:
         """gate_up [2*inter, hidden] in HF order [gate; up], or down [hidden, inter], float32."""
         mode = self.modes[proj]
         c = self.cache.setdefault((proj, mode), {})
         if e not in c:
-            b, t = self.store.blob(e), self.store.geo['tensors'][proj]
-            rows, k = t['rows'], t['k']
-            q, s, bias = (b[lo:lo + n] for lo, n in (t['planes'][name] for name in ('q', 'scale', 'bias')))
-            w = decode(unpack_codes(q.reshape(rows, k // 2), 4, k), s.view('<f2').reshape(rows, k // GROUP),
-                       bias.view('<f2').reshape(rows, k // GROUP), mode,
-                       None if self.importance is None else self.importance[proj][e])
-            w = torch.cat((w[0::2], w[1::2])) if proj == 'gate_up' else w
+            if mode in self.fitted:
+                w = self.fitted[mode].weight(self.layer, e, proj)
+            else:
+                b, t = self.store.blob(e), self.store.geo['tensors'][proj]
+                rows, k = t['rows'], t['k']
+                q, s, bias = (b[lo:lo + n] for lo, n in (t['planes'][name] for name in ('q', 'scale', 'bias')))
+                w = decode(unpack_codes(q.reshape(rows, k // 2), 4, k), s.view('<f2').reshape(rows, k // GROUP),
+                           bias.view('<f2').reshape(rows, k // GROUP), mode,
+                           None if self.importance is None else self.importance[proj][e])
+                w = torch.cat((w[0::2], w[1::2])) if proj == 'gate_up' else w
             if self.used + w.numel() * 4 > self.cache_bytes:
                 for key in [key for key in self.cache if key not in set(self.modes.items())]:
                     self.used -= sum(x.numel() * 4 for x in self.cache.pop(key).values())
@@ -93,7 +123,8 @@ class CodedExperts(nn.Module):
         return out
 
 
-def run_layers(args, cfg, pack: Pack, prompts: list[dict], arms: list[Arm], importance: dict | None) -> dict:
+def run_layers(args, cfg, pack: Pack, prompts: list[dict], arms: list[Arm], importance: dict | None,
+               stores: dict[str, Store]) -> dict:
     names = [p['name'] for p in prompts]
     ids = {p['name']: torch.tensor([p['ids']]) for p in prompts}
     embeds = {n: pack.embed(ids[n]) for n in names}
@@ -105,7 +136,7 @@ def run_layers(args, cfg, pack: Pack, prompts: list[dict], arms: list[Arm], impo
         t0 = time.time()
         layer = build_layer(cfg, pack, idx)
         ex = layer.mlp.experts = CodedExperts(cfg, layer.mlp.experts.store, int(args.cache_gib * 2 ** 30),
-                                              importance and {p: importance[p][idx] for p in PROJECTIONS})
+                                              importance and {p: importance[p][idx] for p in PROJECTIONS}, stores, idx)
         for a in arms:
             ex.modes = a.modes(idx)
             for n in names:
@@ -115,10 +146,11 @@ def run_layers(args, cfg, pack: Pack, prompts: list[dict], arms: list[Arm], impo
                 streams[a.id][n] = h
         del layer, ex
         pack.drop_layer(idx)
-        rss = ref.rss_gib()
-        log(f'layer {idx} done in {time.time() - t0:.1f}s, rss {rss:.1f} GiB')
-        if rss > args.rss_limit_gib:
-            raise MemoryError(f'RSS {rss:.1f} GiB over --rss-limit-gib {args.rss_limit_gib}')
+        release_heap()
+        anon = anon_gib()
+        log(f'layer {idx} done in {time.time() - t0:.1f}s, anon {anon:.1f} GiB')
+        if anon > args.anon_limit_gib:
+            raise MemoryError(f'anonymous memory {anon:.1f} GiB over --anon-limit-gib {args.anon_limit_gib}')
     return streams
 
 
@@ -194,10 +226,12 @@ def main(argv=None) -> int:
     p.add_argument('--out', required=True)
     p.add_argument('--arms', required=True, help='comma list of MODE[/gu|/dn][@FIRST-LAST], q4 first')
     p.add_argument('--threads', type=int, default=None)
-    p.add_argument('--rss-limit-gib', type=float, default=10.5)
+    p.add_argument('--anon-limit-gib', type=float, default=10.5)
     p.add_argument('--cache-gib', type=float, default=6.5, help='decoded-expert cache kept across arms within a layer')
     p.add_argument('--imatrix', help='npz with H_gu [layers, experts, hidden] and H_dn [layers, experts, inter]: the '
                                      'per-input-column importance the w3 and w2 arms need')
+    p.add_argument('--store', action='append', default=[], metavar='NAME=DIR',
+                   help='candidate store of phase2.subq4.fit, usable as the code NAME in --arms; repeatable')
     p.add_argument('--bootstrap', type=int, default=10000)
     p.add_argument('--prompt-names', default='', help='development: comma list of prompt names to keep')
     args = p.parse_args(argv)
@@ -210,17 +244,20 @@ def main(argv=None) -> int:
     pack = Pack(args.pack)
     keep = [n for n in args.prompt_names.split(',') if n]
     prompts = [q for q in json.loads(Path(args.prompts).read_text())['prompts'] if not keep or q['name'] in keep]
-    arms = [parse_arm(s.strip(), cfg.num_hidden_layers) for s in args.arms.split(',') if s.strip()]
+    stores = {name: Store(root) for name, _, root in (s.partition('=') for s in args.store)}
+    if set(stores) & set(BITS):
+        raise ValueError(f'--store names must not be built-in codes: {sorted(set(stores) & set(BITS))}')
+    arms = [parse_arm(s.strip(), cfg.num_hidden_layers, stores) for s in args.arms.split(',') if s.strip()]
     if arms[0].id != Q4 or len({a.id for a in arms}) != len(arms):
         raise ValueError('--arms must start with q4 and not repeat')
-    if any(a.mode in WEIGHTED for a in arms) and not args.imatrix:
+    if any(m in WEIGHTED for a in arms for m in a.coded) and not args.imatrix:
         raise ValueError('w3 and w2 arms need --imatrix')
     importance = None
     if args.imatrix:
         with np.load(args.imatrix) as z:
             importance = {'gate_up': z['H_gu'], 'down': z['H_dn']}
     t0 = time.time()
-    arrays = score(args, cfg, pack, prompts, arms, run_layers(args, cfg, pack, prompts, arms, importance))
+    arrays = score(args, cfg, pack, prompts, arms, run_layers(args, cfg, pack, prompts, arms, importance, stores))
     np.savez(out / 'final.npz', **arrays)
     rep = summarize(arrays, prompts, arms, cfg.num_hidden_layers, args.bootstrap)
     rep.update(pack_id=pack.manifest['pack_id'], torch=torch.__version__, threads=torch.get_num_threads(),

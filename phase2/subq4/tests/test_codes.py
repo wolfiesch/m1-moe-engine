@@ -54,7 +54,12 @@ def test_arm_specs_select_projection_and_layers_and_size_the_expert():
     assert parse_arm('n3', 4).expert_bytes(4) == 1376256
     assert parse_arm('r2', 4).expert_bytes(4) == 983040
     assert arm.expert_bytes(4) == (1769472 + (1769472 - 262144)) / 2
-    for bad in ('q5', 'r3/up', 'r3@3-9', 'r3@2-1'):
+    mixed = parse_arm('r3+r2@1-3', 4)
+    assert mixed.modes(0) == {'gate_up': Q4, 'down': Q4}
+    assert mixed.modes(3) == {'gate_up': R3, 'down': R2}
+    assert mixed.expert_bytes(4) == (1769472 + 3 * (1769472 - 262144 - 262144)) / 4
+    assert parse_arm('r3+q4', 4).expert_bytes(4) == parse_arm('r3/gu', 4).expert_bytes(4)
+    for bad in ('q5', 'r3/up', 'r3@3-9', 'r3@2-1', 'r3+q5', 'r3+r3+r3'):
         with pytest.raises(ValueError):
             parse_arm(bad, 4)
 
