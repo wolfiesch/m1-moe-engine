@@ -475,24 +475,30 @@ static void run_legacy_tile(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
     }
 }
 
-static void run_arm(synth_model_t *m, NSString *packPath, NSString *splitPath,
-                    const uint32_t *prompt, bool wholeLRU, BOOL streaming, uint32_t macroMax,
-                    run_result_t *out) {
+static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
+                     id<MTLBuffer> __strong deltaState[SynthLayers],
+                     Q4SparseAttentionCache * __strong *sparseCachePtr, uint32_t *sparseCapPtr,
+                     const uint32_t *prompt, uint32_t promptLen, uint32_t cap,
+                     BOOL streaming, uint32_t macroMax, run_result_t *out) {
     memset(out, 0, sizeof *out);
     NSError *err = nil;
-    q4_bitcache *cache = open_tight_cache(packPath, splitPath, m->device, SynthSlots, wholeLRU);
     const size_t activeSlots = q4_bitcache_get_sizes(cache).low.slots;
     check([m->edges resetSequence], "reset edges");
-    const uint32_t cap = SynthPromptLen + SynthDecodeSteps + 8;
+    check(promptLen <= SynthPromptLen && cap >= promptLen + SynthDecodeSteps, "turn bounds");
 
-    /* Per-layer sequence states (SparseAttentionCache stays strictly at tileLimit=5!). */
-    id<MTLBuffer> deltaState[SynthLayers] = {nil};
+    /* Mirror Q4NativeLayers resetWithCapacity: zero DeltaNet states, grow SparseAttentionCache
+     * only on high-water-mark capacity increase (keeping larger s->capacity on shorter turns!). */
     for (unsigned l = 0; l < 3; ++l) {
-        deltaState[l] = [m->device newBufferWithLength:m->delta.stateBytes options:MTLResourceStorageModeShared];
+        if (!deltaState[l])
+            deltaState[l] = [m->device newBufferWithLength:m->delta.stateBytes options:MTLResourceStorageModeShared];
         memset(deltaState[l].contents, 0, deltaState[l].length);
     }
-    Q4SparseAttentionCache *sparseCache = q4_sparse_attn_cache_create(m->sparse, cap, SynthTileLimit, &err);
-    check(sparseCache != nil, "sparseCache");
+    if (!*sparseCachePtr || cap > *sparseCapPtr) {
+        *sparseCachePtr = q4_sparse_attn_cache_create(m->sparse, cap, SynthTileLimit, &err);
+        check(*sparseCachePtr != nil, "sparseCache");
+        *sparseCapPtr = cap;
+    }
+    Q4SparseAttentionCache *sparseCache = *sparseCachePtr;
 
     /* Standard tileLimit=5 scratch (used by legacy prefill and post-prefill B1 decode). */
     const NSUInteger hRowBytes = 4 * SynthHidden * sizeof(float);
@@ -515,11 +521,11 @@ static void run_arm(synth_model_t *m, NSString *packPath, NSString *splitPath,
     uint8_t touched[SynthLayers][SynthExperts] = {{0}};
     uint32_t cursor = 0;
 
-    if (!streaming) {
+    if (!streaming || promptLen <= SynthTileLimit) {
         /* ---------- Arm A: Legacy Tile-Major (tileLimit = 5) ---------- */
-        for (uint32_t s = 0; s < SynthPromptLen;) {
-            const uint32_t cnt = MIN((uint32_t)SynthTileLimit, SynthPromptLen - s);
-            const BOOL last = (s + cnt == SynthPromptLen);
+        for (uint32_t s = 0; s < promptLen;) {
+            const uint32_t cnt = MIN((uint32_t)SynthTileLimit, promptLen - s);
+            const BOOL last = (s + cnt == promptLen);
             float *tapPtrs[2] = {out->taps[0], out->taps[1]};
             run_legacy_tile(m, cache, wholeLRU, deltaState, sparseCache, res, mid, mixed, block, inject,
                             hcWork, moeWork, deltaWork, verdicts, prompt + s, cnt, cursor,
@@ -531,9 +537,9 @@ static void run_arm(synth_model_t *m, NSString *packPath, NSString *splitPath,
         }
     } else {
         /* ---------- Arms B & C: Layer-Major Streaming Prefill ---------- */
-        for (uint32_t chunkStart = 0; chunkStart < SynthPromptLen;) @autoreleasepool {
-            const uint32_t M = MIN(macroMax, SynthPromptLen - chunkStart);
-            const BOOL lastChunk = (chunkStart + M == SynthPromptLen);
+        for (uint32_t chunkStart = 0; chunkStart < promptLen;) @autoreleasepool {
+            const uint32_t M = MIN(macroMax, promptLen - chunkStart);
+            const BOOL lastChunk = (chunkStart + M == promptLen);
             const uint32_t B = MIN((uint32_t)SynthSubTile, M);
             const uint32_t Amax = MIN((uint32_t)SynthAmax, M * Q4_ROUTER_K);
             const uint32_t maxTiles = (Amax + MOE_GROUP_TILE_TOKENS - 1) / MOE_GROUP_TILE_TOKENS + 32 + 1;
@@ -557,7 +563,8 @@ static void run_arm(synth_model_t *m, NSString *packPath, NSString *splitPath,
             id<MTLBuffer> preHCWork = [m->device newBufferWithLength:hc_mix_workspace_bytes((hc_tile){B, SynthHidden, m->eps}, SynthRank) options:MTLResourceStorageModePrivate];
             id<MTLBuffer> preMoEWork = [m->device newBufferWithLength:moe_stream_router_shared_workspace_bytes(m->moe[0], B) options:MTLResourceStorageModePrivate];
             id<MTLBuffer> preDeltaWork = [m->device newBufferWithLength:[m->delta workspaceBytesForTokens:B] options:MTLResourceStorageModePrivate];
-            Q4SparseAttentionScratch *preSparseScratch = q4_sparse_attn_scratch_create(m->sparse, cap, B, &err);
+            /* Mirror decoder.m: size shared scratch to chunk end (cursor + M <= cap <= sparseCap). */
+            Q4SparseAttentionScratch *preSparseScratch = q4_sparse_attn_scratch_create(m->sparse, cursor + M, B, &err);
             check(preSparseScratch != nil, "preSparseScratch");
 
             const NSUInteger offAssignTok = 0;
@@ -828,6 +835,18 @@ static void run_arm(synth_model_t *m, NSString *packPath, NSString *splitPath,
     }
 
     q4_affine_set_batch_enabled(prevBatch);
+}
+
+static void run_arm(synth_model_t *m, NSString *packPath, NSString *splitPath,
+                    const uint32_t *prompt, bool wholeLRU, BOOL streaming, uint32_t macroMax,
+                    run_result_t *out) {
+    q4_bitcache *cache = open_tight_cache(packPath, splitPath, m->device, SynthSlots, wholeLRU);
+    id<MTLBuffer> deltaState[SynthLayers] = {nil};
+    Q4SparseAttentionCache *sparseCache = nil;
+    uint32_t sparseCap = 0;
+    run_turn(m, cache, wholeLRU, deltaState, &sparseCache, &sparseCap,
+             prompt, SynthPromptLen, SynthPromptLen + SynthDecodeSteps + 8,
+             streaming, macroMax, out);
     check(q4_bitcache_destroy(cache) == 0, "destroy arm cache");
 }
 
@@ -838,6 +857,127 @@ static float max_abs_diff(const float *a, const float *b, size_t n) {
         if (d > mx) mx = d;
     }
     return mx;
+}
+
+/* Helper mirroring decoder.m's @autoreleasepool + __strong NSError * propagation pattern. */
+static BOOL encode_sparse_in_pool(Q4SparseAttention *a, Q4SparseAttentionCache *s,
+                                  Q4SparseAttentionScratch *sc, id<MTLCommandQueue> q,
+                                  uint32_t first, uint32_t tokens,
+                                  id<MTLBuffer> inBuf, id<MTLBuffer> outBuf, NSError **error) {
+    __strong NSError *localError = nil;
+    BOOL ok = YES;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        ok = q4_sparse_attn_encode_with_scratch(a, s, sc, cb, enc, first, tokens,
+                                                inBuf, 0, outBuf, 0, &localError);
+        [enc endEncoding];
+        if (ok) {
+            [cb commit];
+            [cb waitUntilCompleted];
+            ok = cb.status == MTLCommandBufferStatusCompleted;
+        }
+    }
+    if (!ok && error) *error = localError;
+    return ok;
+}
+
+static void test_sparse_scratch_and_error_lifetimes(synth_model_t *m) {
+    NSError *err = nil;
+    /* Create high-water cache (cap=112) and smaller transient scratch (cap=52). */
+    Q4SparseAttentionCache *cache = q4_sparse_attn_cache_create(m->sparse, 112, SynthTileLimit, &err);
+    check(cache != nil, "lifetime sparse cache");
+    Q4SparseAttentionScratch *smallSc = q4_sparse_attn_scratch_create(m->sparse, 52, 32, &err);
+    check(smallSc != nil, "lifetime small scratch");
+    id<MTLBuffer> inBuf = [m->device newBufferWithLength:32 * SynthHidden * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> outBuf = [m->device newBufferWithLength:32 * SynthHidden * sizeof(float) options:MTLResourceStorageModeShared];
+    memset(inBuf.contents, 0, inBuf.length);
+
+    /* 1) Appending [0..32) then [32..52) into high-water cache (112) with smaller scratch (52) must succeed! */
+    check(encode_sparse_in_pool(m->sparse, cache, smallSc, m->queue, 0, 32, inBuf, outBuf, &err),
+          err.localizedDescription.UTF8String ?: "smaller scratch chunk 0");
+    check(encode_sparse_in_pool(m->sparse, cache, smallSc, m->queue, 32, 20, inBuf, outBuf, &err),
+          err.localizedDescription.UTF8String ?: "smaller scratch chunk 1");
+
+    /* 2) Exceeding sc->capacity (first=52, tokens=4 -> end=56 > 52) must fail cleanly across @autoreleasepool
+     *    and leave a live, valid NSError (zero NSZombie crash!). */
+    err = nil;
+    BOOL over = encode_sparse_in_pool(m->sparse, cache, smallSc, m->queue, 52, 4, inBuf, outBuf, &err);
+    check(!over && err != nil && err.localizedDescription.length > 0,
+          "out-of-range scratch error must survive autoreleasepool drain");
+
+    /* 3) Active speculation on cache: non-zero append with scratch must fail cleanly,
+     *    while first==0 sequence restart must clear speculation and succeed! */
+    {
+        id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+        check(q4_sparse_attn_speculation_begin(cache, cb, 4, &err), "begin spec");
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+    err = nil;
+    BOOL midSpec = encode_sparse_in_pool(m->sparse, cache, smallSc, m->queue, 52, 4, inBuf, outBuf, &err);
+    check(!midSpec && err != nil && err.localizedDescription.length > 0,
+          "active speculation mid-sequence with scratch must fail cleanly");
+    err = nil;
+    check(encode_sparse_in_pool(m->sparse, cache, smallSc, m->queue, 0, 24, inBuf, outBuf, &err),
+          err.localizedDescription.UTF8String ?: "first==0 restart must clear stale speculation");
+
+    printf("[sparse_scratch_and_error_lifetimes] PASS (high-water shrink, pool NSError, stale-spec restart)\n");
+}
+
+static void test_multiturn_highwatermark(synth_model_t *m, NSString *packPath, NSString *splitPath) {
+    /* Directly mirrors dflash2_run --ordered-turns: 6 consecutive turns reusing ONE
+     * persistent Q4SparseAttentionCache (high-water capacity), DeltaNet states, and
+     * whole-expert LRU bitcache, mixing growing caps, shrinking caps (Turn 2!),
+     * short prompts (n <= tileLimit), and sparse-cutoff crossing turns! */
+    static const struct { uint32_t promptLen, cap; const char *label; } turns[] = {
+        {48,  60, "T0_initial_48"},
+        {64,  80, "T1_grow_64"},
+        {52,  68, "T2_shrink_52_below_80"},
+        { 4,  20, "T3_short_legacy_4"},
+        {96, 112, "T4_grow_sparse_96"},
+        {50,  66, "T5_shrink_sparse_50_below_112"},
+    };
+    const unsigned nTurns = (unsigned)(sizeof(turns) / sizeof(turns[0]));
+
+    q4_bitcache *streamCache = open_tight_cache(packPath, splitPath, m->device, SynthSlots, true);
+    q4_bitcache *legacyCache = open_tight_cache(packPath, splitPath, m->device, SynthSlots, true);
+    id<MTLBuffer> streamDelta[SynthLayers] = {nil}, legacyDelta[SynthLayers] = {nil};
+    Q4SparseAttentionCache *streamSparse = nil, *legacySparse = nil;
+    uint32_t streamSparseCap = 0, legacySparseCap = 0;
+
+    run_result_t *rStream = calloc(1, sizeof *rStream);
+    run_result_t *rLegacy = calloc(1, sizeof *rLegacy);
+    check(rStream && rLegacy, "alloc multiturn results");
+
+    for (unsigned t = 0; t < nTurns; ++t) {
+        uint32_t prompt[SynthPromptLen];
+        for (uint32_t i = 0; i < turns[t].promptLen; ++i)
+            prompt[i] = (i * (31u + t * 17u) + t * 13u + 7u) % (SynthVocab - 1u);
+
+        run_turn(m, streamCache, true, streamDelta, &streamSparse, &streamSparseCap,
+                 prompt, turns[t].promptLen, turns[t].cap, YES, SynthPromptLen, rStream);
+        run_turn(m, legacyCache, true, legacyDelta, &legacySparse, &legacySparseCap,
+                 prompt, turns[t].promptLen, turns[t].cap, NO, SynthTileLimit, rLegacy);
+
+        const float resDiff = max_abs_diff(rLegacy->final_residual, rStream->final_residual, 4 * SynthHidden);
+        const float logDiff = max_abs_diff(rLegacy->final_logits, rStream->final_logits, SynthVocab);
+        BOOL greedyOK = YES;
+        for (unsigned k = 0; k < 1 + SynthDecodeSteps; ++k)
+            if (rLegacy->greedy_tokens[k] != rStream->greedy_tokens[k]) greedyOK = NO;
+
+        printf("[multiturn %s] len=%u cap=%u sparse_hwm=%u res_diff=%.2e logits_diff=%.2e greedy=%s\n",
+               turns[t].label, turns[t].promptLen, turns[t].cap, streamSparseCap,
+               resDiff, logDiff, greedyOK ? "5/5" : "MISMATCH");
+        check(resDiff < 1e-4f, "multiturn residual diff < 1e-4");
+        check(logDiff < 1e-4f, "multiturn logits diff < 1e-4");
+        check(greedyOK, "multiturn greedy 5/5 match");
+    }
+
+    free(rStream);
+    free(rLegacy);
+    check(q4_bitcache_destroy(streamCache) == 0, "destroy multiturn stream cache");
+    check(q4_bitcache_destroy(legacyCache) == 0, "destroy multiturn legacy cache");
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
@@ -914,6 +1054,12 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         check(rPlain->cbs < rLegacy->cbs, "streaming uses fewer command buffers than tile-major");
         free(rLegacy); free(rPlain); free(rSpec);
     }
+
+    /* Part 3: multi-turn high-water-mark capacity shrink/grow & legacy mix parity */
+    test_multiturn_highwatermark(&model, packPath, splitPath);
+
+    /* Part 4: sparse scratch bounds & @autoreleasepool NSError lifetime checks */
+    test_sparse_scratch_and_error_lifetimes(&model);
 
     packfmt_close(model.pack);
     printf("ALL STREAM PREFILL PARITY & IO CHECKS PASSED\n");

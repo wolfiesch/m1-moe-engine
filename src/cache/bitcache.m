@@ -564,7 +564,8 @@ int q4_bitcache_enqueue_exact(q4_bitcache_command *cmd, const q4_bitcache_key *k
         }
         err = request_locked(cmd, keys[i], true, true, &cmd->table[at], NULL);
         if (err) break;
-        if (promote && !promote[i]) s->slots[cmd->table[at]].demote = 1;
+        if (promote && !promote[i] && s->slots[cmd->table[at]].pins == 1)
+            s->slots[cmd->table[at]].demote = 1;
         if (cmd->touched_count < sizeof(cmd->touched_keys) / sizeof(cmd->touched_keys[0]) && at <= UINT32_MAX)
             cmd->touched_keys[cmd->touched_count++] = (uint32_t)at;
         else

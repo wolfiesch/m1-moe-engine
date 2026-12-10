@@ -17,7 +17,13 @@ xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -Wall -Wextra -Werror \
     -c src/kernels/affine_mma.metal -o "$tmp/affine_mma.air"
 xcrun -sdk macosx metallib "$tmp"/*.air -o "$tmp/stream.metallib"
 
+asan_flags=()
+if [[ "${1:-}" == "--asan" ]]; then
+    asan_flags=(-fsanitize=address -fno-omit-frame-pointer -g)
+fi
+
 xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE= -fobjc-arc -O2 -Wall -Wextra -Werror \
+    ${asan_flags[@]+"${asan_flags[@]}"} \
     -framework Foundation -framework Metal -lz -lm \
     src/kernels/{affine,deltanet,sparse_attn,hc_engram,moe}.m \
     src/runtime/edges.m src/layer.m src/engram.c \
@@ -26,5 +32,5 @@ xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE= -fobjc-arc -O2 -Wall -Wextr
     phase2/tests/moe/stream_prefill_test.m \
     -o "$tmp/stream_prefill_test"
 
-MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+NSZombieEnabled=YES MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
     "$tmp/stream_prefill_test" "$tmp/stream.metallib" "$tmp/synth/config.json" "$tmp/synth/pack" "$tmp/synth/split"

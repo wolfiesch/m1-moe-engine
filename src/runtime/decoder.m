@@ -1510,316 +1510,495 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
     const BOOL previousDense = q4_affine_set_dense_mma_enabled(NO);
     const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope(NULL);
     const hc_b1_fusion_scope *previousHC = hc_set_b1_fusion_scope(NULL);
+    __strong NSError *chunkError = nil;
+    BOOL streamOK = YES;
     @try {
-        for (uint32_t chunkStart = 0; chunkStart < n;) @autoreleasepool {
-            if (_pressure && [_pressure poll]) _activeSlots = _pressure.activeSlots;
-            const uint32_t M = MIN(macroMax, n - chunkStart);
-            const BOOL lastChunk = (chunkStart + M == n);
-            const uint32_t chunkCursor = _cursor;
-            const uint32_t *chunkIDs = ids + chunkStart;
-            const uint32_t B = MIN((uint32_t)StreamPrefillSubTile, M);
-            const q4_layer_model *m0 = [_layers modelAtLayer:0];
-            if (!m0) return reject(error, @"Decoder layer 0 unavailable");
-            const moe_shape moeShape = moe_get_shape(m0->moe);
-            const uint32_t Amax = MIN((uint32_t)StreamPrefillMaxAssign, M * Q4_ROUTER_K);
-            const uint32_t maxTiles = (Amax + MOE_GROUP_TILE_TOKENS - 1) / MOE_GROUP_TILE_TOKENS +
-                                      StreamPrefillMaxExperts + 1;
+        for (uint32_t chunkStart = 0; chunkStart < n && streamOK;) {
+            @autoreleasepool {
+                if (_pressure && [_pressure poll]) _activeSlots = _pressure.activeSlots;
+                const uint32_t M = MIN(macroMax, n - chunkStart);
+                const BOOL lastChunk = (chunkStart + M == n);
+                const uint32_t chunkCursor = _cursor;
+                const uint32_t *chunkIDs = ids + chunkStart;
+                const uint32_t B = MIN((uint32_t)StreamPrefillSubTile, M);
+                const q4_layer_model *m0 = [_layers modelAtLayer:0];
+                if (!m0) { streamOK = reject(&chunkError, @"Decoder layer 0 unavailable"); continue; }
+                const moe_shape moeShape = moe_get_shape(m0->moe);
+                const uint32_t Amax = MIN((uint32_t)StreamPrefillMaxAssign, M * Q4_ROUTER_K);
+                const uint32_t maxTiles = (Amax + MOE_GROUP_TILE_TOKENS - 1) / MOE_GROUP_TILE_TOKENS +
+                                          StreamPrefillMaxExperts + 1;
 
-            /* Transient macro-chunk buffers (released immediately at end of autoreleasepool). */
-            const NSUInteger hRowBytes = (NSUInteger)Q4_HC_STREAMS * hidden * sizeof(float);
-            id<MTLBuffer> hStream = [_device newBufferWithLength:(NSUInteger)M * hRowBytes options:MTLResourceStorageModePrivate];
-            id<MTLBuffer> mlpIn = [_device newBufferWithLength:(NSUInteger)M * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
-            id<MTLBuffer> moeOut = [_device newBufferWithLength:(NSUInteger)M * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
-            id<MTLBuffer> mlpInject = [_device newBufferWithLength:(NSUInteger)M * Q4_HC_STREAMS * sizeof(float) options:MTLResourceStorageModePrivate];
-            id<MTLBuffer> topkStream = [_device newBufferWithLength:(NSUInteger)M * sizeof(q4_router_topk) options:MTLResourceStorageModeShared];
-            id<MTLBuffer> tokenIDsBuf = [_device newBufferWithBytes:chunkIDs length:(NSUInteger)M * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-            id<MTLBuffer> actCompact = [_device newBufferWithLength:(NSUInteger)Amax * moeShape.intermediate * sizeof(float) options:MTLResourceStorageModePrivate];
-            id<MTLBuffer> downCompact = [_device newBufferWithLength:(NSUInteger)Amax * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
-            id<MTLBuffer> streamTaps = _taps.enabled
-                ? [_device newBufferWithLength:Q4_DFLASH2_TAP_COUNT * tap_stride(M, hidden) options:MTLResourceStorageModePrivate]
-                : nil;
-            if (!hStream || !mlpIn || !moeOut || !mlpInject || !topkStream || !tokenIDsBuf ||
-                !actCompact || !downCompact || (_taps.enabled && !streamTaps))
-                return reject(error, @"Could not allocate streaming prefill macro buffers");
+                /* Transient macro-chunk buffers (released immediately at end of autoreleasepool). */
+                const NSUInteger hRowBytes = (NSUInteger)Q4_HC_STREAMS * hidden * sizeof(float);
+                id<MTLBuffer> hStream = [_device newBufferWithLength:(NSUInteger)M * hRowBytes options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> mlpIn = [_device newBufferWithLength:(NSUInteger)M * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> moeOut = [_device newBufferWithLength:(NSUInteger)M * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> mlpInject = [_device newBufferWithLength:(NSUInteger)M * Q4_HC_STREAMS * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> topkStream = [_device newBufferWithLength:(NSUInteger)M * sizeof(q4_router_topk) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> tokenIDsBuf = [_device newBufferWithBytes:chunkIDs length:(NSUInteger)M * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> actCompact = [_device newBufferWithLength:(NSUInteger)Amax * moeShape.intermediate * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> downCompact = [_device newBufferWithLength:(NSUInteger)Amax * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> streamTaps = _taps.enabled
+                    ? [_device newBufferWithLength:Q4_DFLASH2_TAP_COUNT * tap_stride(M, hidden) options:MTLResourceStorageModePrivate]
+                    : nil;
+                if (!hStream || !mlpIn || !moeOut || !mlpInject || !topkStream || !tokenIDsBuf ||
+                    !actCompact || !downCompact || (_taps.enabled && !streamTaps)) {
+                    streamOK = reject(&chunkError, @"Could not allocate streaming prefill macro buffers");
+                    continue;
+                }
 
-            /* Sub-tile Phase 1 scratch (sized to B <= 32, shared across all 40 layers). */
-            const hc_tile maxSubTile = {B, hidden, eps};
-            const NSUInteger hcScratchBytes = hc_mix_workspace_bytes(maxSubTile, m0->attn_mix.rank);
-            const NSUInteger moeScratchBytes = moe_stream_router_shared_workspace_bytes(m0->moe, B);
-            NSUInteger deltaScratchBytes = 0;
-            Q4SparseAttention *firstSparse = nil;
-            for (unsigned l = 0; l < _layerCount; ++l) {
-                const q4_layer_model *ml = [_layers modelAtLayer:l];
-                if (ml->delta && !deltaScratchBytes) deltaScratchBytes = [ml->delta workspaceBytesForTokens:B];
-                if (ml->sparse && !firstSparse) firstSparse = ml->sparse;
-            }
-            id<MTLBuffer> preMixed = [_device newBufferWithLength:(NSUInteger)B * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
-            id<MTLBuffer> preBlock = [_device newBufferWithLength:(NSUInteger)B * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
-            id<MTLBuffer> preInject = [_device newBufferWithLength:(NSUInteger)B * Q4_HC_STREAMS * sizeof(float) options:MTLResourceStorageModePrivate];
-            id<MTLBuffer> preHCWork = hcScratchBytes ? [_device newBufferWithLength:hcScratchBytes options:MTLResourceStorageModePrivate] : nil;
-            id<MTLBuffer> preMoEWork = moeScratchBytes ? [_device newBufferWithLength:moeScratchBytes options:MTLResourceStorageModePrivate] : nil;
-            id<MTLBuffer> preDeltaWork = deltaScratchBytes ? [_device newBufferWithLength:deltaScratchBytes options:MTLResourceStorageModePrivate] : nil;
-            Q4SparseAttentionScratch *preSparseScratch = firstSparse
-                ? q4_sparse_attn_scratch_create(firstSparse, _capacity, B, error) : nil;
-            if (!preMixed || !preBlock || !preInject || !preHCWork || !preMoEWork ||
-                (deltaScratchBytes && !preDeltaWork) || (firstSparse && !preSparseScratch))
-                return reject(error, @"Could not allocate streaming prefill Phase 1 scratch");
-
-            /* Double-buffered Phase 3 batch metadata buffers. */
-            const NSUInteger offAssignTok = 0;
-            const NSUInteger offAssignWt = align256(offAssignTok + (NSUInteger)Amax * sizeof(uint32_t));
-            const NSUInteger offTiles = align256(offAssignWt + (NSUInteger)Amax * sizeof(float));
-            const NSUInteger offTouchedTok = align256(offTiles + (NSUInteger)maxTiles * sizeof(moe_batch_tile));
-            const NSUInteger offTokOff = align256(offTouchedTok + (NSUInteger)Amax * sizeof(uint32_t));
-            const NSUInteger offTokAssign = align256(offTokOff + (NSUInteger)(Amax + 1) * sizeof(uint32_t));
-            const NSUInteger metaBytes = align256(offTokAssign + (NSUInteger)Amax * sizeof(uint32_t));
-            id<MTLBuffer> metaBuf[2] = {
-                [_device newBufferWithLength:metaBytes options:MTLResourceStorageModeShared],
-                [_device newBufferWithLength:metaBytes options:MTLResourceStorageModeShared],
-            };
-            if (!metaBuf[0] || !metaBuf[1])
-                return reject(error, @"Could not allocate streaming prefill batch metadata");
-
-            const size_t totalRoutes = (size_t)M * Q4_ROUTER_K;
-            const size_t maxBatches = (size_t)ExpertCount + totalRoutes / Amax + 2;
-            uint32_t *csrTok = malloc(totalRoutes * sizeof(uint32_t));
-            float *csrWt = malloc(totalRoutes * sizeof(float));
-            stream_batch_plan *batches = malloc(maxBatches * sizeof(stream_batch_plan));
-            int32_t *tokToU = malloc((size_t)M * sizeof(int32_t));
-            uint32_t *tokDeg = malloc((size_t)Amax * sizeof(uint32_t));
-            uint32_t *tokWrite = malloc((size_t)Amax * sizeof(uint32_t));
-            if (!csrTok || !csrWt || !batches || !tokToU || !tokDeg || !tokWrite) {
-                free(csrTok); free(csrWt); free(batches); free(tokToU); free(tokDeg); free(tokWrite);
-                return reject(error, @"Could not allocate streaming prefill CPU route buffers");
-            }
-            for (uint32_t t = 0; t < M; ++t) tokToU[t] = -1;
-
-            unsigned tapSlot = 0;
-            BOOL chunkOK = YES;
-            if (_profileEnabled) ++_profile.exact_recovery_tiles;
-            @try {
-                for (unsigned layer = 0; layer < _layerCount; ++layer) {
-                    if (layer && _pressure && [_pressure poll]) _activeSlots = _pressure.activeSlots;
-                    const q4_layer_model *model = [_layers modelAtLayer:layer];
-                    if (!model) { chunkOK = reject(error, @"Decoder layer unavailable"); break; }
-                    q4_layer_frame frame = {0};
-                    if (![_layers prepareFrame:&frame layer:layer tokens:1 capacity:_capacity error:error]) {
-                        chunkOK = NO; break;
+                /* Sub-tile Phase 1 scratch (sized to B <= 32, shared across all layers). */
+                const hc_tile maxSubTile = {B, hidden, eps};
+                NSUInteger hcScratchBytes = 0;
+                NSUInteger moeScratchBytes = 0;
+                NSUInteger deltaScratchBytes = 0;
+                Q4SparseAttention *firstSparse = nil;
+                for (unsigned l = 0; l < _layerCount; ++l) {
+                    const q4_layer_model *ml = [_layers modelAtLayer:l];
+                    if (!ml) continue;
+                    const NSUInteger hcAttn = hc_mix_workspace_bytes(maxSubTile, ml->attn_mix.rank);
+                    const NSUInteger hcMlp = hc_mix_workspace_bytes(maxSubTile, ml->mlp_mix.rank);
+                    if (hcAttn > hcScratchBytes) hcScratchBytes = hcAttn;
+                    if (hcMlp > hcScratchBytes) hcScratchBytes = hcMlp;
+                    const NSUInteger ms = moe_stream_router_shared_workspace_bytes(ml->moe, B);
+                    if (ms > moeScratchBytes) moeScratchBytes = ms;
+                    if (ml->delta) {
+                        const NSUInteger ds = [ml->delta workspaceBytesForTokens:B];
+                        if (ds > deltaScratchBytes) deltaScratchBytes = ds;
                     }
-                    const BOOL captureTap = streamTaps != nil && tapSlot < Q4_DFLASH2_TAP_COUNT &&
-                                            layer == tap_layers[tapSlot];
-                    const NSUInteger tapLayerOffset = captureTap ? (NSUInteger)tapSlot * tap_stride(M, hidden) : 0;
-                    if (captureTap) ++tapSlot;
+                    if (ml->sparse && !firstSparse) firstSparse = ml->sparse;
+                }
+                id<MTLBuffer> preMixed = [_device newBufferWithLength:(NSUInteger)B * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> preBlock = [_device newBufferWithLength:(NSUInteger)B * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> preInject = [_device newBufferWithLength:(NSUInteger)B * Q4_HC_STREAMS * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> preHCWork = hcScratchBytes ? [_device newBufferWithLength:hcScratchBytes options:MTLResourceStorageModePrivate] : nil;
+                id<MTLBuffer> preMoEWork = moeScratchBytes ? [_device newBufferWithLength:moeScratchBytes options:MTLResourceStorageModePrivate] : nil;
+                id<MTLBuffer> preDeltaWork = deltaScratchBytes ? [_device newBufferWithLength:deltaScratchBytes options:MTLResourceStorageModePrivate] : nil;
+                Q4SparseAttentionScratch *preSparseScratch = firstSparse
+                    ? q4_sparse_attn_scratch_create(firstSparse, chunkCursor + M, B, &chunkError) : nil;
+                if (firstSparse && !preSparseScratch) { streamOK = NO; continue; }
+                if (!preMixed || !preBlock || !preInject || !preHCWork || !preMoEWork ||
+                    (deltaScratchBytes && !preDeltaWork)) {
+                    streamOK = reject(&chunkError, @"Could not allocate streaming prefill Phase 1 scratch");
+                    continue;
+                }
 
-                    /* ---------- Phase 1: Attention + HC Mix + Router + Shared Expert (sub-tiled at B) ---------- */
-                    step_encode_timing p1Timing = [self beginEncodeTiming];
-                    id<MTLCommandBuffer> cb1 = [_queue commandBuffer];
-                    if (!cb1) { chunkOK = reject(error, @"Could not create Phase 1 command buffer"); break; }
-                    id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoder];
-                    if (!enc1) { chunkOK = reject(error, @"Could not create Phase 1 compute encoder"); break; }
+                /* Double-buffered Phase 3 batch metadata buffers. */
+                const NSUInteger offAssignTok = 0;
+                const NSUInteger offAssignWt = align256(offAssignTok + (NSUInteger)Amax * sizeof(uint32_t));
+                const NSUInteger offTiles = align256(offAssignWt + (NSUInteger)Amax * sizeof(float));
+                const NSUInteger offTouchedTok = align256(offTiles + (NSUInteger)maxTiles * sizeof(moe_batch_tile));
+                const NSUInteger offTokOff = align256(offTouchedTok + (NSUInteger)Amax * sizeof(uint32_t));
+                const NSUInteger offTokAssign = align256(offTokOff + (NSUInteger)(Amax + 1) * sizeof(uint32_t));
+                const NSUInteger metaBytes = align256(offTokAssign + (NSUInteger)Amax * sizeof(uint32_t));
+                id<MTLBuffer> metaBuf[2] = {
+                    [_device newBufferWithLength:metaBytes options:MTLResourceStorageModeShared],
+                    [_device newBufferWithLength:metaBytes options:MTLResourceStorageModeShared],
+                };
+                if (!metaBuf[0] || !metaBuf[1]) {
+                    streamOK = reject(&chunkError, @"Could not allocate streaming prefill batch metadata");
+                    continue;
+                }
 
-                    if (layer == 0) {
-                        if (![_edges encodeEmbeddings:enc1 tokenIDs:tokenIDsBuf count:M output:whole(hStream) error:error]) {
-                            [enc1 endEncoding]; chunkOK = NO; break;
+                const size_t totalRoutes = (size_t)M * Q4_ROUTER_K;
+                const size_t maxBatches = (size_t)ExpertCount + totalRoutes / Amax + 2;
+                uint32_t *csrTok = malloc(totalRoutes * sizeof(uint32_t));
+                float *csrWt = malloc(totalRoutes * sizeof(float));
+                stream_batch_plan *batches = malloc(maxBatches * sizeof(stream_batch_plan));
+                int32_t *tokToU = malloc((size_t)M * sizeof(int32_t));
+                uint32_t *tokDeg = malloc((size_t)Amax * sizeof(uint32_t));
+                uint32_t *tokWrite = malloc((size_t)Amax * sizeof(uint32_t));
+                if (!csrTok || !csrWt || !batches || !tokToU || !tokDeg || !tokWrite) {
+                    free(csrTok); free(csrWt); free(batches); free(tokToU); free(tokDeg); free(tokWrite);
+                    streamOK = reject(&chunkError, @"Could not allocate streaming prefill CPU route buffers");
+                    continue;
+                }
+                for (uint32_t t = 0; t < M; ++t) tokToU[t] = -1;
+
+                unsigned tapSlot = 0;
+                BOOL chunkOK = YES;
+                if (_profileEnabled) ++_profile.exact_recovery_tiles;
+                @try {
+                    for (unsigned layer = 0; layer < _layerCount; ++layer) {
+                        if (layer && _pressure && [_pressure poll]) _activeSlots = _pressure.activeSlots;
+                        const q4_layer_model *model = [_layers modelAtLayer:layer];
+                        if (!model) { chunkOK = reject(&chunkError, @"Decoder layer unavailable"); break; }
+                        q4_layer_frame frame = {0};
+                        if (![_layers prepareFrame:&frame layer:layer tokens:1 capacity:_capacity error:&chunkError]) {
+                            chunkOK = NO; break;
                         }
-                        [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    }
+                        const BOOL captureTap = streamTaps != nil && tapSlot < Q4_DFLASH2_TAP_COUNT &&
+                                                layer == tap_layers[tapSlot];
+                        const NSUInteger tapLayerOffset = captureTap ? (NSUInteger)tapSlot * tap_stride(M, hidden) : 0;
+                        if (captureTap) ++tapSlot;
 
-                    id<MTLBuffer> pleWork = nil;
-                    for (uint32_t s = 0; s < M; s += B) {
-                        const uint32_t b = MIN(B, M - s);
-                        const hc_tile subTile = {b, hidden, eps};
-                        const hc_slice hSlice = {hStream, (NSUInteger)s * hRowBytes};
-                        if (model->ple) {
-                            Q4EdgeChunk *pleChunk = [_edges beginChunkWithTokenIDs:chunkIDs + s count:b validMask:NULL
-                                                                      deferredRows:NO error:error];
-                            if (!pleChunk) { [enc1 endEncoding]; chunkOK = NO; break; }
-                            BOOL pleOK = [_edges markExternalIngressForChunk:pleChunk error:error] &&
-                                         [self waitForPLE:pleChunk error:error];
-                            if (pleOK) {
-                                const NSUInteger pleBytes = [_edges pleWorkspaceBytesForChunk:pleChunk layer:layer];
-                                if (!pleBytes || (pleWork.length < pleBytes &&
-                                    !(pleWork = [_device newBufferWithLength:pleBytes options:MTLResourceStorageModePrivate]))) {
-                                    pleOK = reject(error, @"Could not allocate streaming PLE workspace");
-                                }
-                            }
-                            if (pleOK) {
-                                pleOK = [_edges encodePLE:enc1 chunk:pleChunk layer:layer hidden:hSlice
-                                                   output:hSlice workspace:whole(pleWork) error:error];
-                            }
-                            if (pleOK) pleOK = [_edges finishChunk:pleChunk success:YES error:error];
-                            else [_edges finishChunk:pleChunk success:NO error:NULL];
-                            if (!pleOK) { [enc1 endEncoding]; chunkOK = NO; break; }
-                        }
+                        /* ---------- Phase 1: Attention + HC Mix + Router + Shared Expert (sub-tiled at B) ---------- */
+                        step_encode_timing p1Timing = [self beginEncodeTiming];
+                        id<MTLCommandBuffer> cb1 = [_queue commandBuffer];
+                        if (!cb1) { chunkOK = reject(&chunkError, @"Could not create Phase 1 command buffer"); break; }
+                        id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoder];
+                        if (!enc1) { chunkOK = reject(&chunkError, @"Could not create Phase 1 compute encoder"); break; }
 
-                        const hc_slice attnRead = captureTap
-                            ? (hc_slice){streamTaps, tapLayerOffset + (NSUInteger)s * hidden * sizeof(float)}
-                            : whole(preMixed);
-                        if (!hc_encode_mix(model->hc, enc1, subTile, &model->attn_mix, hSlice, attnRead,
-                                           whole(preInject), whole(preHCWork))) {
-                            [enc1 endEncoding]; chunkOK = reject(error, @"Streaming Phase 1 attention HC mix"); break;
-                        }
-                        if (model->delta) {
-                            if (![model->delta encode:enc1 weights:model->delta_weights
-                                                input:attnRead.buffer inputOffset:attnRead.offset
-                                               output:preBlock outputOffset:0
-                                                state:frame.delta_state workspace:preDeltaWork
-                                         prefixStates:nil prefixOffset:0 tokens:b]) {
-                                [enc1 endEncoding]; chunkOK = reject(error, @"Streaming Phase 1 DeltaNet"); break;
-                            }
-                        } else {
-                            [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                            if (!q4_sparse_attn_encode_with_scratch(model->sparse, frame.sparse_cache, preSparseScratch,
-                                                                    cb1, enc1, chunkCursor + s, b,
-                                                                    attnRead.buffer, attnRead.offset,
-                                                                    preBlock, 0, error)) {
+                        if (layer == 0) {
+                            if (![_edges encodeEmbeddings:enc1 tokenIDs:tokenIDsBuf count:M output:whole(hStream) error:&chunkError]) {
                                 [enc1 endEncoding]; chunkOK = NO; break;
                             }
                             [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         }
 
-                        const hc_slice mlpInSlice = {mlpIn, (NSUInteger)s * hidden * sizeof(float)};
-                        const hc_slice mlpInjSlice = {mlpInject, (NSUInteger)s * Q4_HC_STREAMS * sizeof(float)};
-                        const BOOL normReady = hc_encode_combine_norm(model->hc, enc1, subTile, hSlice, whole(preBlock),
-                            whole(preInject), hSlice, &model->mlp_mix, whole(preHCWork));
-                        if (!normReady && !hc_encode_combine(model->hc, enc1, subTile, hSlice, whole(preBlock),
-                                                             whole(preInject), hSlice)) {
-                            [enc1 endEncoding]; chunkOK = reject(error, @"Streaming Phase 1 attention combine"); break;
-                        }
-                        BOOL (*mixFn)(Q4HCMetal *, id<MTLComputeCommandEncoder>, hc_tile, const hc_mix_weights *,
-                                      hc_slice, hc_slice, hc_slice, hc_slice) =
-                            normReady ? hc_encode_mix_from_norm : hc_encode_mix;
-                        if (!mixFn(model->hc, enc1, subTile, &model->mlp_mix, hSlice, mlpInSlice, mlpInjSlice, whole(preHCWork))) {
-                            [enc1 endEncoding]; chunkOK = reject(error, @"Streaming Phase 1 MLP HC mix"); break;
-                        }
-                        if (!moe_encode_router_and_shared_prefill(model->moe, enc1, model->moe_resident,
-                                                                  mlpIn, mlpInSlice.offset,
-                                                                  preMoEWork, 0,
-                                                                  topkStream, (NSUInteger)s * sizeof(q4_router_topk),
-                                                                  moeOut, (NSUInteger)s * hidden * sizeof(float), b)) {
-                            [enc1 endEncoding]; chunkOK = reject(error, @"Streaming Phase 1 router/shared MoE"); break;
-                        }
-                    }
-                    pleWork = nil;
-                    if (!chunkOK) break;
-                    [enc1 endEncoding];
-                    if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:error]) {
-                        chunkOK = NO; break;
-                    }
-                    if (_profileEnabled) ++_profile.exact_recovery_layer_steps;
-
-                    /* ---------- Phase 2: CPU Route Grouping + Hot-Expert Promotion ---------- */
-                    const q4_router_topk *routes = topkStream.contents;
-                    uint32_t freq[ExpertCount] = {0};
-                    for (uint32_t t = 0; t < M; ++t) {
-                        for (uint32_t k = 0; k < Q4_ROUTER_K; ++k) {
-                            const uint32_t e = routes[t].ids[k];
-                            if (e >= ExpertCount) {
-                                chunkOK = reject(error, @"Streaming router produced out-of-range expert ID");
-                                break;
+                        id<MTLBuffer> pleWork = nil;
+                        for (uint32_t s = 0; s < M; s += B) {
+                            const uint32_t b = MIN(B, M - s);
+                            const hc_tile subTile = {b, hidden, eps};
+                            const hc_slice hSlice = {hStream, (NSUInteger)s * hRowBytes};
+                            if (model->ple) {
+                                Q4EdgeChunk *pleChunk = [_edges beginChunkWithTokenIDs:chunkIDs + s count:b validMask:NULL
+                                                                          deferredRows:NO error:&chunkError];
+                                if (!pleChunk) { [enc1 endEncoding]; chunkOK = NO; break; }
+                                BOOL pleOK = [_edges markExternalIngressForChunk:pleChunk error:&chunkError] &&
+                                             [self waitForPLE:pleChunk error:&chunkError];
+                                if (pleOK) {
+                                    const NSUInteger pleBytes = [_edges pleWorkspaceBytesForChunk:pleChunk layer:layer];
+                                    if (!pleBytes || (pleWork.length < pleBytes &&
+                                        !(pleWork = [_device newBufferWithLength:pleBytes options:MTLResourceStorageModePrivate]))) {
+                                        pleOK = reject(&chunkError, @"Could not allocate streaming PLE workspace");
+                                    }
+                                }
+                                if (pleOK) {
+                                    pleOK = [_edges encodePLE:enc1 chunk:pleChunk layer:layer hidden:hSlice
+                                                       output:hSlice workspace:whole(pleWork) error:&chunkError];
+                                }
+                                if (pleOK) pleOK = [_edges finishChunk:pleChunk success:YES error:&chunkError];
+                                else [_edges finishChunk:pleChunk success:NO error:NULL];
+                                if (!pleOK) { [enc1 endEncoding]; chunkOK = NO; break; }
                             }
-                            ++freq[e];
+
+                            const hc_slice attnRead = captureTap
+                                ? (hc_slice){streamTaps, tapLayerOffset + (NSUInteger)s * hidden * sizeof(float)}
+                                : whole(preMixed);
+                            if (!hc_encode_mix(model->hc, enc1, subTile, &model->attn_mix, hSlice, attnRead,
+                                               whole(preInject), whole(preHCWork))) {
+                                [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 attention HC mix"); break;
+                            }
+                            if (model->delta) {
+                                if (![model->delta encode:enc1 weights:model->delta_weights
+                                                    input:attnRead.buffer inputOffset:attnRead.offset
+                                                   output:preBlock outputOffset:0
+                                                    state:frame.delta_state workspace:preDeltaWork
+                                             prefixStates:nil prefixOffset:0 tokens:b]) {
+                                    [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 DeltaNet"); break;
+                                }
+                            } else {
+                                [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                if (!q4_sparse_attn_encode_with_scratch(model->sparse, frame.sparse_cache, preSparseScratch,
+                                                                        cb1, enc1, chunkCursor + s, b,
+                                                                        attnRead.buffer, attnRead.offset,
+                                                                        preBlock, 0, &chunkError)) {
+                                    [enc1 endEncoding]; chunkOK = NO; break;
+                                }
+                                [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            }
+
+                            const hc_slice mlpInSlice = {mlpIn, (NSUInteger)s * hidden * sizeof(float)};
+                            const hc_slice mlpInjSlice = {mlpInject, (NSUInteger)s * Q4_HC_STREAMS * sizeof(float)};
+                            const BOOL normReady = hc_encode_combine_norm(model->hc, enc1, subTile, hSlice, whole(preBlock),
+                                whole(preInject), hSlice, &model->mlp_mix, whole(preHCWork));
+                            if (!normReady && !hc_encode_combine(model->hc, enc1, subTile, hSlice, whole(preBlock),
+                                                                 whole(preInject), hSlice)) {
+                                [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 attention combine"); break;
+                            }
+                            BOOL (*mixFn)(Q4HCMetal *, id<MTLComputeCommandEncoder>, hc_tile, const hc_mix_weights *,
+                                          hc_slice, hc_slice, hc_slice, hc_slice) =
+                                normReady ? hc_encode_mix_from_norm : hc_encode_mix;
+                            if (!mixFn(model->hc, enc1, subTile, &model->mlp_mix, hSlice, mlpInSlice, mlpInjSlice, whole(preHCWork))) {
+                                [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 MLP HC mix"); break;
+                            }
+                            if (!moe_encode_router_and_shared_prefill(model->moe, enc1, model->moe_resident,
+                                                                      mlpIn, mlpInSlice.offset,
+                                                                      preMoEWork, 0,
+                                                                      topkStream, (NSUInteger)s * sizeof(q4_router_topk),
+                                                                      moeOut, (NSUInteger)s * hidden * sizeof(float), b)) {
+                                [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 router/shared MoE"); break;
+                            }
+                        }
+                        pleWork = nil;
+                        if (!chunkOK) break;
+                        [enc1 endEncoding];
+                        if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:&chunkError]) {
+                            chunkOK = NO; break;
+                        }
+                        if (_profileEnabled) ++_profile.exact_recovery_layer_steps;
+
+                        /* ---------- Phase 2: CPU Route Grouping + Hot-Expert Promotion ---------- */
+                        const q4_router_topk *routes = topkStream.contents;
+                        uint32_t freq[ExpertCount] = {0};
+                        for (uint32_t t = 0; t < M; ++t) {
+                            for (uint32_t k = 0; k < Q4_ROUTER_K; ++k) {
+                                const uint32_t e = routes[t].ids[k];
+                                if (e >= ExpertCount) {
+                                    chunkOK = reject(&chunkError, @"Streaming router produced out-of-range expert ID");
+                                    break;
+                                }
+                                ++freq[e];
+                            }
+                            if (!chunkOK) break;
                         }
                         if (!chunkOK) break;
-                    }
-                    if (!chunkOK) break;
 
-                    uint32_t csrOff[ExpertCount + 1];
-                    uint32_t csrPos[ExpertCount];
-                    csrOff[0] = 0;
-                    for (uint32_t e = 0; e < ExpertCount; ++e) {
-                        csrPos[e] = csrOff[e];
-                        csrOff[e + 1] = csrOff[e] + freq[e];
-                    }
-                    for (uint32_t t = 0; t < M; ++t) {
-                        for (uint32_t k = 0; k < Q4_ROUTER_K; ++k) {
-                            const uint32_t e = routes[t].ids[k];
-                            const uint32_t dst = csrPos[e]++;
-                            csrTok[dst] = t;
-                            csrWt[dst] = routes[t].weights[k];
+                        uint32_t csrOff[ExpertCount + 1];
+                        uint32_t csrPos[ExpertCount];
+                        csrOff[0] = 0;
+                        for (uint32_t e = 0; e < ExpertCount; ++e) {
+                            csrPos[e] = csrOff[e];
+                            csrOff[e + 1] = csrOff[e] + freq[e];
                         }
-                    }
-
-                    const size_t pinnedByUser = (size_t)_pinLayerCount * ExpertCount;
-                    const size_t availSlots = _activeSlots > pinnedByUser ? _activeSlots - pinnedByUser : 0;
-                    uint32_t maxG = (uint32_t)MIN((size_t)StreamPrefillMaxExperts, availSlots / 2);
-                    const BOOL doubleBuffer = maxG >= 1;
-                    if (!doubleBuffer) maxG = 1;
-
-                    /* Mark top K_keep highest-frequency experts per layer to keep in LRU, reserving
-                     * double-buffered working slots so earlier layers' promoted experts are never evicted. */
-                    bool keepExpert[ExpertCount] = {0};
-                    stream_expert_freq activeFreq[ExpertCount];
-                    uint32_t activeCount = 0;
-                    for (uint32_t e = 0; e < ExpertCount; ++e) {
-                        if (freq[e]) activeFreq[activeCount++] = (stream_expert_freq){e, freq[e]};
-                    }
-                    const size_t workSlots = doubleBuffer ? (size_t)2 * maxG : (size_t)maxG;
-                    const size_t keepBudget = availSlots > workSlots ? availSlots - workSlots : availSlots;
-                    const size_t kKeep = keepBudget / _layerCount;
-                    if (kKeep >= activeCount) {
-                        for (uint32_t i = 0; i < activeCount; ++i) keepExpert[activeFreq[i].expert] = true;
-                    } else if (kKeep > 0) {
-                        qsort(activeFreq, activeCount, sizeof(stream_expert_freq), compare_stream_freq);
-                        for (size_t i = 0; i < kKeep; ++i) keepExpert[activeFreq[i].expert] = true;
-                    }
-
-                    uint32_t numBatches = 0;
-                    stream_batch_plan curBatch = {0};
-                    for (uint32_t e = 0; e < ExpertCount; ++e) {
-                        uint32_t rem = freq[e];
-                        uint32_t off = csrOff[e];
-                        while (rem > 0) {
-                            if (curBatch.expertCount > 0 &&
-                                (curBatch.expertCount >= maxG || curBatch.totalAssignments + rem > Amax)) {
-                                batches[numBatches++] = curBatch;
-                                curBatch = (stream_batch_plan){0};
-                            }
-                            const uint32_t take = MIN(rem, Amax - curBatch.totalAssignments);
-                            const uint32_t idx = curBatch.expertCount++;
-                            curBatch.keys[idx] = (q4_bitcache_key){_cacheSlots[layer], e};
-                            curBatch.promote[idx] = keepExpert[e];
-                            curBatch.assignStart[idx] = off;
-                            curBatch.assignCount[idx] = take;
-                            curBatch.totalAssignments += take;
-                            off += take;
-                            rem -= take;
-                            if (curBatch.totalAssignments == Amax || curBatch.expertCount == maxG) {
-                                batches[numBatches++] = curBatch;
-                                curBatch = (stream_batch_plan){0};
+                        for (uint32_t t = 0; t < M; ++t) {
+                            for (uint32_t k = 0; k < Q4_ROUTER_K; ++k) {
+                                const uint32_t e = routes[t].ids[k];
+                                const uint32_t dst = csrPos[e]++;
+                                csrTok[dst] = t;
+                                csrWt[dst] = routes[t].weights[k];
                             }
                         }
-                    }
-                    if (curBatch.expertCount > 0) batches[numBatches++] = curBatch;
 
-                    /* ---------- Phase 3: Double-Buffered Streaming MoE ---------- */
-                    q4_bitcache_command *curCmd = NULL, *nextCmd = NULL, *prevCmd = NULL;
-                    id<MTLCommandBuffer> prevCB = nil;
-                    @try {
-                        int status = q4_bitcache_begin(_cache, &curCmd);
-                        if (!status) status = q4_bitcache_enqueue_exact(curCmd, batches[0].keys, batches[0].promote,
-                                                                        batches[0].expertCount);
-                        if (status) {
-                            chunkOK = cache_error(error, @"Enqueuing streaming MoE batch 0", status);
+                        const size_t pinnedByUser = (size_t)_pinLayerCount * ExpertCount;
+                        const size_t availSlots = _activeSlots > pinnedByUser ? _activeSlots - pinnedByUser : 0;
+                        uint32_t maxG = (uint32_t)MIN((size_t)StreamPrefillMaxExperts, availSlots / 2);
+                        const BOOL doubleBuffer = maxG >= 1;
+                        if (!doubleBuffer) maxG = 1;
+
+                        /* Mark top K_keep highest-frequency experts per layer to keep in LRU, reserving
+                         * double-buffered working slots so earlier layers' promoted experts are never evicted. */
+                        bool keepExpert[ExpertCount] = {0};
+                        stream_expert_freq activeFreq[ExpertCount];
+                        uint32_t activeCount = 0;
+                        for (uint32_t e = 0; e < ExpertCount; ++e) {
+                            if (freq[e]) activeFreq[activeCount++] = (stream_expert_freq){e, freq[e]};
                         }
-                        for (uint32_t bi = 0; chunkOK && bi < numBatches; ++bi) {
-                            const stream_batch_plan *bp = &batches[bi];
-                            const uint64_t joining = [self profileClock];
-                            status = q4_bitcache_seal_enqueued(curCmd);
-                            if (joining) {
-                                _profile.cache_join_ns += [self profileClock] - joining;
-                                const q4_bitcache_stats st = q4_bitcache_get_stats(curCmd);
-                                _profile.exact_pread_calls += st.pread_calls;
-                                _profile.exact_ready_hits += st.ready_hits;
-                                _profile.exact_demand_fills += st.reads_completed;
-                                _profile.exact_pread_bytes += st.pread_bytes;
-                                _profile.exact_promoted += st.promoted;
+                        const size_t workSlots = doubleBuffer ? (size_t)2 * maxG : (size_t)maxG;
+                        const size_t keepBudget = availSlots > workSlots ? availSlots - workSlots : availSlots;
+                        const size_t kKeep = keepBudget / _layerCount;
+                        if (kKeep >= activeCount) {
+                            for (uint32_t i = 0; i < activeCount; ++i) keepExpert[activeFreq[i].expert] = true;
+                        } else if (kKeep > 0) {
+                            qsort(activeFreq, activeCount, sizeof(stream_expert_freq), compare_stream_freq);
+                            for (size_t i = 0; i < kKeep; ++i) keepExpert[activeFreq[i].expert] = true;
+                        }
+
+                        uint32_t numBatches = 0;
+                        stream_batch_plan curBatch = {0};
+                        for (uint32_t e = 0; e < ExpertCount; ++e) {
+                            uint32_t rem = freq[e];
+                            uint32_t off = csrOff[e];
+                            while (rem > 0) {
+                                if (curBatch.expertCount > 0 &&
+                                    (curBatch.expertCount >= maxG || curBatch.totalAssignments + rem > Amax)) {
+                                    batches[numBatches++] = curBatch;
+                                    curBatch = (stream_batch_plan){0};
+                                }
+                                const uint32_t take = MIN(rem, Amax - curBatch.totalAssignments);
+                                const uint32_t idx = curBatch.expertCount++;
+                                curBatch.keys[idx] = (q4_bitcache_key){_cacheSlots[layer], e};
+                                curBatch.promote[idx] = keepExpert[e];
+                                curBatch.assignStart[idx] = off;
+                                curBatch.assignCount[idx] = take;
+                                curBatch.totalAssignments += take;
+                                off += take;
+                                rem -= take;
+                                if (curBatch.totalAssignments == Amax || curBatch.expertCount == maxG) {
+                                    batches[numBatches++] = curBatch;
+                                    curBatch = (stream_batch_plan){0};
+                                }
                             }
+                        }
+                        if (curBatch.expertCount > 0) batches[numBatches++] = curBatch;
+
+                        /* ---------- Phase 3: Double-Buffered Streaming MoE ---------- */
+                        q4_bitcache_command *curCmd = NULL, *nextCmd = NULL, *prevCmd = NULL;
+                        id<MTLCommandBuffer> prevCB = nil;
+                        @try {
+                            int status = q4_bitcache_begin(_cache, &curCmd);
+                            if (!status) status = q4_bitcache_enqueue_exact(curCmd, batches[0].keys, batches[0].promote,
+                                                                            batches[0].expertCount);
                             if (status) {
-                                chunkOK = cache_error(error, @"Sealing streaming MoE batch", status);
-                                break;
+                                chunkOK = cache_error(&chunkError, @"Enqueuing streaming MoE batch 0", status);
                             }
-                            /* Retire previous batch before enqueuing bi+1 so its pins are released. */
+                            for (uint32_t bi = 0; chunkOK && bi < numBatches; ++bi) {
+                                const stream_batch_plan *bp = &batches[bi];
+                                const uint64_t joining = [self profileClock];
+                                status = q4_bitcache_seal_enqueued(curCmd);
+                                if (joining) {
+                                    _profile.cache_join_ns += [self profileClock] - joining;
+                                    const q4_bitcache_stats st = q4_bitcache_get_stats(curCmd);
+                                    _profile.exact_pread_calls += st.pread_calls;
+                                    _profile.exact_ready_hits += st.ready_hits;
+                                    _profile.exact_demand_fills += st.reads_completed;
+                                    _profile.exact_pread_bytes += st.pread_bytes;
+                                    _profile.exact_promoted += st.promoted;
+                                }
+                                if (status) {
+                                    chunkOK = cache_error(&chunkError, @"Sealing streaming MoE batch", status);
+                                    break;
+                                }
+                                /* Retire previous batch before enqueuing bi+1 so its pins are released. */
+                                if (prevCB) {
+                                    const uint64_t w0 = [self profileClock];
+                                    [prevCB waitUntilCompleted];
+                                    if (prevCmd) {
+                                        q4_bitcache_wait_retired(prevCmd);
+                                        q4_bitcache_release(prevCmd);
+                                        prevCmd = NULL;
+                                    }
+                                    if (_profileEnabled) {
+                                        ++_profile.command_buffers;
+                                        ++_profile.exact_recovery_buffers;
+                                        ++_profile.gpu_host_waits;
+                                        _profile.gpu_host_wait_ns += [self profileClock] - w0;
+                                        if (prevCB.status == MTLCommandBufferStatusCompleted)
+                                            [self collectGPU:prevCB ranges:0];
+                                    }
+                                    if (prevCB.status != MTLCommandBufferStatusCompleted) {
+                                        chunkOK = reject(&chunkError, prevCB.error.localizedDescription ?: @"Streaming MoE batch failed");
+                                        prevCB = nil;
+                                        break;
+                                    }
+                                    prevCB = nil;
+                                }
+                                /* Overlap batch bi+1 SSD preads with batch bi GPU compute! */
+                                if (doubleBuffer && bi + 1 < numBatches) {
+                                    status = q4_bitcache_begin(_cache, &nextCmd);
+                                    if (!status) status = q4_bitcache_enqueue_exact(nextCmd, batches[bi + 1].keys,
+                                                                                    batches[bi + 1].promote,
+                                                                                    batches[bi + 1].expertCount);
+                                    if (status) {
+                                        chunkOK = cache_error(&chunkError, @"Enqueuing next streaming MoE batch", status);
+                                        break;
+                                    }
+                                }
+
+                                /* Populate batch bi metadata in ping-pong shared buffer. */
+                                const uint64_t encStart = [self profileClock];
+                                id<MTLBuffer> mb = metaBuf[bi & 1];
+                                uint8_t *mbase = mb.contents;
+                                uint32_t *assignTok = (uint32_t *)(mbase + offAssignTok);
+                                float *assignWt = (float *)(mbase + offAssignWt);
+                                moe_batch_tile *tiles = (moe_batch_tile *)(mbase + offTiles);
+                                uint32_t *touchedTok = (uint32_t *)(mbase + offTouchedTok);
+                                uint32_t *tokOff = (uint32_t *)(mbase + offTokOff);
+                                uint32_t *tokAssign = (uint32_t *)(mbase + offTokAssign);
+
+                                uint32_t a = 0, tileCount = 0, touchedCount = 0;
+                                for (uint32_t ei = 0; ei < bp->expertCount; ++ei) {
+                                    const uint32_t e = bp->keys[ei].expert;
+                                    const uint32_t start = bp->assignStart[ei];
+                                    const uint32_t cnt = bp->assignCount[ei];
+                                    const uint32_t firstA = a;
+                                    for (uint32_t j = 0; j < cnt; ++j) {
+                                        const uint32_t tok = csrTok[start + j];
+                                        assignTok[a] = tok;
+                                        assignWt[a] = csrWt[start + j];
+                                        int32_t u = tokToU[tok];
+                                        if (u < 0) {
+                                            u = (int32_t)touchedCount++;
+                                            tokToU[tok] = u;
+                                            touchedTok[u] = tok;
+                                            tokDeg[u] = 0;
+                                        }
+                                        ++tokDeg[u];
+                                        ++a;
+                                    }
+                                    for (uint32_t off = 0; off < cnt; off += MOE_GROUP_TILE_TOKENS) {
+                                        const uint32_t tc = MIN((uint32_t)MOE_GROUP_TILE_TOKENS, cnt - off);
+                                        tiles[tileCount++] = (moe_batch_tile){e, firstA + off, tc};
+                                    }
+                                }
+                                uint32_t cursor = 0;
+                                for (uint32_t u = 0; u < touchedCount; ++u) {
+                                    tokOff[u] = cursor;
+                                    tokWrite[u] = cursor;
+                                    cursor += tokDeg[u];
+                                }
+                                tokOff[touchedCount] = cursor;
+                                for (uint32_t idx = 0; idx < a; ++idx) {
+                                    const int32_t u = tokToU[assignTok[idx]];
+                                    tokAssign[tokWrite[u]++] = idx;
+                                }
+                                for (uint32_t u = 0; u < touchedCount; ++u) tokToU[touchedTok[u]] = -1;
+
+                                id<MTLCommandBuffer> cb = [_queue commandBuffer];
+                                if (!cb) { chunkOK = reject(&chunkError, @"Could not create streaming MoE command buffer"); break; }
+                                status = q4_bitcache_encode_wait(cb, curCmd);
+                                if (status) { chunkOK = cache_error(&chunkError, @"Binding streaming MoE readiness", status); break; }
+                                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                if (!enc) { chunkOK = reject(&chunkError, @"Could not create streaming MoE compute encoder"); break; }
+
+                                const moe_split_buffers split = [self splitAtLayer:layer ready:q4_bitcache_ready_buffer(curCmd)];
+                                const moe_stream_batch sb = {
+                                    .assign_tok = mb, .assign_wt = mb, .tiles = mb,
+                                    .touched_tok = mb, .tok_off = mb, .tok_assign = mb,
+                                    .assign_tok_offset = offAssignTok, .assign_wt_offset = offAssignWt,
+                                    .tiles_offset = offTiles, .touched_tok_offset = offTouchedTok,
+                                    .tok_off_offset = offTokOff, .tok_assign_offset = offTokAssign,
+                                    .activated = actCompact, .down = downCompact,
+                                    .assignments = a, .tile_count = tileCount,
+                                    .touched_count = touchedCount, .macro_tokens = M,
+                                };
+                                if (!moe_encode_stream_split_batch(model->moe, enc, &split, mlpIn, 0, moeOut, 0, &sb)) {
+                                    [enc endEncoding];
+                                    chunkOK = reject(&chunkError, @"Encoding streaming split MoE batch");
+                                    break;
+                                }
+                                if (bi + 1 == numBatches) {
+                                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                    if (!hc_encode_combine(model->hc, enc, (hc_tile){M, hidden, eps},
+                                                           whole(hStream), whole(moeOut), whole(mlpInject), whole(hStream))) {
+                                        [enc endEncoding];
+                                        chunkOK = reject(&chunkError, @"Encoding streaming MoE final HC combine");
+                                        break;
+                                    }
+                                }
+                                [enc endEncoding];
+                                if (encStart) _profile.cpu_encode_ns += [self profileClock] - encStart;
+
+                                status = q4_bitcache_submit(cb, curCmd, NULL);
+                                if (status) { chunkOK = cache_error(&chunkError, @"Submitting streaming MoE batch", status); break; }
+                                if (_profileEnabled) ++_profile.stream_prefill_batches;
+                                prevCB = cb;
+                                prevCmd = curCmd;
+                                curCmd = nextCmd;
+                                nextCmd = NULL;
+                                if (!doubleBuffer && bi + 1 < numBatches) {
+                                    /* Single-buffered fallback when activeSlots < 2: retire before next enqueue. */
+                                    const uint64_t w0 = [self profileClock];
+                                    [prevCB waitUntilCompleted];
+                                    q4_bitcache_wait_retired(prevCmd);
+                                    q4_bitcache_release(prevCmd);
+                                    prevCmd = NULL;
+                                    if (_profileEnabled) {
+                                        ++_profile.command_buffers;
+                                        ++_profile.exact_recovery_buffers;
+                                        ++_profile.gpu_host_waits;
+                                        _profile.gpu_host_wait_ns += [self profileClock] - w0;
+                                        if (prevCB.status == MTLCommandBufferStatusCompleted)
+                                            [self collectGPU:prevCB ranges:0];
+                                    }
+                                    if (prevCB.status != MTLCommandBufferStatusCompleted) {
+                                        chunkOK = reject(&chunkError, prevCB.error.localizedDescription ?: @"Streaming MoE batch failed");
+                                        prevCB = nil;
+                                        break;
+                                    }
+                                    prevCB = nil;
+                                    status = q4_bitcache_begin(_cache, &curCmd);
+                                    if (!status) status = q4_bitcache_enqueue_exact(curCmd, batches[bi + 1].keys,
+                                                                                    batches[bi + 1].promote,
+                                                                                    batches[bi + 1].expertCount);
+                                    if (status) {
+                                        chunkOK = cache_error(&chunkError, @"Enqueuing next streaming MoE batch", status);
+                                        break;
+                                    }
+                                }
+                            }
+                            /* Wait for final batch CB of this layer before advancing to layer + 1. */
                             if (prevCB) {
                                 const uint64_t w0 = [self profileClock];
                                 [prevCB waitUntilCompleted];
@@ -1836,224 +2015,73 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                                     if (prevCB.status == MTLCommandBufferStatusCompleted)
                                         [self collectGPU:prevCB ranges:0];
                                 }
-                                if (prevCB.status != MTLCommandBufferStatusCompleted) {
-                                    chunkOK = reject(error, prevCB.error.localizedDescription ?: @"Streaming MoE batch failed");
-                                    prevCB = nil;
-                                    break;
+                                if (chunkOK && prevCB.status != MTLCommandBufferStatusCompleted) {
+                                    chunkOK = reject(&chunkError, prevCB.error.localizedDescription ?: @"Streaming MoE final batch failed");
                                 }
                                 prevCB = nil;
                             }
-                            /* Overlap batch bi+1 SSD preads with batch bi GPU compute! */
-                            if (doubleBuffer && bi + 1 < numBatches) {
-                                status = q4_bitcache_begin(_cache, &nextCmd);
-                                if (!status) status = q4_bitcache_enqueue_exact(nextCmd, batches[bi + 1].keys,
-                                                                                batches[bi + 1].promote,
-                                                                                batches[bi + 1].expertCount);
-                                if (status) {
-                                    chunkOK = cache_error(error, @"Enqueuing next streaming MoE batch", status);
-                                    break;
-                                }
-                            }
-
-                            /* Populate batch bi metadata in ping-pong shared buffer. */
-                            const uint64_t encStart = [self profileClock];
-                            id<MTLBuffer> mb = metaBuf[bi & 1];
-                            uint8_t *mbase = mb.contents;
-                            uint32_t *assignTok = (uint32_t *)(mbase + offAssignTok);
-                            float *assignWt = (float *)(mbase + offAssignWt);
-                            moe_batch_tile *tiles = (moe_batch_tile *)(mbase + offTiles);
-                            uint32_t *touchedTok = (uint32_t *)(mbase + offTouchedTok);
-                            uint32_t *tokOff = (uint32_t *)(mbase + offTokOff);
-                            uint32_t *tokAssign = (uint32_t *)(mbase + offTokAssign);
-
-                            uint32_t a = 0, tileCount = 0, touchedCount = 0;
-                            for (uint32_t ei = 0; ei < bp->expertCount; ++ei) {
-                                const uint32_t e = bp->keys[ei].expert;
-                                const uint32_t start = bp->assignStart[ei];
-                                const uint32_t cnt = bp->assignCount[ei];
-                                const uint32_t firstA = a;
-                                for (uint32_t j = 0; j < cnt; ++j) {
-                                    const uint32_t tok = csrTok[start + j];
-                                    assignTok[a] = tok;
-                                    assignWt[a] = csrWt[start + j];
-                                    int32_t u = tokToU[tok];
-                                    if (u < 0) {
-                                        u = (int32_t)touchedCount++;
-                                        tokToU[tok] = u;
-                                        touchedTok[u] = tok;
-                                        tokDeg[u] = 0;
-                                    }
-                                    ++tokDeg[u];
-                                    ++a;
-                                }
-                                for (uint32_t off = 0; off < cnt; off += MOE_GROUP_TILE_TOKENS) {
-                                    const uint32_t tc = MIN((uint32_t)MOE_GROUP_TILE_TOKENS, cnt - off);
-                                    tiles[tileCount++] = (moe_batch_tile){e, firstA + off, tc};
-                                }
-                            }
-                            uint32_t cursor = 0;
-                            for (uint32_t u = 0; u < touchedCount; ++u) {
-                                tokOff[u] = cursor;
-                                tokWrite[u] = cursor;
-                                cursor += tokDeg[u];
-                            }
-                            tokOff[touchedCount] = cursor;
-                            for (uint32_t idx = 0; idx < a; ++idx) {
-                                const int32_t u = tokToU[assignTok[idx]];
-                                tokAssign[tokWrite[u]++] = idx;
-                            }
-                            for (uint32_t u = 0; u < touchedCount; ++u) tokToU[touchedTok[u]] = -1;
-
-                            id<MTLCommandBuffer> cb = [_queue commandBuffer];
-                            if (!cb) { chunkOK = reject(error, @"Could not create streaming MoE command buffer"); break; }
-                            status = q4_bitcache_encode_wait(cb, curCmd);
-                            if (status) { chunkOK = cache_error(error, @"Binding streaming MoE readiness", status); break; }
-                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                            if (!enc) { chunkOK = reject(error, @"Could not create streaming MoE compute encoder"); break; }
-
-                            const moe_split_buffers split = [self splitAtLayer:layer ready:q4_bitcache_ready_buffer(curCmd)];
-                            const moe_stream_batch sb = {
-                                .assign_tok = mb, .assign_wt = mb, .tiles = mb,
-                                .touched_tok = mb, .tok_off = mb, .tok_assign = mb,
-                                .assign_tok_offset = offAssignTok, .assign_wt_offset = offAssignWt,
-                                .tiles_offset = offTiles, .touched_tok_offset = offTouchedTok,
-                                .tok_off_offset = offTokOff, .tok_assign_offset = offTokAssign,
-                                .activated = actCompact, .down = downCompact,
-                                .assignments = a, .tile_count = tileCount,
-                                .touched_count = touchedCount, .macro_tokens = M,
-                            };
-                            if (!moe_encode_stream_split_batch(model->moe, enc, &split, mlpIn, 0, moeOut, 0, &sb)) {
-                                [enc endEncoding];
-                                chunkOK = reject(error, @"Encoding streaming split MoE batch");
-                                break;
-                            }
-                            if (bi + 1 == numBatches) {
-                                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                                if (!hc_encode_combine(model->hc, enc, (hc_tile){M, hidden, eps},
-                                                       whole(hStream), whole(moeOut), whole(mlpInject), whole(hStream))) {
-                                    [enc endEncoding];
-                                    chunkOK = reject(error, @"Encoding streaming MoE final HC combine");
-                                    break;
-                                }
-                            }
-                            [enc endEncoding];
-                            if (encStart) _profile.cpu_encode_ns += [self profileClock] - encStart;
-
-                            status = q4_bitcache_submit(cb, curCmd, NULL);
-                            if (status) { chunkOK = cache_error(error, @"Submitting streaming MoE batch", status); break; }
-                            if (_profileEnabled) ++_profile.stream_prefill_batches;
-                            prevCB = cb;
-                            prevCmd = curCmd;
-                            curCmd = nextCmd;
-                            nextCmd = NULL;
-                            if (!doubleBuffer && bi + 1 < numBatches) {
-                                /* Single-buffered fallback when activeSlots < 2: retire before next enqueue. */
-                                const uint64_t w0 = [self profileClock];
-                                [prevCB waitUntilCompleted];
-                                q4_bitcache_wait_retired(prevCmd);
-                                q4_bitcache_release(prevCmd);
-                                prevCmd = NULL;
-                                if (_profileEnabled) {
-                                    ++_profile.command_buffers;
-                                    ++_profile.exact_recovery_buffers;
-                                    ++_profile.gpu_host_waits;
-                                    _profile.gpu_host_wait_ns += [self profileClock] - w0;
-                                    if (prevCB.status == MTLCommandBufferStatusCompleted)
-                                        [self collectGPU:prevCB ranges:0];
-                                }
-                                if (prevCB.status != MTLCommandBufferStatusCompleted) {
-                                    chunkOK = reject(error, prevCB.error.localizedDescription ?: @"Streaming MoE batch failed");
-                                    prevCB = nil;
-                                    break;
-                                }
-                                prevCB = nil;
-                                status = q4_bitcache_begin(_cache, &curCmd);
-                                if (!status) status = q4_bitcache_enqueue_exact(curCmd, batches[bi + 1].keys,
-                                                                                batches[bi + 1].promote,
-                                                                                batches[bi + 1].expertCount);
-                                if (status) {
-                                    chunkOK = cache_error(error, @"Enqueuing next streaming MoE batch", status);
-                                    break;
-                                }
-                            }
+                        } @finally {
+                            if (prevCB) [prevCB waitUntilCompleted];
+                            if (prevCmd) { q4_bitcache_wait_retired(prevCmd); q4_bitcache_release(prevCmd); }
+                            q4_bitcache_release(curCmd);
+                            q4_bitcache_release(nextCmd);
                         }
-                        /* Wait for final batch CB of this layer before advancing to layer + 1. */
-                        if (prevCB) {
-                            const uint64_t w0 = [self profileClock];
-                            [prevCB waitUntilCompleted];
-                            if (prevCmd) {
-                                q4_bitcache_wait_retired(prevCmd);
-                                q4_bitcache_release(prevCmd);
-                                prevCmd = NULL;
-                            }
-                            if (_profileEnabled) {
-                                ++_profile.command_buffers;
-                                ++_profile.exact_recovery_buffers;
-                                ++_profile.gpu_host_waits;
-                                _profile.gpu_host_wait_ns += [self profileClock] - w0;
-                                if (prevCB.status == MTLCommandBufferStatusCompleted)
-                                    [self collectGPU:prevCB ranges:0];
-                            }
-                            if (chunkOK && prevCB.status != MTLCommandBufferStatusCompleted) {
-                                chunkOK = reject(error, prevCB.error.localizedDescription ?: @"Streaming MoE final batch failed");
-                            }
-                            prevCB = nil;
-                        }
-                    } @finally {
-                        if (prevCB) [prevCB waitUntilCompleted];
-                        if (prevCmd) { q4_bitcache_wait_retired(prevCmd); q4_bitcache_release(prevCmd); }
-                        q4_bitcache_release(curCmd);
-                        q4_bitcache_release(nextCmd);
+                        if (!chunkOK) break;
                     }
-                    if (!chunkOK) break;
-                }
 
-                if (chunkOK) {
-                    /* ---------- Final Row Blit + Optional Head ---------- */
-                    step_encode_timing headTiming = [self beginEncodeTiming];
-                    id<MTLCommandBuffer> headCB = [_queue commandBuffer];
-                    if (!headCB) { chunkOK = reject(error, @"Could not create streaming head command buffer"); }
-                    else {
-                        id<MTLBlitCommandEncoder> blit = [headCB blitCommandEncoder];
-                        if (!blit) { chunkOK = reject(error, @"Could not create streaming final-row blit"); }
+                    if (chunkOK) {
+                        /* ---------- Final Row Blit + Optional Head ---------- */
+                        step_encode_timing headTiming = [self beginEncodeTiming];
+                        id<MTLCommandBuffer> headCB = [_queue commandBuffer];
+                        if (!headCB) { chunkOK = reject(&chunkError, @"Could not create streaming head command buffer"); }
                         else {
-                            [blit copyFromBuffer:hStream sourceOffset:(NSUInteger)(M - 1) * hRowBytes
-                                        toBuffer:_residual[0] destinationOffset:0 size:hRowBytes];
-                            [blit endEncoding];
-                        }
-                        tile_result headResult = {.residual = 0};
-                        if (chunkOK && lastChunk && (logits || greedy)) {
-                            chunkOK = [self encodeHead:headCB tokens:1 logits:logits != NULL greedy:greedy != NULL
-                                                verify:NO result:&headResult timing:&headTiming error:error];
-                        }
-                        if (chunkOK) {
-                            chunkOK = [self finishCommand:headCB snapshot:NULL deferred:nil timing:headTiming error:error];
-                        }
-                        if (chunkOK && lastChunk) {
-                            if (logits) memcpy(logits, headResult.output.logits.contents, (size_t)_edges.vocabSize * sizeof(float));
-                            if (greedy) memcpy(greedy, headResult.output.greedy.contents, sizeof *greedy);
+                            id<MTLBlitCommandEncoder> blit = [headCB blitCommandEncoder];
+                            if (!blit) { chunkOK = reject(&chunkError, @"Could not create streaming final-row blit"); }
+                            else {
+                                [blit copyFromBuffer:hStream sourceOffset:(NSUInteger)(M - 1) * hRowBytes
+                                            toBuffer:_residual[0] destinationOffset:0 size:hRowBytes];
+                                [blit endEncoding];
+                            }
+                            tile_result headResult = {.residual = 0};
+                            if (chunkOK && lastChunk && (logits || greedy)) {
+                                chunkOK = [self encodeHead:headCB tokens:1 logits:logits != NULL greedy:greedy != NULL
+                                                    verify:NO result:&headResult timing:&headTiming error:&chunkError];
+                            }
+                            if (chunkOK) {
+                                chunkOK = [self finishCommand:headCB snapshot:NULL deferred:nil timing:headTiming error:&chunkError];
+                            }
+                            if (chunkOK && lastChunk) {
+                                if (logits) memcpy(logits, headResult.output.logits.contents, (size_t)_edges.vocabSize * sizeof(float));
+                                if (greedy) memcpy(greedy, headResult.output.greedy.contents, sizeof *greedy);
+                            }
                         }
                     }
+                } @finally {
+                    free(csrTok); free(csrWt); free(batches); free(tokToU); free(tokDeg); free(tokWrite);
                 }
-            } @finally {
-                free(csrTok); free(csrWt); free(batches); free(tokToU); free(tokDeg); free(tokWrite);
+                if (!chunkOK) {
+                    streamOK = NO;
+                    continue;
+                }
+                _lastBuffer = _residual[0];
+                _lastTileCount = 1;
+                if (streamTaps) tap_record_stream(&_taps, streamTaps, chunkCursor, M);
+                _cursor += M;
+                chunkStart += M;
+                if (_profileEnabled) {
+                    ++_profile.tiles;
+                    if (M <= Q4_DECODER_MAX_TILE) ++_profile.tile_rows[M];
+                    ++_profile.stream_prefill_chunks;
+                    _profile.stream_prefill_tokens += M;
+                }
             }
-            if (!chunkOK) {
-                [_txn invalidate];
-                _capacity = 0;
-                return NO;
-            }
-            _lastBuffer = _residual[0];
-            _lastTileCount = 1;
-            if (streamTaps) tap_record_stream(&_taps, streamTaps, chunkCursor, M);
-            _cursor += M;
-            chunkStart += M;
-            if (_profileEnabled) {
-                ++_profile.tiles;
-                if (M <= Q4_DECODER_MAX_TILE) ++_profile.tile_rows[M];
-                ++_profile.stream_prefill_chunks;
-                _profile.stream_prefill_tokens += M;
-            }
+        }
+        if (!streamOK) {
+            [_txn invalidate];
+            tap_clear(&_taps);
+            _capacity = 0;
+            if (error) *error = chunkError;
+            return NO;
         }
         return YES;
     } @finally {
@@ -2070,14 +2098,24 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
     if ([self streamPrefillEligible] && !_inSelfSpecDraft && n > _tileLimit) {
         return [self appendStreaming:ids count:n logits:logits greedy:greedy error:error];
     }
-    for (uint32_t start=0; start<n;) @autoreleasepool {
-        uint32_t count = MIN(_tileLimit,n-start); BOOL last = count==n-start;
-        if (![self tile:ids+start count:count logits:last ? logits : NULL greedy:last ? greedy : NULL
-               verifying:NULL forceExact:forceExact error:error]) {
-            [_txn invalidate];
-            _capacity = 0; return NO; /* Some layer state may have advanced; force reset. */
+    __strong NSError *tileError = nil;
+    BOOL tileOK = YES;
+    for (uint32_t start=0; start<n && tileOK;) {
+        @autoreleasepool {
+            uint32_t count = MIN(_tileLimit,n-start); BOOL last = count==n-start;
+            if (![self tile:ids+start count:count logits:last ? logits : NULL greedy:last ? greedy : NULL
+                   verifying:NULL forceExact:forceExact error:&tileError]) {
+                tileOK = NO;
+            } else {
+                _cursor += count; start += count;
+            }
         }
-        _cursor += count; start += count;
+    }
+    if (!tileOK) {
+        [_txn invalidate];
+        _capacity = 0; /* Some layer state may have advanced; force reset. */
+        if (error) *error = tileError;
+        return NO;
     }
     return YES;
 }

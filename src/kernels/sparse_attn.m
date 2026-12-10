@@ -418,10 +418,13 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
     if (!a || !s || s->owner != a || !command || command.device != a->device)
         return qsa_error(error, @"Invalid sparse-attention cache or append range");
     const q4_u32 max_batch = sc ? sc->max_batch : s->max_batch;
-    if (sc && (sc->device != a->device || sc->capacity < s->capacity ||
-               memcmp(&sc->config, &a->config, sizeof a->config) != 0 || s->speculation_end))
+    const q4_u32 capacity = sc ? MIN(s->capacity, sc->capacity) : s->capacity;
+    const BOOL restart = first == 0 && s->next_token != 0;
+    if (sc && (sc->device != a->device ||
+               memcmp(&sc->config, &a->config, sizeof a->config) != 0 ||
+               (!restart && s->speculation_end)))
         return qsa_error(error, @"Invalid sparse-attention shared scratch or active speculation");
-    if (!tokens || first >= s->capacity || tokens > s->capacity - first || tokens > max_batch)
+    if (!tokens || first >= capacity || tokens > capacity - first || tokens > max_batch)
         return qsa_error(error, @"Invalid sparse-attention cache or append range");
     if (first && first != s->next_token)
         return qsa_error(error, @"Sparse-attention append does not follow the cached prefix");
@@ -435,7 +438,6 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
         return qsa_error(error, @"Invalid sparse-attention input, output or indices buffer");
 
     const q4_u32 end = first + tokens;
-    const BOOL restart = first == 0 && s->next_token != 0;
     if (!restart && s->speculation_end && end > s->speculation_end)
         return qsa_error(error, @"Sparse-attention append exceeds the active speculation limit");
     if (!restart && s->prefix_begin &&
