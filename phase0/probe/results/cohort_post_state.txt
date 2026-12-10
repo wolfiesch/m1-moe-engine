@@ -1,2 +1,2 @@
-ls: /Users/wolfgangschoenberger/m1moe-cohort: No such file or directory
+ls: ~/m1moe-cohort: No such file or directory
 /dev/disk3s5   239362496 183059244  10073536    95% 3911369 100735360    4%   /System/Volumes/Data
