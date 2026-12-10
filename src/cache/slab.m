@@ -98,6 +98,11 @@ void slab_unpin_locked(q4_slab *s, uint32_t index) {
     struct slot *slot = &s->slots[index];
     if (!--slot->pins && slot->state != SLOT_LOADING) {
         if (slot->state == SLOT_FAILED || s->no_app_lru) free_slot_locked(s, index);
+        else if (slot->demote) {
+            slot->demote = 0;
+            lru_remove(s, index);
+            lru_back(s, index);
+        }
         pthread_cond_broadcast(&s->changed);
     }
 }
@@ -213,6 +218,11 @@ static void *io_worker(void *arg) {
                 slot->ready_value = ++s->ready_value;
                 ((__bridge id<MTLSharedEvent>)s->ready_event).signaledValue = slot->ready_value;
                 slot->state = SLOT_READY;
+                if (slot->demote && !slot->pins) {
+                    slot->demote = 0;
+                    lru_remove(s, index);
+                    lru_back(s, index);
+                }
             }
             --s->io_pending;
             pthread_cond_broadcast(&s->changed);
@@ -232,6 +242,7 @@ void slab_touch_locked(q4_slab *s, struct expert_key key) {
     if (s->no_app_lru) return;
     uint32_t index = s->lookup[find_bucket(s, key)];
     if (index != NONE && s->slots[index].state == SLOT_READY) {
+        s->slots[index].demote = 0;
         lru_remove(s, index);
         lru_front(s, index);
         if (s->touched) s->touched[index] = s->generation;
@@ -264,6 +275,7 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
                 else ++s->pf_stats.useful_late;
             }
             if (s->touched) s->touched[index] = s->generation;
+            slot->demote = 0;
             if (!s->no_app_lru) {
                 lru_remove(s, index);
                 lru_front(s, index);

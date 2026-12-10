@@ -98,6 +98,7 @@ typedef struct {
     uint32_t exactRecoveryCBLayers;    /* 0 = legacy, 10–40 = layers per event-gated CB */
     uint32_t exactRecoveryCBWidthMask; /* 0 uses Q4_DECODER_EXACT_EVENT_WIDTH_MASK when enabled; otherwise subset */
     BOOL fusedVerifyLayers;         /* opt in outside the resident batched-affine route, which enables this automatically */
+    BOOL noStreamPrefill;           /* disable layer-major streaming prefill on lockstep split-exact (enabled by default) */
 } q4_decoder_options;
 
 /* Prediction quality per lookahead distance d=1..depth (index d-1). pred_keys are
@@ -138,6 +139,7 @@ typedef struct {
     uint64_t split_layer_steps, split_token_layer_steps; /* initial research verdicts inspected, before replay */
     uint64_t heavy_layer_steps, heavy_token_layer_steps, heavy_candidate_tiles, heavy_replay_tiles;
     uint64_t exact_recovery_tiles, exact_recovery_layer_steps, exact_prefix_replay_tiles;
+    uint64_t stream_prefill_chunks, stream_prefill_tokens, stream_prefill_batches;
     uint64_t split_rank_routes[Q4_ROUTER_K], split_rank_misses[Q4_ROUTER_K], split_rank_midpoints[Q4_ROUTER_K];
     uint64_t gpu_range_ticks[Q4_DECODE_RANGES], gpu_range_samples[Q4_DECODE_RANGES];
     BOOL gpu_ranges_available;
@@ -185,6 +187,10 @@ typedef struct {
 - (void)setStepProfilingEnabled:(BOOL)enabled gpuRanges:(BOOL)ranges;
 - (void)clearStepProfile;
 - (BOOL)getStepProfile:(q4_decoder_profile *)out;
+/* Mark end of prompt prefill so prefill and decode profiles can be reported separately. */
+- (void)markPrefillProfileEnd;
+- (BOOL)getPrefillStepProfile:(q4_decoder_profile *)out;
+- (BOOL)getDecodeStepProfile:(q4_decoder_profile *)out;
 - (BOOL)getMemoryFootprint:(q4_decoder_memory *)out;
 /* NO unless wholePrefetch is on; counters are cleared with clearStepProfile. */
 - (BOOL)getWholePrefetchStats:(q4_decoder_whole_prefetch *)out;
@@ -237,6 +243,11 @@ typedef struct {
 @property(nonatomic, readonly) uint32_t lastTileCount;
 /* Physical append tile width after a successful reset. Borrowed hidden/tap rows cover at most one tile. */
 @property(nonatomic, readonly) uint32_t prefillTileLimit;
+/* Nonzero when layer-major streaming prefill is active (macro-chunk limit plain / with taps). */
+@property(nonatomic, readonly) uint32_t streamPrefillLimit;
+@property(nonatomic, readonly) uint32_t streamPrefillTapLimit;
+/* Immediately release any oversized transient tap buffer allocated by streaming prefill. */
+- (void)releaseTransientPrefillTaps;
 @property(nonatomic, readonly) id<MTLCommandQueue> queue;
 @property(nonatomic, readonly) Q4NativeEdges *edges;
 - (BOOL)lmHeadBuffer:(id<MTLBuffer> *)buffer view:(q4_affine_view *)view;

@@ -347,19 +347,25 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     _fuseRound = _combinedRoundAppend && [_draft respondsToSelector:@selector(appendContext:appended:thenProposeAnchor:count:tokens:error:)];
     if (![_draft resetWithError:&err]) { if (error) *error = where(err, @"drafter reset"); return NO; }
     uint32_t first = 0;
-    const uint32_t tile = o.causalTarget ? _target.prefillTileLimit :
-        MIN((uint32_t)Q4_SPEC_PREFILL_TILE, _target.prefillTileLimit);
+    uint32_t streamTile = 0;
+    if ([_target respondsToSelector:@selector(streamPrefillTapLimit)]) streamTile = _target.streamPrefillTapLimit;
+    const uint32_t tile = streamTile ? streamTile :
+        (o.causalTarget ? _target.prefillTileLimit :
+         MIN((uint32_t)Q4_SPEC_PREFILL_TILE, _target.prefillTileLimit));
     for (uint32_t s = 0; s < count;) {
         const uint32_t n = MIN(tile, count - s); const BOOL last = s + n == count;
         if (![_target append:prompt + s count:n logits:NULL greedy:last ? &first : NULL error:&err]) { if (error) *error = where(err, [NSString stringWithFormat:@"target prefill chunk at %u", s]); return NO; }
         stats->target_prefill_passes++;
         /* An append exposes only its final internal tile and the next append replaces it: ingest every chunk. */
         if (![self ingestCommittedTaps:s + n stage:[NSString stringWithFormat:@"prefill chunk at %u", s] error:&err]) { if (error) *error = err; return NO; }
+        if (streamTile && [_target respondsToSelector:@selector(releaseTransientPrefillTaps)])
+            [_target releaseTransientPrefillTaps];
         s += n;
     }
     stats->context_start = _draft.contextStart;
     stats->prefill_context_s = stats->context_s;
     stats->prefill_s = now_s() - t0;
+    if ([_target respondsToSelector:@selector(markPrefillProfileEnd)]) [_target markPrefillProfileEnd];
 
     int32_t *buf = malloc(((size_t)count + o.max_new) * 2 * sizeof *buf);
     if (!buf) return fail(error, @"Out of memory");

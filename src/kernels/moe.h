@@ -92,6 +92,20 @@ typedef struct {
     bool whole_expert_lru; /* high and low share the ready slot index */
 } moe_split_buffers;
 
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> assign_tok;   /* uint32_t[assignments], token index in [0, macro_tokens) */
+    __unsafe_unretained id<MTLBuffer> assign_wt;    /* float[assignments], routing weight */
+    __unsafe_unretained id<MTLBuffer> tiles;        /* moe_batch_tile[tile_count] */
+    __unsafe_unretained id<MTLBuffer> touched_tok;  /* uint32_t[touched_count], distinct token indices */
+    __unsafe_unretained id<MTLBuffer> tok_off;      /* uint32_t[touched_count + 1], CSR offsets into tok_assign */
+    __unsafe_unretained id<MTLBuffer> tok_assign;   /* uint32_t[assignments], compact indices per touched token */
+    NSUInteger assign_tok_offset, assign_wt_offset, tiles_offset;
+    NSUInteger touched_tok_offset, tok_off_offset, tok_assign_offset;
+    __unsafe_unretained id<MTLBuffer> activated;    /* float[assignments, intermediate] */
+    __unsafe_unretained id<MTLBuffer> down;         /* float[assignments, hidden] */
+    q4_u32 assignments, tile_count, touched_count, macro_tokens;
+} moe_stream_batch;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -208,6 +222,23 @@ BOOL moe_encode_batched_split(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, 
  * model); narrower rows sum in a different order. */
 BOOL moe_encode_batched_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
                                       const moe_split_buffers *split, const moe_buffers *buffers, q4_u32 tokens);
+
+/* Streaming prefill Phase 1: router + top-k + shared expert (writes shared_gate * shared_out to moe_out). */
+NSUInteger moe_stream_router_shared_workspace_bytes(M1MoE *moe, q4_u32 tokens);
+BOOL moe_encode_router_and_shared_prefill(M1MoE *moe, id<MTLComputeCommandEncoder> encoder,
+                                          id<MTLBuffer> resident,
+                                          id<MTLBuffer> input, NSUInteger input_offset,
+                                          id<MTLBuffer> workspace, NSUInteger workspace_offset,
+                                          id<MTLBuffer> topk_out, NSUInteger topk_out_offset,
+                                          id<MTLBuffer> moe_out, NSUInteger moe_out_offset,
+                                          q4_u32 tokens);
+/* Streaming prefill Phase 3: compact split gate/up -> down -> race-free scatter-add into moe_out.
+ * All experts referenced by batch->tiles must be pinned and READY in split->ready (verdicts unused). */
+BOOL moe_encode_stream_split_batch(M1MoE *moe, id<MTLComputeCommandEncoder> encoder,
+                                   const moe_split_buffers *split,
+                                   id<MTLBuffer> input, NSUInteger input_offset,
+                                   id<MTLBuffer> moe_out, NSUInteger moe_out_offset,
+                                   const moe_stream_batch *batch);
 
 #ifdef M1MOE_MOE_BENCH_STAGES
 typedef enum {

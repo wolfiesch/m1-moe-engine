@@ -280,59 +280,87 @@ static NSDictionary *whole_prefetch_json(const q4_decoder_whole_prefetch *w, uin
 /* Includes prefill, verify, and any rollback/replay. Drafter CBs are outside
  * this counter domain. Keep the physical histogram rather than assigning
  * a rejected proposal the latency of an emitted token. */
+static NSDictionary *target_profile_dict(const q4_decoder_profile *p, const q4_decoder_memory *memory,
+                                         Q4Decoder *decoder, BOOL includeWholePrefetch) {
+    NSMutableDictionary *hist = [NSMutableDictionary dictionary];
+    for (unsigned n=1;n<=Q4_DECODER_MAX_TILE;++n)
+        if (p->tile_rows[n]) hist[@(n).stringValue] = @(p->tile_rows[n]);
+    NSMutableArray *eventWidths = [NSMutableArray arrayWithCapacity:Q4_DECODER_EXACT_EVENT_WIDTH_COUNT];
+    for (unsigned n=0; n<Q4_DECODER_EXACT_EVENT_WIDTH_COUNT; ++n)
+        [eventWidths addObject:@(p->exact_event_width_tiles[n])];
+    NSMutableArray *hcDispatches = [NSMutableArray arrayWithCapacity:HC_B1_FUSION_COUNT];
+    NSMutableArray *hcReplayDispatches = [NSMutableArray arrayWithCapacity:HC_B1_FUSION_COUNT];
+    for (unsigned i=0; i<HC_B1_FUSION_COUNT; ++i) {
+        [hcDispatches addObject:@(p->b1_hc_fusion_dispatches[i])];
+        [hcReplayDispatches addObject:@(p->b1_hc_heavy_replay_dispatches[i])];
+    }
+    NSMutableDictionary *root = [@{@"tile_rows":hist, @"command_buffers":@(p->command_buffers),
+             @"final_hc_up_mma_dispatches":@(p->final_hc_up_mma_dispatches),
+             @"lm_head_mma_dispatches":@(p->lm_head_mma_dispatches),
+             @"b1_hc_fusion_dispatches":hcDispatches, @"b1_hc_heavy_replay_dispatches":hcReplayDispatches,
+             @"tiles":@(p->tiles), @"fast_split_tiles":@(p->fast_split_tiles),
+             @"gpu_completion_host_waits":@(p->gpu_host_waits), @"rollback_buffers":@(p->rollback_buffers),
+             @"prefix_restore_buffers":@(p->prefix_restore_buffers), @"prefix_replay_tiles":@(p->prefix_replay_tiles),
+             @"prefix_checkpoint_bytes":@(memory->prefix_checkpoint_bytes),
+             @"exact_recovery_buffers":@(p->exact_recovery_buffers), @"split_replays":@(p->split_replays),
+             @"exact_event_width_tiles":eventWidths,
+             @"exact_route_stage_host_waits":@(p->exact_route_waits),
+             @"exact_route_stage_host_wait_ns":@(p->exact_route_wait_ns),
+             @"exact_low_publication_ns":@(p->exact_low_publication_ns),
+             @"exact_pread_calls":@(p->exact_pread_calls), @"exact_pread_bytes":@(p->exact_pread_bytes),
+             @"exact_ready_hits":@(p->exact_ready_hits), @"exact_demand_fills":@(p->exact_demand_fills),
+             @"exact_promoted":@(p->exact_promoted),
+             @"exact_recovery_tiles":@(p->exact_recovery_tiles), @"exact_recovery_layer_steps":@(p->exact_recovery_layer_steps),
+             @"exact_prefix_replay_tiles":@(p->exact_prefix_replay_tiles),
+             @"stream_prefill_chunks":@(p->stream_prefill_chunks),
+             @"stream_prefill_tokens":@(p->stream_prefill_tokens),
+             @"stream_prefill_batches":@(p->stream_prefill_batches),
+             @"split_layer_steps":@(p->split_layer_steps), @"split_token_layer_steps":@(p->split_token_layer_steps),
+             @"heavy_candidate_tiles":@(p->heavy_candidate_tiles),
+             @"heavy_layer_steps":@(p->heavy_layer_steps), @"heavy_token_layer_steps":@(p->heavy_token_layer_steps),
+             @"heavy_replay_tiles":@(p->heavy_replay_tiles), @"heavy_rollback_bytes":@(memory->heavy_rollback_bytes),
+             @"split_rank_routes":@[@(p->split_rank_routes[0]), @(p->split_rank_routes[1]), @(p->split_rank_routes[2]), @(p->split_rank_routes[3]),
+                                     @(p->split_rank_routes[4]), @(p->split_rank_routes[5]), @(p->split_rank_routes[6]), @(p->split_rank_routes[7])],
+             @"split_rank_misses":@[@(p->split_rank_misses[0]), @(p->split_rank_misses[1]), @(p->split_rank_misses[2]), @(p->split_rank_misses[3]),
+                                     @(p->split_rank_misses[4]), @(p->split_rank_misses[5]), @(p->split_rank_misses[6]), @(p->split_rank_misses[7])],
+             @"split_low_slots":@(memory->split_low_slots), @"split_charged_bytes":@(memory->split_cache_charged_bytes),
+             @"low_io_join_ns":@(p->cache_join_ns),
+             @"deferred_forward_buffers":@(p->deferred_buffers), @"cpu_ple_join_ns":@(p->ple_join_ns),
+             @"gpu_elapsed_ns":@(p->gpu_elapsed_ns), @"gpu_host_wait_ns":@(p->gpu_host_wait_ns),
+             @"cpu_encode_ns":@(p->cpu_encode_ns),
+             @"encoded_to_rows_ready_ns":@(p->deferred_submit_delay_ns)} mutableCopy];
+    if (includeWholePrefetch && decoder) {
+        q4_decoder_whole_prefetch wp;
+        if ([decoder getWholePrefetchStats:&wp]) root[@"whole_prefetch"] = whole_prefetch_json(&wp,p->cache_join_ns);
+    }
+    return root;
+}
+
 static id target_profile(Q4Decoder *decoder, BOOL enabled) {
     if (!enabled) return NSNull.null;
     q4_decoder_memory memory;
     if (![decoder getMemoryFootprint:&memory]) return NSNull.null;
     q4_decoder_profile p;
     if (![decoder getStepProfile:&p]) return NSNull.null;
-    NSMutableDictionary *hist = [NSMutableDictionary dictionary];
-    for (unsigned n=1;n<=Q4_DECODER_MAX_TILE;++n)
-        if (p.tile_rows[n]) hist[@(n).stringValue] = @(p.tile_rows[n]);
-    NSMutableArray *eventWidths = [NSMutableArray arrayWithCapacity:Q4_DECODER_EXACT_EVENT_WIDTH_COUNT];
-    for (unsigned n=0; n<Q4_DECODER_EXACT_EVENT_WIDTH_COUNT; ++n)
-        [eventWidths addObject:@(p.exact_event_width_tiles[n])];
-    NSMutableArray *hcDispatches = [NSMutableArray arrayWithCapacity:HC_B1_FUSION_COUNT];
-    NSMutableArray *hcReplayDispatches = [NSMutableArray arrayWithCapacity:HC_B1_FUSION_COUNT];
-    for (unsigned i=0; i<HC_B1_FUSION_COUNT; ++i) {
-        [hcDispatches addObject:@(p.b1_hc_fusion_dispatches[i])];
-        [hcReplayDispatches addObject:@(p.b1_hc_heavy_replay_dispatches[i])];
-    }
-    NSMutableDictionary *root = [@{@"tile_rows":hist, @"command_buffers":@(p.command_buffers),
-             @"final_hc_up_mma_dispatches":@(p.final_hc_up_mma_dispatches),
-             @"lm_head_mma_dispatches":@(p.lm_head_mma_dispatches),
-             @"b1_hc_fusion_dispatches":hcDispatches, @"b1_hc_heavy_replay_dispatches":hcReplayDispatches,
-             @"tiles":@(p.tiles), @"fast_split_tiles":@(p.fast_split_tiles),
-             @"gpu_completion_host_waits":@(p.gpu_host_waits), @"rollback_buffers":@(p.rollback_buffers),
-             @"prefix_restore_buffers":@(p.prefix_restore_buffers), @"prefix_replay_tiles":@(p.prefix_replay_tiles),
-             @"prefix_checkpoint_bytes":@(memory.prefix_checkpoint_bytes),
-             @"exact_recovery_buffers":@(p.exact_recovery_buffers), @"split_replays":@(p.split_replays),
-             @"exact_event_width_tiles":eventWidths,
-             @"exact_route_stage_host_waits":@(p.exact_route_waits),
-             @"exact_route_stage_host_wait_ns":@(p.exact_route_wait_ns),
-             @"exact_low_publication_ns":@(p.exact_low_publication_ns),
-             @"exact_pread_calls":@(p.exact_pread_calls), @"exact_pread_bytes":@(p.exact_pread_bytes),
-             @"exact_ready_hits":@(p.exact_ready_hits), @"exact_demand_fills":@(p.exact_demand_fills),
-             @"exact_promoted":@(p.exact_promoted),
-             @"exact_recovery_tiles":@(p.exact_recovery_tiles), @"exact_recovery_layer_steps":@(p.exact_recovery_layer_steps),
-             @"exact_prefix_replay_tiles":@(p.exact_prefix_replay_tiles),
-             @"split_layer_steps":@(p.split_layer_steps), @"split_token_layer_steps":@(p.split_token_layer_steps),
-             @"heavy_candidate_tiles":@(p.heavy_candidate_tiles),
-             @"heavy_layer_steps":@(p.heavy_layer_steps), @"heavy_token_layer_steps":@(p.heavy_token_layer_steps),
-             @"heavy_replay_tiles":@(p.heavy_replay_tiles), @"heavy_rollback_bytes":@(memory.heavy_rollback_bytes),
-             @"split_rank_routes":@[@(p.split_rank_routes[0]), @(p.split_rank_routes[1]), @(p.split_rank_routes[2]), @(p.split_rank_routes[3]),
-                                     @(p.split_rank_routes[4]), @(p.split_rank_routes[5]), @(p.split_rank_routes[6]), @(p.split_rank_routes[7])],
-             @"split_rank_misses":@[@(p.split_rank_misses[0]), @(p.split_rank_misses[1]), @(p.split_rank_misses[2]), @(p.split_rank_misses[3]),
-                                     @(p.split_rank_misses[4]), @(p.split_rank_misses[5]), @(p.split_rank_misses[6]), @(p.split_rank_misses[7])],
-             @"split_low_slots":@(memory.split_low_slots), @"split_charged_bytes":@(memory.split_cache_charged_bytes),
-             @"low_io_join_ns":@(p.cache_join_ns),
-             @"deferred_forward_buffers":@(p.deferred_buffers), @"cpu_ple_join_ns":@(p.ple_join_ns),
-             @"gpu_elapsed_ns":@(p.gpu_elapsed_ns), @"gpu_host_wait_ns":@(p.gpu_host_wait_ns),
-             @"cpu_encode_ns":@(p.cpu_encode_ns),
-             @"encoded_to_rows_ready_ns":@(p.deferred_submit_delay_ns)} mutableCopy];
-    q4_decoder_whole_prefetch wp;
-    if ([decoder getWholePrefetchStats:&wp]) root[@"whole_prefetch"] = whole_prefetch_json(&wp,p.cache_join_ns);
-    return root;
+    return target_profile_dict(&p, &memory, decoder, YES);
+}
+
+static id target_prefill_profile(Q4Decoder *decoder, BOOL enabled) {
+    if (!enabled) return NSNull.null;
+    q4_decoder_memory memory;
+    if (![decoder getMemoryFootprint:&memory]) return NSNull.null;
+    q4_decoder_profile p;
+    if (![decoder getPrefillStepProfile:&p]) return NSNull.null;
+    return target_profile_dict(&p, &memory, nil, NO);
+}
+
+static id target_decode_profile(Q4Decoder *decoder, BOOL enabled) {
+    if (!enabled) return NSNull.null;
+    q4_decoder_memory memory;
+    if (![decoder getMemoryFootprint:&memory]) return NSNull.null;
+    q4_decoder_profile p;
+    if (![decoder getDecodeStepProfile:&p]) return NSNull.null;
+    return target_profile_dict(&p, &memory, nil, NO);
 }
 
 static BOOL write_json(NSDictionary *root, NSString *path) {
@@ -412,7 +440,10 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
     NSMutableDictionary *record = [@{@"prompt":name, @"prompt_tokens":@(count), @"repeat":@0, @"mode":mode,
         @"k":@(speculative ? o.k : 0), @"loadavg1":@(load), @"turn_wall_s":@(wall),
         @"first_token_ready_s":@(speculative ? ss.prefill_s : ps.prefill_s),
-        @"target_profile":target_profile(decoder,profile), @"tokens":u32_array(tokens,n),
+        @"target_profile":target_profile(decoder,profile),
+        @"prefill_target_profile":target_prefill_profile(decoder,profile),
+        @"decode_target_profile":target_decode_profile(decoder,profile),
+        @"tokens":u32_array(tokens,n),
         @"stats":speculative ? stats_dict(&ss) : plain_stats_dict(&ps),
         @"eos_token_id":stop == SD_STOP_EOS && n ? @(tokens[n-1]) : NSNull.null} mutableCopy];
     if (k0.ok && k1.ok) {
@@ -502,6 +533,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--target-heavy-exact")) targetOptions.heavyExact = YES;
         else if (!strcmp(a, "--final-tail-mma")) targetOptions.finalTailMMA = YES;
         else if (!strcmp(a, "--target-force-exact-split")) targetOptions.forceExactSplit = YES;
+        else if (!strcmp(a, "--no-target-stream-prefill")) targetOptions.noStreamPrefill = YES;
+        else if (!strcmp(a, "--target-stream-prefill")) targetOptions.noStreamPrefill = NO;
         else if (!strcmp(a, "--target-tile-limit") && more) {
             long tl = strtol(argv[++i], NULL, 10);
             if (tl < 1 || tl > Q4_DECODER_MAX_TILE) return die(@"--target-tile-limit must be 1..512");
@@ -846,6 +879,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                             @"pressure_regrow_interval_s":@(targetOptions.pressureRegrowIntervalS),
                             @"pressure_script":targetOptions.pressureScript ? @(targetOptions.pressureScript) : (id)NSNull.null,
                             @"force_exact_split":@(targetOptions.forceExactSplit),
+                            @"stream_prefill":@(!targetOptions.noStreamPrefill),
                             @"budget_bytes":@(targetOptions.splitMemoryBudgetBytes), @"base_state_bytes":@(baseReserve),
                             @"state_plus_draft_payload_bytes":@(targetOptions.splitStateReserveBytes)},
         @"load_s": @{@"trunk": @(decS), @"dflash2": @(dfS)}, @"memory": memory,
@@ -1005,6 +1039,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             if (!repeatable) { exitCode = 3; fprintf(stderr, "dflash2_run: %s plain greedy NOT repeatable on repeat %ld\n", name.UTF8String, r); }
             [runs addObject:@{@"prompt": name, @"prompt_tokens": @(count), @"repeat": @(r), @"mode": @"plain", @"k": @0, @"loadavg1": @(load[0]),
                               @"target_profile":target_profile(dec,profileTarget),
+                              @"prefill_target_profile":target_prefill_profile(dec,profileTarget),
+                              @"decode_target_profile":target_decode_profile(dec,profileTarget),
                               @"stats": plain_stats_dict(&ps), @"tokens": u32_array(plain, ps.n_tokens), @"plain_repeatable": @(repeatable)}];
             fprintf(stderr, "[%s r%ld] plain  n=%llu decode_s=%.3f prefill_s=%.3f load=%.2f\n", name.UTF8String, r, ps.n_tokens, ps.decode_s, ps.prefill_s, load[0]);
             for (NSNumber *kn in ks) {
@@ -1031,7 +1067,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                 const uint64_t timed = df.timedProposeCommandBuffers - timedBefore;
                 rec[@"draft_gpu"] = @{@"sampled_s":@(df.totalProposeGPUSeconds - gpuBefore),
                                       @"sampled_calls":@(timed), @"all_calls_timed":@(ss.propose_calls && timed == ss.propose_calls)};
-                if (profileTarget) rec[@"target_profile"] = target_profile(dec,YES);
+                if (profileTarget) {
+                    rec[@"target_profile"] = target_profile(dec,YES);
+                    rec[@"prefill_target_profile"] = target_prefill_profile(dec,YES);
+                    rec[@"decode_target_profile"] = target_decode_profile(dec,YES);
+                }
                 if (div >= 0) {
                     exitCode = 3;
                     rec[@"divergence"] = @{@"index": @(div), @"spec": div < (int64_t)ss.n_tokens ? @(spec[div]) : [NSNull null], @"plain": div < (int64_t)ps.n_tokens ? @(plain[div]) : [NSNull null]};

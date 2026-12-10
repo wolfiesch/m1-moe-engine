@@ -1755,3 +1755,205 @@ kernel void moe_group_topk_shared_down(device const uchar *resident [[buffer(0)]
     }
     if (s < tile.count) router_topk(logits, topk, shape.experts, tile.first + s, lane);
 }
+
+// ---------------------------------------------------------------------------
+// Layer-Major Streaming Prefill kernels (shared prefill + compact split MoE)
+// ---------------------------------------------------------------------------
+
+kernel void moe_stream_shared_gate_up(device const uchar *resident [[buffer(0)]],
+                                      device const float *input [[buffer(1)]],
+                                      device float *shared_act [[buffer(2)]],
+                                      constant moe_resident_views &views [[buffer(3)]],
+                                      constant moe_shape &shape [[buffer(4)]],
+                                      constant uint &tokens [[buffer(5)]],
+                                      uint3 group [[threadgroup_position_in_grid]],
+                                      uint3 threads [[threads_per_threadgroup]],
+                                      uint simd [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint P = GROUP_GATE_UP_ROWS;
+    const uint s = output_row(group.x, simd, threads.x);
+    const uint lanes = group_lanes(shape.hidden), blocks = 32 / lanes;
+    const uint total = shape.shared_intermediate;
+    const uint row = (s * blocks + lane / lanes) * P;
+    if (row - (lane / lanes) * P >= total) return;
+    const uint first_row = min(row, total - 1);
+    const uint tok_first = group.y * MOE_GROUP_TILE_TOKENS;
+    if (tok_first >= tokens) return;
+    const uint tok_count = min(uint(MOE_GROUP_TILE_TOKENS), tokens - tok_first);
+    device const float4 *x = reinterpret_cast<device const float4 *>(input);
+    for (uint base = 0; base < tok_count; base += GROUP_CHUNK) {
+        const uint n = min(GROUP_CHUNK, tok_count - base);
+        uint offset[GROUP_CHUNK];
+        #pragma unroll
+        for (uint t = 0; t < GROUP_CHUNK; ++t)
+            offset[t] = (tok_first + base + min(t, n - 1)) * (shape.hidden / 4);
+        float acc[2 * P][GROUP_CHUNK];
+        group_block_pair_any(affine_row(resident, views.shared_gate, 0),
+                             affine_row(resident, views.shared_up, 0),
+                             n, 2 * first_row, 2 * total - 1, lanes, lane, x, offset, acc);
+        const uint t = lane % lanes;
+        if (t < n) {
+            device float *out = shared_act + ulong(tok_first + base + t) * shape.shared_intermediate;
+            #pragma unroll
+            for (uint p = 0; p < P; ++p) {
+                const float vg = group_pick(acc, 2 * p, t), vu = group_pick(acc, 2 * p + 1, t);
+                if (row + p < total) out[row + p] = (vg * sigmoid(vg)) * vu;
+            }
+        }
+    }
+}
+
+kernel void moe_stream_shared_down(device const uchar *resident [[buffer(0)]],
+                                   device const float *shared_act [[buffer(1)]],
+                                   device const float *shared_gate [[buffer(2)]],
+                                   device float *moe_out [[buffer(3)]],
+                                   constant q4_affine_view &shared_view [[buffer(4)]],
+                                   constant moe_shape &shape [[buffer(5)]],
+                                   constant uint &tokens [[buffer(6)]],
+                                   uint3 group [[threadgroup_position_in_grid]],
+                                   uint3 threads [[threads_per_threadgroup]],
+                                   uint simd [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    const uint s = output_row(group.x, simd, threads.x);
+    const uint lanes = group_lanes(shape.shared_intermediate), blocks = 32 / lanes;
+    const uint total = shape.hidden / 2;
+    const uint pair = (s * blocks + lane / lanes) * MOE_GROUP_DOWN_PAIRS;
+    if (pair - (lane / lanes) * MOE_GROUP_DOWN_PAIRS >= total) return;
+    const uint first_row = min(pair, total - 1) * 2, last_row = shape.hidden - 1;
+    const uint tok_first = group.y * MOE_GROUP_TILE_TOKENS;
+    if (tok_first >= tokens) return;
+    const uint tok_count = min(uint(MOE_GROUP_TILE_TOKENS), tokens - tok_first);
+    device const float4 *x = reinterpret_cast<device const float4 *>(shared_act);
+    for (uint base = 0; base < tok_count; base += GROUP_CHUNK) {
+        const uint n = min(GROUP_CHUNK, tok_count - base);
+        uint offset[GROUP_CHUNK];
+        #pragma unroll
+        for (uint t = 0; t < GROUP_CHUNK; ++t)
+            offset[t] = (tok_first + base + min(t, n - 1)) * (shape.shared_intermediate / 4);
+        float acc[GROUP_DOWN_ROWS][GROUP_CHUNK];
+        group_block_any(affine_row(resident, shared_view, 0), n, first_row, last_row, lanes, lane, x, offset, acc);
+        const uint t = lane % lanes;
+        if (t < n) {
+            const uint tok = tok_first + base + t;
+            const float g = shared_gate[tok];
+            device float *out = moe_out + ulong(tok) * shape.hidden;
+            #pragma unroll
+            for (uint p = 0; p < MOE_GROUP_DOWN_PAIRS; ++p) {
+                const float2 v = float2(group_pick(acc, 2 * p, t), group_pick(acc, 2 * p + 1, t)) * g;
+                if (pair + p < total) reinterpret_cast<device float2 *>(out + 2 * (pair + p))[0] = v;
+            }
+        }
+    }
+}
+
+kernel void moe_stream_split_gate_up(device const uchar *high [[buffer(0)]],
+                                     device const uchar *low [[buffer(1)]],
+                                     device const uint *ready [[buffer(2)]],
+                                     device const uint *assign_tok [[buffer(3)]],
+                                     device const float *input [[buffer(4)]],
+                                     device float *activated [[buffer(5)]],
+                                     device const moe_batch_tile *tiles [[buffer(6)]],
+                                     constant moe_shape &shape [[buffer(7)]],
+                                     constant q4bp_geometry &layout [[buffer(8)]],
+                                     constant uint &whole_expert_lru [[buffer(9)]],
+                                     uint3 group [[threadgroup_position_in_grid]],
+                                     uint3 threads [[threads_per_threadgroup]],
+                                     uint simd [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint P = GROUP_GATE_UP_ROWS;
+    const moe_batch_tile tile = tiles[group.y];
+    const uint s = output_row(group.x, simd, threads.x);
+    const uint lanes = group_lanes(shape.hidden), blocks = 32 / lanes;
+    const uint total = shape.intermediate;
+    const uint row = (s * blocks + lane / lanes) * P;
+    if (row - (lane / lanes) * P >= total) return;
+    const uint first_row = min(row, total - 1);
+    device const float4 *x = reinterpret_cast<device const float4 *>(input);
+    SplitExperts routed{high, low, ready, &layout, whole_expert_lru};
+    for (uint base = 0; base < tile.count; base += GROUP_CHUNK) {
+        const uint n = min(GROUP_CHUNK, tile.count - base);
+        uint offset[GROUP_CHUNK];
+        #pragma unroll
+        for (uint t = 0; t < GROUP_CHUNK; ++t) {
+            const uint a = tile.first + base + min(t, n - 1);
+            offset[t] = assign_tok[a] * (shape.hidden / 4);
+        }
+        float acc[2 * P][GROUP_CHUNK];
+        routed.template block<2 * P>(false, tile.expert, n, 2 * first_row, 2 * total - 1, lanes, lane, x, offset, acc);
+        const uint t = lane % lanes;
+        if (t < n) {
+            const uint a = tile.first + base + t;
+            device float *out = activated + ulong(a) * shape.intermediate;
+            #pragma unroll
+            for (uint p = 0; p < P; ++p) {
+                const float vg = group_pick(acc, 2 * p, t), vu = group_pick(acc, 2 * p + 1, t);
+                if (row + p < total) out[row + p] = (vg * sigmoid(vg)) * vu;
+            }
+        }
+    }
+}
+
+kernel void moe_stream_split_down(device const uchar *high [[buffer(0)]],
+                                  device const uchar *low [[buffer(1)]],
+                                  device const uint *ready [[buffer(2)]],
+                                  device const float *activated [[buffer(3)]],
+                                  device float *down [[buffer(4)]],
+                                  device const moe_batch_tile *tiles [[buffer(5)]],
+                                  constant moe_shape &shape [[buffer(6)]],
+                                  constant q4bp_geometry &layout [[buffer(7)]],
+                                  constant uint &whole_expert_lru [[buffer(8)]],
+                                  uint3 group [[threadgroup_position_in_grid]],
+                                  uint3 threads [[threads_per_threadgroup]],
+                                  uint simd [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    const moe_batch_tile tile = tiles[group.y];
+    const uint s = output_row(group.x, simd, threads.x);
+    const uint lanes = group_lanes(shape.intermediate), blocks = 32 / lanes;
+    const uint total = shape.hidden / 2;
+    const uint pair = (s * blocks + lane / lanes) * MOE_GROUP_DOWN_PAIRS;
+    if (pair - (lane / lanes) * MOE_GROUP_DOWN_PAIRS >= total) return;
+    const uint first_row = min(pair, total - 1) * 2, last_row = shape.hidden - 1;
+    device const float4 *x = reinterpret_cast<device const float4 *>(activated);
+    SplitExperts routed{high, low, ready, &layout, whole_expert_lru};
+    for (uint base = 0; base < tile.count; base += GROUP_CHUNK) {
+        const uint n = min(GROUP_CHUNK, tile.count - base);
+        uint offset[GROUP_CHUNK];
+        #pragma unroll
+        for (uint t = 0; t < GROUP_CHUNK; ++t)
+            offset[t] = (tile.first + base + min(t, n - 1)) * (shape.intermediate / 4);
+        float acc[GROUP_DOWN_ROWS][GROUP_CHUNK];
+        routed.template block<GROUP_DOWN_ROWS>(true, tile.expert, n, first_row, last_row, lanes, lane, x, offset, acc);
+        const uint t = lane % lanes;
+        if (t < n) {
+            const uint a = tile.first + base + t;
+            device float *out = down + ulong(a) * shape.hidden;
+            #pragma unroll
+            for (uint p = 0; p < MOE_GROUP_DOWN_PAIRS; ++p) {
+                const float2 v = float2(group_pick(acc, 2 * p, t), group_pick(acc, 2 * p + 1, t));
+                if (pair + p < total) reinterpret_cast<device float2 *>(out + 2 * (pair + p))[0] = v;
+            }
+        }
+    }
+}
+
+kernel void moe_stream_scatter_add(device const float *down [[buffer(0)]],
+                                   device const float *assign_wt [[buffer(1)]],
+                                   device const uint *touched_tok [[buffer(2)]],
+                                   device const uint *tok_off [[buffer(3)]],
+                                   device const uint *tok_assign [[buffer(4)]],
+                                   device float *moe_out [[buffer(5)]],
+                                   constant uint &hidden [[buffer(6)]],
+                                   constant uint &touched_count [[buffer(7)]],
+                                   uint2 pos [[thread_position_in_grid]]) {
+    const uint h = pos.x, u = pos.y;
+    if (h >= hidden || u >= touched_count) return;
+    const uint tok = touched_tok[u];
+    const uint begin = tok_off[u], end = tok_off[u + 1];
+    const ulong out_idx = ulong(tok) * hidden + h;
+    float sum = moe_out[out_idx];
+    for (uint i = begin; i < end; ++i) {
+        const uint a = tok_assign[i];
+        sum = fma(assign_wt[a], down[ulong(a) * hidden + h], sum);
+    }
+    moe_out[out_idx] = sum;
+}

@@ -263,8 +263,12 @@ static int ops_resolve_draft(void *ctx, uint32_t consumed, uint32_t keep) {
     double t0 = now_s();
     if (![_target resetWithCapacity:count + o.max_new error:&err] ||
         ![_target append:prompt count:count logits:NULL greedy:&tok error:&err]) { if (error) *error = err; return NO; }
-    stats->target_prefill_passes = 1 + (count - 1) / _target.prefillTileLimit;
+    uint32_t streamLimit = 0;
+    if ([_target respondsToSelector:@selector(streamPrefillLimit)]) streamLimit = _target.streamPrefillLimit;
+    const uint32_t passWidth = (streamLimit && count > _target.prefillTileLimit) ? streamLimit : _target.prefillTileLimit;
+    stats->target_prefill_passes = 1 + (count - 1) / passWidth;
     stats->prefill_s = now_s() - t0;
+    if ([_target respondsToSelector:@selector(markPrefillProfileEnd)]) [_target markPrefillProfileEnd];
     t0 = now_s();
     uint64_t n = 0; int stop = SD_STOP_NONE;
     for (;;) {

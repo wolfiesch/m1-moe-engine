@@ -33,6 +33,17 @@
 @implementation Q4SparseAttentionCache
 @end
 
+@interface Q4SparseAttentionScratch : NSObject {
+@public
+    id<MTLDevice> device;
+    q4_sparse_attn_config config;
+    q4_u32 capacity, max_batch;
+    id<MTLBuffer> q_gate, raw, index_q, scores, selected, gated;
+}
+@end
+@implementation Q4SparseAttentionScratch
+@end
+
 static BOOL qsa_error(NSError **error, NSString *message) {
     if (error) *error = [NSError errorWithDomain:@"m1moe.sparse-attention" code:1
                                        userInfo:@{NSLocalizedDescriptionKey: message}];
@@ -223,6 +234,34 @@ Q4SparseAttentionCache *q4_sparse_attn_cache_create(Q4SparseAttention *a, q4_u32
     return s;
 }
 
+Q4SparseAttentionScratch *q4_sparse_attn_scratch_create(Q4SparseAttention *a, q4_u32 capacity,
+                                                        q4_u32 max_batch, NSError **error) {
+    if (!a || capacity > INT32_MAX || !max_batch || max_batch > capacity) {
+        qsa_error(error, @"Invalid sparse-attention shared scratch capacity or chunk size");
+        return nil;
+    }
+    const q4_sparse_attn_config c = a->config;
+    const q4_u64 queries = (q4_u64)max_batch * c.query_heads * c.head_dim;
+    const q4_u32 blocks = capacity / c.compress_ratio;
+    const q4_u64 start = sparse_start(c);
+    const q4_u32 sparse_rows = start < capacity ? MIN(max_batch, capacity - (q4_u32)start) : 0;
+    Q4SparseAttentionScratch *sc = [Q4SparseAttentionScratch new];
+    sc->device = a->device;
+    sc->config = c;
+    sc->capacity = capacity;
+    sc->max_batch = max_batch;
+    const id<MTLDevice> device = a->device;
+    if (!(sc->q_gate = allocate(device, 2 * queries)) || !(sc->gated = allocate(device, queries)) ||
+        !(sc->raw = allocate(device, (q4_u64)max_batch * c.index_dim)) ||
+        (sparse_rows && (!(sc->index_q = allocate(device, (q4_u64)sparse_rows * c.index_heads * c.index_dim)) ||
+                         !(sc->scores = allocate(device, (q4_u64)sparse_rows * blocks)) ||
+                         !(sc->selected = allocate(device, (q4_u64)sparse_rows * (c.token_budget / c.compress_ratio)))))) {
+        qsa_error(error, @"Could not allocate sparse-attention shared prefill scratch");
+        return nil;
+    }
+    return sc;
+}
+
 static BOOL copy_tail(id<MTLCommandBuffer> command, id<MTLBuffer> from, id<MTLBuffer> to,
                       NSUInteger bytes, NSError **error) {
     id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
@@ -370,13 +409,19 @@ static BOOL region(id<MTLBuffer> b, id<MTLDevice> device, NSUInteger off, q4_u64
     return b && b.device == device && off % 4 == 0 && off <= b.length && words <= (b.length - off) / 4;
 }
 
-static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<MTLCommandBuffer> command,
-                          id<MTLComputeCommandEncoder> borrowed, q4_u32 first, q4_u32 tokens,
+static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4SparseAttentionScratch *sc,
+                          id<MTLCommandBuffer> command, id<MTLComputeCommandEncoder> borrowed,
+                          q4_u32 first, q4_u32 tokens,
                           id<MTLBuffer> input, NSUInteger input_offset,
                           id<MTLBuffer> output, NSUInteger output_offset,
                           id<MTLBuffer> indices, NSUInteger indices_offset, NSError **error) {
-    if (!a || !s || s->owner != a || !command || command.device != a->device ||
-        !tokens || first >= s->capacity || tokens > s->capacity - first || tokens > s->max_batch)
+    if (!a || !s || s->owner != a || !command || command.device != a->device)
+        return qsa_error(error, @"Invalid sparse-attention cache or append range");
+    const q4_u32 max_batch = sc ? sc->max_batch : s->max_batch;
+    if (sc && (sc->device != a->device || sc->capacity < s->capacity ||
+               memcmp(&sc->config, &a->config, sizeof a->config) != 0 || s->speculation_end))
+        return qsa_error(error, @"Invalid sparse-attention shared scratch or active speculation");
+    if (!tokens || first >= s->capacity || tokens > s->capacity - first || tokens > max_batch)
         return qsa_error(error, @"Invalid sparse-attention cache or append range");
     if (first && first != s->next_token)
         return qsa_error(error, @"Sparse-attention append does not follow the cached prefix");
@@ -410,27 +455,33 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<MT
     id<MTLComputeCommandEncoder> e = borrowed ?: owned;
     if (!e) return qsa_error(error, @"Could not create sparse-attention compute encoder");
     owned.label = @"Qwen sparse attention";
+    id<MTLBuffer> b_q_gate = sc ? sc->q_gate : s->q_gate;
+    id<MTLBuffer> b_raw = sc ? sc->raw : s->raw;
+    id<MTLBuffer> b_index_q = sc ? sc->index_q : s->index_q;
+    id<MTLBuffer> b_scores = sc ? sc->scores : s->scores;
+    id<MTLBuffer> b_selected = sc ? sc->selected : s->selected;
+    id<MTLBuffer> b_gated = sc ? sc->gated : s->gated;
     // Query indexing is dispatched only for the sparse suffix of this tile.
-    if (!encode_project(e, a, dense, w.q_gate, input, input_offset, s->q_gate, 0, tokens) ||
+    if (!encode_project(e, a, dense, w.q_gate, input, input_offset, b_q_gate, 0, tokens) ||
         !encode_project(e, a, dense, w.k, input, input_offset, s->k, kv_offset, tokens) ||
         !encode_project(e, a, dense, w.v, input, input_offset, s->v, kv_offset, tokens) ||
-        !encode_project(e, a, dense, a->index_k, input, input_offset, s->raw, 0, tokens) ||
+        !encode_project(e, a, dense, a->index_k, input, input_offset, b_raw, 0, tokens) ||
         (sparse_rows && !encode_project(e, a, sparse_rows >= 4 ? dense : NULL, a->index_q, input,
                                       input_offset + (NSUInteger)dense_rows * c.hidden * sizeof(float),
-                                      s->index_q, 0, sparse_rows))) {
+                                      b_index_q, 0, sparse_rows))) {
         [owned endEncoding];
         return qsa_error(error, @"Could not encode sparse-attention input projections");
     }
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    encode_norm(e, a, s->q_gate, 0, w.q_norm,
+    encode_norm(e, a, b_q_gate, 0, w.q_norm,
                 (qsa_norm_layout){c.head_dim, 2 * c.head_dim, c.query_heads, first}, tokens);
     encode_norm(e, a, s->k, kv_offset, w.k_norm,
                 (qsa_norm_layout){c.head_dim, c.head_dim, c.kv_heads, first}, tokens);
-    if (sparse_rows) encode_norm(e, a, s->index_q, 0, w.index_q_norm,
+    if (sparse_rows) encode_norm(e, a, b_index_q, 0, w.index_q_norm,
                                 (qsa_norm_layout){c.index_dim, c.index_dim, c.index_heads, first + dense_rows}, sparse_rows);
     if (blocks != start_blocks) {
         [e setComputePipelineState:a->pool];
-        [e setBuffer:s->raw offset:0 atIndex:0];
+        [e setBuffer:b_raw offset:0 atIndex:0];
         [e setBuffer:s->tail offset:0 atIndex:1];
         [e setBuffer:s->pooled offset:0 atIndex:2];
         [e setBuffer:a->weights offset:(NSUInteger)w.index_k_norm.range.offset atIndex:3];
@@ -443,7 +494,7 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<MT
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     if (end != tail_start) {
         [e setComputePipelineState:a->save_tail];
-        [e setBuffer:s->raw offset:0 atIndex:0];
+        [e setBuffer:b_raw offset:0 atIndex:0];
         [e setBuffer:s->tail offset:0 atIndex:1];
         [e setBytes:&c length:sizeof c atIndex:2];
         [e setBytes:&b length:sizeof b atIndex:3];
@@ -451,31 +502,31 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<MT
     }
     if (sparse_rows) {
         [e setComputePipelineState:a->score];
-        [e setBuffer:s->index_q offset:0 atIndex:0];
+        [e setBuffer:b_index_q offset:0 atIndex:0];
         [e setBuffer:s->pooled offset:0 atIndex:1];
-        [e setBuffer:s->scores offset:0 atIndex:2];
+        [e setBuffer:b_scores offset:0 atIndex:2];
         [e setBytes:&c length:sizeof c atIndex:3];
         [e setBytes:&b length:sizeof b atIndex:4];
         simd_grid(e, blocks, sparse_rows);
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
         [e setComputePipelineState:a->topk];
-        [e setBuffer:s->scores offset:0 atIndex:0];
-        [e setBuffer:s->selected offset:0 atIndex:1];
+        [e setBuffer:b_scores offset:0 atIndex:0];
+        [e setBuffer:b_selected offset:0 atIndex:1];
         [e setBytes:&c length:sizeof c atIndex:2];
         [e setBytes:&b length:sizeof b atIndex:3];
         [e dispatchThreadgroups:MTLSizeMake(sparse_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
-    id<MTLBuffer> selected = s->selected ?: s->k; // unread whenever this cache cannot reach the cutoff
+    id<MTLBuffer> selected = b_selected ?: s->k; // unread whenever this cache cannot reach the cutoff
     const BOOL d256 = a->attend_d256 != nil;
     const BOOL gqa = !d256 && a->attend_gqa && tokens <= QSA_GQA_MAX_ROWS;
     [e setComputePipelineState:d256 ? a->attend_d256 : (gqa ? a->attend_gqa : a->attend)];
-    [e setBuffer:s->q_gate offset:0 atIndex:0];
+    [e setBuffer:b_q_gate offset:0 atIndex:0];
     [e setBuffer:s->k offset:0 atIndex:1];
     [e setBuffer:s->v offset:0 atIndex:2];
     [e setBuffer:selected offset:0 atIndex:3];
-    [e setBuffer:s->gated offset:0 atIndex:4];
+    [e setBuffer:b_gated offset:0 atIndex:4];
     [e setBytes:&c length:sizeof c atIndex:5];
     [e setBytes:&b length:sizeof b atIndex:6];
     if (d256) {
@@ -497,7 +548,7 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<MT
         thread_grid(e, a->indices, index_width, tokens);
     }
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    const BOOL projected = encode_project(e, a, dense, w.o, s->gated, 0, output, output_offset, tokens);
+    const BOOL projected = encode_project(e, a, dense, w.o, b_gated, 0, output, output_offset, tokens);
     [owned endEncoding];
     if (!projected) return qsa_error(error, @"Could not encode sparse-attention output projection");
     s->next_token = end;
@@ -510,7 +561,7 @@ BOOL q4_sparse_attn_encode(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<M
                           q4_u32 first, q4_u32 tokens, id<MTLBuffer> input, NSUInteger input_offset,
                           id<MTLBuffer> output, NSUInteger output_offset,
                           id<MTLBuffer> indices, NSUInteger indices_offset, NSError **error) {
-    return encode_append(a, s, command, nil, first, tokens, input, input_offset,
+    return encode_append(a, s, nil, command, nil, first, tokens, input, input_offset,
                          output, output_offset, indices, indices_offset, error);
 }
 
@@ -522,6 +573,18 @@ BOOL q4_sparse_attn_encode_in_encoder(Q4SparseAttention *a, Q4SparseAttentionCac
                                      id<MTLBuffer> indices, NSUInteger indices_offset, NSError **error) {
     if (!encoder || encoder.device != command.device)
         return qsa_error(error, @"Invalid borrowed sparse-attention compute encoder");
-    return encode_append(a, s, command, encoder, first, tokens, input, input_offset,
+    return encode_append(a, s, nil, command, encoder, first, tokens, input, input_offset,
                          output, output_offset, indices, indices_offset, error);
+}
+
+BOOL q4_sparse_attn_encode_with_scratch(Q4SparseAttention *a, Q4SparseAttentionCache *s,
+                                        Q4SparseAttentionScratch *scratch,
+                                        id<MTLCommandBuffer> command, id<MTLComputeCommandEncoder> encoder,
+                                        q4_u32 first, q4_u32 tokens,
+                                        id<MTLBuffer> input, NSUInteger input_offset,
+                                        id<MTLBuffer> output, NSUInteger output_offset, NSError **error) {
+    if (!scratch || !encoder || encoder.device != command.device)
+        return qsa_error(error, @"Invalid sparse-attention shared scratch or compute encoder");
+    return encode_append(a, s, scratch, command, encoder, first, tokens, input, input_offset,
+                         output, output_offset, nil, 0, error);
 }

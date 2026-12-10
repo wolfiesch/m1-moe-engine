@@ -31,6 +31,7 @@ struct slot {
     uint8_t lane;               /* queue of a LOADING slot; LANE_NONE once a worker owns it */
     uint8_t bg_run;             /* a worker is reading this slot from the background lane */
     uint8_t pf;                 /* queued by the prefetcher and not yet consumed by a demand request */
+    uint8_t demote;             /* move to LRU tail on unpin (streaming prefill thrash guard) */
     uint64_t ready_value, pins;
     struct slab_io_account *io_account;
     uint32_t prev, next, link, qprev;  /* LRU links; link is free-list or IO-queue next, qprev IO-queue prev */

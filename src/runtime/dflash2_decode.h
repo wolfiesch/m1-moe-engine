@@ -36,6 +36,9 @@ NS_ASSUME_NONNULL_BEGIN
 @protocol Q4DFlash2Target <Q4SpecTarget>
 - (BOOL)setDFlash2TapCaptureEnabled:(BOOL)enabled error:(NSError **)error;
 - (BOOL)getDFlash2TargetTaps:(q4_dflash2_target_taps *)out;
+@optional
+@property(nonatomic, readonly) uint32_t streamPrefillTapLimit;
+- (void)releaseTransientPrefillTaps;
 @end
 
 @interface Q4Decoder (Q4DFlash2Target) <Q4DFlash2Target>

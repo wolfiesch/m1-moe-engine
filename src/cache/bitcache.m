@@ -23,7 +23,7 @@ struct q4_bitcache_command {
     uint32_t touched_keys[64];
     uint16_t touched_count;
     bool touched_overflow;
-    bool held, frozen, submitted, running;
+    bool held, enqueued, frozen, submitted, running;
 };
 
 struct q4_bitcache {
@@ -237,7 +237,7 @@ int q4_bitcache_begin(q4_bitcache *cache, q4_bitcache_command **out) {
         cmd->prepared = NULL;
         cmd->ready_value = 0;
         cmd->held = true;
-        cmd->frozen = cmd->submitted = false;
+        cmd->enqueued = cmd->frozen = cmd->submitted = false;
         if (cmd->touched_overflow) {
             memset(cmd->table, 0xff, cache->keys * sizeof *cmd->table);
         } else {
@@ -526,6 +526,91 @@ int q4_bitcache_freeze_exact(q4_bitcache_command *cmd, const q4_bitcache_key *ke
     return q4_bitcache_freeze_exact_traced(cmd, keys, count, NULL);
 }
 
+static void clear_table_locked(q4_bitcache_command *cmd) {
+    q4_bitcache *cache = cmd->owner;
+    if (cmd->touched_overflow) {
+        memset(cmd->table, 0xff, cache->keys * sizeof *cmd->table);
+    } else {
+        for (uint16_t k = 0; k < cmd->touched_count; ++k) cmd->table[cmd->touched_keys[k]] = NONE;
+    }
+    cmd->touched_count = 0;
+    cmd->touched_overflow = false;
+    cmd->stats.snapshot_ready = 0;
+    cmd->ready_value = 0;
+}
+
+int q4_bitcache_enqueue_exact(q4_bitcache_command *cmd, const q4_bitcache_key *keys,
+                              const bool *promote, size_t count) {
+    if (!cmd || !cmd->held || cmd->frozen || cmd->enqueued || !keys || !count) return EINVAL;
+    q4_bitcache *cache = cmd->owner;
+    for (size_t i = 0; i < count; ++i) if (!valid_key(cache, keys[i])) return ENOENT;
+    if (count > cache->slab->active_slots) {
+        size_t unique = 0;
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t *entry = &cmd->table[key_at(cache, keys[i])];
+            if (*entry == NONE) { *entry = 0; ++unique; }
+        }
+        for (size_t i = 0; i < count; ++i) cmd->table[key_at(cache, keys[i])] = NONE;
+        if (unique > cache->slab->active_slots) return E2BIG;
+    }
+    q4_slab *s = cache->slab;
+    pthread_mutex_lock(&s->lock);
+    int err = 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t at = key_at(cache, keys[i]);
+        if (cmd->table[at] != NONE) {
+            if (!promote || promote[i]) s->slots[cmd->table[at]].demote = 0;
+            continue;
+        }
+        err = request_locked(cmd, keys[i], true, true, &cmd->table[at], NULL);
+        if (err) break;
+        if (promote && !promote[i]) s->slots[cmd->table[at]].demote = 1;
+        if (cmd->touched_count < sizeof(cmd->touched_keys) / sizeof(cmd->touched_keys[0]) && at <= UINT32_MAX)
+            cmd->touched_keys[cmd->touched_count++] = (uint32_t)at;
+        else
+            cmd->touched_overflow = true;
+    }
+    if (!err) {
+        cmd->enqueued = true;
+    } else {
+        unpin_locked(cmd);
+        clear_table_locked(cmd);
+    }
+    pthread_mutex_unlock(&s->lock);
+    return err;
+}
+
+int q4_bitcache_seal_enqueued(q4_bitcache_command *cmd) {
+    if (!cmd || !cmd->held || !cmd->enqueued || cmd->frozen) return EINVAL;
+    q4_bitcache *cache = cmd->owner;
+    q4_slab *s = cache->slab;
+    pthread_mutex_lock(&s->lock);
+    int err = 0;
+    if (!cmd->touched_overflow) {
+        for (uint16_t i = 0; !err && i < cmd->touched_count; ++i) {
+            uint32_t index = cmd->table[cmd->touched_keys[i]];
+            err = slab_wait_locked(s, index, true);
+            if (!err) mark_ready(cmd, &s->slots[index]);
+        }
+    } else {
+        for (size_t i = 0; !err && i < cache->keys; ++i) {
+            uint32_t index = cmd->table[i];
+            if (index == NONE) continue;
+            err = slab_wait_locked(s, index, true);
+            if (!err) mark_ready(cmd, &s->slots[index]);
+        }
+    }
+    cmd->enqueued = false;
+    if (!err) {
+        cmd->frozen = true;
+    } else {
+        unpin_locked(cmd);
+        clear_table_locked(cmd);
+    }
+    pthread_mutex_unlock(&s->lock);
+    return err;
+}
+
 int q4_bitcache_count_matches(q4_bitcache_command *cmd, const q4_bitcache_key *keys,
                               size_t count, q4_bitcache_matches *out) {
     if (!cmd || !cmd->held || !cmd->frozen || (!keys && count) || !out) return EINVAL;
@@ -547,7 +632,10 @@ void q4_bitcache_release(q4_bitcache_command *cmd) {
     if (!cmd || !cmd->held) return;
     q4_slab *s = cmd->owner->slab;
     pthread_mutex_lock(&s->lock);
-    if (cmd->frozen && !cmd->submitted) unpin_locked(cmd);
+    if ((cmd->frozen || cmd->enqueued) && !cmd->submitted) {
+        unpin_locked(cmd);
+        cmd->enqueued = false;
+    }
     cmd->held = false;
     pthread_mutex_unlock(&s->lock);
 }
@@ -578,7 +666,8 @@ static int bitcache_quiesce(void *ctx) {
     const q4_bitcache *cache = ctx;
     for (unsigned i = 0; i < cache->commands; ++i) {
         if (cache->records[i].running) return EAGAIN; /* completion handler broadcasts */
-        if (cache->records[i].held && cache->records[i].frozen && !cache->records[i].submitted) return EBUSY;
+        if (cache->records[i].held && (cache->records[i].frozen || cache->records[i].enqueued) &&
+            !cache->records[i].submitted) return EBUSY;
     }
     return 0;
 }

@@ -50,6 +50,9 @@ typedef NS_OPTIONS(uint32_t, Q4EdgeTailDispatches) {
                 error:(NSError **)error;
 - (BOOL)encodeIngress:(id<MTLComputeCommandEncoder>)encoder chunk:(Q4EdgeChunk *)chunk
                 output:(hc_slice)output error:(NSError **)error;
+/* Mark ingress as externally encoded via encodeEmbeddings: so sub-tiled
+ * encodePLE: + finishChunk:success:YES can advance Engram state cleanly. */
+- (BOOL)markExternalIngressForChunk:(Q4EdgeChunk *)chunk error:(NSError **)error;
 /* Stateless embedding-only path; tokenIDs contains count valid U32 vocabulary
  * IDs at byte offset zero, independently of CPU visibility. The distinct
  * output slice receives dense FP32 [count,4,H]. Does not touch Engram state. */

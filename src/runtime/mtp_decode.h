@@ -41,6 +41,9 @@ enum {
 @property(nonatomic, readonly) hc_slice lastTileHidden;
 @property(nonatomic, readonly) uint32_t lastTileCount;
 @property(nonatomic, readonly) uint32_t prefillTileLimit; /* nonzero after reset */
+@optional
+@property(nonatomic, readonly) uint32_t streamPrefillLimit;
+- (void)markPrefillProfileEnd;
 @end
 
 @interface Q4Decoder (Q4SpecTarget) <Q4SpecTarget>

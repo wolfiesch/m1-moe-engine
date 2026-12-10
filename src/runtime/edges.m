@@ -393,6 +393,13 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
     return YES;
 }
 
+- (BOOL)markExternalIngressForChunk:(Q4EdgeChunk *)chunk error:(NSError **)error {
+    if (!chunk || chunk != _active || chunk->ingressEncoded)
+        return failure(error,PACKFMT_INVALID,@"Invalid or already encoded ingress tile");
+    chunk->ingressEncoded = YES;
+    return YES;
+}
+
 - (BOOL)encodeEmbeddings:(id<MTLComputeCommandEncoder>)enc tokenIDs:(id<MTLBuffer>)ids
                     count:(uint32_t)count output:(hc_slice)output error:(NSError **)error {
     const uint32_t width = _hiddenSize*Q4_HC_STREAMS;
