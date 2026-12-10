@@ -8,6 +8,13 @@ are the 16 GB and 8 GB M1, using the same model and a smaller `--mem-budget`.
 
 ## Status and targets
 
+**Lane decision (2026-12-10):** compete only where the model does not fit in
+RAM: the 16 GB and 12 GB caps, the 8 GB M1, and smaller footprints. Leave
+the fits-in-RAM race, where every weight is resident, to bandwidth-bound
+engines. A claimed lead in a lane needs every top-tier rival measured on
+the same machine, prompts and cap, plus the 2,442-position BF16 KL; prompt
+speed counts as part of the lane.
+
 | Target | Engine budget | Cached experts | Projected decode, tok/s |
 |---|---:|---:|---:|
 | M4 Pro 24 GB, clean | 16 GB | 7,602 | 82.8 |
