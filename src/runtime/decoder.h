@@ -205,9 +205,10 @@ typedef struct {
 - (BOOL)getLo2SeedStartup:(q4_decoder_seed_startup *)out;
 /* Opt-in expert access trace (borrowed, NULL clears). Exact-recovery tiles only; the default path is unchanged. */
 - (void)setExpertTrace:(q4_xtrace *)trace;
-/* Opt-in (nil clears either): on long streaming-prefill chunks, attention projections run as dense FP32 GEMMs
- * through dense, and routed experts serving enough tokens of a batch through experts. Each object holds
- * private GPU memory once used. Sums are reassociated relative to the tile kernels. Set between turns only. */
+/* Opt-in: on long streaming-prefill chunks, attention projections run as dense FP32 GEMMs through dense, and
+ * routed experts serving enough tokens of a batch through experts. experts may be nil and is used only together
+ * with dense; a nil dense clears both. Each object holds private GPU memory once used. Sums are reassociated
+ * relative to the tile kernels. Set between turns only. */
 - (void)setPrefillDense:(Q4DenseAffine *)dense experts:(Q4DenseExperts *)experts;
 /* Pressure adaptation (options.pressureAdapt). The cache is resized only at the top of a tile, where no
  * command buffer is in flight and no slot is leased. nil / no-ops when adaptation is off. */

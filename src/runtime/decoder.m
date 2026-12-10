@@ -1388,7 +1388,7 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 - (void)setExpertTrace:(q4_xtrace *)trace { _xtrace = trace; }
 - (void)setPrefillDense:(Q4DenseAffine *)dense experts:(Q4DenseExperts *)experts {
     _prefillDense = dense;
-    _prefillDenseExperts = experts;
+    _prefillDenseExperts = dense ? experts : nil; /* experts run only on chunks that take the dense projections */
 }
 - (void)prefetchCommittedRoutes {
     if (!_cache || _options.forceExactSplit || !_trace.committed || !_trace.verdicts) return;
