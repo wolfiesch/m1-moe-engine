@@ -68,6 +68,17 @@ def expert_matrices(blob, tensors):
             yield name, codes, struct.unpack_from(fmt, blob, scale + meta), struct.unpack_from(fmt, blob, bias + meta)
 
 
+def fit_store(rows, np):
+    # The fitted store keeps checkpoint row order [gate; up] and nibble-packed 3-bit codes. Its code
+    # here is v // 2 with scale 2 * s and bias b, which decodes to the v3hit weights above.
+    wire = [row for row in rows if row[0] == 'gate_up']
+    source = wire[0::2] + wire[1::2]
+    q = np.array([[a // 2 | (b // 2) << 4 for a, b in zip(r[1][0::2], r[1][1::2])] for r in source], dtype='u1')
+    s = np.array([[2 * x for x in r[2]] for r in source], dtype='<f2')
+    assert np.isfinite(s).all()
+    return q, s, np.array([r[3] for r in source], dtype='<f2')
+
+
 def padded_planes(planes, a, end):
     out = bytearray()
     for p in planes:
@@ -77,15 +88,20 @@ def padded_planes(planes, a, end):
     return out
 
 
+def f16(x):
+    return struct.unpack('<e', struct.pack('<e', x))[0]
+
+
 def mode_data(rows):
     # Construct raw record planes and independent FP64 affine weights. The
     # oracle does not decode its own packed bytes to produce expected output.
-    native, hi1, hi2 = [], [], []
-    lo1, lo2 = bytearray(), bytearray()
-    weights = {mode: [] for mode in ('exact', 'v1mid', 'mid3', 'mid2')}
+    native, hi1, hi2, hi3 = [], [], [], []
+    lo1, lo2, lo3 = bytearray(), bytearray(), bytearray()
+    weights = {mode: [] for mode in ('exact', 'v1mid', 'mid3', 'mid2', 'v3hit', 'v3mid')}
     for name in ('gate_up', 'down'):
-        q4, high, scales, biases, qs, qb, ms, mb = (bytearray() for _ in range(8))
+        q4, high, scales, biases, biases3, qs, qb, ms, mb = (bytearray() for _ in range(9))
         wk = {mode: [] for mode in weights}
+        fitted = name == 'gate_up'
         for _, q, s, b in (row for row in rows if row[0] == name):
             smax, bmax = max(s), max(map(abs, b))
             sc = tuple(round(x / smax * 255) if smax else 0 for x in s)
@@ -94,8 +110,13 @@ def mode_data(rows):
             high.extend(pack(2, q, 2))
             lo2.extend(pack(2, q))
             lo1.extend(pack(1, q, 1))
+            # v3 gate_up: the fitted 3-bit code is v // 2 with scale 2 * s and bias b, so the record keeps
+            # s and stores b - s / 2 rounded once to F16. v3 down is v1.
+            b3 = tuple(f16(y - x / 2) for x, y in zip(s, b)) if fitted else b
+            lo3.extend(pack(1, q, 1) if fitted else pack(2, q))
             scales.extend(struct.pack(f'<{len(s)}e', *s))
             biases.extend(struct.pack(f'<{len(b)}e', *b))
+            biases3.extend(struct.pack(f'<{len(b3)}e', *b3))
             qs.extend(bytes(sc))
             qb.extend(bytes(x % 256 for x in bc))
             ms.extend(struct.pack('<e', smax))
@@ -105,14 +126,18 @@ def mode_data(rows):
                 ('v1mid', lambda v: 4 * (v // 4) + 1.5, s, b),
                 ('mid3', lambda v: 2 * (v // 2) + 0.5, [x * smax / 255 for x in sc], [x * bmax / 127 for x in bc]),
                 ('mid2', lambda v: 4 * (v // 4) + 1.5, [x * smax / 255 for x in sc], [x * bmax / 127 for x in bc]),
+                ('v3hit', (lambda v: 2 * (v // 2) + 0.5) if fitted else int, s, b3),
+                ('v3mid', lambda v: 4 * (v // 4) + 1.5, s, b3),
             ):
                 wk[mode].append(tuple(transform(v) * ss[i // GROUP] + bb[i // GROUP] for i, v in enumerate(q)))
         native.extend((q4, scales, biases))
         hi1.extend((high, scales, biases))
         hi2.extend((high, qs, qb, ms, mb))
+        hi3.extend((high, scales, biases3))
         for mode, matrices in weights.items():
             matrices.append(wk[mode])
-    return padded_planes(native, 256, PAGE), padded_planes(hi1, 256, PAGE), padded_planes(hi2, 256, 256), lo2, lo1, weights
+    return (padded_planes(native, 256, PAGE), padded_planes(hi1, 256, PAGE), padded_planes(hi2, 256, 256),
+            padded_planes(hi3, 256, PAGE), lo2, lo1, lo3, weights)
 
 
 def projection_gold(out, mode, hit, miss, mask, weights, inputs):
@@ -147,7 +172,9 @@ def main(out, base):
     # scalar reference for bit packing, coefficients, and projection goldens.
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'phase1/pack'))
     import split
+    import numpy as np
     compact = split.split_geometry(H, I, len(IDS), version=2)
+    fitted = split.split_geometry(H, I, len(IDS), version=3)
     spec = json.loads((base / 'manifest.json').read_text())
     assert spec['pack_id'] == '8efc6d133ee4afebcfb5b526ab2cf6c7'
     experts = spec['experts']
@@ -155,13 +182,16 @@ def main(out, base):
     assert layer['layer'] == 0 and not layer['mtp']
     geometry = experts['geometry']
     assert geometry['bits'] == 4 and geometry['group'] == GROUP
-    native, v1hi, v2hi, v1lo, v2lo, weights = ([] for _ in range(6))
+    native, v1hi, v2hi, v3hi, v1lo, v2lo, v3lo, weights = ([] for _ in range(8))
     with (base / layer['file']).open('rb') as f:
         for eid in IDS:
             f.seek(experts['first_offset'] + eid * geometry['stride'])
             blob = f.read(geometry['stride'])
             assert len(blob) == geometry['stride'] and zlib.crc32(blob) == layer['blob_crc32'][eid]
-            n, h1, h2, l1, l2, w = mode_data(list(expert_matrices(blob, geometry['tensors'])))
+            rows = list(expert_matrices(blob, geometry['tensors']))
+            n, h1, h2, h3, l1, l2, l3, w = mode_data(rows)
+            fit_hi, fit_lo = split.split_blob(n, fitted, gate_up_fit=fit_store(rows, np))
+            assert fit_hi + bytes(-len(fit_hi) % PAGE) == h3 and fit_lo == l3, f'fitted wire mismatch for source expert {eid}'
             packed_hi, packed_lo = split.split_blob(n, compact)
             assert packed_hi == h2 and packed_lo == l2, f'compact wire mismatch for source expert {eid}'
             native.append(n)
@@ -169,11 +199,14 @@ def main(out, base):
             v2hi.append(packed_hi)
             v1lo.append(l1)
             v2lo.append(packed_lo)
+            v3hi.append(h3)
+            v3lo.append(l3)
             weights.append(w)
     for name, records in (
-        ('base', native), ('v1hi', [bytes(PAGE), *v1hi]),
+        ('base', native), ('v1hi', [bytes(PAGE), *v1hi]), ('v3hi', [bytes(PAGE), *v3hi]),
         ('v1lo', [p + bytes(-len(p) % PAGE) for p in reversed(v1lo)]),
         ('v2lo', [p + bytes(-len(p) % PAGE) for p in reversed(v2lo)]),
+        ('v3lo', [p + bytes(-len(p) % PAGE) for p in reversed(v3lo)]),
     ):
         (out / name).write_bytes(b''.join(records))
     for count in (8, 16):
@@ -190,6 +223,7 @@ def main(out, base):
     for name, hit, miss, mask in (
         ('exact', 'exact', 'exact', 0), ('v1-mixed', 'exact', 'v1mid', MIXED),
         ('v2-hit', 'mid3', 'mid2', 0), ('v2-mixed', 'mid3', 'mid2', MIXED), ('v2-miss', 'mid3', 'mid2', 0xff),
+        ('v3-hit', 'v3hit', 'v3mid', 0), ('v3-mixed', 'v3hit', 'v3mid', MIXED), ('v3-miss', 'v3hit', 'v3mid', 0xff),
     ):
         projection_gold(out, name, hit, miss, mask, weights, inputs)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a tiny 4-layer synthetic m1moe-pack + exact lo2 split sidecar (< 10 MiB total)
+"""Build a tiny 4-layer synthetic m1moe-pack + exact lo2 split sidecar + fitted v3 sidecar (< 20 MiB total)
 for Layer-Major Streaming Prefill parity and I/O testing.
 
 Geometry:
@@ -160,6 +160,24 @@ def small_weights(name: str, shape: tuple) -> np.ndarray:
     return x
 
 
+def write_fit(fit_dir: Path, cfg: dict) -> None:
+    """A 3-bit gate_up store with arbitrary codes: the prefill test compares decode paths, not quality."""
+    t = cfg['text_config']
+    shape = (t['num_experts'], 2 * t['moe_intermediate_size'])
+    layers = list(range(t['num_hidden_layers']))
+    fit_dir.mkdir()
+    for layer in layers:
+        rng = np.random.default_rng(1000 + layer)
+        lo, hi = (rng.integers(0, 8, (*shape, t['hidden_size'] // 2), dtype=np.uint8) for _ in range(2))
+        scale = rng.uniform(0.004, 0.012, (*shape, t['hidden_size'] // split_mod.GROUP)).astype('<f2')
+        planes = {'q': lo | hi << 4, 's': scale, 'b': (-3.5 * scale).astype('<f2')}
+        for key, value in planes.items():
+            np.save(fit_dir / f'layer_{layer:02d}.gate_up.{key}.npy', value)
+    (fit_dir / 'meta.json').write_text(json.dumps({
+        'format': split_mod.FIT_FORMAT, 'kind': split_mod.FIT_KIND, 'bits': split_mod.FIT_BITS,
+        'experts': shape[0], 'tensors': {'gate_up': {'rows': shape[1], 'k': t['hidden_size']}}, 'layers': layers}))
+
+
 def build_all(out_root: Path) -> None:
     src_dir = out_root / 'source'
     pack_dir = out_root / 'pack'
@@ -201,6 +219,9 @@ def build_all(out_root: Path) -> None:
 
     convert.main(['--source', str(src_dir), '--out', str(pack_dir), '--min-free-gib', '0'])
     split_mod.main(['convert', '--pack', str(pack_dir), '--out', str(split_dir), '--layers', 'all', '--min-free-gib', '0'])
+    write_fit(out_root / 'fit', cfg)
+    split_mod.main(['convert', '--pack', str(pack_dir), '--out', str(out_root / 'split_v3'), '--layers', 'all',
+                    '--min-free-gib', '0', '--gate-up-fit', str(out_root / 'fit')])
 
 
 if __name__ == '__main__':

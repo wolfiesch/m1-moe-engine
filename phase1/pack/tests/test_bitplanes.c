@@ -2,7 +2,7 @@
  *   test_bitplanes <split_dir> [<base_pack_dir>]
  * Opens the split (bound to the base pack when given), then for every present expert checks the view,
  * the stored hi/lo checksums, the key round trip and the version-specific behavior of base rebuilds
- * (exact on v1, rejected on v2); every absent expert must be NOT_FOUND.
+ * (exact on v1, rejected on v2 and v3); every absent expert must be NOT_FOUND.
  * Exit 0 and one `OK ...` line, or exit 2 with `open rc=N: message`, or exit 1 with `FAIL ...` lines. */
 #define _POSIX_C_SOURCE 200809L
 #include "../../../include/q4_bitplanes.h"
@@ -50,8 +50,10 @@ int main(int argc, char **argv) {
     const q4bp_info *info = q4bp_get_info(sc);
     const q4bp_geometry *g = &info->geometry;
     const bool compact = g->scale_format == Q4BP_SCALE_U8_SUPERSCALE;
+    const bool fitted = g->down_lo_bits != 0, lossy = compact || fitted;
     const uint32_t align = compact && (g->experts * g->hi_record_bytes) % Q4BP_PAGE_BYTES == 0 ? 256 : Q4BP_PAGE_BYTES;
-    CHECK(g->plane_bits == 2 && g->lo_bits == (compact ? 1u : 2u) &&
+    CHECK(g->plane_bits == 2 && g->lo_bits == (lossy ? 1u : 2u) &&
+          g->down_lo_bits == (fitted ? 2u : 0u) &&
           g->scale_format == (compact ? Q4BP_SCALE_U8_SUPERSCALE : Q4BP_SCALE_F16) &&
           g->expert_align == align, "encoding and expert alignment");
     if (compact) check_merge3();
@@ -76,10 +78,13 @@ int main(int argc, char **argv) {
         printf("V2 down scale_max=%llu,%llu bias_max=%llu,%llu\n",
                (unsigned long long)g->down.scale_max.offset, (unsigned long long)g->down.scale_max.bytes,
                (unsigned long long)g->down.bias_max.offset, (unsigned long long)g->down.bias_max.bytes);
+    } else if (fitted) {
+        printf("V3 hi_bits=%u lo_bits=%u down_lo_bits=%u scale_format=%u expert_align=%u\n",
+               g->plane_bits, g->lo_bits, g->down_lo_bits, g->scale_format, g->expert_align);
     }
-    unsigned char *rebuilt = (compact || argc == 3) ? malloc(g->base_stride) : NULL;
-    unsigned char *expected = (!compact && argc == 3) ? malloc(g->base_stride) : NULL;
-    if (((compact || argc == 3) && !rebuilt) || (!compact && argc == 3 && !expected)) {
+    unsigned char *rebuilt = (lossy || argc == 3) ? malloc(g->base_stride) : NULL;
+    unsigned char *expected = (!lossy && argc == 3) ? malloc(g->base_stride) : NULL;
+    if (((lossy || argc == 3) && !rebuilt) || (!lossy && argc == 3 && !expected)) {
         puts("FAIL allocating test buffers");
         free(rebuilt);
         free(expected);
@@ -95,7 +100,7 @@ int main(int argc, char **argv) {
         CHECK(lv.hi_file_bytes == lv.hi_experts.offset + lv.hi_experts.bytes &&
               lv.lo_file_bytes == lv.lo_experts.offset + lv.lo_experts.bytes, "layer %u file bytes", slot);
         int base_fd = -1;
-        if (argc == 3 && !compact) {
+        if (argc == 3 && !lossy) {
             char path[1024];
             snprintf(path, sizeof path, "%s/experts/%s_%02u.bin", argv[2], lv.mtp ? "mtp" : "layer", lv.layer);
             base_fd = open(path, O_RDONLY);
@@ -134,15 +139,15 @@ int main(int argc, char **argv) {
             const int vrc = q4bp_verify_expert(&v);
             CHECK(vrc == Q4BP_OK, "verify_expert %u/%u rc %d", slot, e, vrc);
             const int rrc = q4bp_verify_roundtrip(&v, g);
-            CHECK(rrc == (compact ? Q4BP_LOSSY : Q4BP_OK), "verify_roundtrip %u/%u rc %d", slot, e, rrc);
-            if (compact && present == 1) {
+            CHECK(rrc == (lossy ? Q4BP_LOSSY : Q4BP_OK), "verify_roundtrip %u/%u rc %d", slot, e, rrc);
+            if (lossy && present == 1) {
                 memset(rebuilt, 0xa5, g->base_stride);
                 CHECK(q4bp_rebuild_base_expert(&v, g, rebuilt, g->base_stride) == Q4BP_LOSSY, "lossy rebuild %u/%u", slot, e);
                 size_t untouched = 0;
                 while (untouched < g->base_stride && rebuilt[untouched] == 0xa5) ++untouched;
                 CHECK(untouched == g->base_stride, "lossy rebuild changed the destination at byte %zu", untouched);
             }
-            if (!compact && present == 1) {
+            if (!lossy && present == 1) {
                 q4bp_geometry legacy = *g;
                 legacy.lo_bits = legacy.scale_format = legacy.expert_align = 0;
                 CHECK(q4bp_verify_roundtrip(&v, &legacy) == Q4BP_OK, "legacy v1 geometry");

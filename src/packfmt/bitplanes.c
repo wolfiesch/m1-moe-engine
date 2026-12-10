@@ -18,7 +18,7 @@
 enum {
     PLANE_ALIGN = 256, MAX_LAYERS = 1024, MAX_EXPERTS = 1 << 16, MAX_DIM = 1 << 20,
     PLANE_CHUNK = 16384, FIXED_HEADER = 56, JSON_BASE_LIMIT = 16 * 1024 * 1024,
-    SPLIT_V1 = 1, SPLIT_V2 = 2, BASE_VERSION = 1, BASE_KIND_EXPERTS = 2
+    SPLIT_V1 = 1, SPLIT_V2 = 2, SPLIT_V3 = 3, BASE_VERSION = 1, BASE_KIND_EXPERTS = 2
 };
 static const char FORMAT_NAME[] = "m1moe-bitplanes";
 static const char BASE_FORMAT_NAME[] = "m1moe-pack";
@@ -113,7 +113,8 @@ static bool derive(uint32_t version, uint32_t hidden, uint32_t inter, uint32_t e
     g->inter = inter;
     g->group = Q4BP_GROUP_SIZE;
     g->plane_bits = Q4BP_PLANE_BITS;
-    g->lo_bits = compact ? 1 : 2;
+    g->lo_bits = version == SPLIT_V1 ? 2 : 1;
+    g->down_lo_bits = version == SPLIT_V3 ? 2 : 0;
     g->scale_format = compact ? Q4BP_SCALE_U8_SUPERSCALE : Q4BP_SCALE_F16;
     q4bp_matrix *const mats[2] = {&g->gate_up, &g->down};
     const uint32_t rows[2] = {2 * inter, hidden}, cols[2] = {hidden, inter};
@@ -132,7 +133,8 @@ static bool derive(uint32_t version, uint32_t hidden, uint32_t inter, uint32_t e
             m->scale_max = append_plane(&hi, 2 * (uint64_t)rows[i]);
             m->bias_max = append_plane(&hi, 2 * (uint64_t)rows[i]);
         }
-        m->lo = (q4bp_range){lo, compact ? plane / 2 : plane};
+        const uint32_t lo_bits = q4bp_matrix_lo_bits(g->lo_bits, g->down_lo_bits, i);
+        m->lo = (q4bp_range){lo, plane * lo_bits / 2};
         lo += m->lo.bytes;
         g->base_q[i] = append_plane(&base, 2 * plane);
         g->base_scale[i] = append_plane(&base, 2 * groups);
@@ -153,9 +155,13 @@ static bool derive(uint32_t version, uint32_t hidden, uint32_t inter, uint32_t e
 /* Both sidecar headers and the manifest geometry repeat the same encoding. v1 omits these fields. */
 static bool encoding_matches(const mj_doc *d, const mj_token *obj, const q4bp_geometry *g) {
     if (!eq(d, obj, "plane_bits", g->plane_bits)) return false;
-    if (g->scale_format == Q4BP_SCALE_U8_SUPERSCALE)
+    if (g->lo_bits == 1) {
+        const bool fitted = g->down_lo_bits != 0;
         return eq(d, obj, "hi_bits", g->plane_bits) && eq(d, obj, "lo_bits", g->lo_bits) &&
-               streq(d, obj, "scale_format", "u8_superscale") && eq(d, obj, "expert_align", g->expert_align);
+               streq(d, obj, "scale_format", fitted ? "f16" : "u8_superscale") &&
+               eq(d, obj, "expert_align", g->expert_align) &&
+               (fitted ? eq(d, obj, "down_lo_bits", g->down_lo_bits) : !mj_key(d, obj, "down_lo_bits"));
+    }
     return !mj_key(d, obj, "hi_bits") && !mj_key(d, obj, "lo_bits") &&
            !mj_key(d, obj, "scale_format") && !mj_key(d, obj, "expert_align");
 }
@@ -452,7 +458,7 @@ static int load(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *m, const
     uint32_t version, hidden, inter, experts, base_layers, base_files;
     unsigned char split_id[16];
     if (!mj_is(root, MJ_OBJECT) || !streq(m, root, "format", FORMAT_NAME) ||
-        !get32(m, root, "format_version", &version) || (version != SPLIT_V1 && version != SPLIT_V2) ||
+        !get32(m, root, "format_version", &version) || (version != SPLIT_V1 && version != SPLIT_V2 && version != SPLIT_V3) ||
         !mj_is(mj_key(m, root, "complete"), MJ_TRUE) || !mj_hex(mj_key(m, root, "split_id"), split_id, 16) ||
         !mj_hex(mj_key(m, base, "pack_id"), info->base_pack_id, 16) || !get32(m, model, "hidden", &hidden) ||
         !get32(m, model, "moe_intermediate", &inter) || !get32(m, model, "experts", &experts) ||
@@ -461,7 +467,9 @@ static int load(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *m, const
         !mj_is(files, MJ_OBJECT) || files->size != 2 * layers->size || !mj_is(inv, MJ_OBJECT) ||
         !get32(m, inv, "base_expert_files", &base_files) || !eq(m, inv, "covered_expert_files", layers->size) ||
         !eq(m, inv, "base_main_layers", base_layers) || !eq(m, inv, "experts_per_base_file", experts))
-        return fail(c, Q4BP_INVALID, "split_manifest.json: not a complete %s v1 or v2 manifest", FORMAT_NAME);
+        return fail(c, Q4BP_INVALID, "split_manifest.json: not a complete %s v1, v2 or v3 manifest", FORMAT_NAME);
+    if (version == SPLIT_V3 && !mj_is(mj_key(m, root, "gate_up_fit"), MJ_OBJECT))
+        return fail(c, Q4BP_INVALID, "split_manifest.json: v3 requires a gate_up_fit object");
     if (!derive(version, hidden, inter, experts, &info->geometry) ||
         !geometry_matches(m, mj_key(m, root, "geometry"), &info->geometry))
         return fail(c, Q4BP_INVALID, "split_manifest.json: geometry differs from the one derived from hidden/inter/experts");
@@ -486,6 +494,8 @@ static int load(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *m, const
         int rc = load_layer(c, sc, dirfd, m, files, e, i, version, split_id);
         if (rc) return rc;
         const struct layer *L = &sc->layers[i];
+        if (version == SPLIT_V3 && L->mtp)
+            return fail(c, Q4BP_INVALID, "split_manifest.json: v3 does not support MTP coverage");
         if (i && (L->mtp < sc->layers[i - 1].mtp || (L->mtp == sc->layers[i - 1].mtp && L->layer <= sc->layers[i - 1].layer)))
             return fail(c, Q4BP_INVALID, "split_manifest.json: layers are not ordered main layers ascending, then mtp ascending");
         main_count += !L->mtp;
@@ -691,8 +701,9 @@ static void emit_zeros(struct sink *s, uint64_t n) {
 static int rebuild(const q4bp_expert_view *view, const q4bp_geometry *g, struct sink *s) {
     if (!view || !g || view->hi_fd < 0 || view->lo_fd < 0 ||
         g->group != Q4BP_GROUP_SIZE || g->plane_bits != Q4BP_PLANE_BITS) return Q4BP_INVALID;
-    if (g->lo_bits == 1 && g->scale_format == Q4BP_SCALE_U8_SUPERSCALE) return Q4BP_LOSSY;
-    if ((g->lo_bits && g->lo_bits != 2) || (g->scale_format && g->scale_format != Q4BP_SCALE_F16) ||
+    if (g->lo_bits == 1 && ((!g->down_lo_bits && g->scale_format == Q4BP_SCALE_U8_SUPERSCALE) ||
+                            (g->down_lo_bits == 2 && g->scale_format == Q4BP_SCALE_F16))) return Q4BP_LOSSY;
+    if (g->down_lo_bits || (g->lo_bits && g->lo_bits != 2) || (g->scale_format && g->scale_format != Q4BP_SCALE_F16) ||
         (g->expert_align && g->expert_align != Q4BP_PAGE_BYTES)) return Q4BP_INVALID;
     const q4bp_matrix *const mats[2] = {&view->gate_up, &view->down};
     const q4bp_matrix *const rel[2] = {&g->gate_up, &g->down};

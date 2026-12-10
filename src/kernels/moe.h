@@ -157,9 +157,12 @@ BOOL moe_encode_hybrid(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLB
                        id<MTLBuffer> slab, id<MTLBuffer> experts, const moe_buffers *buffers, q4_u32 tokens);
 
 /* Split experts use the q4_bitplanes sidecar layout with expert-local high
- * views (v1 group64 FP16, or v2 U8/I8 with FP16 row superscales) and dense
- * low slots. A v1 low hit reconstructs base Q4; a v2 low hit uses a lossy
- * 3-bit midpoint. An admitted low miss uses the 2-bit midpoint in either format.
+ * views (v1 and v3 group64 FP16, or v2 U8/I8 with FP16 row superscales) and
+ * dense low slots. A v1 low hit reconstructs base Q4; a v2 low hit uses a lossy
+ * 3-bit midpoint. A v3 low hit decodes gate_up as its stored 3-bit code (the
+ * v2 arithmetic over FP16 metadata refit for that code) and down as base Q4,
+ * which is the format's full decode, so every policy accepts v3. An admitted
+ * low miss uses the 2-bit midpoint in every format.
  * Pass checked geometry from q4bp_get_info. In low-only mode high_offset
  * points to this layer's first high record, indexed by expert ID. In
  * whole_expert_lru mode high_offset is zero and both buffers contain
@@ -181,7 +184,7 @@ BOOL moe_encode_hybrid(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLB
  * use the original Q4 path instead. A sparse file's zero-filled holes
  * are not resident experts. Buffer bounds alone cannot prove presence.
  *
- * In v1 bounded mode, eligible is optional. When present, only the q4_u32
+ * In v1 or v3 bounded mode, eligible is optional. When present, only the q4_u32
  * value 1 admits a missing rank K-1 for that token, never another rank or
  * more than one miss. The caller owns the admission budget and may pass nil
  * to require low readiness for every rank. verdicts contains one
