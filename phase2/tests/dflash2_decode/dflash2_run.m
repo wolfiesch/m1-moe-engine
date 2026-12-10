@@ -515,7 +515,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     BOOL draftHeadAudit = NO;
     BOOL draftSerial = NO, draftNoFusedGate = NO, draftNoFusedRound = NO;
     BOOL noExactEventCB = NO;
-    BOOL densePrefill = NO;
+    /* Dense prefill GEMMs add about 0.3 GiB of footprint: on by default from 16 GiB of physical memory. */
+    BOOL densePrefill = NSProcessInfo.processInfo.physicalMemory >= 16ull << 30;
     for (int i = 4; i < argc; ++i) {
         const char *a = argv[i]; BOOL more = i + 1 < argc;
         if (!strcmp(a, "--trace")) trace = YES;
@@ -543,6 +544,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--no-target-stream-prefill")) targetOptions.noStreamPrefill = YES;
         else if (!strcmp(a, "--target-stream-prefill")) targetOptions.noStreamPrefill = NO;
         else if (!strcmp(a, "--target-dense-prefill")) densePrefill = YES;
+        else if (!strcmp(a, "--no-target-dense-prefill")) densePrefill = NO;
         else if (!strcmp(a, "--target-tile-limit") && more) {
             long tl = strtol(argv[++i], NULL, 10);
             if (tl < 1 || tl > Q4_DECODER_MAX_TILE) return die(@"--target-tile-limit must be 1..512");
