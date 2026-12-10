@@ -52,10 +52,21 @@ BOOL q4_layer_encode_with_attention_read(id<MTLCommandBuffer> command, const q4_
                                          NSError **error);
 
 /* Optional range timestamps on devices supporting compute stage sampling.
- * Both slots must belong to the supplied shared sample buffer. */
+ * Both slots must belong to the supplied shared sample buffer. A nonzero
+ * `stages` is the first of 2*Q4_LAYER_STAGES further slots: the split
+ * router and routed passes then give each stage its own encoder and
+ * timestamp pair. Attention runs between the mix and residual pairs. */
+typedef enum {
+    Q4_LAYER_STAGE_MIX = 0,   /* PLE fusion and attention hyper-connection */
+    Q4_LAYER_STAGE_RESIDUAL,  /* attention residual, MoE norm and hyper-connection */
+    Q4_LAYER_STAGE_ROUTER,
+    Q4_LAYER_STAGE_EXPERTS,
+    Q4_LAYER_STAGE_COMBINE,
+    Q4_LAYER_STAGES
+} q4_layer_stage;
 typedef struct {
     __unsafe_unretained id<MTLCounterSampleBuffer> samples;
-    NSUInteger start, end;
+    NSUInteger start, end, stages;
 } q4_layer_gpu_range;
 
 id<MTLComputeCommandEncoder> q4_layer_compute_encoder(id<MTLCommandBuffer> command,

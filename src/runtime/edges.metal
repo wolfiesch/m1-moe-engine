@@ -70,3 +70,12 @@ kernel void edges_argmax_finish(device const best_logit *partial [[buffer(0)]], 
     a = simd_best(a,lanes);
     if (!lane) out[g.y] = a.index;
 }
+
+/* Arithmetic only, one output word per thread: keeps the GPU clocked up
+ * across a host IO gate without adding memory traffic to the reads. */
+kernel void q4_gate_warm(device float *out [[buffer(0)]], constant uint &iterations [[buffer(1)]],
+                         uint g [[thread_position_in_grid]]) {
+    float x = float(g)*1e-6f;
+    for (uint i = 0; i < iterations; ++i) x = fma(x,0.999f,1e-3f);
+    out[g] = x;
+}

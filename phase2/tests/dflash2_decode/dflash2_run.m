@@ -297,6 +297,21 @@ static NSDictionary *target_profile_dict(const q4_decoder_profile *p, const q4_d
         [hcDispatches addObject:@(p->b1_hc_fusion_dispatches[i])];
         [hcReplayDispatches addObject:@(p->b1_hc_heavy_replay_dispatches[i])];
     }
+    NSMutableArray *gateRouter = [NSMutableArray arrayWithCapacity:Q4_DECODER_LAYERS];
+    NSMutableArray *gateIdle = [NSMutableArray arrayWithCapacity:Q4_DECODER_LAYERS];
+    NSMutableArray *gateRouted = [NSMutableArray arrayWithCapacity:Q4_DECODER_LAYERS];
+    for (unsigned i=0; i<Q4_DECODER_LAYERS; ++i) {
+        [gateRouter addObject:@(p->gpu_gate_router_ns[i])];
+        [gateIdle addObject:@(p->gpu_gate_idle_ns[i])];
+        [gateRouted addObject:@(p->gpu_gate_routed_ns[i])];
+    }
+    NSMutableDictionary *gateStages = [NSMutableDictionary dictionary];
+    for (unsigned k=0; k<2; ++k)
+        gateStages[k ? @"sparse" : @"deltanet"] = @{
+            @"samples":@(p->gpu_stage_samples[k]), @"mix_ns":@(p->gpu_stage_ns[k][Q4_LAYER_STAGE_MIX]),
+            @"attention_ns":@(p->gpu_stage_attention_ns[k]), @"residual_ns":@(p->gpu_stage_ns[k][Q4_LAYER_STAGE_RESIDUAL]),
+            @"router_ns":@(p->gpu_stage_ns[k][Q4_LAYER_STAGE_ROUTER]), @"experts_ns":@(p->gpu_stage_ns[k][Q4_LAYER_STAGE_EXPERTS]),
+            @"combine_ns":@(p->gpu_stage_ns[k][Q4_LAYER_STAGE_COMBINE])};
     NSMutableDictionary *root = [@{@"tile_rows":hist, @"command_buffers":@(p->command_buffers),
              @"final_hc_up_mma_dispatches":@(p->final_hc_up_mma_dispatches),
              @"lm_head_mma_dispatches":@(p->lm_head_mma_dispatches),
@@ -310,6 +325,11 @@ static NSDictionary *target_profile_dict(const q4_decoder_profile *p, const q4_d
              @"exact_route_stage_host_waits":@(p->exact_route_waits),
              @"exact_route_stage_host_wait_ns":@(p->exact_route_wait_ns),
              @"exact_low_publication_ns":@(p->exact_low_publication_ns),
+             @"gate_warm_buffers":@(p->gate_warm_buffers), @"gate_warm_gpu_ns":@(p->gate_warm_gpu_ns),
+             @"exact_route_poll_hits":@(p->exact_route_poll_hits),
+             @"gpu_gate":@{@"samples":@(p->gpu_gate_samples), @"gap_ns":@(p->gpu_gate_gap_ns),
+                           @"layer_router_ns":gateRouter, @"layer_idle_ns":gateIdle, @"layer_routed_ns":gateRouted,
+                           @"stages":gateStages},
              @"exact_pread_calls":@(p->exact_pread_calls), @"exact_pread_bytes":@(p->exact_pread_bytes),
              @"exact_ready_hits":@(p->exact_ready_hits), @"exact_demand_fills":@(p->exact_demand_fills),
              @"exact_promoted":@(p->exact_promoted),
@@ -496,7 +516,7 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma | --target-trunk-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB|auto] [--target-no-app-lru | --target-whole-expert-lru [--target-layer-lru] [--target-whole-prefetch off|lookahead|lookahead-remix [--target-whole-prefetch-depth 1..4] [--target-whole-prefetch-max-live N] [--target-whole-prefetch-bg-workers N] [--target-whole-prefetch-max-rows N] [--target-whole-prefetch-topk 1..8]]] [--target-allow-os-cache] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--target-pressure-adapt [--target-pressure-warn-fraction F] [--target-pressure-floor-slots N] [--target-pressure-regrow-step F] [--target-pressure-regrow-interval S] [--target-pressure-script SEC:LEVEL,#TILE:LEVEL,..]] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma | --target-trunk-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--profile-gpu-ranges | --profile-gpu-stages] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB|auto] [--target-no-app-lru | --target-whole-expert-lru [--target-layer-lru] [--target-whole-prefetch off|lookahead|lookahead-remix [--target-whole-prefetch-depth 1..4] [--target-whole-prefetch-max-live N] [--target-whole-prefetch-bg-workers N] [--target-whole-prefetch-max-rows N] [--target-whole-prefetch-topk 1..8]]] [--target-allow-os-cache] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-gate-warm | --target-gate-warm-shape THREADS,ITERATIONS,DEPTH] [--target-gate-poll] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--target-pressure-adapt [--target-pressure-warn-fraction F] [--target-pressure-floor-slots N] [--target-pressure-regrow-step F] [--target-pressure-regrow-interval S] [--target-pressure-script SEC:LEVEL,#TILE:LEVEL,..]] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
@@ -505,7 +525,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     BOOL pressureSub = NO;
     NSString *arm = nil, *turnFile = nil;
     BOOL maxNewSet = NO;
-    BOOL profileTarget = NO;
+    BOOL profileTarget = NO, profileGPURanges = NO, profileGPUStages = NO;
     BOOL adaptiveK = NO;
     NSString *proofDir = nil;
     NSString *draftPacked = nil;
@@ -567,6 +587,16 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         }
         else if (!strcmp(a, "--target-exact-event-cb")) targetOptions.exactRecoveryCBLayers = Q4_DECODER_LAYERS;
         else if (!strcmp(a, "--target-no-exact-event-cb")) noExactEventCB = YES;
+        else if (!strcmp(a, "--target-gate-warm")) targetOptions.gateWarm = YES;
+        else if (!strcmp(a, "--target-gate-poll")) targetOptions.gatePoll = YES;
+        else if (!strcmp(a, "--target-gate-warm-shape") && more) {
+            unsigned threads = 0, iterations = 0, depth = 0;
+            if (sscanf(argv[++i], "%u,%u,%u", &threads, &iterations, &depth) != 3 || !threads || !iterations || !depth)
+                return die(@"--target-gate-warm-shape must be THREADS,ITERATIONS,DEPTH");
+            targetOptions.gateWarm = YES;
+            targetOptions.gateWarmThreads = threads; targetOptions.gateWarmIterations = iterations;
+            targetOptions.gateWarmDepth = depth;
+        }
         else if (!strcmp(a, "--target-exact-event-width-mask") && more && !targetOptions.exactRecoveryCBWidthMask) {
             const char *arg = argv[++i];
             char *end = NULL;
@@ -659,6 +689,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             targetOptions.b1HCFusions = (uint32_t)(*mask-'0');
         }
         else if (!strcmp(a, "--profile-target")) profileTarget = YES;
+        else if (!strcmp(a, "--profile-gpu-ranges")) profileTarget = profileGPURanges = YES;
+        else if (!strcmp(a, "--profile-gpu-stages")) profileTarget = profileGPURanges = profileGPUStages = YES;
         else if (!strcmp(a, "--draft-batch-head")) draftBatchHead = YES;
         else if (!strcmp(a, "--draft-scalar-head")) draftScalarHead = YES;
         else if (!strcmp(a, "--draft-head-audit")) draftHeadAudit = YES;
@@ -873,7 +905,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (initialTargetMemory.heavy_rollback_bytes > baseReserve)
         return die(@"Heavy-exact rollback snapshot must fit in STATE_MIB, excluding the draft payload");
     double decS = now_s() - t0; [memory addObject:mem(device, @"after trunk load")];
-    [dec setStepProfilingEnabled:profileTarget gpuRanges:NO];
+    [dec setStepProfilingEnabled:profileTarget gpuRanges:profileGPURanges];
+    [dec setGPUStageProfilingEnabled:profileGPUStages];
     q4_xtrace *xtrace = NULL;
     if (expertTracePath) {
         NSDictionary *traceHeader = @{@"format":@"M1XTRC01", @"arm":arm, @"k":@(loadDraft ? ks.firstObject.unsignedIntValue : 0),

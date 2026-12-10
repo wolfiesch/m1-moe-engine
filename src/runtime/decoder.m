@@ -7,6 +7,7 @@
 #import "../kernels/dense_affine.h"
 #import "../kernels/dense_experts.h"
 #include <errno.h>
+#include <stdatomic.h>
 #include <mach/mach.h>
 #include <stdio.h>
 #include <time.h>
@@ -147,6 +148,13 @@ static const uint8_t calibrated_midpoint_pack_id[16] = {
 typedef struct {
     uint64_t start, prior_ple_ns, ranges;
 } step_encode_timing;
+/* Counter sample slots: range pairs, then each event-gated layer's
+ * router-pass end and expert-pass start, then its stage pairs. */
+enum {
+    GPUGateSample = 2*Q4_DECODE_RANGES,
+    GPUStageSample = GPUGateSample+2*Q4_DECODER_LAYERS,
+    GPUSampleCount = GPUStageSample+2*Q4_LAYER_STAGES*Q4_DECODER_LAYERS
+};
 typedef struct {
     Q4EdgeResult *__strong output;
     id<MTLBuffer> __strong decisions;
@@ -282,6 +290,15 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     SUB(exact_recovery_buffers); SUB(exact_pread_calls); SUB(exact_pread_bytes);
     SUB(exact_ready_hits); SUB(exact_demand_fills); SUB(exact_promoted);
     SUB(exact_route_waits); SUB(exact_route_wait_ns); SUB(exact_low_publication_ns);
+    SUB(gate_warm_buffers); SUB(gate_warm_gpu_ns); SUB(exact_route_poll_hits);
+    SUB(gpu_gate_samples); SUB(gpu_gate_gap_ns);
+    for (unsigned i = 0; i < Q4_DECODER_LAYERS; ++i) {
+        SUB(gpu_gate_router_ns[i]); SUB(gpu_gate_idle_ns[i]); SUB(gpu_gate_routed_ns[i]);
+    }
+    for (unsigned k = 0; k < 2; ++k) {
+        SUB(gpu_stage_samples[k]); SUB(gpu_stage_attention_ns[k]);
+        for (unsigned i = 0; i < Q4_LAYER_STAGES; ++i) SUB(gpu_stage_ns[k][i]);
+    }
     for (unsigned i = 0; i < Q4_DECODER_EXACT_EVENT_WIDTH_COUNT; ++i) SUB(exact_event_width_tiles[i]);
     SUB(split_layer_steps); SUB(split_token_layer_steps);
     SUB(heavy_layer_steps); SUB(heavy_token_layer_steps); SUB(heavy_candidate_tiles); SUB(heavy_replay_tiles);
@@ -334,6 +351,15 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     BOOL _profileEnabled, _hasPrefillProfile;
     q4_decoder_profile _profile, _prefillProfile;
     id<MTLCounterSampleBuffer> _gpuSamples;
+    BOOL _gpuStages;
+    /* Gate warm (opt-in via options.gateWarm). _warmGate is the open gate's
+     * serial, zero between gates; completion handlers read it off-thread. */
+    id<MTLCommandQueue> _warmQueue;
+    id<MTLComputePipelineState> _warmPipeline;
+    id<MTLBuffer> _warmOut;
+    dispatch_queue_t _warmStart;
+    uint64_t _warmSerial;
+    _Atomic uint64_t _warmGate, _warmBuffers, _warmGPUNs;
     q4_decoder_seed_startup _lo2SeedStartup;
     BOOL _lo2Seeded;
     uint64_t _heavyRollbackBytes;
@@ -430,6 +456,14 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
         (!options.exactRecoveryCBLayers || (options.exactRecoveryCBWidthMask & ~Q4_DECODER_EXACT_EVENT_WIDTH_MASK))) {
         reject(error,@"Exact event widths must be an admitted subset with event recovery enabled"); return nil;
     }
+    if ((options.gateWarm || options.gatePoll) && !options.exactRecoveryCBLayers) {
+        reject(error,@"Gate warm and gate poll require event recovery"); return nil;
+    }
+    if ((!options.gateWarm && (options.gateWarmThreads || options.gateWarmIterations || options.gateWarmDepth)) ||
+        (options.gateWarmThreads && (options.gateWarmThreads < 32 || options.gateWarmThreads > 262144)) ||
+        options.gateWarmIterations > 1000000 || options.gateWarmDepth > 8) {
+        reject(error,@"Gate warm shape needs gate warm, 32..262144 threads, at most 1000000 iterations and depth 8"); return nil;
+    }
     if ((seedFile && (!split || !seedFile[0])) ||
         (options.heavyExact && options.expertMode != Q4DecoderExpertSplitResearchMidpoint) ||
         (options.enableSelfSpecDraft && !exact)) {
@@ -466,6 +500,17 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     _edges = [[Q4NativeEdges alloc] initWithPack:_pack device:device library:lib resident:_layers.residentBuffer textConfig:cfg error:error];
     if (!_edges) return nil;
     _finalTailMMAAvailable = options.finalTailMMA && [_edges prepareFinalTailMMAWithLibrary:lib];
+    if (options.gateWarm) {
+        if (!_options.gateWarmThreads) _options.gateWarmThreads = 4096;
+        if (!_options.gateWarmIterations) _options.gateWarmIterations = 2000;
+        if (!_options.gateWarmDepth) _options.gateWarmDepth = 2;
+        id<MTLFunction> warm = [lib newFunctionWithName:@"q4_gate_warm"];
+        _warmPipeline = warm ? [device newComputePipelineStateWithFunction:warm error:error] : nil;
+        _warmQueue = [device newCommandQueue];
+        _warmOut = [device newBufferWithLength:_options.gateWarmThreads*sizeof(float) options:MTLResourceStorageModePrivate];
+        _warmStart = dispatch_queue_create("q4.gate-warm", DISPATCH_QUEUE_SERIAL);
+        if (!_warmPipeline || !_warmQueue || !_warmOut) { reject(error,@"Could not prepare the gate warm pipeline"); return nil; }
+    }
     if (split) {
         const uint32_t verifyWidth = MIN(_configuredTileLimit, Q4_NATIVE_TRANSACTION_MAX);
         const uint64_t prefixBytes = options.prefixCommit ?
@@ -605,15 +650,19 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
             d.label = @"Decoder stage timestamps";
             d.counterSet = set;
             d.storageMode = MTLStorageModeShared;
-            d.sampleCount = 2*Q4_DECODE_RANGES;
+            d.sampleCount = GPUSampleCount;
             _gpuSamples = [_device newCounterSampleBufferWithDescriptor:d error:NULL];
             break;
         }
     }
     [self clearStepProfile];
 }
+- (void)setGPUStageProfilingEnabled:(BOOL)enabled {
+    _gpuStages = enabled;
+}
 - (void)clearStepProfile {
     _profile = (q4_decoder_profile){.gpu_ranges_available = _gpuSamples != nil};
+    atomic_store(&_warmBuffers,0); atomic_store(&_warmGPUNs,0);
     _prefillProfile = (q4_decoder_profile){0};
     _hasPrefillProfile = NO;
     if (_options.wholePrefetch) {
@@ -719,7 +768,7 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
 - (q4_layer_gpu_range)range:(unsigned)range timing:(step_encode_timing *)timing {
     if (!_gpuSamples) return (q4_layer_gpu_range){0};
     timing->ranges |= UINT64_C(1) << range;
-    return (q4_layer_gpu_range){_gpuSamples,range*2,range*2+1};
+    return (q4_layer_gpu_range){_gpuSamples,range*2,range*2+1,0};
 }
 - (void)collectGPU:(id<MTLCommandBuffer>)cb ranges:(uint64_t)ranges {
     if (cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime) {
@@ -738,6 +787,48 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
             _profile.gpu_range_ticks[r] += b-a;
             ++_profile.gpu_range_samples[r];
         }
+    }
+}
+/* Slots past the range pairs hold each event-gated layer's router-pass end
+ * and expert-pass start. Apple GPUs report these timestamps in nanoseconds:
+ * a command buffer's passes, gates and gaps sum to its GPUEndTime-GPUStartTime. */
+- (void)collectGates:(unsigned)first end:(unsigned)end {
+    if (!_gpuSamples) return;
+    NSData *data = [_gpuSamples resolveCounterRange:NSMakeRange(0,GPUSampleCount)];
+    if (data.length != GPUSampleCount*sizeof(MTLCounterResultTimestamp)) return;
+    const MTLCounterResultTimestamp *samples = data.bytes;
+    const MTLCounterResultTimestamp *outer = samples+2*Q4_DECODE_RANGE_LAYER0, *gate = samples+GPUGateSample;
+    uint64_t previousEnd = 0;
+    for (unsigned layer=first; layer<end; ++layer) {
+        /* Staged passes sample only their stage pairs. */
+        const MTLCounterResultTimestamp *stage = samples+GPUStageSample+2*Q4_LAYER_STAGES*layer;
+        const uint64_t t[4] = {
+            _gpuStages ? stage[2*Q4_LAYER_STAGE_MIX].timestamp : outer[2*layer].timestamp,
+            _gpuStages ? stage[2*Q4_LAYER_STAGE_ROUTER+1].timestamp : gate[2*layer].timestamp,
+            _gpuStages ? stage[2*Q4_LAYER_STAGE_EXPERTS].timestamp : gate[2*layer+1].timestamp,
+            _gpuStages ? stage[2*Q4_LAYER_STAGE_COMBINE+1].timestamp : outer[2*layer+1].timestamp};
+        BOOL valid = t[0] != 0;
+        for (unsigned i=0; i<4; ++i) valid = valid && t[i] != MTLCounterErrorValue && (!i || t[i] >= t[i-1]);
+        if (!valid) { previousEnd = 0; continue; }
+        ++_profile.gpu_gate_samples;
+        _profile.gpu_gate_router_ns[layer] += t[1]-t[0];
+        _profile.gpu_gate_idle_ns[layer] += t[2]-t[1];
+        _profile.gpu_gate_routed_ns[layer] += t[3]-t[2];
+        if (previousEnd && t[0] >= previousEnd) _profile.gpu_gate_gap_ns += t[0]-previousEnd;
+        previousEnd = t[3];
+        if (!_gpuStages) continue;
+        /* One pass's end and the next pass's start can land a few
+         * nanoseconds out of order, so order is required within a pair only. */
+        for (unsigned i=0; valid && i<2*Q4_LAYER_STAGES; ++i)
+            valid = stage[i].timestamp && stage[i].timestamp != MTLCounterErrorValue &&
+                (!(i&1) || stage[i].timestamp >= stage[i-1].timestamp);
+        if (!valid || stage[2*Q4_LAYER_STAGE_RESIDUAL].timestamp < stage[2*Q4_LAYER_STAGE_MIX+1].timestamp) continue;
+        const unsigned kind = [_layers modelAtLayer:layer]->sparse != nil;
+        ++_profile.gpu_stage_samples[kind];
+        for (unsigned i=0; i<Q4_LAYER_STAGES; ++i)
+            _profile.gpu_stage_ns[kind][i] += stage[2*i+1].timestamp-stage[2*i].timestamp;
+        _profile.gpu_stage_attention_ns[kind] +=
+            stage[2*Q4_LAYER_STAGE_RESIDUAL].timestamp-stage[2*Q4_LAYER_STAGE_MIX+1].timestamp;
     }
 }
 - (BOOL)finishCommand:(id<MTLCommandBuffer>)cb snapshot:(q4_bitcache_command *)snapshot
@@ -1152,6 +1243,43 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
     _profile.exact_recovery_buffers += _profile.command_buffers-before;
     return ok;
 }
+/* One warm buffer; its completion commits the next while the same gate is
+ * open, so `depth` chains keep the GPU busy with no host thread involved. */
+- (void)commitGateWarm:(uint64_t)gate {
+    id<MTLCommandBuffer> cb = [_warmQueue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    if (!e) return;
+    [e setComputePipelineState:_warmPipeline];
+    [e setBuffer:_warmOut offset:0 atIndex:0];
+    [e setBytes:&_options.gateWarmIterations length:sizeof(uint32_t) atIndex:1];
+    [e dispatchThreads:MTLSizeMake(_options.gateWarmThreads,1,1)
+        threadsPerThreadgroup:MTLSizeMake(_warmPipeline.threadExecutionWidth,1,1)];
+    [e endEncoding];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        atomic_fetch_add(&self->_warmBuffers,1);
+        if (done.GPUEndTime > done.GPUStartTime)
+            atomic_fetch_add(&self->_warmGPUNs,(uint64_t)((done.GPUEndTime-done.GPUStartTime)*1e9));
+        if (done.status == MTLCommandBufferStatusCompleted && atomic_load(&self->_warmGate) == gate)
+            [self commitGateWarm:gate];
+    }];
+    [cb commit];
+}
+/* Open and close the warm gate around one host expert read. Starting off
+ * the decode thread keeps buffer encoding out of the read's critical path;
+ * a gate that closes first starts nothing. */
+- (void)openGateWarm {
+    const uint64_t gate = ++_warmSerial;
+    atomic_store(&_warmGate,gate);
+    dispatch_async(_warmStart, ^{
+        for (uint32_t i=0; i<self->_options.gateWarmDepth && atomic_load(&self->_warmGate) == gate; ++i)
+            [self commitGateWarm:gate];
+    });
+}
+- (void)closeGateWarm {
+    atomic_store(&_warmGate,0);
+    _profile.gate_warm_buffers = atomic_load(&_warmBuffers);
+    _profile.gate_warm_gpu_ns = atomic_load(&_warmGPUNs);
+}
 - (BOOL)finishEventRecovery:(id<MTLCommandBuffer>)cb routerEvent:(id<MTLSharedEvent>)routerEvent
                    lowEvent:(id<MTLSharedEvent>)lowEvent first:(unsigned)first end:(unsigned)end
                        work:(id<MTLBuffer> const *)work tokens:(uint32_t)n timing:(step_encode_timing)timing error:(NSError **)error {
@@ -1167,8 +1295,16 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
              * may stall without reaching terminal status. Bound the stage
              * wait (2 s), checking the command error every 25 ms. */
             BOOL arrived = NO;
-            for (unsigned attempt=0; attempt<80 && cb.status < MTLCommandBufferStatusCompleted; ++attempt)
-                if ((arrived = [routerEvent waitUntilSignaledValue:value timeoutMS:25])) break;
+            if (_options.gatePoll) {
+                /* A blocking wait pays a thread wake per layer. Poll for a
+                 * decode-sized stage (5 ms), then block as below. */
+                const uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+5000000;
+                while (!(arrived = routerEvent.signaledValue >= value) &&
+                       clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) {}
+                _profile.exact_route_poll_hits += arrived;
+            }
+            for (unsigned attempt=0; !arrived && attempt<80 && cb.status < MTLCommandBufferStatusCompleted; ++attempt)
+                arrived = [routerEvent waitUntilSignaledValue:value timeoutMS:25];
             const uint64_t publishedFrom = [self profileClock];
             if (begin) {
                 ++_profile.exact_route_waits;
@@ -1184,6 +1320,7 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
              * recycled before pinning the current layer, even at minimum
              * capacity. Keep the current pins until the next milestone. */
             q4_bitcache_release(pins); pins = NULL;
+            if (_options.gateWarm) [self openGateWarm];
             if (![self sealRecoveryLayer:layer work:work[layer] tokens:n snapshot:&pins error:error]) {
                 staged = NO;
                 break;
@@ -1191,6 +1328,7 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
             const NSUInteger offset = _cacheSlots[layer]*rowBytes;
             id<MTLBuffer> frozen = q4_bitcache_ready_buffer(pins);
             memcpy((uint8_t *)_exactReady.contents+offset,(const uint8_t *)frozen.contents+offset,rowBytes);
+            if (_options.gateWarm) [self closeGateWarm];
             lowEvent.signaledValue = value;
             if (publishedFrom) {
                 ++_profile.exact_recovery_layer_steps;
@@ -1201,6 +1339,7 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
         /* On an IO error, unpublished rows retain the invalid sentinel and
          * bounded-bottom expert dispatches cannot read any low slot there.
          * Drain the command before unpinning or returning the first error. */
+        if (_options.gateWarm) [self closeGateWarm];
         if (lowEvent.signaledValue < end) lowEvent.signaledValue = end;
         const uint64_t waiting = [self profileClock];
         [cb waitUntilCompleted];
@@ -1210,7 +1349,10 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
             ++_profile.command_buffers;
             ++_profile.gpu_host_waits;
             _profile.gpu_host_wait_ns += [self profileClock]-waiting;
-            if (cb.status == MTLCommandBufferStatusCompleted) [self collectGPU:cb ranges:timing.ranges];
+            if (cb.status == MTLCommandBufferStatusCompleted) {
+                [self collectGPU:cb ranges:timing.ranges];
+                [self collectGates:first end:end];
+            }
         }
     }
     return staged && (cb.status == MTLCommandBufferStatusCompleted ||
@@ -1279,8 +1421,9 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
                     read = (hc_slice){taps,tapSlot++*tap_stride(_tileLimit,tile.hidden)};
                 const unsigned rangeID = Q4_DECODE_RANGE_LAYER0+layer;
                 q4_layer_gpu_range range = [self range:rangeID timing:&timing];
+                if (_gpuSamples && _gpuStages) range.stages = GPUStageSample+2*Q4_LAYER_STAGES*layer;
                 q4_layer_gpu_range routerRange = range;
-                routerRange.end = MTLCounterDontSample;
+                routerRange.end = _gpuSamples ? GPUGateSample+2*layer : MTLCounterDontSample;
                 if (!q4_layer_encode_router(cb,&model,&frame,tile,_cursor,whole(_residual[cur]),read,routerRange,error) ||
                     (lookahead && ![self encodeLookaheadAfterLayer:layer command:cb frame:&frame tile:tile error:error]))
                     return NO;
@@ -1295,7 +1438,7 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
                 split.policy = MOE_SPLIT_BOUNDED_BOTTOM;
                 split.high_present = nil;
                 split.high_present_offset = 0;
-                range.start = MTLCounterDontSample;
+                range.start = _gpuSamples ? GPUGateSample+2*layer+1 : MTLCounterDontSample;
                 if (!q4_layer_encode_routed(cb,&model,&frame,tile,whole(_residual[cur^1]),&split,_options.batchedMoE,range,error)) return NO;
                 if (layer+1 != _layerCount && layer+1-segmentFirst == segment) {
                     if (![self finishEventRecovery:cb routerEvent:routerEvent lowEvent:lowEvent first:segmentFirst

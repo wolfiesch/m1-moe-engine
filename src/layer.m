@@ -18,6 +18,15 @@ id<MTLComputeCommandEncoder> q4_layer_compute_encoder(id<MTLCommandBuffer> comma
     sample.endOfEncoderSampleIndex = end ? range.end : MTLCounterDontSample;
     return [command computeCommandEncoderWithDescriptor:pass];
 }
+/* A staged pass samples its stage pair only: the range's own start and end
+ * slots stay unwritten, and the reader takes them from the outermost stages. */
+static id<MTLComputeCommandEncoder> stage_encoder(id<MTLCommandBuffer> command, q4_layer_gpu_range range,
+    q4_layer_stage stage, BOOL start, BOOL end) {
+    if (!range.stages) return q4_layer_compute_encoder(command, range, start, end);
+    range.start = range.stages + 2 * stage;
+    range.end = range.start + 1;
+    return q4_layer_compute_encoder(command, range, YES, YES);
+}
 
 static id<MTLComputeCommandEncoder> encode_attention(id<MTLCommandBuffer> command, const q4_layer_model *m,
     const q4_layer_frame *f, hc_tile tile, q4_u32 first_token, hc_slice input, hc_slice attention_read,
@@ -29,7 +38,9 @@ static id<MTLComputeCommandEncoder> encode_attention(id<MTLCommandBuffer> comman
         return nil;
     }
     const BOOL singleSparse = m->sparse && q4_sparse_attn_fuses_encoder(m->sparse);
-    id<MTLComputeCommandEncoder> e = q4_layer_compute_encoder(command, range, YES, !m->sparse || singleSparse);
+    const BOOL staged = range.stages != 0;
+    id<MTLComputeCommandEncoder> e =
+        stage_encoder(command, range, Q4_LAYER_STAGE_MIX, YES, !staged && (!m->sparse || singleSparse));
     if (!e) {
         invalid(@"Could not begin attention encoder", error);
         return nil;
@@ -45,6 +56,14 @@ static id<MTLComputeCommandEncoder> encode_attention(id<MTLCommandBuffer> comman
     if (!bad && !hc_encode_mix(m->hc, e, tile, &m->attn_mix, residual, attn_read, base(f->inject),
                                base(f->hc_work)))
         bad = @"Attention hyper-connection";
+    if (!bad && staged && (m->delta || singleSparse)) {
+        [e endEncoding];
+        e = command.computeCommandEncoder;
+        if (!e) {
+            invalid(@"Could not begin attention stage encoder", error);
+            return nil;
+        }
+    }
     if (!bad && m->delta) {
         if (![m->delta encode:e
                       weights:m->delta_weights
@@ -71,9 +90,17 @@ static id<MTLComputeCommandEncoder> encode_attention(id<MTLCommandBuffer> comman
         if (!q4_sparse_attn_encode(m->sparse, f->sparse_cache, command, first_token, tile.tokens, attn_read.buffer, attn_read.offset,
                                    f->block, 0, nil, 0, error))
             return nil;
-        e = q4_layer_compute_encoder(command, range, NO, YES);
+        e = stage_encoder(command, range, Q4_LAYER_STAGE_RESIDUAL, NO, !staged);
         if (!e) {
             invalid(@"Could not resume sparse attention residual encoder", error);
+            return nil;
+        }
+    }
+    if (!bad && staged && (m->delta || singleSparse)) {
+        [e endEncoding];
+        e = stage_encoder(command, range, Q4_LAYER_STAGE_RESIDUAL, NO, NO);
+        if (!e) {
+            invalid(@"Could not begin residual stage encoder", error);
             return nil;
         }
     }
@@ -112,6 +139,7 @@ BOOL q4_layer_encode_mode(id<MTLCommandBuffer> command, const q4_layer_model *m,
     hc_tile tile, q4_u32 first_token, hc_slice input, hc_slice output, hc_slice attention_read,
     const moe_split_buffers *split, BOOL batched, q4_layer_gpu_range range, NSError **error) {
     if (!output.buffer) return invalid(@"Missing layer output", error);
+    range.stages = 0; /* Stage pairs need the split router and routed passes. */
     id<MTLComputeCommandEncoder> e = encode_attention(command, m, f, tile, first_token, input, attention_read, range, error);
     if (!e) return NO;
     moe_buffers io = moe_io(f);
@@ -127,6 +155,11 @@ BOOL q4_layer_encode_router(id<MTLCommandBuffer> command, const q4_layer_model *
     hc_tile tile, q4_u32 first_token, hc_slice input, hc_slice attention_read, q4_layer_gpu_range range, NSError **error) {
     id<MTLComputeCommandEncoder> e = encode_attention(command, m, f, tile, first_token, input, attention_read, range, error);
     if (!e) return NO;
+    if (range.stages) {
+        [e endEncoding];
+        e = stage_encoder(command, range, Q4_LAYER_STAGE_ROUTER, NO, YES);
+        if (!e) return invalid(@"Could not begin router stage encoder", error);
+    }
     moe_buffers io = moe_io(f);
     BOOL ok = moe_encode_router(m->moe, e, m->moe_resident, &io, tile.tokens);
     [e endEncoding];
@@ -157,12 +190,17 @@ BOOL q4_layer_encode_lookahead(id<MTLCommandBuffer> command, const q4_layer_mode
 BOOL q4_layer_encode_routed(id<MTLCommandBuffer> command, const q4_layer_model *m, const q4_layer_frame *f,
     hc_tile tile, hc_slice output, const moe_split_buffers *split, BOOL batched, q4_layer_gpu_range range,
     NSError **error) {
-    id<MTLComputeCommandEncoder> e = q4_layer_compute_encoder(command, range, YES, YES);
+    id<MTLComputeCommandEncoder> e = stage_encoder(command, range, Q4_LAYER_STAGE_EXPERTS, YES, !range.stages);
     if (!e) return invalid(@"Could not begin exact recovery expert encoder", error);
     moe_buffers io = moe_io(f);
     const BOOL ok = batched && tile.tokens >= 4
         ? moe_encode_batched_split_experts(m->moe, e, m->moe_resident, split, &io, tile.tokens)
         : moe_encode_split_experts(m->moe, e, m->moe_resident, split, &io, tile.tokens);
+    if (range.stages) {
+        [e endEncoding];
+        e = stage_encoder(command, range, Q4_LAYER_STAGE_COMBINE, NO, YES);
+        if (!e) return invalid(@"Could not begin combine stage encoder", error);
+    }
     return finish_layer(e, m, f, tile, output, ok, error);
 }
 

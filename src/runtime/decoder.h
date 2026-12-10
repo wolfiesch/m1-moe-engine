@@ -1,6 +1,7 @@
 #import "edges.h"
 #import "../kernels/moe.h"
 #import "../cache/bitcache.h"
+#import "../layer.h"
 
 enum {
     Q4_DFLASH2_TAP_COUNT = 5,
@@ -98,6 +99,18 @@ typedef struct {
     BOOL commitOnlyLo2;             /* split only: append canonical tokens and fence prior low reads before snapshots */
     uint32_t exactRecoveryCBLayers;    /* 0 = legacy, 10–40 = layers per event-gated CB */
     uint32_t exactRecoveryCBWidthMask; /* 0 uses Q4_DECODER_EXACT_EVENT_WIDTH_MASK when enabled; otherwise subset */
+    /* Event recovery only. An Apple GPU slows down within a millisecond of
+     * going idle and needs several milliseconds of work to speed up again,
+     * so every layer step after an expert read runs slow. gateWarm keeps a
+     * few small arithmetic-only buffers in flight on a second queue while the
+     * host reads; gatePoll busy-waits for the router event rather than
+     * sleeping through it. Both leave model state untouched. They trade
+     * GPU power during reads, and one spinning core during GPU work, for
+     * decode time. Zero shape fields select the default in parentheses. */
+    BOOL gateWarm, gatePoll;
+    uint32_t gateWarmThreads;    /* GPU threads per warm buffer, 32..262144 (4096) */
+    uint32_t gateWarmIterations; /* FMA steps per thread, 1..1000000 (2000) */
+    uint32_t gateWarmDepth;      /* warm buffers in flight, 1..8 (2) */
     BOOL fusedVerifyLayers;         /* opt in outside the resident batched-affine route, which enables this automatically */
     BOOL noStreamPrefill;           /* disable layer-major streaming prefill on lockstep split-exact (enabled by default) */
 } q4_decoder_options;
@@ -136,6 +149,21 @@ typedef struct {
     uint64_t exact_ready_hits, exact_demand_fills; /* unique routed keys per layer tile */
     uint64_t exact_promoted; /* exact reads that overtook an unstarted prefetch of the same expert */
     uint64_t exact_route_waits, exact_route_wait_ns, exact_low_publication_ns;
+    /* gateWarm and gatePoll: warm buffers completed and their GPU time
+     * (buffers still in flight at the last gate are not yet counted), and
+     * router events that arrived while polling. */
+    uint64_t gate_warm_buffers, gate_warm_gpu_ns, exact_route_poll_hits;
+    /* Event-gated layers with GPU ranges on, per layer: GPU time in the
+     * attention+router pass, blocked at the router-to-low gate (host route
+     * gather, low-plane IO and both event crossings), and in the routed
+     * expert pass. The gap separates one layer's expert pass from the next
+     * layer's router pass. */
+    uint64_t gpu_gate_samples, gpu_gate_gap_ns;
+    uint64_t gpu_gate_router_ns[Q4_DECODER_LAYERS], gpu_gate_idle_ns[Q4_DECODER_LAYERS], gpu_gate_routed_ns[Q4_DECODER_LAYERS];
+    /* With stage timestamps on as well, by layer kind (0 DeltaNet, 1 sparse
+     * attention): GPU time in each q4_layer_stage, and in attention between
+     * the mix and residual stages. */
+    uint64_t gpu_stage_samples[2], gpu_stage_ns[2][Q4_LAYER_STAGES], gpu_stage_attention_ns[2];
     uint64_t exact_event_width_tiles[Q4_DECODER_EXACT_EVENT_WIDTH_COUNT]; /* completed event tiles by physical width */
     uint64_t split_layer_steps, split_token_layer_steps; /* initial research verdicts inspected, before replay */
     uint64_t heavy_layer_steps, heavy_token_layer_steps, heavy_candidate_tiles, heavy_replay_tiles;
@@ -191,6 +219,10 @@ typedef struct {
  * without stage sampling. Memory quantities cover different domains: do not
  * add device allocation bytes to task physical footprint. */
 - (void)setStepProfilingEnabled:(BOOL)enabled gpuRanges:(BOOL)ranges;
+/* Give each stage of an event-gated layer its own encoder and timestamp
+ * pair. Takes effect with GPU ranges on; the extra encoders perturb timing,
+ * so compare the stage sum against a ranges-only run. */
+- (void)setGPUStageProfilingEnabled:(BOOL)enabled;
 - (void)clearStepProfile;
 - (BOOL)getStepProfile:(q4_decoder_profile *)out;
 /* Mark end of prompt prefill so prefill and decode profiles can be reported separately. */
