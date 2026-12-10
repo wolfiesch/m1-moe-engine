@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <stdatomic.h>
 #include <mach/mach.h>
+#include <os/lock.h>
 #include <stdio.h>
 #include <time.h>
 #include <string.h>
@@ -353,13 +354,17 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     id<MTLCounterSampleBuffer> _gpuSamples;
     BOOL _gpuStages;
     /* Gate warm (opt-in via options.gateWarm). _warmGate is the open gate's
-     * serial, zero between gates; completion handlers read it off-thread. */
+     * serial, zero between gates; completion handlers read it off-thread.
+     * _warmLock guards the counters: a completion counts only if its gate
+     * opened after the last profile reset (_warmFloor). */
     id<MTLCommandQueue> _warmQueue;
     id<MTLComputePipelineState> _warmPipeline;
     id<MTLBuffer> _warmOut;
     dispatch_queue_t _warmStart;
     uint64_t _warmSerial;
-    _Atomic uint64_t _warmGate, _warmBuffers, _warmGPUNs;
+    _Atomic uint64_t _warmGate;
+    os_unfair_lock _warmLock;
+    uint64_t _warmFloor, _warmBuffers, _warmGPUNs;
     q4_decoder_seed_startup _lo2SeedStartup;
     BOOL _lo2Seeded;
     uint64_t _heavyRollbackBytes;
@@ -662,7 +667,9 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
 }
 - (void)clearStepProfile {
     _profile = (q4_decoder_profile){.gpu_ranges_available = _gpuSamples != nil};
-    atomic_store(&_warmBuffers,0); atomic_store(&_warmGPUNs,0);
+    os_unfair_lock_lock(&_warmLock);
+    _warmFloor = _warmSerial+1; _warmBuffers = _warmGPUNs = 0;
+    os_unfair_lock_unlock(&_warmLock);
     _prefillProfile = (q4_decoder_profile){0};
     _hasPrefillProfile = NO;
     if (_options.wholePrefetch) {
@@ -816,6 +823,10 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
         _profile.gpu_gate_routed_ns[layer] += t[3]-t[2];
         if (previousEnd && t[0] >= previousEnd) _profile.gpu_gate_gap_ns += t[0]-previousEnd;
         previousEnd = t[3];
+        if (_gpuStages) { /* the layer's own pair is unwritten: see the staged encode */
+            _profile.gpu_range_ticks[Q4_DECODE_RANGE_LAYER0+layer] += t[3]-t[0];
+            ++_profile.gpu_range_samples[Q4_DECODE_RANGE_LAYER0+layer];
+        }
         if (!_gpuStages) continue;
         /* One pass's end and the next pass's start can land a few
          * nanoseconds out of order, so order is required within a pair only. */
@@ -1256,9 +1267,10 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
         threadsPerThreadgroup:MTLSizeMake(_warmPipeline.threadExecutionWidth,1,1)];
     [e endEncoding];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        atomic_fetch_add(&self->_warmBuffers,1);
-        if (done.GPUEndTime > done.GPUStartTime)
-            atomic_fetch_add(&self->_warmGPUNs,(uint64_t)((done.GPUEndTime-done.GPUStartTime)*1e9));
+        const uint64_t ns = done.GPUEndTime > done.GPUStartTime ? (uint64_t)((done.GPUEndTime-done.GPUStartTime)*1e9) : 0;
+        os_unfair_lock_lock(&self->_warmLock);
+        if (gate >= self->_warmFloor) { ++self->_warmBuffers; self->_warmGPUNs += ns; }
+        os_unfair_lock_unlock(&self->_warmLock);
         if (done.status == MTLCommandBufferStatusCompleted && atomic_load(&self->_warmGate) == gate)
             [self commitGateWarm:gate];
     }];
@@ -1277,8 +1289,10 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 }
 - (void)closeGateWarm {
     atomic_store(&_warmGate,0);
-    _profile.gate_warm_buffers = atomic_load(&_warmBuffers);
-    _profile.gate_warm_gpu_ns = atomic_load(&_warmGPUNs);
+    os_unfair_lock_lock(&_warmLock);
+    _profile.gate_warm_buffers = _warmBuffers;
+    _profile.gate_warm_gpu_ns = _warmGPUNs;
+    os_unfair_lock_unlock(&_warmLock);
 }
 - (BOOL)finishEventRecovery:(id<MTLCommandBuffer>)cb routerEvent:(id<MTLSharedEvent>)routerEvent
                    lowEvent:(id<MTLSharedEvent>)lowEvent first:(unsigned)first end:(unsigned)end
@@ -1421,7 +1435,13 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
                     read = (hc_slice){taps,tapSlot++*tap_stride(_tileLimit,tile.hidden)};
                 const unsigned rangeID = Q4_DECODE_RANGE_LAYER0+layer;
                 q4_layer_gpu_range range = [self range:rangeID timing:&timing];
-                if (_gpuSamples && _gpuStages) range.stages = GPUStageSample+2*Q4_LAYER_STAGES*layer;
+                if (_gpuSamples && _gpuStages) {
+                    /* Staged passes sample their stage pairs only, so the
+                     * layer's own pair would be stale: collectGates fills
+                     * this range from the outermost stages instead. */
+                    range.stages = GPUStageSample+2*Q4_LAYER_STAGES*layer;
+                    timing.ranges &= ~(UINT64_C(1) << rangeID);
+                }
                 q4_layer_gpu_range routerRange = range;
                 routerRange.end = _gpuSamples ? GPUGateSample+2*layer : MTLCounterDontSample;
                 if (!q4_layer_encode_router(cb,&model,&frame,tile,_cursor,whole(_residual[cur]),read,routerRange,error) ||
