@@ -1,0 +1,2516 @@
+{
+  "schema": "wolf-inference-writeup-ledger/1",
+  "scenario": {
+    "machine": "MacBook Pro Mac16,8, Apple M4 Pro, 24 GB, macOS 26.6.2",
+    "model": "Qwen4-35B-A3B",
+    "protocol": "parity-v2-5hz-ctypes",
+    "caps": {
+      "16GB": "8192 MiB wired balloon",
+      "12GB": "12288 MiB wired balloon"
+    },
+    "quality_gate": {
+      "metric": "exact 2,442-position BF16 macro KL",
+      "threshold": 0.055,
+      "bootstrap": "10k prompts, seed 0, 95% CI"
+    }
+  },
+  "cap_16gb": {
+    "rows": [
+      {
+        "id": "ours_move1_10240",
+        "cap": "16GB",
+        "engine": "ours",
+        "label": "Wolf Inference Move 1 (`plain @ 10240`)",
+        "decode_tok_s": {
+          "median": 25.93,
+          "min": 25.9,
+          "max": 26.2
+        },
+        "e2e_tok_s": {
+          "median": 18.45,
+          "min": 18.23,
+          "max": 18.63
+        },
+        "long_ledger_ttft_s": 11.4,
+        "long_ledger_prompt_tok_s": 236,
+        "peak_wired_mib": 20798,
+        "min_avail_mib": 1006,
+        "swap_delta_mib": -8,
+        "p2_s": 0.0,
+        "repeats": "3, clean",
+        "kl": 0.03702884570418368,
+        "kl_ci95": [
+          0.02287,
+          0.05368
+        ],
+        "top1": 0.9531128928737751,
+        "kl_source": "m5_oq4e_mtp_kl_2442.json",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "ours_move1_9216",
+        "cap": "16GB",
+        "engine": "ours",
+        "label": "Wolf Inference Move 1 (`plain @ 9216`, high margin)",
+        "decode_tok_s": {
+          "median": 23.8,
+          "min": 22.64,
+          "max": 24.94
+        },
+        "e2e_tok_s": {
+          "median": 17.12,
+          "min": null,
+          "max": null
+        },
+        "long_ledger_ttft_s": 11.3,
+        "long_ledger_prompt_tok_s": 239,
+        "peak_wired_mib": 19806,
+        "min_avail_mib": 1565,
+        "swap_delta_mib": 0,
+        "p2_s": 0.0,
+        "repeats": "1",
+        "kl": 0.03702884570418368,
+        "kl_ci95": [
+          0.02287,
+          0.05368
+        ],
+        "top1": 0.9531128928737751,
+        "kl_source": "m5_oq4e_mtp_kl_2442.json",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "ours_baseline",
+        "cap": "16GB",
+        "engine": "ours",
+        "label": "Wolf Inference baseline, pre-streaming-prefill (`plain @ 10240`)",
+        "decode_tok_s": {
+          "median": 25.7,
+          "min": 25.34,
+          "max": 25.71
+        },
+        "e2e_tok_s": {
+          "median": 6.74,
+          "min": 6.59,
+          "max": 6.78
+        },
+        "long_ledger_ttft_s": 132.8,
+        "long_ledger_prompt_tok_s": 20,
+        "peak_wired_mib": 20765,
+        "min_avail_mib": 1004,
+        "swap_delta_mib": -128,
+        "p2_s": 0.0,
+        "repeats": "3, clean",
+        "kl": 0.03702884570418368,
+        "kl_ci95": [
+          0.02287,
+          0.05368
+        ],
+        "top1": 0.9531128928737751,
+        "kl_source": "m5_oq4e_mtp_kl_2442.json",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "omlx_oq4e",
+        "cap": "16GB",
+        "engine": "omlx",
+        "label": "`jundot/omlx` `oQ4e-mtp` (`mtp=0`)",
+        "decode_tok_s": {
+          "median": 13.5,
+          "min": null,
+          "max": null
+        },
+        "e2e_tok_s": {
+          "median": 10.22,
+          "min": null,
+          "max": null
+        },
+        "long_ledger_ttft_s": 9.76,
+        "long_ledger_prompt_tok_s": 276,
+        "peak_wired_mib": 19738,
+        "min_avail_mib": 1334,
+        "swap_delta_mib": 934,
+        "p2_s": 0.0,
+        "repeats": "1 of 3 completed",
+        "kl": 0.037883134965909934,
+        "kl_ci95": [
+          0.022077200033018447,
+          0.057113366766126925
+        ],
+        "top1": 0.9589440216476162,
+        "kl_source": "m5_oq4e_mtp_kl_2442.json",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "omlx_oq3e",
+        "cap": "16GB",
+        "engine": "omlx",
+        "label": "`jundot/omlx` `oQ3e-mtp` (`mtp=1`)",
+        "decode_tok_s": {
+          "median": 16.9,
+          "min": 16.9,
+          "max": 17.18
+        },
+        "e2e_tok_s": {
+          "median": 12.28,
+          "min": 12.24,
+          "max": 12.72
+        },
+        "long_ledger_ttft_s": 9.58,
+        "long_ledger_prompt_tok_s": 281,
+        "peak_wired_mib": 19964,
+        "min_avail_mib": 1338,
+        "swap_delta_mib": 0,
+        "p2_s": 0.0,
+        "repeats": "3, clean",
+        "kl": 0.07281,
+        "kl_ci95": [
+          0.043,
+          0.10802
+        ],
+        "top1": 0.9316,
+        "kl_source": "m5_oq4e_mtp_kl_2442.json (comparison block)",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "mlxvlm_oq3e",
+        "cap": "16GB",
+        "engine": "mlxvlm",
+        "label": "`Blaizzy/mlx-vlm` `oQ3e-offload` (`5.0 GB` cache)",
+        "decode_tok_s": {
+          "median": 8.03,
+          "min": 8.02,
+          "max": 8.23
+        },
+        "e2e_tok_s": {
+          "median": 5.8,
+          "min": 5.71,
+          "max": 5.87
+        },
+        "long_ledger_ttft_s": 40.78,
+        "long_ledger_prompt_tok_s": 66,
+        "peak_wired_mib": 20944,
+        "min_avail_mib": 780,
+        "swap_delta_mib": 0,
+        "p2_s": 0.0,
+        "repeats": "3, clean",
+        "kl": 0.07281,
+        "kl_ci95": [
+          0.043,
+          0.10802
+        ],
+        "top1": 0.9316,
+        "kl_source": "m5_oq4e_mtp_kl_2442.json (comparison block)",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "llama_iq3xxs",
+        "cap": "16GB",
+        "engine": "llamacpp",
+        "label": "`llama.cpp` `UD-IQ3_XXS` (`N=32`)",
+        "decode_tok_s": {
+          "median": 9.42,
+          "min": 8.42,
+          "max": 10.45
+        },
+        "e2e_tok_s": {
+          "median": 4.09,
+          "min": null,
+          "max": null
+        },
+        "long_ledger_ttft_s": 111.47,
+        "long_ledger_prompt_tok_s": null,
+        "peak_wired_mib": 16509,
+        "min_avail_mib": 1566,
+        "swap_delta_mib": 152,
+        "p2_s": 328.8,
+        "repeats": "1",
+        "kl": 0.04988,
+        "kl_ci95": [
+          0.0316,
+          0.0727
+        ],
+        "top1": 0.9407,
+        "kl_source": "docs/BENCHMARKS.md",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "llama_q2kxl",
+        "cap": "16GB",
+        "engine": "llamacpp",
+        "label": "`llama.cpp` `UD-Q2_K_XL` (`N=32`)",
+        "decode_tok_s": {
+          "median": 12.79,
+          "min": 11.56,
+          "max": 14.03
+        },
+        "e2e_tok_s": {
+          "median": 5.19,
+          "min": null,
+          "max": null
+        },
+        "long_ledger_ttft_s": 95.32,
+        "long_ledger_prompt_tok_s": null,
+        "peak_wired_mib": 16169,
+        "min_avail_mib": 2093,
+        "swap_delta_mib": 0,
+        "p2_s": 0.0,
+        "repeats": "1",
+        "kl": 0.05726,
+        "kl_ci95": [
+          0.0341,
+          0.0862
+        ],
+        "top1": 0.9384,
+        "kl_source": "docs/BENCHMARKS.md",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "llama_iq2m",
+        "cap": "16GB",
+        "engine": "llamacpp",
+        "label": "`llama.cpp` `UD-IQ2_M` (`N=24`)",
+        "decode_tok_s": {
+          "median": 13.26,
+          "min": 11.67,
+          "max": 14.9
+        },
+        "e2e_tok_s": {
+          "median": 5.82,
+          "min": null,
+          "max": null
+        },
+        "long_ledger_ttft_s": 72.29,
+        "long_ledger_prompt_tok_s": null,
+        "peak_wired_mib": 18168,
+        "min_avail_mib": 1258,
+        "swap_delta_mib": 128,
+        "p2_s": 191.6,
+        "repeats": "1",
+        "kl": 0.06716,
+        "kl_ci95": [
+          0.0398,
+          0.1012
+        ],
+        "top1": 0.9337,
+        "kl_source": "docs/BENCHMARKS.md",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "llama_iq2s",
+        "cap": "16GB",
+        "engine": "llamacpp",
+        "label": "`llama.cpp` `UD-IQ2_S` (`N=24`)",
+        "decode_tok_s": {
+          "median": 19.21,
+          "min": 17.08,
+          "max": 21.36
+        },
+        "e2e_tok_s": {
+          "median": 7.89,
+          "min": null,
+          "max": null
+        },
+        "long_ledger_ttft_s": 64.17,
+        "long_ledger_prompt_tok_s": null,
+        "peak_wired_mib": 17810,
+        "min_avail_mib": 1372,
+        "swap_delta_mib": 0,
+        "p2_s": 108.4,
+        "repeats": "1",
+        "kl": 0.08736,
+        "kl_ci95": [
+          0.053,
+          0.1297
+        ],
+        "top1": 0.9227,
+        "kl_source": "docs/BENCHMARKS.md",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "llama_iq2xs",
+        "cap": "16GB",
+        "engine": "llamacpp",
+        "label": "`llama.cpp` `UD-IQ2_XS` (`N=16`)",
+        "decode_tok_s": {
+          "median": 16.56,
+          "min": 15.97,
+          "max": 16.69
+        },
+        "e2e_tok_s": {
+          "median": 7.86,
+          "min": 7.66,
+          "max": 7.88
+        },
+        "long_ledger_ttft_s": 49.12,
+        "long_ledger_prompt_tok_s": 55,
+        "peak_wired_mib": 19450,
+        "min_avail_mib": 902,
+        "swap_delta_mib": 1395,
+        "p2_s": 270.8,
+        "repeats": "3, clean",
+        "kl": 0.10008,
+        "kl_ci95": [
+          0.0596,
+          0.1499
+        ],
+        "top1": 0.9186,
+        "kl_source": "docs/BENCHMARKS.md",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "llama_iq2xxs",
+        "cap": "16GB",
+        "engine": "llamacpp",
+        "label": "`llama.cpp` `UD-IQ2_XXS` (`N=8`)",
+        "decode_tok_s": {
+          "median": 29.12,
+          "min": 27.39,
+          "max": 30.27
+        },
+        "e2e_tok_s": {
+          "median": 13.65,
+          "min": 13.49,
+          "max": 15.11
+        },
+        "long_ledger_ttft_s": 31.41,
+        "long_ledger_prompt_tok_s": 84,
+        "peak_wired_mib": 20504,
+        "min_avail_mib": 688,
+        "swap_delta_mib": 1685,
+        "p2_s": 150.4,
+        "repeats": "3, clean",
+        "kl": 0.12708,
+        "kl_ci95": [
+          0.0756,
+          0.1887
+        ],
+        "top1": 0.9133,
+        "kl_source": "docs/BENCHMARKS.md",
+        "row_source": "docs/BENCHMARKS.md"
+      }
+    ],
+    "failed": [
+      {
+        "id": "llama_q4km_16",
+        "label": "`llama.cpp` and `ik_llama.cpp` `Q4_K_M` (default repack path)",
+        "outcome": "Watchdog kill at the `5 GiB` balloon (`~19 GB` cap) on both builds using the default CPU repack load path; the `9 GiB` arm was not run",
+        "kl": 0.03676,
+        "top1": 0.953
+      },
+      {
+        "id": "locals_16",
+        "label": "`Locals` MLX `mixed-3-4bit`",
+        "outcome": "Killed within 5 s of launch (VM pressure level 4); needs about `17.5` to `18` GiB",
+        "kl": 0.1443046297444145,
+        "top1": 0.9103411922665303
+      }
+    ],
+    "pending": [
+      {
+        "id": "splash_v180_q4km_16gb",
+        "label": "`incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe",
+        "state": "pending",
+        "tag": "[PENDING M4 RECEIPT]"
+      },
+      {
+        "id": "splash_v180_iq2_16gb",
+        "label": "`incoai/splash` `v1.8.0` `IQ2`, clean NVMe",
+        "state": "pending",
+        "tag": "[PENDING M4 RECEIPT]"
+      },
+      {
+        "id": "llamacpp_q4km_moecache_16gb",
+        "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`)",
+        "state": "pending",
+        "tag": "[PENDING M4 RECEIPT]"
+      }
+    ],
+    "frontier": {
+      "point_estimate": {
+        "ours_move1_10240": [],
+        "ours_move1_9216": [
+          "ours_move1_10240"
+        ],
+        "ours_baseline": [
+          "ours_move1_10240"
+        ],
+        "omlx_oq4e": [
+          "ours_move1_10240",
+          "ours_move1_9216"
+        ],
+        "omlx_oq3e": [
+          "ours_move1_10240",
+          "ours_move1_9216"
+        ],
+        "mlxvlm_oq3e": [
+          "ours_move1_10240",
+          "ours_move1_9216",
+          "ours_baseline",
+          "omlx_oq4e",
+          "omlx_oq3e",
+          "llama_iq2m"
+        ],
+        "llama_iq3xxs": [
+          "ours_move1_10240",
+          "ours_move1_9216",
+          "ours_baseline",
+          "omlx_oq4e"
+        ],
+        "llama_q2kxl": [
+          "ours_move1_10240",
+          "ours_move1_9216",
+          "ours_baseline",
+          "omlx_oq4e"
+        ],
+        "llama_iq2m": [
+          "ours_move1_10240",
+          "ours_move1_9216",
+          "ours_baseline",
+          "omlx_oq4e"
+        ],
+        "llama_iq2s": [
+          "ours_move1_10240",
+          "ours_move1_9216"
+        ],
+        "llama_iq2xs": [
+          "ours_move1_10240",
+          "ours_move1_9216",
+          "omlx_oq3e",
+          "llama_iq2s"
+        ],
+        "llama_iq2xxs": []
+      },
+      "sensitivity_oq4e_kl_0p03357": {
+        "ours_move1_10240": [],
+        "ours_move1_9216": [
+          "ours_move1_10240"
+        ],
+        "ours_baseline": [
+          "ours_move1_10240"
+        ],
+        "omlx_oq4e": [],
+        "omlx_oq3e": [
+          "ours_move1_10240",
+          "ours_move1_9216"
+        ],
+        "mlxvlm_oq3e": [
+          "ours_move1_10240",
+          "ours_move1_9216",
+          "ours_baseline",
+          "omlx_oq4e",
+          "omlx_oq3e",
+          "llama_iq2m"
+        ],
+        "llama_iq3xxs": [
+          "ours_move1_10240",
+          "ours_move1_9216",
+          "ours_baseline",
+          "omlx_oq4e"
+        ],
+        "llama_q2kxl": [
+          "ours_move1_10240",
+          "ours_move1_9216",
+          "ours_baseline",
+          "omlx_oq4e"
+        ],
+        "llama_iq2m": [
+          "ours_move1_10240",
+          "ours_move1_9216",
+          "ours_baseline",
+          "omlx_oq4e"
+        ],
+        "llama_iq2s": [
+          "ours_move1_10240",
+          "ours_move1_9216"
+        ],
+        "llama_iq2xs": [
+          "ours_move1_10240",
+          "ours_move1_9216",
+          "omlx_oq3e",
+          "llama_iq2s"
+        ],
+        "llama_iq2xxs": []
+      }
+    }
+  },
+  "cap_12gb": {
+    "rows": [
+      {
+        "id": "ours_move1_5120",
+        "cap": "12GB",
+        "engine": "ours",
+        "label": "Wolf Inference Move 1 (`plain @ 5120 MiB`)",
+        "decode_tok_s": {
+          "median": 11.73,
+          "min": 10.7,
+          "max": 12.55
+        },
+        "e2e_tok_s": {
+          "median": 9.49,
+          "min": null,
+          "max": null
+        },
+        "long_ledger_ttft_s": 11.34,
+        "long_ledger_prompt_tok_s": 238,
+        "peak_wired_mib": 19805,
+        "min_avail_mib": 1422,
+        "swap_delta_mib": -8,
+        "p2_s": 0.0,
+        "repeats": "1",
+        "kl": 0.03702884570418368,
+        "kl_ci95": [
+          0.02287,
+          0.05368
+        ],
+        "top1": 0.9531128928737751,
+        "kl_source": "m5_oq4e_mtp_kl_2442.json",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "ours_move1_spec_5120",
+        "cap": "12GB",
+        "engine": "ours",
+        "label": "Wolf Inference Move 1 (`spec @ 5120 MiB`)",
+        "decode_tok_s": {
+          "median": 8.41,
+          "min": 7.59,
+          "max": 9.34
+        },
+        "e2e_tok_s": {
+          "median": 6.96,
+          "min": null,
+          "max": null
+        },
+        "long_ledger_ttft_s": 12.37,
+        "long_ledger_prompt_tok_s": 218,
+        "peak_wired_mib": 20668,
+        "min_avail_mib": 785,
+        "swap_delta_mib": -48,
+        "p2_s": 74.2,
+        "repeats": "1",
+        "kl": 0.03702884570418368,
+        "kl_ci95": [
+          0.02287,
+          0.05368
+        ],
+        "top1": 0.9531128928737751,
+        "kl_source": "m5_oq4e_mtp_kl_2442.json",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "llama_q2kxl_12",
+        "cap": "12GB",
+        "engine": "llamacpp",
+        "label": "`llama.cpp` `UD-Q2_K_XL`",
+        "decode_tok_s": {
+          "median": 4.95,
+          "min": 4.23,
+          "max": 5.78
+        },
+        "e2e_tok_s": {
+          "median": 2.21,
+          "min": null,
+          "max": null
+        },
+        "long_ledger_ttft_s": 182.28,
+        "long_ledger_prompt_tok_s": null,
+        "peak_wired_mib": 15896,
+        "min_avail_mib": 1681,
+        "swap_delta_mib": 879,
+        "p2_s": 449.6,
+        "repeats": "1",
+        "kl": 0.05726,
+        "kl_ci95": [
+          0.0341,
+          0.0862
+        ],
+        "top1": 0.9384,
+        "kl_source": "docs/BENCHMARKS.md",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "llama_iq2xs_12",
+        "cap": "12GB",
+        "engine": "llamacpp",
+        "label": "`llama.cpp` `UD-IQ2_XS`",
+        "decode_tok_s": {
+          "median": 8.11,
+          "min": 7.07,
+          "max": 9.23
+        },
+        "e2e_tok_s": {
+          "median": 3.36,
+          "min": null,
+          "max": null
+        },
+        "long_ledger_ttft_s": 126.38,
+        "long_ledger_prompt_tok_s": null,
+        "peak_wired_mib": 15785,
+        "min_avail_mib": 1724,
+        "swap_delta_mib": 603,
+        "p2_s": 293.2,
+        "repeats": "1",
+        "kl": 0.10008,
+        "kl_ci95": [
+          0.0596,
+          0.1499
+        ],
+        "top1": 0.9186,
+        "kl_source": "docs/BENCHMARKS.md",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "llama_iq2xxs_12",
+        "cap": "12GB",
+        "engine": "llamacpp",
+        "label": "`llama.cpp` `UD-IQ2_XXS`",
+        "decode_tok_s": {
+          "median": 8.78,
+          "min": 7.3,
+          "max": 10.42
+        },
+        "e2e_tok_s": {
+          "median": 3.55,
+          "min": null,
+          "max": null
+        },
+        "long_ledger_ttft_s": 126.4,
+        "long_ledger_prompt_tok_s": null,
+        "peak_wired_mib": 15802,
+        "min_avail_mib": 1713,
+        "swap_delta_mib": 538,
+        "p2_s": 305.4,
+        "repeats": "1",
+        "kl": 0.12708,
+        "kl_ci95": [
+          0.0756,
+          0.1887
+        ],
+        "top1": 0.9133,
+        "kl_source": "docs/BENCHMARKS.md",
+        "row_source": "docs/BENCHMARKS.md"
+      }
+    ],
+    "failed": [
+      {
+        "id": "omlx_oq3e_12",
+        "label": "`jundot/omlx` `oQ3e-mtp`",
+        "outcome": "All 5 configurations failed (HTTP `507`)",
+        "kl": 0.07281,
+        "top1": 0.9316
+      },
+      {
+        "id": "llama_q4km_12",
+        "label": "`llama.cpp` `Q4_K_M` (default repack path)",
+        "outcome": "Watchdog kill on `-ngl 0` and `N=40` under default CPU repack (swap growth above `3,072` MiB)",
+        "kl": 0.03676,
+        "top1": 0.953
+      }
+    ],
+    "pending": [
+      {
+        "id": "splash_v180_q4km_12gb",
+        "label": "`incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe",
+        "state": "pending",
+        "tag": "[PENDING M4 RECEIPT]"
+      },
+      {
+        "id": "splash_v180_iq2_12gb",
+        "label": "`incoai/splash` `v1.8.0` `IQ2`, clean NVMe",
+        "state": "pending",
+        "tag": "[PENDING M4 RECEIPT]"
+      },
+      {
+        "id": "llamacpp_q4km_moecache_12gb",
+        "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`)",
+        "state": "pending",
+        "tag": "[PENDING M4 RECEIPT]"
+      }
+    ],
+    "frontier": {
+      "point_estimate": {
+        "ours_move1_5120": [],
+        "ours_move1_spec_5120": [
+          "ours_move1_5120"
+        ],
+        "llama_q2kxl_12": [
+          "ours_move1_5120",
+          "ours_move1_spec_5120"
+        ],
+        "llama_iq2xs_12": [
+          "ours_move1_5120",
+          "ours_move1_spec_5120"
+        ],
+        "llama_iq2xxs_12": [
+          "ours_move1_5120"
+        ]
+      }
+    }
+  },
+  "kl_2442": [
+    {
+      "id": "q4km",
+      "label": "`llama.cpp` / `ik_llama.cpp` `Q4_K_M`",
+      "engine": "llamacpp",
+      "kl": 0.03676,
+      "ci95": null,
+      "top1": 0.953,
+      "top1_ci95": null,
+      "gate_pass": true,
+      "source": "docs/BENCHMARKS.md",
+      "source_kind": "ledger",
+      "paired_vs_ours": null
+    },
+    {
+      "id": "ours",
+      "label": "Wolf Inference `pack_combo_v2` (Q4-class bitplane split)",
+      "engine": "ours",
+      "kl": 0.03702884570418368,
+      "ci95": [
+        0.02287,
+        0.05368
+      ],
+      "top1": 0.9531128928737751,
+      "top1_ci95": null,
+      "gate_pass": true,
+      "source": "m5_oq4e_mtp_kl_2442.json",
+      "source_kind": "receipt",
+      "paired_vs_ours": null
+    },
+    {
+      "id": "oq4e_m5",
+      "label": "`jundot/omlx` / MLX `oQ4e-mtp` (Q4-matched)",
+      "engine": "omlx",
+      "kl": 0.037883134965909934,
+      "ci95": [
+        0.022077200033018447,
+        0.057113366766126925
+      ],
+      "top1": 0.9589440216476162,
+      "top1_ci95": [
+        0.94111169053222,
+        0.9738982763773019
+      ],
+      "gate_pass": true,
+      "source": "m5_oq4e_mtp_kl_2442.json",
+      "source_kind": "receipt",
+      "paired_vs_ours": {
+        "delta": 0.0008542892617262515,
+        "ci": [
+          -0.005640866209349832,
+          0.008637683638852912
+        ]
+      }
+    },
+    {
+      "id": "iq3xxs",
+      "label": "`llama.cpp` `UD-IQ3_XXS`",
+      "engine": "llamacpp",
+      "kl": 0.04988,
+      "ci95": [
+        0.0316,
+        0.0727
+      ],
+      "top1": 0.9407,
+      "top1_ci95": null,
+      "gate_pass": true,
+      "source": "docs/BENCHMARKS.md",
+      "source_kind": "ledger",
+      "paired_vs_ours": null
+    },
+    {
+      "id": "q2kxl",
+      "label": "`llama.cpp` `UD-Q2_K_XL`",
+      "engine": "llamacpp",
+      "kl": 0.05726,
+      "ci95": [
+        0.0341,
+        0.0862
+      ],
+      "top1": 0.9384,
+      "top1_ci95": null,
+      "gate_pass": false,
+      "source": "docs/BENCHMARKS.md",
+      "source_kind": "ledger",
+      "paired_vs_ours": null
+    },
+    {
+      "id": "ora35",
+      "label": "`Ora` `3.5 bpw` (`15.5 GB`)",
+      "engine": "ora",
+      "kl": 0.06621,
+      "ci95": [
+        0.03802,
+        0.1008
+      ],
+      "top1": 0.9352,
+      "top1_ci95": null,
+      "gate_pass": false,
+      "source": "docs/COMPETITORS.md (secondary record)",
+      "source_kind": "secondary",
+      "paired_vs_ours": null
+    },
+    {
+      "id": "iq2m",
+      "label": "`llama.cpp` `UD-IQ2_M`",
+      "engine": "llamacpp",
+      "kl": 0.06716,
+      "ci95": [
+        0.0398,
+        0.1012
+      ],
+      "top1": 0.9337,
+      "top1_ci95": null,
+      "gate_pass": false,
+      "source": "docs/BENCHMARKS.md",
+      "source_kind": "ledger",
+      "paired_vs_ours": null
+    },
+    {
+      "id": "oq3e",
+      "label": "`jundot/omlx` / MLX `oQ3e-mtp`",
+      "engine": "omlx",
+      "kl": 0.07281,
+      "ci95": [
+        0.043,
+        0.10802
+      ],
+      "top1": 0.9316,
+      "top1_ci95": null,
+      "gate_pass": false,
+      "source": "m5_oq4e_mtp_kl_2442.json (comparison block)",
+      "source_kind": "receipt",
+      "paired_vs_ours": null
+    },
+    {
+      "id": "iq2s",
+      "label": "`llama.cpp` `UD-IQ2_S`",
+      "engine": "llamacpp",
+      "kl": 0.08736,
+      "ci95": [
+        0.053,
+        0.1297
+      ],
+      "top1": 0.9227,
+      "top1_ci95": null,
+      "gate_pass": false,
+      "source": "docs/BENCHMARKS.md",
+      "source_kind": "ledger",
+      "paired_vs_ours": null
+    },
+    {
+      "id": "iq2xs",
+      "label": "`llama.cpp` `UD-IQ2_XS`",
+      "engine": "llamacpp",
+      "kl": 0.10008,
+      "ci95": [
+        0.0596,
+        0.1499
+      ],
+      "top1": 0.9186,
+      "top1_ci95": null,
+      "gate_pass": false,
+      "source": "docs/BENCHMARKS.md",
+      "source_kind": "ledger",
+      "paired_vs_ours": null
+    },
+    {
+      "id": "lamq_14p0",
+      "label": "LookAtMyQuant `14.0GB` tier",
+      "engine": "lamq",
+      "kl": 0.10638605660157541,
+      "ci95": [
+        0.042251634945343,
+        0.197087622203282
+      ],
+      "top1": 0.9251245812243625,
+      "top1_ci95": [
+        0.8836886411865968,
+        0.958058064375412
+      ],
+      "gate_pass": false,
+      "source": "m5_lamq_14p0_kl_2442.json",
+      "source_kind": "receipt",
+      "paired_vs_ours": {
+        "delta": 0.06935721089739173,
+        "ci": [
+          0.017450786878496955,
+          0.1455212461440057
+        ]
+      }
+    },
+    {
+      "id": "lamq_split_stock",
+      "label": "LookAtMyQuant `3.5-17.1GB` split, `stock` router",
+      "engine": "lamq",
+      "kl": 0.12135782392342645,
+      "ci95": [
+        0.06148180550849708,
+        0.1961516810552432
+      ],
+      "top1": 0.9269841025526222,
+      "top1_ci95": [
+        0.8915989532036962,
+        0.9572287546537419
+      ],
+      "gate_pass": false,
+      "source": "m5_lamq_3p5split_stock_kl_2442.json",
+      "source_kind": "receipt",
+      "paired_vs_ours": {
+        "delta": 0.08432897821924273,
+        "ci": [
+          0.037337563502703924,
+          0.14361227226856388
+        ]
+      }
+    },
+    {
+      "id": "iq2xxs",
+      "label": "`llama.cpp` `UD-IQ2_XXS`",
+      "engine": "llamacpp",
+      "kl": 0.12708,
+      "ci95": [
+        0.0756,
+        0.1887
+      ],
+      "top1": 0.9133,
+      "top1_ci95": null,
+      "gate_pass": false,
+      "source": "docs/BENCHMARKS.md",
+      "source_kind": "ledger",
+      "paired_vs_ours": null
+    },
+    {
+      "id": "locals",
+      "label": "`Locals` MLX `mixed-3-4bit`",
+      "engine": "locals",
+      "kl": 0.1443046297444145,
+      "ci95": [
+        0.09364331998236922,
+        0.20459263233974864
+      ],
+      "top1": 0.9103411922665303,
+      "top1_ci95": null,
+      "gate_pass": false,
+      "source": "m4_p1_bakeoff_balloon8g.json",
+      "source_kind": "receipt",
+      "paired_vs_ours": null
+    },
+    {
+      "id": "ora26",
+      "label": "`Ora` `2.6 bpw` (`11.9 GB`)",
+      "engine": "ora",
+      "kl": 0.14615,
+      "ci95": [
+        0.08322,
+        0.22452
+      ],
+      "top1": 0.9111,
+      "top1_ci95": null,
+      "gate_pass": false,
+      "source": "docs/COMPETITORS.md (secondary record)",
+      "source_kind": "secondary",
+      "paired_vs_ours": null
+    },
+    {
+      "id": "lamq_split_fast",
+      "label": "LookAtMyQuant `3.5-17.1GB` split, `fast` router",
+      "engine": "lamq",
+      "kl": 0.319141575165905,
+      "ci95": [
+        0.17795374399012576,
+        0.4876542619949543
+      ],
+      "top1": 0.854114696604548,
+      "top1_ci95": [
+        0.7954090426057652,
+        0.9072535041118371
+      ],
+      "gate_pass": false,
+      "source": "m5_lamq_3p5split_fast_kl_2442.json",
+      "source_kind": "receipt",
+      "paired_vs_ours": {
+        "delta": 0.28211272946172133,
+        "ci": [
+          0.1537586623263893,
+          0.43566971240449054
+        ]
+      }
+    }
+  ],
+  "prefill": {
+    "long_ledger_tokens": 2693,
+    "progression_s": {
+      "baseline": 132.8,
+      "move1_streaming": 11.4,
+      "phase1_dense_projections": [
+        9.48,
+        9.57
+      ],
+      "phase3_dense_experts": 7.35
+    },
+    "ssd_read_gb": {
+      "before": 198.7,
+      "after": 9.81
+    },
+    "per_prompt": [
+      {
+        "prompt": "long_ledger",
+        "tokens": 2693,
+        "ttft_tile_s": [
+          11.44,
+          11.39
+        ],
+        "ttft_dense_s": [
+          7.33,
+          7.38
+        ]
+      },
+      {
+        "prompt": "long_registry",
+        "tokens": 913,
+        "ttft_tile_s": [
+          4.08,
+          4.08
+        ],
+        "ttft_dense_s": [
+          3.25,
+          3.16
+        ]
+      },
+      {
+        "prompt": "tool_event",
+        "tokens": 454,
+        "ttft_tile_s": [
+          2.65,
+          2.65
+        ],
+        "ttft_dense_s": [
+          2.36,
+          2.23
+        ]
+      },
+      {
+        "prompt": "tool_roundtrip",
+        "tokens": 437,
+        "ttft_tile_s": [
+          2.61,
+          2.58
+        ],
+        "ttft_dense_s": [
+          2.27,
+          2.31
+        ]
+      },
+      {
+        "prompt": "tool_weather",
+        "tokens": 424,
+        "ttft_tile_s": [
+          2.76,
+          2.78
+        ],
+        "ttft_dense_s": [
+          2.6,
+          2.46
+        ]
+      }
+    ],
+    "provenance": [
+      "m4_prefill_dense/summary_p3d.json",
+      "m4_prefill_dense/summary.json",
+      "m4_prefill_dense/README.md",
+      "docs/BENCHMARKS.md"
+    ]
+  },
+  "m1_8gb": {
+    "host": "MacBookPro17,1, 8 GiB, macOS 15.7.7",
+    "arms": [
+      {
+        "tag": "plain_3072__w8__r1",
+        "label": "plain, 3 GiB cache, 8 workers",
+        "dec": 2.79,
+        "e2e": 2.34,
+        "mb": 429,
+        "hit": 34.5,
+        "ttft": 11.5,
+        "foot": 2453,
+        "swap": 928
+      },
+      {
+        "tag": "plain_4096__w4__r1",
+        "label": "plain, 4 GiB cache, 4 workers",
+        "dec": 3.58,
+        "e2e": 2.9,
+        "mb": 302,
+        "hit": 54.0,
+        "ttft": 10.8,
+        "foot": 3477,
+        "swap": 868
+      },
+      {
+        "tag": "plain_4096__w8__r1",
+        "label": "plain, 4 GiB cache, 8 workers (run 1)",
+        "dec": 3.55,
+        "e2e": 2.88,
+        "mb": 302,
+        "hit": 54.0,
+        "ttft": 10.8,
+        "foot": 3477,
+        "swap": 884
+      },
+      {
+        "tag": "plain_4096__w8__r2",
+        "label": "plain, 4 GiB cache, 8 workers (run 2)",
+        "dec": 3.54,
+        "e2e": 2.84,
+        "mb": 302,
+        "hit": 54.0,
+        "ttft": 11.5,
+        "foot": 3477,
+        "swap": 627
+      },
+      {
+        "tag": "plain_5120__w8__r1",
+        "label": "plain, 5 GiB cache, 8 workers",
+        "dec": 4.0,
+        "e2e": 3.33,
+        "mb": 195,
+        "hit": 70.2,
+        "ttft": 8.4,
+        "foot": 4501,
+        "swap": 918
+      },
+      {
+        "tag": "plain_5632__w8__r1",
+        "label": "plain, 5.5 GiB cache, 8 workers",
+        "dec": 4.32,
+        "e2e": 3.56,
+        "mb": 172,
+        "hit": 73.8,
+        "ttft": 8.2,
+        "foot": 5014,
+        "swap": 1126
+      },
+      {
+        "tag": "spec_nomma_4096__w8__r1",
+        "label": "speculative (no MMA), 4 GiB cache, 8 workers (run 1)",
+        "dec": 2.33,
+        "e2e": 2.0,
+        "mb": 620,
+        "hit": 2.9,
+        "ttft": 13.2,
+        "foot": 3502,
+        "swap": 944
+      },
+      {
+        "tag": "spec_nomma_4096__w8__r2",
+        "label": "speculative (no MMA), 4 GiB cache, 8 workers (run 2)",
+        "dec": 2.22,
+        "e2e": 1.89,
+        "mb": 620,
+        "hit": 2.9,
+        "ttft": 14.3,
+        "foot": 3502,
+        "swap": 627
+      }
+    ],
+    "llama_cpp_q4_k_m_not_loaded": [
+      {
+        "name": "plain_cpumoe_r1",
+        "cfg": "`--cpu-moe`, mmap",
+        "swap": 8221,
+        "secs": 97,
+        "why": "swap"
+      },
+      {
+        "name": "plain_cpuonly_r1",
+        "cfg": "`-ngl 0`, mmap",
+        "swap": 8336,
+        "secs": 95,
+        "why": "swap"
+      },
+      {
+        "name": "plain_cpumoedio_r1",
+        "cfg": "`--cpu-moe --load-mode dio`",
+        "swap": 4759,
+        "secs": 14,
+        "why": "critical pressure"
+      },
+      {
+        "name": "plain_cpuonlydio_r1",
+        "cfg": "`-ngl 0 --load-mode dio`",
+        "swap": 4972,
+        "secs": 17,
+        "why": "critical pressure"
+      },
+      {
+        "name": "plain_cpumoelazy_r1",
+        "cfg": "`--cpu-moe --lazy-mode on`, mmap",
+        "swap": 8296,
+        "secs": 93,
+        "why": "swap"
+      }
+    ],
+    "layer_lru_pairs": [
+      {
+        "name": "held-out 4 GiB, run 1",
+        "global_gb": 638.4,
+        "layer_gb": 560.1,
+        "read_pct": -12.3,
+        "dec_g": 3.236,
+        "dec_l": 3.291,
+        "dec_pct": 1.7
+      },
+      {
+        "name": "held-out 4 GiB, run 2",
+        "global_gb": 638.4,
+        "layer_gb": 560.1,
+        "read_pct": -12.3,
+        "dec_g": 3.197,
+        "dec_l": 3.313,
+        "dec_pct": 3.6
+      },
+      {
+        "name": "native 4 GiB, run 1",
+        "global_gb": 241.3,
+        "layer_gb": 223.3,
+        "read_pct": -7.5,
+        "dec_g": 3.59,
+        "dec_l": 3.635,
+        "dec_pct": 1.2
+      },
+      {
+        "name": "native 4 GiB, run 2",
+        "global_gb": 241.3,
+        "layer_gb": 223.3,
+        "read_pct": -7.5,
+        "dec_g": 3.5,
+        "dec_l": 3.521,
+        "dec_pct": 0.6
+      },
+      {
+        "name": "held-out 3 GiB",
+        "global_gb": 738.7,
+        "layer_gb": 734.8,
+        "read_pct": -0.5,
+        "dec_g": 2.722,
+        "dec_l": 2.765,
+        "dec_pct": 1.6
+      },
+      {
+        "name": "native 3 GiB",
+        "global_gb": 343.4,
+        "layer_gb": 339.7,
+        "read_pct": -1.1,
+        "dec_g": 2.951,
+        "dec_l": 2.991,
+        "dec_pct": 1.4
+      }
+    ],
+    "provenance": [
+      "m1_8g/summary.json",
+      "m1_8g/README.md",
+      "m1_8g_llama_cpp/summary.json",
+      "m1_8g_llama_cpp/runs_dio/summary.json",
+      "m1_8g_layer_lru/README.md"
+    ]
+  },
+  "m5_resident": {
+    "host": "Apple M5 Pro, 64 GiB, fully resident",
+    "plain": {
+      "reps": 3,
+      "decode_tok_per_s_reps": [
+        44.245,
+        40.149,
+        39.239
+      ],
+      "decode_tok_per_s_median": 40.149,
+      "decode_tok_per_s_mean": 41.211,
+      "e2e_tok_per_s_reps": [
+        37.468,
+        33.822,
+        30.41
+      ],
+      "e2e_tok_per_s_median": 33.822,
+      "max_phys_footprint_mib_max": 19162.936065673828,
+      "all_exact_parity": true
+    },
+    "spec_dflash2_k4": {
+      "reps": 3,
+      "decode_tok_per_s_reps": [
+        39.711,
+        40.455,
+        29.577
+      ],
+      "decode_tok_per_s_median": 39.711,
+      "decode_tok_per_s_mean": 36.581,
+      "e2e_tok_per_s_reps": [
+        32.676,
+        26.713,
+        24.296
+      ],
+      "e2e_tok_per_s_median": 26.713,
+      "max_phys_footprint_mib_max": 19510.42071533203,
+      "all_exact_parity": true
+    },
+    "provenance": [
+      "m5_resident_ceiling.json"
+    ]
+  },
+  "derived_ratios": {
+    "16gb_vs_oq4e_decode": 1.92,
+    "16gb_vs_oq4e_e2e": 1.81,
+    "16gb_vs_oq3e_decode": 1.53,
+    "16gb_vs_oq3e_e2e": 1.5,
+    "16gb_vs_oq3e_kl": 1.97,
+    "16gb_vs_mlxvlm_decode": 3.23,
+    "16gb_vs_mlxvlm_e2e": 3.18,
+    "16gb_vs_iq2xxs_decode": 0.89,
+    "16gb_vs_iq2xxs_e2e": 1.35,
+    "16gb_vs_iq2xxs_kl": 3.43,
+    "16gb_move1_vs_baseline_e2e": 2.74,
+    "16gb_prefill_baseline_to_move1": 11.6,
+    "12gb_vs_iq2xxs_decode": 1.34,
+    "12gb_vs_iq2xxs_e2e": 2.67,
+    "12gb_spec_vs_plain_decode": 0.72,
+    "oq4e_kl_gap_to_ours_sealed": 0.00085,
+    "16gb_9216_vs_oq4e_decode": 1.76,
+    "16gb_9216_vs_oq4e_e2e": 1.68,
+    "16gb_iq2xxs_decode_over_ours": 1.12,
+    "16gb_move1_vs_oq4e_ttft_gap_s": 1.64,
+    "m1_8gb_footprint_gib_4gib_cache": 3.4,
+    "prefill_profiled_baseline_read_amplification": 11.1
+  },
+  "pending_arms": [
+    {
+      "id": "splash_v180_q4km_16gb",
+      "label": "`incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe",
+      "state": "pending",
+      "tag": "[PENDING M4 RECEIPT]",
+      "drop_in": "pending/splash_v180_q4km_16gb.json"
+    },
+    {
+      "id": "splash_v180_iq2_16gb",
+      "label": "`incoai/splash` `v1.8.0` `IQ2`, clean NVMe",
+      "state": "pending",
+      "tag": "[PENDING M4 RECEIPT]",
+      "drop_in": "pending/splash_v180_iq2_16gb.json"
+    },
+    {
+      "id": "llamacpp_q4km_moecache_16gb",
+      "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`)",
+      "state": "pending",
+      "tag": "[PENDING M4 RECEIPT]",
+      "drop_in": "pending/llamacpp_q4km_moecache_16gb.json"
+    },
+    {
+      "id": "splash_v180_q4km_12gb",
+      "label": "`incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe",
+      "state": "pending",
+      "tag": "[PENDING M4 RECEIPT]",
+      "drop_in": "pending/splash_v180_q4km_12gb.json"
+    },
+    {
+      "id": "splash_v180_iq2_12gb",
+      "label": "`incoai/splash` `v1.8.0` `IQ2`, clean NVMe",
+      "state": "pending",
+      "tag": "[PENDING M4 RECEIPT]",
+      "drop_in": "pending/splash_v180_iq2_12gb.json"
+    },
+    {
+      "id": "llamacpp_q4km_moecache_12gb",
+      "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`)",
+      "state": "pending",
+      "tag": "[PENDING M4 RECEIPT]",
+      "drop_in": "pending/llamacpp_q4km_moecache_12gb.json"
+    }
+  ],
+  "receipts_read": [
+    "m1_8g/plain_3072__w8__r1.json",
+    "m1_8g/plain_4096__w4__r1.json",
+    "m1_8g/plain_4096__w8__r1.json",
+    "m1_8g/plain_4096__w8__r2.json",
+    "m1_8g/plain_5120__w8__r1.json",
+    "m1_8g/plain_5632__w8__r1.json",
+    "m1_8g/spec_nomma_4096__w8__r1.json",
+    "m1_8g/spec_nomma_4096__w8__r2.json",
+    "m1_8g/summary.json",
+    "m1_8g_llama_cpp/runs_dio/summary.json",
+    "m1_8g_llama_cpp/summary.json",
+    "m4_p1_bakeoff_balloon8g.json",
+    "m4_prefill_dense/summary.json",
+    "m4_prefill_dense/summary_p3d.json",
+    "m5_lamq_14p0_kl_2442.json",
+    "m5_lamq_3p5split_fast_kl_2442.json",
+    "m5_lamq_3p5split_stock_kl_2442.json",
+    "m5_oq4e_mtp_kl_2442.json",
+    "m5_resident_ceiling.json"
+  ],
+  "known_reconciliations": [
+    {
+      "item": "oQ4e-mtp KL",
+      "sealed_receipt": 0.03788,
+      "earlier_ledger_value": 0.03357,
+      "handling": "tables use the sealed receipt; the earlier value is reported alongside and both are quality-matched to ours (paired CI spans zero)"
+    }
+  ],
+  "validation": {
+    "checks_total": 210,
+    "checks_failed": 0,
+    "checks": [
+      {
+        "check": "ours KL recomputed identically in all four M5 receipts",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "ours KL rounds to 0.03703",
+        "ok": true,
+        "detail": "0.03702884570418368"
+      },
+      {
+        "check": "ours Top-1 rounds to 95.31%",
+        "ok": true,
+        "detail": "0.9531128928737751"
+      },
+      {
+        "check": "ours KL CI matches ledger [0.02287, 0.05368]",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_oq4e_mtp_kl_2442.json: full 2,442 positions, 20 prompts, no non-finite rows",
+        "ok": true,
+        "detail": "positions_scored/full_2442"
+      },
+      {
+        "check": "m5_oq4e_mtp_kl_2442.json: prompts_scored == 20",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_oq4e_mtp_kl_2442.json: zero non-finite rows",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_oq4e_mtp_kl_2442.json: pack_combo reference identical",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_lamq_14p0_kl_2442.json: full 2,442 positions, 20 prompts, no non-finite rows",
+        "ok": true,
+        "detail": "positions_scored/full_2442"
+      },
+      {
+        "check": "m5_lamq_14p0_kl_2442.json: prompts_scored == 20",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_lamq_14p0_kl_2442.json: zero non-finite rows",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_lamq_14p0_kl_2442.json: pack_combo reference identical",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_lamq_3p5split_stock_kl_2442.json: full 2,442 positions, 20 prompts, no non-finite rows",
+        "ok": true,
+        "detail": "positions_scored/full_2442"
+      },
+      {
+        "check": "m5_lamq_3p5split_stock_kl_2442.json: prompts_scored == 20",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_lamq_3p5split_stock_kl_2442.json: zero non-finite rows",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_lamq_3p5split_stock_kl_2442.json: pack_combo reference identical",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_lamq_3p5split_fast_kl_2442.json: full 2,442 positions, 20 prompts, no non-finite rows",
+        "ok": true,
+        "detail": "positions_scored/full_2442"
+      },
+      {
+        "check": "m5_lamq_3p5split_fast_kl_2442.json: prompts_scored == 20",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_lamq_3p5split_fast_kl_2442.json: zero non-finite rows",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_lamq_3p5split_fast_kl_2442.json: pack_combo reference identical",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "m5_oq4e_mtp_kl_2442.json: paired delta equals point-estimate difference",
+        "ok": true,
+        "detail": "0.0008542892617262515 vs 0.0008542892617262529"
+      },
+      {
+        "check": "m5_lamq_14p0_kl_2442.json: paired delta equals point-estimate difference",
+        "ok": true,
+        "detail": "0.06935721089739173 vs 0.06935721089739172"
+      },
+      {
+        "check": "m5_lamq_3p5split_stock_kl_2442.json: paired delta equals point-estimate difference",
+        "ok": true,
+        "detail": "0.08432897821924273 vs 0.08432897821924276"
+      },
+      {
+        "check": "m5_lamq_3p5split_fast_kl_2442.json: paired delta equals point-estimate difference",
+        "ok": true,
+        "detail": "0.28211272946172133 vs 0.28211272946172133"
+      },
+      {
+        "check": "Locals receipt: 2,442 positions",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "Locals KL rounds to 0.14430",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "llama.cpp receipt out_ud_iq2_xxs_parity2_clean: N=8 at 8192 MiB balloon",
+        "ok": true,
+        "detail": "chosen=8 balloon=8192"
+      },
+      {
+        "check": "llama.cpp receipt out_ud_iq2_xs_r2: N=16 at 8192 MiB balloon",
+        "ok": true,
+        "detail": "chosen=16 balloon=8192"
+      },
+      {
+        "check": "llama.cpp receipt out_ud_iq3_xxs: N=32 at 8192 MiB balloon",
+        "ok": true,
+        "detail": "chosen=32 balloon=8192"
+      },
+      {
+        "check": "llama.cpp receipt out_ud_q2_k_xl_parity2: N=32 at 8192 MiB balloon",
+        "ok": true,
+        "detail": "chosen=32 balloon=8192"
+      },
+      {
+        "check": "llama.cpp receipt out_ud_iq2_m: N=24 at 8192 MiB balloon",
+        "ok": true,
+        "detail": "chosen=24 balloon=8192"
+      },
+      {
+        "check": "llama.cpp receipt out_ud_iq2_s: N=24 at 8192 MiB balloon",
+        "ok": true,
+        "detail": "chosen=24 balloon=8192"
+      },
+      {
+        "check": "llama.cpp Q4_K_M receipt: no stable arm at the 8192 MiB balloon",
+        "ok": true,
+        "detail": "3 sweep arms"
+      },
+      {
+        "check": "llama.cpp UD-IQ2_XXS clean receipt: repeat decode inside table range [27.39, 30.27]",
+        "ok": true,
+        "detail": "30.274"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: ours_move1_10240",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: ours_move1_10240",
+        "ok": true,
+        "detail": "11.4s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: ours_move1_10240",
+        "ok": true,
+        "detail": "0.03702884570418368"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: ours_move1_9216",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: ours_move1_9216",
+        "ok": true,
+        "detail": "11.3s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: ours_move1_9216",
+        "ok": true,
+        "detail": "0.03702884570418368"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: ours_baseline",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: ours_baseline",
+        "ok": true,
+        "detail": "132.8s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: ours_baseline",
+        "ok": true,
+        "detail": "0.03702884570418368"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: omlx_oq4e",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: omlx_oq4e",
+        "ok": true,
+        "detail": "9.76s"
+      },
+      {
+        "check": "oQ4e KL: ledger row carries the earlier measurement value 0.03357",
+        "ok": true,
+        "detail": "expected documented M4 value in BENCHMARKS.md"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: omlx_oq3e",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: omlx_oq3e",
+        "ok": true,
+        "detail": "9.58s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: omlx_oq3e",
+        "ok": true,
+        "detail": "0.07281"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: mlxvlm_oq3e",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: mlxvlm_oq3e",
+        "ok": true,
+        "detail": "40.78s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: mlxvlm_oq3e",
+        "ok": true,
+        "detail": "0.07281"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: llama_iq3xxs",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: llama_iq3xxs",
+        "ok": true,
+        "detail": "111.47s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: llama_iq3xxs",
+        "ok": true,
+        "detail": "0.04988"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: llama_q2kxl",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: llama_q2kxl",
+        "ok": true,
+        "detail": "95.32s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: llama_q2kxl",
+        "ok": true,
+        "detail": "0.05726"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: llama_iq2m",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: llama_iq2m",
+        "ok": true,
+        "detail": "72.29s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: llama_iq2m",
+        "ok": true,
+        "detail": "0.06716"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: llama_iq2s",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: llama_iq2s",
+        "ok": true,
+        "detail": "64.17s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: llama_iq2s",
+        "ok": true,
+        "detail": "0.08736"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: llama_iq2xs",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: llama_iq2xs",
+        "ok": true,
+        "detail": "49.12s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: llama_iq2xs",
+        "ok": true,
+        "detail": "0.10008"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: llama_iq2xxs",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: llama_iq2xxs",
+        "ok": true,
+        "detail": "31.41s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: llama_iq2xxs",
+        "ok": true,
+        "detail": "0.12708"
+      },
+      {
+        "check": "BENCHMARKS.md failed row present: llama_q4km_16",
+        "ok": true,
+        "detail": "`Q4_K_M` | Watchdog-killed"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: ours_move1_5120",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: ours_move1_5120",
+        "ok": true,
+        "detail": "11.34s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: ours_move1_5120",
+        "ok": true,
+        "detail": "0.03702884570418368"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: ours_move1_spec_5120",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: ours_move1_spec_5120",
+        "ok": true,
+        "detail": "12.37s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: ours_move1_spec_5120",
+        "ok": true,
+        "detail": "0.03702884570418368"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: llama_q2kxl_12",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: llama_q2kxl_12",
+        "ok": true,
+        "detail": "182.28s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: llama_q2kxl_12",
+        "ok": true,
+        "detail": "0.05726"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: llama_iq2xs_12",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: llama_iq2xs_12",
+        "ok": true,
+        "detail": "126.38s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: llama_iq2xs_12",
+        "ok": true,
+        "detail": "0.10008"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: llama_iq2xxs_12",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: llama_iq2xxs_12",
+        "ok": true,
+        "detail": "126.40s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: llama_iq2xxs_12",
+        "ok": true,
+        "detail": "0.12708"
+      },
+      {
+        "check": "BENCHMARKS.md failed row present: omlx_oq3e_12",
+        "ok": true,
+        "detail": "`jundot/omlx` `oQ3e-mtp` | Failed all 5"
+      },
+      {
+        "check": "BENCHMARKS.md failed row present: llama_q4km_12",
+        "ok": true,
+        "detail": "`llama.cpp` `Q4_K_M` | Watchdog-killed"
+      },
+      {
+        "check": "derived ratio 16gb_vs_oq4e_decode matches the documented ledger figure",
+        "ok": true,
+        "detail": "1.92 vs 1.92"
+      },
+      {
+        "check": "derived ratio 16gb_vs_oq4e_e2e matches the documented ledger figure",
+        "ok": true,
+        "detail": "1.81 vs 1.81"
+      },
+      {
+        "check": "derived ratio 16gb_vs_oq3e_decode matches the documented ledger figure",
+        "ok": true,
+        "detail": "1.53 vs 1.53"
+      },
+      {
+        "check": "derived ratio 16gb_vs_oq3e_e2e matches the documented ledger figure",
+        "ok": true,
+        "detail": "1.5 vs 1.5"
+      },
+      {
+        "check": "derived ratio 16gb_vs_oq3e_kl matches the documented ledger figure",
+        "ok": true,
+        "detail": "1.97 vs 1.97"
+      },
+      {
+        "check": "derived ratio 16gb_vs_mlxvlm_decode matches the documented ledger figure",
+        "ok": true,
+        "detail": "3.23 vs 3.23"
+      },
+      {
+        "check": "derived ratio 16gb_vs_mlxvlm_e2e matches the documented ledger figure",
+        "ok": true,
+        "detail": "3.18 vs 3.18"
+      },
+      {
+        "check": "derived ratio 16gb_vs_iq2xxs_e2e matches the documented ledger figure",
+        "ok": true,
+        "detail": "1.35 vs 1.35"
+      },
+      {
+        "check": "derived ratio 16gb_vs_iq2xxs_kl matches the documented ledger figure",
+        "ok": true,
+        "detail": "3.43 vs 3.43"
+      },
+      {
+        "check": "derived ratio 12gb_vs_iq2xxs_e2e matches the documented ledger figure",
+        "ok": true,
+        "detail": "2.67 vs 2.67"
+      },
+      {
+        "check": "16 GB sealed rows: Move 1 @ 10240 is non-dominated",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "16 GB sealed rows: Move 1 @ 10240 dominates oQ4e at the sealed KL",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "16 GB sealed rows: oQ4e is non-dominated if the earlier KL 0.03357 is used",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "16 GB sealed rows: frontier is Move 1 @ 10240 and UD-IQ2_XXS only",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "12 GB sealed rows: frontier is Move 1 plain @ 5120 only",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill receipt long_ledger: tokens",
+        "ok": true,
+        "detail": "2693"
+      },
+      {
+        "check": "prefill receipt long_ledger: tile TTFT matches README",
+        "ok": true,
+        "detail": "(11.44, 11.39) vs (11.44, 11.39)"
+      },
+      {
+        "check": "prefill receipt long_ledger: dense TTFT matches README",
+        "ok": true,
+        "detail": "(7.33, 7.38) vs (7.33, 7.38)"
+      },
+      {
+        "check": "prefill receipt long_ledger: output tokens identical",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill receipt long_registry: tokens",
+        "ok": true,
+        "detail": "913"
+      },
+      {
+        "check": "prefill receipt long_registry: tile TTFT matches README",
+        "ok": true,
+        "detail": "(4.08, 4.08) vs (4.08, 4.08)"
+      },
+      {
+        "check": "prefill receipt long_registry: dense TTFT matches README",
+        "ok": true,
+        "detail": "(3.25, 3.16) vs (3.25, 3.16)"
+      },
+      {
+        "check": "prefill receipt long_registry: output tokens identical",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill receipt tool_event: tokens",
+        "ok": true,
+        "detail": "454"
+      },
+      {
+        "check": "prefill receipt tool_event: tile TTFT matches README",
+        "ok": true,
+        "detail": "(2.65, 2.65) vs (2.65, 2.65)"
+      },
+      {
+        "check": "prefill receipt tool_event: dense TTFT matches README",
+        "ok": true,
+        "detail": "(2.36, 2.23) vs (2.36, 2.23)"
+      },
+      {
+        "check": "prefill receipt tool_event: output tokens identical",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill receipt tool_roundtrip: tokens",
+        "ok": true,
+        "detail": "437"
+      },
+      {
+        "check": "prefill receipt tool_roundtrip: tile TTFT matches README",
+        "ok": true,
+        "detail": "(2.61, 2.58) vs (2.61, 2.58)"
+      },
+      {
+        "check": "prefill receipt tool_roundtrip: dense TTFT matches README",
+        "ok": true,
+        "detail": "(2.27, 2.31) vs (2.27, 2.31)"
+      },
+      {
+        "check": "prefill receipt tool_roundtrip: output tokens identical",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill receipt tool_weather: tokens",
+        "ok": true,
+        "detail": "424"
+      },
+      {
+        "check": "prefill receipt tool_weather: tile TTFT matches README",
+        "ok": true,
+        "detail": "(2.76, 2.78) vs (2.76, 2.78)"
+      },
+      {
+        "check": "prefill receipt tool_weather: dense TTFT matches README",
+        "ok": true,
+        "detail": "(2.6, 2.46) vs (2.6, 2.46)"
+      },
+      {
+        "check": "prefill receipt tool_weather: output tokens identical",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill receipt: 20/20 prompts token-identical",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill: dense long_ledger mean rounds to 7.35 s",
+        "ok": true,
+        "detail": "7.3525"
+      },
+      {
+        "check": "prefill: tile long_ledger mean rounds to 11.4 s",
+        "ok": true,
+        "detail": "11.412500000000001"
+      },
+      {
+        "check": "prefill: Phase 1 only TTFT is 9.48, 9.57",
+        "ok": true,
+        "detail": "[9.481881416999999, 9.568815791999999]"
+      },
+      {
+        "check": "prefill: dense footprint +0.30 GiB",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 host is an 8 GiB MacBookPro17,1",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 plain_3072__w8__r1: complete, exit 0, token parity with reference",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 plain_3072__w8__r1: decode matches README",
+        "ok": true,
+        "detail": "2.792999133097512"
+      },
+      {
+        "check": "M1 plain_3072__w8__r1: MB/token matches README",
+        "ok": true,
+        "detail": "429.3"
+      },
+      {
+        "check": "M1 plain_3072__w8__r1: mean TTFT matches README",
+        "ok": true,
+        "detail": "11.51"
+      },
+      {
+        "check": "M1 plain_3072__w8__r1: footprint matches README",
+        "ok": true,
+        "detail": "2453"
+      },
+      {
+        "check": "M1 plain_4096__w4__r1: complete, exit 0, token parity with reference",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 plain_4096__w4__r1: decode matches README",
+        "ok": true,
+        "detail": "3.579920914598303"
+      },
+      {
+        "check": "M1 plain_4096__w4__r1: MB/token matches README",
+        "ok": true,
+        "detail": "301.6"
+      },
+      {
+        "check": "M1 plain_4096__w4__r1: mean TTFT matches README",
+        "ok": true,
+        "detail": "10.77"
+      },
+      {
+        "check": "M1 plain_4096__w4__r1: footprint matches README",
+        "ok": true,
+        "detail": "3477"
+      },
+      {
+        "check": "M1 plain_4096__w8__r1: complete, exit 0, token parity with reference",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 plain_4096__w8__r1: decode matches README",
+        "ok": true,
+        "detail": "3.546873299489006"
+      },
+      {
+        "check": "M1 plain_4096__w8__r1: MB/token matches README",
+        "ok": true,
+        "detail": "301.6"
+      },
+      {
+        "check": "M1 plain_4096__w8__r1: mean TTFT matches README",
+        "ok": true,
+        "detail": "10.83"
+      },
+      {
+        "check": "M1 plain_4096__w8__r1: footprint matches README",
+        "ok": true,
+        "detail": "3477"
+      },
+      {
+        "check": "M1 plain_4096__w8__r2: complete, exit 0, token parity with reference",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 plain_4096__w8__r2: decode matches README",
+        "ok": true,
+        "detail": "3.536719124273719"
+      },
+      {
+        "check": "M1 plain_4096__w8__r2: MB/token matches README",
+        "ok": true,
+        "detail": "301.6"
+      },
+      {
+        "check": "M1 plain_4096__w8__r2: mean TTFT matches README",
+        "ok": true,
+        "detail": "11.52"
+      },
+      {
+        "check": "M1 plain_4096__w8__r2: footprint matches README",
+        "ok": true,
+        "detail": "3477"
+      },
+      {
+        "check": "M1 plain_5120__w8__r1: complete, exit 0, token parity with reference",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 plain_5120__w8__r1: decode matches README",
+        "ok": true,
+        "detail": "4.001876970907526"
+      },
+      {
+        "check": "M1 plain_5120__w8__r1: MB/token matches README",
+        "ok": true,
+        "detail": "195.2"
+      },
+      {
+        "check": "M1 plain_5120__w8__r1: mean TTFT matches README",
+        "ok": true,
+        "detail": "8.36"
+      },
+      {
+        "check": "M1 plain_5120__w8__r1: footprint matches README",
+        "ok": true,
+        "detail": "4501"
+      },
+      {
+        "check": "M1 plain_5632__w8__r1: complete, exit 0, token parity with reference",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 plain_5632__w8__r1: decode matches README",
+        "ok": true,
+        "detail": "4.320199156608976"
+      },
+      {
+        "check": "M1 plain_5632__w8__r1: MB/token matches README",
+        "ok": true,
+        "detail": "171.7"
+      },
+      {
+        "check": "M1 plain_5632__w8__r1: mean TTFT matches README",
+        "ok": true,
+        "detail": "8.16"
+      },
+      {
+        "check": "M1 plain_5632__w8__r1: footprint matches README",
+        "ok": true,
+        "detail": "5014"
+      },
+      {
+        "check": "M1 spec_nomma_4096__w8__r1: complete, exit 0, token parity with reference",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 spec_nomma_4096__w8__r1: decode matches README",
+        "ok": true,
+        "detail": "2.333252662791424"
+      },
+      {
+        "check": "M1 spec_nomma_4096__w8__r1: MB/token matches README",
+        "ok": true,
+        "detail": "620.0"
+      },
+      {
+        "check": "M1 spec_nomma_4096__w8__r1: mean TTFT matches README",
+        "ok": true,
+        "detail": "13.24"
+      },
+      {
+        "check": "M1 spec_nomma_4096__w8__r1: footprint matches README",
+        "ok": true,
+        "detail": "3502"
+      },
+      {
+        "check": "M1 spec_nomma_4096__w8__r2: complete, exit 0, token parity with reference",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 spec_nomma_4096__w8__r2: decode matches README",
+        "ok": true,
+        "detail": "2.218322613627695"
+      },
+      {
+        "check": "M1 spec_nomma_4096__w8__r2: MB/token matches README",
+        "ok": true,
+        "detail": "620.0"
+      },
+      {
+        "check": "M1 spec_nomma_4096__w8__r2: mean TTFT matches README",
+        "ok": true,
+        "detail": "14.31"
+      },
+      {
+        "check": "M1 spec_nomma_4096__w8__r2: footprint matches README",
+        "ok": true,
+        "detail": "3502"
+      },
+      {
+        "check": "M1 llama.cpp plain_cpumoe_r1: not completed, zero turns",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 llama.cpp plain_cpumoe_r1: swap growth matches README",
+        "ok": true,
+        "detail": "pressure_level=2 swap_growth=8221 MiB free_disk=20.4 GiB"
+      },
+      {
+        "check": "M1 llama.cpp plain_cpuonly_r1: not completed, zero turns",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 llama.cpp plain_cpuonly_r1: swap growth matches README",
+        "ok": true,
+        "detail": "pressure_level=2 swap_growth=8336 MiB free_disk=18.4 GiB"
+      },
+      {
+        "check": "M1 llama.cpp plain_cpumoedio_r1: not completed, zero turns",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 llama.cpp plain_cpumoedio_r1: swap growth matches README",
+        "ok": true,
+        "detail": "pressure_level=4 swap_growth=4759 MiB free_disk=24.3 GiB"
+      },
+      {
+        "check": "M1 llama.cpp plain_cpuonlydio_r1: not completed, zero turns",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 llama.cpp plain_cpuonlydio_r1: swap growth matches README",
+        "ok": true,
+        "detail": "pressure_level=4 swap_growth=4972 MiB free_disk=23.4 GiB"
+      },
+      {
+        "check": "M1 llama.cpp plain_cpumoelazy_r1: not completed, zero turns",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M1 llama.cpp plain_cpumoelazy_r1: swap growth matches README",
+        "ok": true,
+        "detail": "pressure_level=2 swap_growth=8296 MiB free_disk=20.4 GiB"
+      },
+      {
+        "check": "layer LRU held-out 4 GiB, run 1: read change recomputes to -12.3%",
+        "ok": true,
+        "detail": "-12.27"
+      },
+      {
+        "check": "layer LRU held-out 4 GiB, run 1: decode change recomputes to +1.7% (source rounds unrounded tok/s)",
+        "ok": true,
+        "detail": "1.70"
+      },
+      {
+        "check": "layer LRU held-out 4 GiB, run 2: read change recomputes to -12.3%",
+        "ok": true,
+        "detail": "-12.27"
+      },
+      {
+        "check": "layer LRU held-out 4 GiB, run 2: decode change recomputes to +3.6% (source rounds unrounded tok/s)",
+        "ok": true,
+        "detail": "3.63"
+      },
+      {
+        "check": "layer LRU native 4 GiB, run 1: read change recomputes to -7.5%",
+        "ok": true,
+        "detail": "-7.46"
+      },
+      {
+        "check": "layer LRU native 4 GiB, run 1: decode change recomputes to +1.2% (source rounds unrounded tok/s)",
+        "ok": true,
+        "detail": "1.25"
+      },
+      {
+        "check": "layer LRU native 4 GiB, run 2: read change recomputes to -7.5%",
+        "ok": true,
+        "detail": "-7.46"
+      },
+      {
+        "check": "layer LRU native 4 GiB, run 2: decode change recomputes to +0.6% (source rounds unrounded tok/s)",
+        "ok": true,
+        "detail": "0.60"
+      },
+      {
+        "check": "layer LRU held-out 3 GiB: read change recomputes to -0.5%",
+        "ok": true,
+        "detail": "-0.53"
+      },
+      {
+        "check": "layer LRU held-out 3 GiB: decode change recomputes to +1.6% (source rounds unrounded tok/s)",
+        "ok": true,
+        "detail": "1.58"
+      },
+      {
+        "check": "layer LRU native 3 GiB: read change recomputes to -1.1%",
+        "ok": true,
+        "detail": "-1.08"
+      },
+      {
+        "check": "layer LRU native 3 GiB: decode change recomputes to +1.4% (source rounds unrounded tok/s)",
+        "ok": true,
+        "detail": "1.36"
+      },
+      {
+        "check": "layer LRU native 4 GiB repeat decode spread (3.590 vs 3.500) exceeds the single-pair gain",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M5 plain: three completed repeats, exact parity",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M5 plain: decode median recomputes",
+        "ok": true,
+        "detail": "40.149"
+      },
+      {
+        "check": "M5 plain: e2e median recomputes",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M5 plain: decode reps match aggregate",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M5 plain: footprint max matches aggregate",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M5 spec: three completed repeats, exact parity",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M5 spec: decode median recomputes",
+        "ok": true,
+        "detail": "39.711"
+      },
+      {
+        "check": "M5 spec: e2e median recomputes",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M5 spec: decode reps match aggregate",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M5 spec: footprint max matches aggregate",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "M5 host is a 64 GiB machine",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "profiled baseline read amplification rounds to 11.1x",
+        "ok": true,
+        "detail": "11.119"
+      },
+      {
+        "check": "SSD read reduction is about 20x",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "writeup: every decimal figure appears in generated tables or the documented allowlist",
+        "ok": true,
+        "detail": "unsourced: []"
+      },
+      {
+        "check": "writeup hygiene: no em dash",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "writeup hygiene: no absolute home path",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "writeup hygiene: no private hostname",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "writeup hygiene: no private hostname",
+        "ok": true,
+        "detail": ""
+      }
+    ],
+    "warnings": [
+      "oQ4e-mtp KL: sealed receipt 0.03788 vs ledger row 0.03357 (documented reconciliation); tables use the sealed receipt and report both"
+    ]
+  }
+}
