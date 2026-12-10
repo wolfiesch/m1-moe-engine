@@ -64,6 +64,15 @@ struct slab_adapt {
     unsigned attempts;                  /* madvise passes since the last shrink */
     q4_slab_capacity_stats stats;
 };
+/* Opt-in per-layer LRU (slab_set_layer_lru): allocated only when enabled so the default slab keeps its exact
+ * fixed budget charge. The slot array stays the one hard cap. A layer exceeds its quota only by taking a free
+ * slot, by borrowing when all of its own slots are pinned or loading, or through a prefetch (global victim). */
+struct slab_layer_lru {
+    uint32_t groups;
+    uint64_t evictions[3]; /* own layer; reclaimed from an over-quota layer; borrowed (global LRU) */
+    uint32_t slots[];      /* indexed slot count per key.layer */
+};
+
 
 struct q4_slab {
     const packfmt *pack;
@@ -89,18 +98,29 @@ struct q4_slab {
     q4_slab_prefetch_stats pf_stats;
     struct io_queue io_queue[LANE_COUNT];
     uint32_t gpu_free, gpu_free_count, gpu_limit;
+    unsigned worker_count;
     size_t buckets, ghost_buckets, io_pending;  /* io_pending includes queued and active reads */
     uint64_t ready_value, cpu_pins;
     atomic_int first_io_error; /* published by workers, independent of command records */
     bool stopping, no_app_lru;
+    struct slab_layer_lru *layer; /* NULL when per-layer LRU is off */
     size_t active_slots;       /* == sizes.slots unless pressure-adaptive; slots >= this are unused */
     struct slab_adapt adapt;
     pthread_mutex_t lock;
     pthread_cond_t io, changed;
-    unsigned worker_count;
     pthread_t workers[MAX_WORKERS];
 };
 
+/* Requires slab->lock when the slab is pressure-adaptive (active_slots moves). */
+static inline uint32_t slab_layer_quota(const q4_slab *s) {
+    const size_t quota = s->active_slots / s->layer->groups;
+    return quota ? (uint32_t)quota : 1;
+}
+static inline bool slab_layer_lru_bytes(uint32_t groups, uint64_t *out) {
+    uint64_t array;
+    return !__builtin_mul_overflow((uint64_t)groups, (uint64_t)sizeof(uint32_t), &array) &&
+           !__builtin_add_overflow((uint64_t)sizeof(struct slab_layer_lru), array, out);
+}
 static inline unsigned slab_workers(const q4_slab_options *o) {
     return o->io_workers ? o->io_workers : DEFAULT_WORKERS;
 }
@@ -124,6 +144,10 @@ int slab_plan(const q4_slab_options *options, uint64_t stride, uint64_t hi_strid
 int slab_create(const packfmt *pack, id<MTLDevice> device, const q4_slab_options *options,
                 uint64_t stride, uint64_t hi_stride, uint64_t slot_limit, bool no_app_lru,
                 q4_slab **out);
+/* Before the first acquire: equal slot quota per key.layer; every key.layer must be below groups. */
+int slab_set_layer_lru(q4_slab *s, uint32_t groups);
+/* Requires slab->lock: whether the key holds a slot in any state. */
+bool slab_has_key_locked(const q4_slab *s, struct expert_key key);
 id<MTLBuffer> slab_alloc_buffer(id<MTLDevice> device, size_t length, int *error);
 int slab_pread(int fd, void *dst, size_t bytes, uint64_t offset, struct slab_io_account *account);
 int slab_nocache(int fd);
