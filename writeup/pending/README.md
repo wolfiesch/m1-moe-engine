@@ -1,6 +1,6 @@
 # Pending arm drop-ins
 
-Rival arms still running on M4 (`Splash v1.8.0` on clean NVMe for `Q4_K_M` and `IQ2`, and the `12 GB` arm of `llama.cpp` `Q4_K_M` using `--no-repack --load-mode mmap` with `--moe-cache-mib`). Their rows render as `[PENDING M4 RECEIPT]` until a file named after the arm id lands in this directory. Then one command refreshes every table and the ledger:
+Rival arms still pending on M4 (`Splash v1.8.0` on clean NVMe for `Q4_K_M` and `IQ2`, and a scored `llama.cpp` `Q4_K_M` run using `--no-repack --load-mode mmap` without `--moe-cache-mib`). Their rows render as `[PENDING M4 RECEIPT]` until a file named after the arm id lands in this directory. Then one command refreshes every table and the ledger:
 
     python3 build_tables.py
 

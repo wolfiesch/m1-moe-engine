@@ -1,16 +1,16 @@
 # Wolf Inference: Qwen4-35B-A3B with less RAM than the model
 
-Wolf Inference is a native Metal engine for one job: running `Qwen4-35B-A3B` at Q4-class quality on Apple Silicon Macs whose RAM is smaller than the model. On a `24 GB` M4 Pro emulating a `16 GB` Mac it decodes at `25.93` tok/s and finishes a full turn at `18.45` tok/s end to end, at a BF16 KL of `0.03703`. Under a `12 GB` cap it runs at `11.73` tok/s while default-path `Q4_K_M` rivals failed to complete (a `--no-repack` `llama.cpp` retry is pending). On a real `8 GB` M1 it serves the model at `3.55` tok/s inside a `3,477` MiB footprint.
+Wolf Inference is a native Metal engine for one job: running `Qwen4-35B-A3B` at Q4-class quality on Apple Silicon Macs whose RAM is smaller than the model. On a `24 GB` M4 Pro emulating a `16 GB` Mac it decodes at `25.93` tok/s and finishes a full turn at `18.45` tok/s end to end, at a BF16 KL of `0.03703`. Under a `12 GB` cap it runs at `11.73` tok/s, `7.52x` the decode rate of the one `Q4_K_M` rival that completed there (`llama.cpp` with `--no-repack` and an expert cache). On a real `8 GB` M1 it serves the model at `3.55` tok/s inside a `3,477` MiB footprint.
 
 ## Summary
 
 - **`16 GB` cap.** The speed-at-quality frontier holds three engines: Wolf Inference, `llama.cpp` `UD-IQ2_XXS`, and `llama.cpp` `Q4_K_M` with `--moe-cache-mib`. Against the Q4-matched `oQ4e-mtp` build served by `oMLX`, Wolf Inference leads `1.92x` on decode and `1.81x` end to end. Against `mlx-vlm` expert offload it leads `3.23x` and `3.18x`. `UD-IQ2_XXS` decodes `1.12x` faster than us at `3.43x` our KL and `0.74x` our end-to-end rate.[^1] `Q4_K_M` with `--moe-cache-mib` matches our quality, and Wolf Inference leads it `12.23x` on decode and `14.19x` end to end.[^9]
-- **`12 GB` cap.** Among completed receipts, Wolf Inference is the only engine at Q4-class quality; default-repack `llama.cpp` `Q4_K_M` failed during load, and a `--no-repack --load-mode mmap` retry with `--moe-cache-mib` is pending. The best completed rival of any quality, `UD-IQ2_XXS` on CPU, reaches `8.78` tok/s decode and `3.55` tok/s end to end, which puts us at `1.34x` and `2.67x`.
+- **`12 GB` cap.** `llama.cpp` `Q4_K_M` completed a scored run on the `--no-repack --load-mode mmap` path with `--moe-cache-mib 2048`; the default repack path failed during load. That arm matches our quality, and Wolf Inference leads it `7.52x` on decode and `8.79x` end to end.[^10] The fastest completed `2-bit` class rival, `UD-IQ2_XXS` on CPU, reaches `8.78` tok/s decode and `3.55` tok/s end to end, which puts us at `1.34x` and `2.67x`.
 - **Prompt processing.** Time to first token on a 2,693-token prompt fell from `132.8 s` to `11.4 s` to `7.35 s` across three changes.
 - **Quality.** Sixteen engine and quant variants were scored against the BF16 model on the same 2,442 token positions. Four meet the `0.055` KL gate: Wolf Inference, `oQ4e-mtp`, `Q4_K_M`, and `UD-IQ3_XXS`.
 - **`8 GB` M1.** Five default-repack configurations of `llama.cpp` `Q4_K_M` never finished loading on the same machine (`--no-repack` was not tested on the M1). Wolf Inference completed every turn, token for token identical to the reference.
 
-One rival family is still running on M4 and renders as `[PENDING M4 RECEIPT]` below: `Splash v1.8.0` on a clean NVMe volume (`Q4_K_M` and `IQ2` targets at `16 GB` and `12 GB`). The `12 GB` arm of `llama.cpp` `Q4_K_M` using `--no-repack --load-mode mmap` with `--moe-cache-mib` (which avoids the default CPU repack memory spike) is also still running; its `16 GB` arm is in the tables. We claim a lead over the engines in the completed tables, and the pending arms will extend those tables when their receipts land.
+Two arms are still pending and render as `[PENDING M4 RECEIPT]` below: `Splash v1.8.0` on a clean NVMe volume (`Q4_K_M` and `IQ2` targets at `16 GB` and `12 GB`), and a scored `llama.cpp` `Q4_K_M` run on the `--no-repack --load-mode mmap` path without `--moe-cache-mib` (which avoids the default CPU repack memory spike). Short probes suggest that path runs more than 2x faster than the expert-cache rows, so the expert-cache rows are not `llama.cpp`'s best configuration.[^9] We claim a lead over the engines in the completed tables, and the pending arms will extend those tables when their receipts land.
 
 ## Where this competes
 
@@ -38,6 +38,7 @@ All capped results come from a `Mac16,8` (M4 Pro, `24 GB`, macOS 26.6.2). A wire
 | `Splash v1.8.0` `Q4_K_M`, clean NVMe | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
 | `Splash v1.8.0` `IQ2`, clean NVMe | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib 256`) | 0.03676 | 2.12 [2.11, 2.26] | 1.30 [1.22, 1.39] | 197.67 s |
+| `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache) | 0.03676 | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
 
 Decode and end-to-end figures are medians with `[min, max]` over three clean repeats where the range appears.[^2] The remaining `llama.cpp` quants (`UD-Q2_K_XL`, `UD-IQ2_M`, `UD-IQ2_S`) sit below and to the left of Wolf Inference on all three axes and are in `generated/tables.md`.
 
@@ -58,9 +59,10 @@ Before Move 1 the same engine ran at `25.70` tok/s decode and `6.74` tok/s end t
 | `llama.cpp` `Q4_K_M` (default repack path) | `-ngl 0` and `N=40` | 0.03676 | **Failed** (swap) | **Failed** | n/a |
 | `Splash v1.8.0` `Q4_K_M`, clean NVMe | clean NVMe | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
 | `Splash v1.8.0` `IQ2`, clean NVMe | clean NVMe | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
-| `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`) | retry | 0.03676 | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
+| `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib 2048`) | one repeat | 0.03676 | 1.56 | 1.08 | 196.38 s |
+| `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache) | pending | 0.03676 | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
 
-Among completed receipts, Wolf Inference stands alone on the `12 GB` frontier, pending the `--no-repack` `llama.cpp` and `Splash` receipts. The best completed rival gives up `3.43x` in KL and still runs `2.67x` slower end to end. Ours ran with `1,422 MiB` of free plus inactive memory, zero seconds at pressure level 2, and a swap delta of `-8 MiB`.
+Two engines sit on the `12 GB` frontier among completed receipts: Wolf Inference and `llama.cpp` `Q4_K_M` with `--moe-cache-mib 2048`, which is there only because its KL is `0.00027` below ours. Against it we lead `7.52x` on decode and `8.79x` end to end, with a `long_ledger` time to first token of `11.34 s` against `196.38 s`. The fastest completed `2-bit` class rival gives up `3.43x` in KL and still runs `2.67x` slower end to end. Ours ran with `1,422 MiB` of free plus inactive memory, zero seconds at pressure level 2, and a swap delta of `-8 MiB`.
 
 ## Quality gate
 
@@ -129,7 +131,7 @@ Decode speed tracks the cache hit rate. Doubling the hit rate from `34.5%` to `7
 ## Scope and open arms
 
 - **Machine.** Capped results are from an M4 Pro with an emulated cap. The real `8 GB` result is an M1. The M5 Pro result is the fully resident ceiling and is a context number for scale. Engines that depend on the M5 matrix units are outside the M4 comparison.
-- **Pending arms.** `Splash v1.8.0` on a clean NVMe volume (`Q4_K_M` and `IQ2` targets at `16 GB` and `12 GB`) and the `12 GB` arm of `llama.cpp` `Q4_K_M` with `--no-repack --load-mode mmap` and `--moe-cache-mib` are the top-tier rivals without sealed receipts yet. Both run under the same balloon, watchdog, prompts, and 2,442-position KL harness, and their rows render as `[PENDING M4 RECEIPT]` until receipts land.
+- **Pending arms.** `Splash v1.8.0` on a clean NVMe volume (`Q4_K_M` and `IQ2` targets at `16 GB` and `12 GB`) and a scored `llama.cpp` `Q4_K_M` run with `--no-repack --load-mode mmap` and no expert cache at both caps are the top-tier rivals without sealed receipts yet. Both run under the same balloon, watchdog, prompts, and 2,442-position KL harness, and their rows render as `[PENDING M4 RECEIPT]` until receipts land.
 - **Quality-only rivals.** LookAtMyQuant and `Ora` are scored for KL, and all but `Ora` `3.5 bpw` have receipts in this set (the `Ora` figures are a secondary record). Their speed arms are not measured here.[^8]
 
 ## Appendix A: methodology
@@ -166,4 +168,6 @@ Decode speed tracks the cache hit rate. Doubling the hit rate from `34.5%` to `7
 
 [^8]: The `Ora` `2.6` and `3.5 bpw` KL figures come from a secondary record without a receipt in this set. Their KL already places both outside Q4-class quality, so a speed result could add a point to the lower-quality part of the frontier and cannot change the Q4-class ranking.
 
-[^9]: `Q4_K_M` with `--moe-cache-mib 256` sits on the frontier only because its KL (`0.03676`) is `0.00027` below ours (`0.03703`), well inside our 95% interval of `[0.02287, 0.05368]`. Its decode (`2.12` tok/s), end-to-end rate (`1.30`), and `long_ledger` time to first token (`197.67 s` against our `11.4 s`) are the median of three stable runs. It spent up to `1534.4 s` of a run at VM pressure level 2, and was never killed by the watchdog.
+[^9]: `Q4_K_M` with `--moe-cache-mib 256` sits on the frontier only because its KL (`0.03676`) is `0.00027` below ours (`0.03703`), well inside our 95% interval of `[0.02287, 0.05368]`. Its decode (`2.12` tok/s), end-to-end rate (`1.30`), and `long_ledger` time to first token (`197.67 s` against our `11.4 s`) are the median of three stable runs. It spent up to `1534.4 s` of a run at VM pressure level 2, and was never killed by the watchdog. A two-prompt probe of the same path without `--moe-cache-mib` ran more than 2x faster at both caps; probes are too short to publish as rows, so the scored no-cache run is listed as pending.
+
+[^10]: The `12 GB` `--moe-cache-mib 2048` row is a single stable run; repeats were cut to free the M4 for other work. It spent `1996.8 s` at VM pressure level 2, grew swap by `1,893 MiB` against the `3,072 MiB` watchdog limit, and bottomed out at `564 MiB` of free plus inactive memory against the `512 MiB` kill line. The `--moe-cache-mib 4096` point at this cap was killed by the watchdog at pressure level 4.

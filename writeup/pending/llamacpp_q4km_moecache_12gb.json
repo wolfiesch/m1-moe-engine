@@ -1,0 +1,13 @@
+{
+  "receipt": "cap12g_gen20_cache2048_r1_receipt.json (llama.cpp c09e86b)",
+  "repeats": 1,
+  "config": "`--moe-cache-mib 2048`, `--n-cpu-moe 40`; one repeat (shortened to free the M4); `4096` watchdog-killed",
+  "decode_tok_s": 1.56,
+  "e2e_tok_s": 1.08,
+  "long_ledger_ttft_s": 196.38,
+  "long_ledger_ptps": 14,
+  "peak_wired_mib": 20878,
+  "min_avail_mib": 564,
+  "swap_delta_mib": 1893,
+  "p2_s": 1996.8
+}

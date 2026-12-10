@@ -236,6 +236,8 @@ PENDING_16 = [
          kl="splash_iq2", expect_note="KL and speed arm pending on clean NVMe"),
     dict(id="llamacpp_q4km_moecache_16gb", label="`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`)",
          engine="llamacpp", kl="q4km", expect_note="Q4_K_M KL is already measured; scored gen20 speed arm pending"),
+    dict(id="llamacpp_q4km_norepack_16gb", label="`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache)",
+         engine="llamacpp", kl="q4km", expect_note="Q4_K_M KL is already measured; scored gen20 speed arm without --moe-cache-mib pending"),
 ]
 
 ROWS_12 = [
@@ -270,6 +272,8 @@ PENDING_12 = [
          kl="splash_iq2", expect_note="KL and speed arm pending on clean NVMe"),
     dict(id="llamacpp_q4km_moecache_12gb", label="`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`)",
          engine="llamacpp", kl="q4km", expect_note="Q4_K_M KL is already measured; 12 GB speed arm pending"),
+    dict(id="llamacpp_q4km_norepack_12gb", label="`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache)",
+         engine="llamacpp", kl="q4km", expect_note="Q4_K_M KL is already measured; scored gen20 speed arm without --moe-cache-mib pending"),
 ]
 
 SHORT = {"ours_move1_10240": "Wolf Inference Move 1 @ 10240", "ours_move1_5120": "Wolf Inference Move 1 @ 5120",
@@ -814,23 +818,27 @@ def main(argv=None) -> int:
               f"`{derived['16gb_9216_vs_oq4e_e2e']:.2f}x` end-to-end.")
     md.append(f"- `UD-IQ2_XXS` decode over Move 1 @ 10240: `{derived['16gb_iq2xxs_decode_over_ours']:.2f}x`, at `{derived['16gb_vs_iq2xxs_kl']:.2f}x` the KL "
               f"and `{R16['llama_iq2xxs']['e2e'][0] / o['e2e'][0]:.2f}x` the end-to-end rate.\n")
-    for x in pending16:
-        if x["status"] != "filled":
-            continue
-        dec_x = derived[f"16gb_vs_{x['id']}_decode"] = ratio(o["dec"][0], x["dec"][0])
-        e2e_x = derived[f"16gb_vs_{x['id']}_e2e"] = ratio(o["e2e"][0], x["e2e"][0])
-        gap = derived[f"16gb_{x['id']}_kl_gap_to_ours"] = r(kl_reg["ours"]["kl"] - kl_reg[x["kl"]]["kl"], 5)
-        md.append(f"- Move 1 @ 10240 versus {x['label']}: `{dec_x:.2f}x` decode, `{e2e_x:.2f}x` end-to-end; "
-                  f"its KL is `{gap:.5f}` below ours.\n")
+    def pending_ratios(cap, ours_row, ours_label, pend):
+        for x in pend:
+            if x["status"] != "filled":
+                continue
+            dec_x = derived[f"{cap}gb_vs_{x['id']}_decode"] = ratio(ours_row["dec"][0], x["dec"][0])
+            e2e_x = derived[f"{cap}gb_vs_{x['id']}_e2e"] = ratio(ours_row["e2e"][0], x["e2e"][0])
+            gap = derived[f"{cap}gb_{x['id']}_kl_gap_to_ours"] = r(kl_reg["ours"]["kl"] - kl_reg[x["kl"]]["kl"], 5)
+            md.append(f"- {ours_label} versus {x['label']}: `{dec_x:.2f}x` decode, `{e2e_x:.2f}x` end-to-end; "
+                      f"its KL is `{gap:.5f}` below ours.\n")
+
+    pending_ratios(16, o, "Move 1 @ 10240", pending16)
     md.append("## 2. `12 GB` cap: blowout\n")
     md.append(render_cap("12", ROWS_12, FAILED_12, pending12, kl_reg, par12, None, cfg_col=True))
     md.append("")
     front12 = [x for x in ROWS_12 + pending12 if x["id"] in par12 and not par12[x["id"]]]
     md.append("Frontier members: " + ", ".join(x["label"].replace("**", "") for x in front12) + ".\n")
     md.append(f"At `12 GB` Move 1 plain runs `{derived['12gb_vs_iq2xxs_decode']:.2f}x` the decode and "
-              f"`{derived['12gb_vs_iq2xxs_e2e']:.2f}x` the end-to-end rate of the best rival that runs at all "
+              f"`{derived['12gb_vs_iq2xxs_e2e']:.2f}x` the end-to-end rate of the fastest completed `2-bit` class rival "
               f"(`UD-IQ2_XXS`, CPU only), at `{kl_reg['iq2xxs']['kl'] / kl_reg['ours']['kl']:.2f}x` lower KL. "
               f"Speculative decode at this cap runs at `{derived['12gb_spec_vs_plain_decode']:.2f}x` the plain decode rate.\n")
+    pending_ratios(12, R12["ours_move1_5120"], "Move 1 plain @ 5120", pending12)
 
     md.append("## 3. Quality gate: exact 2,442-position BF16 KL, all measured engines\n")
     md.append(f"Gate: macro KL <= {KL_GATE}. Receipts are 10k-prompt bootstrap, seed 0, 95% CI. "
