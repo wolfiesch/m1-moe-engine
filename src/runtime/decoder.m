@@ -398,6 +398,9 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
          (options.noAppLRU && options.wholeExpertLRU))) {
         reject(error,@"Choose one demand cache control with an unseeded lockstep exact target and no self-draft"); return nil;
     }
+    if (options.perLayerLRU && !options.wholeExpertLRU) {
+        reject(error,@"Per-layer LRU requires whole-expert LRU"); return nil;
+    }
     if (options.wholePrefetch > Q4DecoderWholePrefetchLookaheadRemix ||
         (options.wholePrefetch && !options.wholeExpertLRU) ||
         options.wholePrefetchDepth > Q4_WHOLE_PREFETCH_MAX_DEPTH || options.wholePrefetchTopK > Q4_ROUTER_K ||
@@ -489,6 +492,7 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
             .pressure_adapt = (bool)options.pressureAdapt,
         }, .commands = 64, .allow_os_cache = (bool)options.allowOSCache,
             .no_app_lru = (bool)options.noAppLRU, .whole_expert_lru = (bool)options.wholeExpertLRU,
+            .per_layer_lru = (bool)options.perLayerLRU,
             .inflight_slots = (size_t)_configuredTileLimit * Q4_ROUTER_K};
         int status = q4_bitcache_open(path.fileSystemRepresentation,splitPath.fileSystemRepresentation,device,&cacheOptions,&_cache);
         if (status) { cache_error(error,@"Opening complete split cache",status); return nil; }
@@ -663,6 +667,13 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
         .split_low_bytes = _cacheSize.low.slab_bytes, .split_low_slots = _cacheSize.low.slots,
         .split_cache_charged_bytes = _cacheSize.low.reserved_bytes + _cacheSize.low.metadata_bytes + _cacheSize.low.slab_bytes,
     };
+    if (_cache) {
+        const q4_bitcache_layer_lru layers = q4_bitcache_get_layer_lru(_cache);
+        out->split_layer_quota = layers.quota;
+        out->split_layer_evictions[0] = layers.own;
+        out->split_layer_evictions[1] = layers.reclaimed;
+        out->split_layer_evictions[2] = layers.borrowed;
+    }
     return YES;
 }
 - (BOOL)getSplitDemandCountsHits:(uint64_t *)hits fills:(uint64_t *)fills {

@@ -78,6 +78,7 @@ typedef struct {
     BOOL allowOSCache;              /* split mode: omit F_NOCACHE(1) so OS unified buffer cache participates */
     BOOL noAppLRU;                  /* lockstep exact: retain low slots only while the routed tile uses them */
     BOOL wholeExpertLRU;            /* lockstep exact: cache paired high/low slots rather than resident high */
+    BOOL perLayerLRU;               /* with wholeExpertLRU: equal slot quota per layer, same total slot count */
     /* Opt-in, requires wholeExpertLRU; zero fields select the default in parentheses. */
     Q4DecoderWholePrefetch wholePrefetch;
     uint32_t wholePrefetchDepth;      /* layers ahead, 1..4 (1) */
@@ -150,6 +151,7 @@ typedef struct {
 typedef struct {
     uint64_t metal_allocated_bytes, process_phys_footprint_bytes;
     uint64_t split_high_bytes, split_low_bytes, split_cache_charged_bytes, split_low_slots;
+    uint64_t split_layer_quota, split_layer_evictions[3]; /* perLayerLRU: quota; own, reclaimed, borrowed evictions */
     uint64_t prefix_checkpoint_bytes;
     uint64_t heavy_rollback_bytes;  /* Delta rollback arena covered by the base state reserve */
     BOOL process_phys_footprint_available;

@@ -329,6 +329,9 @@ static NSDictionary *target_profile_dict(const q4_decoder_profile *p, const q4_d
              @"split_rank_misses":@[@(p->split_rank_misses[0]), @(p->split_rank_misses[1]), @(p->split_rank_misses[2]), @(p->split_rank_misses[3]),
                                      @(p->split_rank_misses[4]), @(p->split_rank_misses[5]), @(p->split_rank_misses[6]), @(p->split_rank_misses[7])],
              @"split_low_slots":@(memory->split_low_slots), @"split_charged_bytes":@(memory->split_cache_charged_bytes),
+             @"split_layer_quota":@(memory->split_layer_quota),
+             @"split_layer_evictions":@{@"own":@(memory->split_layer_evictions[0]), @"reclaimed":@(memory->split_layer_evictions[1]),
+                                        @"borrowed":@(memory->split_layer_evictions[2])},
              @"low_io_join_ns":@(p->cache_join_ns),
              @"deferred_forward_buffers":@(p->deferred_buffers), @"cpu_ple_join_ns":@(p->ple_join_ns),
              @"gpu_elapsed_ns":@(p->gpu_elapsed_ns), @"gpu_host_wait_ns":@(p->gpu_host_wait_ns),
@@ -493,7 +496,7 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma | --target-trunk-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB|auto] [--target-no-app-lru | --target-whole-expert-lru [--target-whole-prefetch off|lookahead|lookahead-remix [--target-whole-prefetch-depth 1..4] [--target-whole-prefetch-max-live N] [--target-whole-prefetch-bg-workers N] [--target-whole-prefetch-max-rows N] [--target-whole-prefetch-topk 1..8]]] [--target-allow-os-cache] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--target-pressure-adapt [--target-pressure-warn-fraction F] [--target-pressure-floor-slots N] [--target-pressure-regrow-step F] [--target-pressure-regrow-interval S] [--target-pressure-script SEC:LEVEL,#TILE:LEVEL,..]] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma | --target-trunk-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB|auto] [--target-no-app-lru | --target-whole-expert-lru [--target-layer-lru] [--target-whole-prefetch off|lookahead|lookahead-remix [--target-whole-prefetch-depth 1..4] [--target-whole-prefetch-max-live N] [--target-whole-prefetch-bg-workers N] [--target-whole-prefetch-max-rows N] [--target-whole-prefetch-topk 1..8]]] [--target-allow-os-cache] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--target-pressure-adapt [--target-pressure-warn-fraction F] [--target-pressure-floor-slots N] [--target-pressure-regrow-step F] [--target-pressure-regrow-interval S] [--target-pressure-script SEC:LEVEL,#TILE:LEVEL,..]] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
@@ -595,6 +598,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--target-allow-os-cache")) targetOptions.allowOSCache = YES;
         else if (!strcmp(a, "--target-no-app-lru")) targetOptions.noAppLRU = YES;
         else if (!strcmp(a, "--target-whole-expert-lru")) targetOptions.wholeExpertLRU = YES;
+        else if (!strcmp(a, "--target-layer-lru")) targetOptions.perLayerLRU = YES;
         else if (!strcmp(a, "--target-whole-prefetch") && more) {
             const char *mode = argv[++i];
             if (!strcmp(mode, "off")) targetOptions.wholePrefetch = Q4DecoderWholePrefetchOff;
@@ -682,6 +686,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if ((arm && (coldMode || trace || repeats != 1)) || (turnFile && !arm))
         return die(@"--arm uses one process, no warmup, no --trace or --cold-first-turn, and --repeats 1");
     if (explicitTileLimit) targetOptions.tileLimit = explicitTileLimit;
+    if (targetOptions.perLayerLRU && !targetOptions.wholeExpertLRU)
+        return die(@"--target-layer-lru requires --target-whole-expert-lru");
     if (targetOptions.wholePrefetch && !targetOptions.wholeExpertLRU)
         return die(@"--target-whole-prefetch requires --target-whole-expert-lru");
     if (targetOptions.noAppLRU || targetOptions.wholeExpertLRU) {
@@ -943,6 +949,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                                 (targetOptions.expertMode == Q4DecoderExpertSplitResearchMidpoint ? @"unity" : @"not_applicable"),
                             @"step_profile":@(profileTarget), @"expert_mode":(targetOptions.mmapExperts ? @"resident-mmap" : expertMode), @"mmap_experts":@(targetOptions.mmapExperts), @"allow_os_cache":@(targetOptions.allowOSCache),
                             @"no_app_lru":@(targetOptions.noAppLRU), @"whole_expert_lru":@(targetOptions.wholeExpertLRU),
+                            @"per_layer_lru":@(targetOptions.perLayerLRU),
                             @"whole_prefetch_mode":(@[@"off",@"lookahead",@"lookahead-remix"])[MIN(targetOptions.wholePrefetch,2u)],
                             @"pressure_adapt":@(targetOptions.pressureAdapt),
                             @"pressure_warn_fraction":@(targetOptions.pressureWarnFraction),
