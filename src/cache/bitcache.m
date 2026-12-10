@@ -394,10 +394,12 @@ int q4_bitcache_copy_ready_lru(q4_bitcache *cache, uint32_t *keys, size_t capaci
     while (s->io_pending) pthread_cond_wait(&s->changed, &s->lock);
     const int err = q4_bitcache_io_error(cache);
     if (!err) {
-        for (uint32_t i = s->lru_head; i != NONE; i = s->slots[i].next) {
-            const struct slot *slot = &s->slots[i];
-            if (slot->state == SLOT_READY)
-                keys[(*count)++] = (uint32_t)key_at(cache, (q4_bitcache_key){slot->key.layer, slot->key.expert});
+        for (unsigned q = SLAB_QUEUE_MAIN + 1; q-- > 0;) {
+            for (uint32_t i = s->q_head[q]; i != NONE; i = s->slots[i].next) {
+                const struct slot *slot = &s->slots[i];
+                if (slot->state == SLOT_READY)
+                    keys[(*count)++] = (uint32_t)key_at(cache, (q4_bitcache_key){slot->key.layer, slot->key.expert});
+            }
         }
     }
     pthread_mutex_unlock(&s->lock);
@@ -429,12 +431,14 @@ int q4_bitcache_freeze(q4_bitcache_command *cmd, uint32_t first, uint32_t count)
     }
     q4_slab *s = cache->slab;
     pthread_mutex_lock(&s->lock);
-    for (uint32_t i = s->lru_head; i != NONE; i = s->slots[i].next) {
-        struct slot *slot = &s->slots[i];
-        if (slot->key.layer < first || slot->key.layer - first >= count || slot->state != SLOT_READY) continue;
-        cmd->table[key_at(cache, (q4_bitcache_key){slot->key.layer, slot->key.expert})] = i;
-        ++slot->pins;
-        mark_ready(cmd, slot);
+    for (unsigned q = 0; q < 2; ++q) {
+        for (uint32_t i = s->q_head[q]; i != NONE; i = s->slots[i].next) {
+            struct slot *slot = &s->slots[i];
+            if (slot->key.layer < first || slot->key.layer - first >= count || slot->state != SLOT_READY) continue;
+            cmd->table[key_at(cache, (q4_bitcache_key){slot->key.layer, slot->key.expert})] = i;
+            ++slot->pins;
+            mark_ready(cmd, slot);
+        }
     }
     cmd->touched_overflow = true;
     cmd->frozen = true;

@@ -29,13 +29,15 @@ static bool same_key(struct expert_key a, struct expert_key b) {
     return a.layer == b.layer && a.expert == b.expert && a.mtp == b.mtp;
 }
 
-static size_t bucket(const q4_slab *s, struct expert_key key) {
+static uint64_t key_hash(struct expert_key key) {
     uint64_t h = ((uint64_t)key.layer << 32) | key.expert;
     h += key.mtp ? 0x9e3779b97f4a7c15ULL : 0;
     h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ULL;
     h = (h ^ (h >> 27)) * 0x94d049bb133111ebULL;
-    return (h ^ (h >> 31)) % s->buckets;
+    return h ^ (h >> 31);
 }
+
+static size_t bucket(const q4_slab *s, struct expert_key key) { return key_hash(key) % s->buckets; }
 
 static size_t next_bucket(const q4_slab *s, size_t at) { return at + 1 == s->buckets ? 0 : at + 1; }
 
@@ -59,33 +61,98 @@ static void remove_key(q4_slab *s, struct expert_key key) {
     s->lookup[hole] = NONE;
 }
 
-static void lru_remove(q4_slab *s, uint32_t index) {
+static void queue_remove(q4_slab *s, uint32_t index) {
     struct slot *slot = &s->slots[index];
+    const unsigned q = slot->queue;
     if (slot->prev != NONE) s->slots[slot->prev].next = slot->next;
-    else s->lru_head = slot->next;
+    else s->q_head[q] = slot->next;
     if (slot->next != NONE) s->slots[slot->next].prev = slot->prev;
-    else s->lru_tail = slot->prev;
+    else s->q_tail[q] = slot->prev;
+    slot->prev = slot->next = NONE;
+    --s->q_count[q];
 }
 
-static void lru_front(q4_slab *s, uint32_t index) {
-    s->slots[index].prev = NONE;
-    s->slots[index].next = s->lru_head;
-    if (s->lru_head != NONE) s->slots[s->lru_head].prev = index;
-    else s->lru_tail = index;
-    s->lru_head = index;
+static void queue_front(q4_slab *s, uint32_t index, enum slab_queue queue) {
+    struct slot *slot = &s->slots[index];
+    slot->queue = queue;
+    slot->prev = NONE;
+    slot->next = s->q_head[queue];
+    if (s->q_head[queue] != NONE) s->slots[s->q_head[queue]].prev = index;
+    else s->q_tail[queue] = index;
+    s->q_head[queue] = index;
+    ++s->q_count[queue];
 }
 
-static void lru_back(q4_slab *s, uint32_t index) {
-    s->slots[index].next = NONE;
-    s->slots[index].prev = s->lru_tail;
-    if (s->lru_tail != NONE) s->slots[s->lru_tail].next = index;
-    else s->lru_head = index;
-    s->lru_tail = index;
+static void queue_back(q4_slab *s, uint32_t index, enum slab_queue queue) {
+    struct slot *slot = &s->slots[index];
+    slot->queue = queue;
+    slot->next = NONE;
+    slot->prev = s->q_tail[queue];
+    if (s->q_tail[queue] != NONE) s->slots[s->q_tail[queue]].next = index;
+    else s->q_head[queue] = index;
+    s->q_tail[queue] = index;
+    ++s->q_count[queue];
+}
+
+/* The next victim of its queue, with no credit for earlier hits. */
+static void demote_locked(q4_slab *s, uint32_t index) {
+    struct slot *slot = &s->slots[index];
+    const enum slab_queue queue = slot->queue;
+    slot->demote = 0;
+    slot->freq = 0;
+    queue_remove(s, index);
+    queue_back(s, index, queue);
+}
+
+static uint32_t small_limit_for(size_t slots) {
+    return slots / 10 ? (uint32_t)(slots / 10) : 1;
+}
+
+static size_t ghost_bucket(const q4_slab *s, struct expert_key key) { return key_hash(key) % s->ghost_buckets; }
+
+static size_t ghost_next_bucket(const q4_slab *s, size_t at) { return at + 1 == s->ghost_buckets ? 0 : at + 1; }
+
+static size_t ghost_find_bucket(const q4_slab *s, struct expert_key key) {
+    size_t at = ghost_bucket(s, key);
+    while (s->ghost_lookup[at] != NONE && !same_key(s->ghost[s->ghost_lookup[at]].key, key))
+        at = ghost_next_bucket(s, at);
+    return at;
+}
+
+static void ghost_remove_at(q4_slab *s, size_t hole) {
+    const uint32_t pos = s->ghost_lookup[hole];
+    for (size_t at = ghost_next_bucket(s, hole); s->ghost_lookup[at] != NONE; at = ghost_next_bucket(s, at)) {
+        size_t home = ghost_bucket(s, s->ghost[s->ghost_lookup[at]].key);
+        if (hole <= at ? (home <= hole || home > at) : (home <= hole && home > at)) {
+            s->ghost_lookup[hole] = s->ghost_lookup[at];
+            hole = at;
+        }
+    }
+    s->ghost_lookup[hole] = NONE;
+    s->ghost[pos].valid = false;
+}
+
+static bool ghost_peek(const q4_slab *s, struct expert_key key) {
+    return s->ghost_lookup[ghost_find_bucket(s, key)] != NONE;
+}
+
+static void ghost_take(q4_slab *s, struct expert_key key) {
+    size_t at = ghost_find_bucket(s, key);
+    if (s->ghost_lookup[at] != NONE) ghost_remove_at(s, at);
+}
+
+static void ghost_push(q4_slab *s, struct expert_key key) {
+    if (ghost_peek(s, key)) return;
+    const uint32_t pos = s->ghost_head;
+    if (s->ghost[pos].valid) ghost_take(s, s->ghost[pos].key);
+    s->ghost[pos] = (struct ghost_entry){.key = key, .valid = true};
+    s->ghost_lookup[ghost_find_bucket(s, key)] = pos;
+    s->ghost_head = pos + 1 == s->ghost_cap ? 0 : pos + 1;
 }
 
 static void unindex(q4_slab *s, uint32_t index) {
     remove_key(s, s->slots[index].key);
-    lru_remove(s, index);
+    queue_remove(s, index);
 }
 
 static void free_slot_locked(q4_slab *s, uint32_t index) {
@@ -98,11 +165,7 @@ void slab_unpin_locked(q4_slab *s, uint32_t index) {
     struct slot *slot = &s->slots[index];
     if (!--slot->pins && slot->state != SLOT_LOADING) {
         if (slot->state == SLOT_FAILED || s->no_app_lru) free_slot_locked(s, index);
-        else if (slot->demote) {
-            slot->demote = 0;
-            lru_remove(s, index);
-            lru_back(s, index);
-        }
+        else if (slot->demote) demote_locked(s, index);
         pthread_cond_broadcast(&s->changed);
     }
 }
@@ -218,11 +281,7 @@ static void *io_worker(void *arg) {
                 slot->ready_value = ++s->ready_value;
                 ((__bridge id<MTLSharedEvent>)s->ready_event).signaledValue = slot->ready_value;
                 slot->state = SLOT_READY;
-                if (slot->demote && !slot->pins) {
-                    slot->demote = 0;
-                    lru_remove(s, index);
-                    lru_back(s, index);
-                }
+                if (slot->demote && !slot->pins) demote_locked(s, index);
             }
             --s->io_pending;
             pthread_cond_broadcast(&s->changed);
@@ -238,13 +297,95 @@ static void rebase(q4_affine_view *v, uint64_t disk, uint64_t memory) {
     v->bias.offset = memory + (v->bias.offset - disk);
 }
 
+/* The first demand use of a fill is its admission; later ones are re-references. */
+static void slot_demand_locked(q4_slab *s, uint32_t index) {
+    struct slot *slot = &s->slots[index];
+    if (!slot->used) {
+        slot->used = 1;
+        return;
+    }
+    if (slot->freq < SLAB_FREQ_MAX) ++slot->freq;
+    if (slot->queue == SLAB_QUEUE_MAIN) {
+        queue_remove(s, index);
+        queue_front(s, index, SLAB_QUEUE_MAIN);
+    }
+}
+
+/* A prediction refreshes recency in Main but earns no credit. */
+static void slot_predict_locked(q4_slab *s, uint32_t index) {
+    if (s->slots[index].queue == SLAB_QUEUE_MAIN) {
+        queue_remove(s, index);
+        queue_front(s, index, SLAB_QUEUE_MAIN);
+    }
+}
+
+/* protect skips slots touched by the current forward (prefetch displacement). */
+static bool evictable(const q4_slab *s, uint32_t index, bool protect) {
+    const struct slot *slot = &s->slots[index];
+    return !slot->pins && slot->state == SLOT_READY && !(protect && s->touched[index] == s->generation);
+}
+
+/* Small is a FIFO: a re-referenced key moves to Main, a cold one is evicted and
+ * remembered in the ghost ring. A key no demand ever used is not remembered. */
+static uint32_t evict_small_locked(q4_slab *s, bool protect) {
+    uint32_t n = s->q_count[SLAB_QUEUE_SMALL], index = s->q_tail[SLAB_QUEUE_SMALL];
+    while (n-- && index != NONE) {
+        struct slot *slot = &s->slots[index];
+        const uint32_t prev = slot->prev;
+        if (evictable(s, index, protect)) {
+            if (slot->freq) {
+                slot->freq = 0;
+                queue_remove(s, index);
+                queue_front(s, index, SLAB_QUEUE_MAIN);
+            } else {
+                if (slot->used) ghost_push(s, slot->key);
+                unindex(s, index);
+                return index;
+            }
+        }
+        index = prev;
+    }
+    return NONE;
+}
+
+/* Main is an LRU whose tail spends one hit of credit per pass before eviction. */
+static uint32_t evict_main_locked(q4_slab *s, bool protect) {
+    for (unsigned pass = 0; pass <= SLAB_FREQ_MAX; ++pass) {
+        uint32_t n = s->q_count[SLAB_QUEUE_MAIN], index = s->q_tail[SLAB_QUEUE_MAIN];
+        while (n-- && index != NONE) {
+            struct slot *slot = &s->slots[index];
+            const uint32_t prev = slot->prev;
+            if (evictable(s, index, protect)) {
+                if (!slot->freq) {
+                    unindex(s, index);
+                    return index;
+                }
+                --slot->freq;
+                queue_remove(s, index);
+                queue_front(s, index, SLAB_QUEUE_MAIN);
+            }
+            index = prev;
+        }
+    }
+    return NONE;
+}
+
+/* Unindexes and returns a victim slot, or NONE when every slot is in use. Small
+ * gives up a victim whenever it holds its share, whichever queue admits next. */
+static uint32_t evict_slot_locked(q4_slab *s, bool protect) {
+    uint32_t index = NONE;
+    if (s->q_count[SLAB_QUEUE_SMALL] >= s->small_limit) index = evict_small_locked(s, protect);
+    if (index == NONE) index = evict_main_locked(s, protect);
+    if (index == NONE) index = evict_small_locked(s, protect);
+    return index != NONE ? index : evict_main_locked(s, protect);
+}
+
 void slab_touch_locked(q4_slab *s, struct expert_key key) {
     if (s->no_app_lru) return;
     uint32_t index = s->lookup[find_bucket(s, key)];
     if (index != NONE && s->slots[index].state == SLOT_READY) {
         s->slots[index].demote = 0;
-        lru_remove(s, index);
-        lru_front(s, index);
+        slot_demand_locked(s, index);
         if (s->touched) s->touched[index] = s->generation;
     }
 }
@@ -276,18 +417,19 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
             }
             if (s->touched) s->touched[index] = s->generation;
             slot->demote = 0;
+            /* Pinned or urgent requests are demand; the rest are predictions. */
             if (!s->no_app_lru) {
-                lru_remove(s, index);
-                lru_front(s, index);
+                if (pin || urgent) slot_demand_locked(s, index);
+                else slot_predict_locked(s, index);
             }
         } else {
+            const bool admit_main = !s->no_app_lru && ghost_peek(s, key);
             if (s->free_slot != NONE) {
                 index = s->free_slot;
                 s->free_slot = s->slots[index].link;
             } else {
                 if (s->no_app_lru) return EAGAIN;
-                for (index = s->lru_tail; index != NONE; index = s->slots[index].prev)
-                    if (!s->slots[index].pins && s->slots[index].state == SLOT_READY) break;
+                index = evict_slot_locked(s, false);
                 if (index == NONE) {
                     if (!wait_for_slot) return EAGAIN;
                     pthread_cond_wait(&s->changed, &s->lock);
@@ -299,14 +441,14 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
                     --s->pf_stats.live;
                     ++s->pf_stats.wasted;
                 }
-                unindex(s, index);
             }
+            if (admit_main) ghost_take(s, key);
             s->slots[index] = (struct slot){.key = key, .state = SLOT_LOADING, .source = source,
-                                           .io_account = account};
+                                           .io_account = account, .used = pin || urgent};
             if (s->hi_stride) s->hi_sources[index] = *hi_source;
             if (account) ++account->pending;
             s->lookup[find_bucket(s, key)] = index;
-            lru_front(s, index);
+            queue_front(s, index, admit_main ? SLAB_QUEUE_MAIN : SLAB_QUEUE_SMALL);
             if (s->touched) s->touched[index] = s->generation;
             io_push(s, index, urgent ? LANE_URGENT : LANE_BACKGROUND);
             ++s->io_pending;
@@ -329,8 +471,7 @@ void slab_prefetch_locked(q4_slab *s, struct expert_key key, struct slab_source 
         struct slot *slot = &s->slots[index];
         if (slot->state == SLOT_READY) {
             ++st->resident_hits;
-            lru_remove(s, index);
-            lru_front(s, index);
+            slot_predict_locked(s, index);
             s->touched[index] = s->generation;
         } else if (slot->state == SLOT_LOADING) {
             ++st->inflight_hits;
@@ -346,15 +487,14 @@ void slab_prefetch_locked(q4_slab *s, struct expert_key key, struct slab_source 
         ++st->skipped_cap;
         return;
     }
+    const bool admit_main = ghost_peek(s, key);
     if (s->free_slot != NONE) {
         index = s->free_slot;
         s->free_slot = s->slots[index].link;
     } else {
         /* Only experts untouched by this forward may be displaced: a prediction
          * must never push out something the current token still needs. */
-        for (index = s->lru_tail; index != NONE; index = s->slots[index].prev)
-            if (!s->slots[index].pins && s->slots[index].state == SLOT_READY &&
-                s->touched[index] != s->generation) break;
+        index = evict_slot_locked(s, true);
         if (index == NONE) {
             ++st->skipped_nospace;
             return;
@@ -364,13 +504,13 @@ void slab_prefetch_locked(q4_slab *s, struct expert_key key, struct slab_source 
             --st->live;
             ++st->wasted;
         }
-        unindex(s, index);
         ++st->evictions;
     }
+    if (admit_main) ghost_take(s, key);
     s->slots[index] = (struct slot){.key = key, .state = SLOT_LOADING, .source = source, .pf = 1};
     if (s->hi_stride) s->hi_sources[index] = *hi_source;
     s->lookup[find_bucket(s, key)] = index;
-    lru_front(s, index);
+    queue_front(s, index, admit_main ? SLAB_QUEUE_MAIN : SLAB_QUEUE_SMALL);
     s->touched[index] = s->generation;
     io_push(s, index, LANE_BACKGROUND);
     ++s->io_pending;
@@ -392,8 +532,7 @@ void slab_prefetch_flush_locked(q4_slab *s) {
         s->slots[i].pf = 0;
         ++s->pf_stats.wasted;
         /* A prediction nobody asked for this forward is the first victim next time. */
-        lru_remove(s, (uint32_t)i);
-        lru_back(s, (uint32_t)i);
+        demote_locked(s, (uint32_t)i);
     }
     s->pf_stats.live = 0;
 }
@@ -510,6 +649,8 @@ static void dispose(q4_slab *s) {
     if (s->adapt.device) CFRelease(s->adapt.device);
     free(s->slots);
     free(s->lookup);
+    free(s->ghost);
+    free(s->ghost_lookup);
     free(s->hi_sources);
     free(s->gpu_pins);
     free(s->touched);
@@ -589,9 +730,9 @@ static void relocate_slot(q4_slab *s, uint32_t src, uint32_t dst) {
     s->lookup[find_bucket(s, moved.key)] = dst; /* still reached through src's slot record */
     s->slots[dst] = moved;
     if (moved.prev != NONE) s->slots[moved.prev].next = dst;
-    else s->lru_head = dst;
+    else s->q_head[moved.queue] = dst;
     if (moved.next != NONE) s->slots[moved.next].prev = dst;
-    else s->lru_tail = dst;
+    else s->q_tail[moved.queue] = dst;
 }
 
 int slab_resize_locked(q4_slab *s, size_t target, int (*quiesce)(void *), void *ctx,
@@ -614,9 +755,11 @@ int slab_resize_locked(q4_slab *s, size_t target, int (*quiesce)(void *), void *
     if (target == from) return 0;
     if (s->cpu_pins) return EBUSY;
     size_t live = 0;
-    for (uint32_t i = s->lru_head; i != NONE; i = s->slots[i].next) {
-        if (s->slots[i].pins || s->slots[i].state != SLOT_READY) return EBUSY;
-        ++live;
+    for (unsigned q = 0; q < 2; ++q) {
+        for (uint32_t i = s->q_head[q]; i != NONE; i = s->slots[i].next) {
+            if (s->slots[i].pins || s->slots[i].state != SLOT_READY) return EBUSY;
+            ++live;
+        }
     }
     id<MTLBuffer> lo = adapt_wrap(s, a->lo_region, target * stride);
     id<MTLBuffer> hi = adapt_wrap(s, a->hi_region, target * hi_stride);
@@ -624,22 +767,25 @@ int slab_resize_locked(q4_slab *s, size_t target, int (*quiesce)(void *), void *
     unsigned char *used = target < from ? calloc(from, 1) : NULL;
     if (target < from && !used) return ENOMEM;
 
+    /* Shrink eviction must already honour the target's Small share. */
+    s->small_limit = small_limit_for(target);
     size_t evicted = 0, relocated = 0;
     uint64_t relocate_ns = 0;
     if (target < from) {
         const uint64_t begin = uptime_ns();
-        /* Evict from the LRU tail down to the new capacity, then compact the
-         * survivors that sit above it into free slots below it. */
+        /* Evict by the admission policy down to the new capacity, then compact
+         * the survivors that sit above it into free slots below it. */
         while (live > target) {
-            const uint32_t victim = s->lru_tail;
+            const uint32_t victim = evict_slot_locked(s, false);
             if (s->slots[victim].pf) { /* an unconsumed prefetch dropped by a shrink */
                 s->slots[victim].pf = 0;
                 --s->pf_stats.live;
                 ++s->pf_stats.wasted;
             }
-            unindex(s, victim); --live; ++evicted;
+            --live; ++evicted;
         }
-        for (uint32_t i = s->lru_head; i != NONE; i = s->slots[i].next) used[i] = 1;
+        for (unsigned q = 0; q < 2; ++q)
+            for (uint32_t i = s->q_head[q]; i != NONE; i = s->slots[i].next) used[i] = 1;
         uint32_t dst = 0;
         for (uint32_t src = (uint32_t)target; src < from; ++src) {
             if (!used[src]) continue;
@@ -727,7 +873,7 @@ void slab_capacity_stats_locked(const q4_slab *s, q4_slab_capacity_stats *out) {
     *out = a->stats;
     out->capacity_slots = s->sizes.slots;
     out->active_slots = s->active_slots;
-    for (uint32_t i = s->lru_head; i != NONE; i = s->slots[i].next) ++out->live_slots;
+    out->live_slots = s->q_count[SLAB_QUEUE_SMALL] + s->q_count[SLAB_QUEUE_MAIN];
     out->pending_bytes = a->enabled && a->dropped_from > s->active_slots
                              ? (a->dropped_from - s->active_slots) * (s->sizes.slot_bytes + s->hi_stride) : 0;
 }
@@ -858,14 +1004,19 @@ int slab_create(const packfmt *pack, id<MTLDevice> device, const q4_slab_options
                              .reserved_bytes = plan.reserved_total + count * hi_stride,
                              .metadata_bytes = plan.metadata_bytes -
                                                (plan.slots - count) * slab_slot_metadata(hi_stride != 0)};
-    s->lru_head = s->lru_tail = NONE;
+    s->q_head[0] = s->q_tail[0] = s->q_head[1] = s->q_tail[1] = NONE;
+    s->small_limit = small_limit_for(count);
     for (unsigned lane = 0; lane < LANE_COUNT; ++lane) s->io_queue[lane] = (struct io_queue){NONE, NONE};
     s->buckets = 2 * (size_t)count;
+    s->ghost_cap = (uint32_t)count;
+    s->ghost_buckets = 2 * (size_t)count;
     s->gpu_free_count = s->gpu_limit = gpu_pins;
     s->slots = calloc(count, sizeof *s->slots);
     s->lookup = malloc(s->buckets * sizeof *s->lookup);
+    s->ghost = calloc(count, sizeof *s->ghost);
+    s->ghost_lookup = malloc(s->ghost_buckets * sizeof *s->ghost_lookup);
     s->gpu_pins = calloc(gpu_pins, sizeof *s->gpu_pins);
-    if (!s->slots || !s->lookup || !s->gpu_pins) { dispose(s); return ENOMEM; }
+    if (!s->slots || !s->lookup || !s->ghost || !s->ghost_lookup || !s->gpu_pins) { dispose(s); return ENOMEM; }
     if (hi_stride) {
         s->hi_sources = malloc(count * sizeof *s->hi_sources);
         if (!s->hi_sources) { dispose(s); return ENOMEM; }
@@ -873,6 +1024,7 @@ int slab_create(const packfmt *pack, id<MTLDevice> device, const q4_slab_options
     for (uint32_t i = 0; i < count; ++i) s->slots[i].link = i + 1 == count ? NONE : i + 1;
     for (uint32_t i = 0; i < gpu_pins; ++i) s->gpu_pins[i].next = i + 1 == gpu_pins ? NONE : i + 1;
     memset(s->lookup, 0xff, s->buckets * sizeof *s->lookup);
+    memset(s->ghost_lookup, 0xff, s->ghost_buckets * sizeof *s->ghost_lookup);
 
     if (o->pressure_adapt) {
         err = adapt_init(s, device, count, stride, hi_stride);

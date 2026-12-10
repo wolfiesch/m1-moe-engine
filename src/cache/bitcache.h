@@ -110,8 +110,9 @@ void q4_bitcache_capacity_stats(q4_bitcache *cache, q4_slab_capacity_stats *out)
  * release pins. Returns the latched IO errno, or EINVAL for NULL. */
 int q4_bitcache_wait_io_idle(q4_bitcache *cache);
 
-/* Diagnostic only: drain committed reads and copy the complete READY LRU
- * in MRU-first order as dense layer*experts_per_layer+expert keys.
+/* Diagnostic only: drain committed reads and copy every READY key in
+ * retention order (Main queue MRU-first, then Small queue newest-first) as
+ * dense layer*experts_per_layer+expert keys.
  * Allocate capacity >= low.slots; issue no concurrent requests. No touches. */
 int q4_bitcache_copy_ready_lru(q4_bitcache *cache, uint32_t *keys, size_t capacity, size_t *count);
 
@@ -138,7 +139,7 @@ int q4_bitcache_freeze_exact_traced(q4_bitcache_command *command, const q4_bitca
 /* Split two-phase exact fetch for double-buffered streaming prefill:
  * enqueue_exact pins and enqueues urgent reads for keys[0..count-1] without
  * waiting on IO or freezing the command. When promote is non-NULL, entries
- * with promote[i] == false mark their slot to demote to the LRU tail when
+ * with promote[i] == false mark their slot to demote to its queue's tail when
  * unpinned so low-frequency prefill experts do not evict earlier layers' hot
  * experts. seal_enqueued waits for all pinned slots to reach READY and freezes
  * the command for encode_wait/submit. On failure either call releases pins. */
@@ -148,7 +149,7 @@ int q4_bitcache_seal_enqueued(q4_bitcache_command *command);
 
 /* Record externally known/returned routed IDs against this frozen command.
  * Repeat IDs count as individual routes; a match touches a still-resident
- * key's LRU position. Report each realized route once. */
+ * key's cache position. Report each realized route once. */
 int q4_bitcache_count_matches(q4_bitcache_command *command, const q4_bitcache_key *keys,
                               size_t count, q4_bitcache_matches *out);
 
