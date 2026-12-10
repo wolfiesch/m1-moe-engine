@@ -421,8 +421,8 @@
       {
         "id": "llamacpp_q4km_moecache_16gb",
         "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`)",
-        "state": "pending",
-        "tag": "[PENDING M4 RECEIPT]"
+        "state": "filled",
+        "tag": null
       }
     ],
     "frontier": {
@@ -478,7 +478,8 @@
           "omlx_oq3e",
           "llama_iq2s"
         ],
-        "llama_iq2xxs": []
+        "llama_iq2xxs": [],
+        "llamacpp_q4km_moecache_16gb": []
       },
       "sensitivity_oq4e_kl_0p03357": {
         "ours_move1_10240": [],
@@ -529,7 +530,10 @@
           "omlx_oq3e",
           "llama_iq2s"
         ],
-        "llama_iq2xxs": []
+        "llama_iq2xxs": [],
+        "llamacpp_q4km_moecache_16gb": [
+          "omlx_oq4e"
+        ]
       }
     }
   },
@@ -1379,6 +1383,9 @@
     "16gb_iq2xxs_decode_over_ours": 1.12,
     "16gb_move1_vs_oq4e_ttft_gap_s": 1.64,
     "m1_8gb_footprint_gib_4gib_cache": 3.4,
+    "16gb_vs_llamacpp_q4km_moecache_16gb_decode": 12.23,
+    "16gb_vs_llamacpp_q4km_moecache_16gb_e2e": 14.19,
+    "16gb_llamacpp_q4km_moecache_16gb_kl_gap_to_ours": 0.00027,
     "prefill_profiled_baseline_read_amplification": 11.1
   },
   "pending_arms": [
@@ -1399,8 +1406,8 @@
     {
       "id": "llamacpp_q4km_moecache_16gb",
       "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`)",
-      "state": "pending",
-      "tag": "[PENDING M4 RECEIPT]",
+      "state": "filled",
+      "tag": null,
       "drop_in": "pending/llamacpp_q4km_moecache_16gb.json"
     },
     {
@@ -1455,7 +1462,7 @@
     }
   ],
   "validation": {
-    "checks_total": 210,
+    "checks_total": 211,
     "checks_failed": 0,
     "checks": [
       {
@@ -1897,6 +1904,11 @@
         "check": "BENCHMARKS.md failed row present: llama_q4km_12",
         "ok": true,
         "detail": "`llama.cpp` `Q4_K_M` | Watchdog-killed"
+      },
+      {
+        "check": "pending drop-in llamacpp_q4km_moecache_16gb.json: required fields present",
+        "ok": true,
+        "detail": "missing []"
       },
       {
         "check": "derived ratio 16gb_vs_oq4e_decode matches the documented ledger figure",
