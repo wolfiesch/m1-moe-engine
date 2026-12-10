@@ -7,7 +7,8 @@ D='~/m1moe-cohort'
 X "test ! -e $D && echo 'dir absent before: ok'"
 X 'uptime; df -k /System/Volumes/Data | tail -1' > "$R/cohort_pre_state.txt"; cat "$R/cohort_pre_state.txt"
 X "mkdir -p $D"
-cleanup() { X "rm -rf $D" || true; { X "ls -d $D 2>&1 || true"; X 'df -k /System/Volumes/Data | tail -1'; } > "$R/cohort_post_state.txt"; cat "$R/cohort_post_state.txt"; }
+# ls a path relative to the remote home so the recorded error carries no absolute home path.
+cleanup() { X "rm -rf $D" || true; { X "cd && ls -d m1moe-cohort 2>&1 || true"; X 'df -k /System/Volumes/Data | tail -1'; } > "$R/cohort_post_state.txt"; cat "$R/cohort_post_state.txt"; }
 trap cleanup EXIT
 scp -q "$HERE/cohort.c" m1-worker:m1moe-cohort/cohort.c
 LSHA=$(shasum -a 256 "$HERE/cohort.c" | cut -d' ' -f1)
