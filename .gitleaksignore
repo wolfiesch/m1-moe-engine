@@ -1,0 +1,2 @@
+# Enum constant (Q4_XTRACE_MISS) flagged by generic-api-key, not a secret.
+tools/expert_trace/tests/xtrace_roundtrip.c:generic-api-key:16
