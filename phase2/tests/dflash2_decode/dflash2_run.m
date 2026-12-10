@@ -21,6 +21,8 @@
 #import "../../../src/runtime/dflash2_decode.h"
 #import "../../../src/draft/dflash2.h"
 #import "../../../src/draft/spec_verify.h"
+#import "../../../src/kernels/dense_affine.h"
+#import "../../../src/kernels/dense_experts.h"
 #include <errno.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <libproc.h>
@@ -316,6 +318,8 @@ static NSDictionary *target_profile_dict(const q4_decoder_profile *p, const q4_d
              @"stream_prefill_chunks":@(p->stream_prefill_chunks),
              @"stream_prefill_tokens":@(p->stream_prefill_tokens),
              @"stream_prefill_batches":@(p->stream_prefill_batches),
+             @"stream_phase1_gpu_ns":@(p->stream_phase1_gpu_ns), @"stream_phase1_host_ns":@(p->stream_phase1_host_ns),
+             @"stream_route_host_ns":@(p->stream_route_host_ns), @"stream_batch_host_ns":@(p->stream_batch_host_ns),
              @"split_layer_steps":@(p->split_layer_steps), @"split_token_layer_steps":@(p->split_token_layer_steps),
              @"heavy_candidate_tiles":@(p->heavy_candidate_tiles),
              @"heavy_layer_steps":@(p->heavy_layer_steps), @"heavy_token_layer_steps":@(p->heavy_token_layer_steps),
@@ -511,6 +515,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     BOOL draftHeadAudit = NO;
     BOOL draftSerial = NO, draftNoFusedGate = NO, draftNoFusedRound = NO;
     BOOL noExactEventCB = NO;
+    /* Dense prefill GEMMs add about 0.3 GiB of footprint: on by default from 16 GiB of physical memory. */
+    BOOL densePrefill = NSProcessInfo.processInfo.physicalMemory >= 16ull << 30;
     for (int i = 4; i < argc; ++i) {
         const char *a = argv[i]; BOOL more = i + 1 < argc;
         if (!strcmp(a, "--trace")) trace = YES;
@@ -537,6 +543,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--target-force-exact-split")) targetOptions.forceExactSplit = YES;
         else if (!strcmp(a, "--no-target-stream-prefill")) targetOptions.noStreamPrefill = YES;
         else if (!strcmp(a, "--target-stream-prefill")) targetOptions.noStreamPrefill = NO;
+        else if (!strcmp(a, "--target-dense-prefill")) densePrefill = YES;
+        else if (!strcmp(a, "--no-target-dense-prefill")) densePrefill = NO;
         else if (!strcmp(a, "--target-tile-limit") && more) {
             long tl = strtol(argv[++i], NULL, 10);
             if (tl < 1 || tl > Q4_DECODER_MAX_TILE) return die(@"--target-tile-limit must be 1..512");
@@ -792,6 +800,12 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     Q4Decoder *dec = [[decoderClass alloc] initWithPackDirectory:pack config:cfg device:device library:lib
                                               splitDirectory:splitDir options:targetOptions error:&err];
     if (!dec) return die(err.localizedDescription);
+    if (densePrefill) {
+        Q4DenseAffine *dense = [[Q4DenseAffine alloc] initWithDevice:device library:lib error:&err];
+        Q4DenseExperts *denseExperts = dense ? [[Q4DenseExperts alloc] initWithDevice:device library:lib error:&err] : nil;
+        if (!denseExperts) return die(err.localizedDescription ?: @"dense prefill projections are unavailable");
+        [dec setPrefillDense:dense experts:denseExperts];
+    }
     Q4CheckpointDecoder *proof = proofDir ? (Q4CheckpointDecoder *)dec : nil;
     if (proofDir) {
         NSFileManager *fs = NSFileManager.defaultManager;
@@ -892,7 +906,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                             @"pressure_regrow_interval_s":@(targetOptions.pressureRegrowIntervalS),
                             @"pressure_script":targetOptions.pressureScript ? @(targetOptions.pressureScript) : (id)NSNull.null,
                             @"force_exact_split":@(targetOptions.forceExactSplit),
-                            @"stream_prefill":@(!targetOptions.noStreamPrefill),
+                            @"stream_prefill":@(!targetOptions.noStreamPrefill), @"dense_prefill":@(densePrefill),
                             @"budget_bytes":@(targetOptions.splitMemoryBudgetBytes), @"base_state_bytes":@(baseReserve),
                             @"state_plus_draft_payload_bytes":@(targetOptions.splitStateReserveBytes)},
         @"load_s": @{@"trunk": @(decS), @"dflash2": @(dfS)}, @"memory": memory,

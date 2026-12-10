@@ -1,5 +1,6 @@
 #import "deltanet.h"
 #import "affine.h"
+#import "dense_affine.h"
 #include <math.h>
 
 // The first slots are the public trace stages; the rest are internal scratch.
@@ -152,7 +153,29 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
                   state:state workspace:scratch prefixLog:nil prefixOffset:0 tokens:tokens];
 }
 
+- (BOOL)encodeWide:(id<MTLCommandBuffer>)cb dense:(Q4DenseAffine *)dense weights:(const q4_deltanet_weights *)w
+             input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
+            output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
+             state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)scratch tokens:(q4_u32)tokens {
+    return cb && dense && [self encode:nil wide:cb dense:dense weights:w input:input inputOffset:inputOffset
+                                output:output outputOffset:outputOffset state:state workspace:scratch
+                             prefixLog:nil prefixOffset:0 tokens:tokens];
+}
+
 - (BOOL)encode:(id<MTLComputeCommandEncoder>)e weights:(const q4_deltanet_weights *)w
+         input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
+        output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
+         state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)scratch
+     prefixLog:(id<MTLBuffer>)prefixLog prefixOffset:(NSUInteger)prefixOffset tokens:(q4_u32)tokens {
+    return [self encode:e wide:nil dense:nil weights:w input:input inputOffset:inputOffset
+                 output:output outputOffset:outputOffset state:state workspace:scratch
+              prefixLog:prefixLog prefixOffset:prefixOffset tokens:tokens];
+}
+
+/* wide: the caller has no encoder open (e is nil); qkv, z and out run as GEMMs through gemm between
+ * encoders opened here, and no encoder is left open on return. */
+- (BOOL)encode:(id<MTLComputeCommandEncoder>)e wide:(id<MTLCommandBuffer>)wide dense:(Q4DenseAffine *)gemm
+       weights:(const q4_deltanet_weights *)w
          input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
         output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
          state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)scratch
@@ -162,7 +185,7 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     const q4_deltanet_shape s = _shape;
     const uint64_t maxElements = _device.maxBufferLength / sizeof(float);
     const uint64_t elems = (uint64_t)tokens * s.hidden;
-    if (!scratchBytes || !w || !e || elems > maxElements || ((inputOffset | outputOffset) & 3) ||
+    if (!scratchBytes || !w || (!e && !wide) || elems > maxElements || ((inputOffset | outputOffset) & 3) ||
         input.device != _device || output.device != _device || state.device != _device || scratch.device != _device ||
         state == scratch || state == input || state == output || scratch == input || scratch == output ||
         !span(input, inputOffset, elems * sizeof(float)) || !span(output, outputOffset, elems * sizeof(float)) ||
@@ -183,11 +206,28 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
 
     id<MTLComputePipelineState> const __strong *dense =
         tokens >= 4 && tokens <= 8 && q4_affine_dense_mma_enabled() ? _denseProjectors : NULL;
-    if (!project(e, _projector, _batchProjector, dense, w->qkv, input, inputOffset, scratch, r[Q4DeltaNetQKV].offset, tokens) ||
-        !project(e, _projector, _batchProjector, dense, w->z, input, inputOffset, scratch, r[Q4DeltaNetZ].offset, tokens) ||
-        !project(e, _projector, _batchProjector, dense, w->beta, input, inputOffset, scratch, r[Q4DeltaNetBetaLogits].offset, tokens) ||
-        !project(e, _projector, _batchProjector, dense, w->alpha, input, inputOffset, scratch, r[Q4DeltaNetAlphaLogits].offset, tokens)) return NO;
-    barrier(e);
+    if (wide) {
+        const q4_dense_affine_source sources[] = {{w->qkv.buffer, w->qkv.view}, {w->z.buffer, w->z.view},
+                                                  {w->out.buffer, w->out.view}};
+        e = [wide computeCommandEncoder];
+        if (!e) return NO;
+        const BOOL ok = [gemm encodeExpand:e sources:sources count:3] &&
+            project(e, _projector, _batchProjector, NULL, w->beta, input, inputOffset, scratch, r[Q4DeltaNetBetaLogits].offset, tokens) &&
+            project(e, _projector, _batchProjector, NULL, w->alpha, input, inputOffset, scratch, r[Q4DeltaNetAlphaLogits].offset, tokens);
+        [e endEncoding];
+        if (!ok || ![gemm encodeMultiply:wide slot:0 input:input inputOffset:inputOffset
+                                  output:scratch outputOffset:r[Q4DeltaNetQKV].offset tokens:tokens] ||
+            ![gemm encodeMultiply:wide slot:1 input:input inputOffset:inputOffset
+                           output:scratch outputOffset:r[Q4DeltaNetZ].offset tokens:tokens]) return NO;
+        e = [wide computeCommandEncoder];
+        if (!e) return NO;
+    } else {
+        if (!project(e, _projector, _batchProjector, dense, w->qkv, input, inputOffset, scratch, r[Q4DeltaNetQKV].offset, tokens) ||
+            !project(e, _projector, _batchProjector, dense, w->z, input, inputOffset, scratch, r[Q4DeltaNetZ].offset, tokens) ||
+            !project(e, _projector, _batchProjector, dense, w->beta, input, inputOffset, scratch, r[Q4DeltaNetBetaLogits].offset, tokens) ||
+            !project(e, _projector, _batchProjector, dense, w->alpha, input, inputOffset, scratch, r[Q4DeltaNetAlphaLogits].offset, tokens)) return NO;
+        barrier(e);
+    }
 
     id<MTLComputePipelineState> conv = _kernels[ConvKernel];
     [e setComputePipelineState:conv];
@@ -250,6 +290,11 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     rows(e, _kernels[NormKernel], s.value_heads, tokens);
     barrier(e);
 
+    if (wide) {
+        [e endEncoding];
+        return [gemm encodeMultiply:wide slot:2 input:scratch inputOffset:r[Q4DeltaNetAfterNorm].offset
+                             output:output outputOffset:outputOffset tokens:tokens];
+    }
     if (!project(e, _projector, _batchProjector, dense, w->out, scratch, r[Q4DeltaNetAfterNorm].offset, output, outputOffset, tokens)) return NO;
     barrier(e);
     return YES;

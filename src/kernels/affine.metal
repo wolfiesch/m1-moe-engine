@@ -29,6 +29,23 @@ kernel void q4_affine_project(device const uchar *w [[buffer(0)]], device const 
     }
 }
 
+// Expands a native affine matrix to dense FP32 [rows, cols] with the baseline decode fma(code, scale, bias).
+// One thread per eight columns of a row; eight columns never straddle a group.
+kernel void q4_affine_decode_f32(device const uchar *w [[buffer(0)]], device float *y [[buffer(1)]],
+                                 constant q4_affine_view &v [[buffer(2)]], uint2 pos [[thread_position_in_grid]]) {
+    const ulong row = pos.y, base = ulong(pos.x) * 8;
+    if (row >= v.rows || base >= v.cols) return;
+    const ulong groups = v.cols / Q4_GROUP_SIZE, group = row * groups + base / Q4_GROUP_SIZE;
+    device const uchar *q = w + v.q.offset + row * (v.cols / 8) * v.bits;
+    const float s = float(reinterpret_cast<device const half *>(w + v.scale.offset)[group]);
+    const float b = float(reinterpret_cast<device const half *>(w + v.bias.offset)[group]);
+    device float *out = y + row * v.cols + base;
+    for (uint i = 0; i < 8; ++i) {
+        const uint c = uint(base) + i;
+        out[i] = fma(float(v.bits == 4 ? q4_nibble(q[c >> 1], c) : q[c]), s, b);
+    }
+}
+
 #ifdef M1MOE_PACKED_AFFINE
 #include "affine_packed.inc"
 #else

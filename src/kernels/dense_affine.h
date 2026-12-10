@@ -1,0 +1,34 @@
+#ifndef M1MOE_DENSE_AFFINE_H
+#define M1MOE_DENSE_AFFINE_H
+#import "affine.h"
+
+enum { Q4_DENSE_AFFINE_SLOTS = 4 };
+
+typedef struct { __unsafe_unretained id<MTLBuffer> weights; q4_affine_view view; } q4_dense_affine_source;
+
+/* Dense FP32 copies of one layer's wide native affine matrices, applied to a prefill tile as one GEMM each.
+ * The GEMM sums each row in a different order than the tile kernels, so results match them to rounding, not
+ * bitwise. Storage is private GPU memory sized for the largest layer expanded so far (rows * cols * 4 bytes
+ * per matrix), allocated at the first expansion.
+ *
+ * A slot is identified by its weight buffer and view. Weight buffers must keep their contents while the
+ * object remembers them; call -invalidate after replacing weights in place or after dropping a command
+ * buffer that carries an expansion. Encode every expansion and multiply on one serial command queue. */
+@interface Q4DenseAffine : NSObject
+- (instancetype)init NS_UNAVAILABLE;
+- (instancetype)initWithDevice:(id<MTLDevice>)device library:(id<MTLLibrary>)library error:(NSError **)error;
+
+/* Makes slot i hold sources[i] ([rows, cols], cols a multiple of 8) for i < count and forgets later slots.
+ * A slot that already holds its matrix is not expanded again. */
+- (BOOL)encodeExpand:(id<MTLComputeCommandEncoder>)encoder
+             sources:(const q4_dense_affine_source *)sources count:(NSUInteger)count;
+
+/* output[tokens, rows] = input[tokens, cols] . W^T for the matrix in slot, FP32 row-major. No encoder may be
+ * open on commandBuffer. */
+- (BOOL)encodeMultiply:(id<MTLCommandBuffer>)commandBuffer slot:(NSUInteger)slot
+                 input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
+                output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset tokens:(NSUInteger)tokens;
+
+- (void)invalidate;
+@end
+#endif

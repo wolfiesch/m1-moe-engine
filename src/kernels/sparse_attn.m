@@ -1,5 +1,6 @@
 #import "sparse_attn.h"
 #import "affine.h"
+#import "dense_affine.h"
 #include <math.h>
 
 @interface Q4SparseAttention : NSObject {
@@ -409,7 +410,9 @@ static BOOL region(id<MTLBuffer> b, id<MTLDevice> device, NSUInteger off, q4_u64
     return b && b.device == device && off % 4 == 0 && off <= b.length && words <= (b.length - off) / 4;
 }
 
+/* gemm: q/gate and o run as GEMMs between encoders owned here (borrowed is nil). */
 static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4SparseAttentionScratch *sc,
+                          Q4DenseAffine *gemm,
                           id<MTLCommandBuffer> command, id<MTLComputeCommandEncoder> borrowed,
                           q4_u32 first, q4_u32 tokens,
                           id<MTLBuffer> input, NSUInteger input_offset,
@@ -463,8 +466,10 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
     id<MTLBuffer> b_scores = sc ? sc->scores : s->scores;
     id<MTLBuffer> b_selected = sc ? sc->selected : s->selected;
     id<MTLBuffer> b_gated = sc ? sc->gated : s->gated;
+    const q4_dense_affine_source wide[] = {{a->weights, w.q_gate}, {a->weights, w.o}};
     // Query indexing is dispatched only for the sparse suffix of this tile.
-    if (!encode_project(e, a, dense, w.q_gate, input, input_offset, b_q_gate, 0, tokens) ||
+    if ((gemm ? ![gemm encodeExpand:e sources:wide count:2]
+              : !encode_project(e, a, dense, w.q_gate, input, input_offset, b_q_gate, 0, tokens)) ||
         !encode_project(e, a, dense, w.k, input, input_offset, s->k, kv_offset, tokens) ||
         !encode_project(e, a, dense, w.v, input, input_offset, s->v, kv_offset, tokens) ||
         !encode_project(e, a, dense, a->index_k, input, input_offset, b_raw, 0, tokens) ||
@@ -473,6 +478,13 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
                                       b_index_q, 0, sparse_rows))) {
         [owned endEncoding];
         return qsa_error(error, @"Could not encode sparse-attention input projections");
+    }
+    if (gemm) {
+        [owned endEncoding];
+        const BOOL multiplied = [gemm encodeMultiply:command slot:0 input:input inputOffset:input_offset
+                                              output:b_q_gate outputOffset:0 tokens:tokens];
+        e = owned = multiplied ? [command computeCommandEncoder] : nil;
+        if (!e) return qsa_error(error, @"Could not encode sparse-attention dense query projection");
     }
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     encode_norm(e, a, b_q_gate, 0, w.q_norm,
@@ -550,8 +562,10 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
         thread_grid(e, a->indices, index_width, tokens);
     }
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-    const BOOL projected = encode_project(e, a, dense, w.o, b_gated, 0, output, output_offset, tokens);
+    BOOL projected = gemm || encode_project(e, a, dense, w.o, b_gated, 0, output, output_offset, tokens);
     [owned endEncoding];
+    if (gemm) projected = [gemm encodeMultiply:command slot:1 input:b_gated inputOffset:0
+                                        output:output outputOffset:output_offset tokens:tokens];
     if (!projected) return qsa_error(error, @"Could not encode sparse-attention output projection");
     s->next_token = end;
     if (restart) end_speculation(s);
@@ -563,7 +577,7 @@ BOOL q4_sparse_attn_encode(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<M
                           q4_u32 first, q4_u32 tokens, id<MTLBuffer> input, NSUInteger input_offset,
                           id<MTLBuffer> output, NSUInteger output_offset,
                           id<MTLBuffer> indices, NSUInteger indices_offset, NSError **error) {
-    return encode_append(a, s, nil, command, nil, first, tokens, input, input_offset,
+    return encode_append(a, s, nil, nil, command, nil, first, tokens, input, input_offset,
                          output, output_offset, indices, indices_offset, error);
 }
 
@@ -575,7 +589,7 @@ BOOL q4_sparse_attn_encode_in_encoder(Q4SparseAttention *a, Q4SparseAttentionCac
                                      id<MTLBuffer> indices, NSUInteger indices_offset, NSError **error) {
     if (!encoder || encoder.device != command.device)
         return qsa_error(error, @"Invalid borrowed sparse-attention compute encoder");
-    return encode_append(a, s, nil, command, encoder, first, tokens, input, input_offset,
+    return encode_append(a, s, nil, nil, command, encoder, first, tokens, input, input_offset,
                          output, output_offset, indices, indices_offset, error);
 }
 
@@ -587,6 +601,16 @@ BOOL q4_sparse_attn_encode_with_scratch(Q4SparseAttention *a, Q4SparseAttentionC
                                         id<MTLBuffer> output, NSUInteger output_offset, NSError **error) {
     if (!scratch || !encoder || encoder.device != command.device)
         return qsa_error(error, @"Invalid sparse-attention shared scratch or compute encoder");
-    return encode_append(a, s, scratch, command, encoder, first, tokens, input, input_offset,
+    return encode_append(a, s, scratch, nil, command, encoder, first, tokens, input, input_offset,
+                         output, output_offset, nil, 0, error);
+}
+
+BOOL q4_sparse_attn_encode_wide(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4SparseAttentionScratch *scratch,
+                                Q4DenseAffine *dense, id<MTLCommandBuffer> command, q4_u32 first, q4_u32 tokens,
+                                id<MTLBuffer> input, NSUInteger input_offset,
+                                id<MTLBuffer> output, NSUInteger output_offset, NSError **error) {
+    if (!scratch || !dense)
+        return qsa_error(error, @"Invalid sparse-attention shared scratch or dense projections");
+    return encode_append(a, s, scratch, dense, command, nil, first, tokens, input, input_offset,
                          output, output_offset, nil, 0, error);
 }
