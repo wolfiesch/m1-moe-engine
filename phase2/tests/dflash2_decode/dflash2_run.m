@@ -770,6 +770,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
 
     uint64_t baseReserve = targetOptions.splitStateReserveBytes;
     uint64_t draftReserve = 0;
+    /* Prefix checkpoints are written only by speculative verify tiles; without a draft the arena is never
+     * allocated, so charging it to the split budget would only shrink the expert slab. */
+    if (!loadDraft) targetOptions.prefixCommit = NO;
     if (splitDir && (loadDraft || targetOptions.commitOnlyLo2)) {
         NSString *payload = draftPacked ? [draftPacked stringByAppendingPathComponent:@"weights.bin"] :
                                           [dfDir stringByAppendingPathComponent:@"model.safetensors"];
