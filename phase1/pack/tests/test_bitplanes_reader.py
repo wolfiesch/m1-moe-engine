@@ -1,4 +1,4 @@
-"""Drive the C reader against v2 and v3 sidecars, including valid-CRC metadata mutations."""
+"""Drive the C reader against v2, v3 and v4 sidecars, including valid-CRC metadata mutations."""
 import json
 import struct
 import zlib
@@ -12,7 +12,7 @@ from test_split import clone, expected_geom_lines, flip, geom_lines, manifest_of
 
 # Expose the existing pack and harness fixtures to pytest in this module.
 pack, reader, sparse = test_split.pack, test_split.reader, test_split.sparse
-fit_store, v3_sparse = test_split.fit_store, test_split.v3_sparse
+fit_store, v3_sparse, v4_hybrid = test_split.fit_store, test_split.v3_sparse, test_split.v4_hybrid
 
 
 @pytest.fixture(scope='module')
@@ -180,3 +180,47 @@ def test_c_reader_v3_requires_down_lo_bits_in_both_headers(reader, v3_sparse, tm
     rewrite_header(root / layer[f'{side}_file'], edit=lambda meta: meta.pop('down_lo_bits'))
     rc, out = run_reader(reader, root)
     assert rc == 2 and 'open rc=2:' in out and 'header metadata' in out, out
+
+
+@pytest.mark.parametrize('bind', [False, True])
+def test_c_reader_v4_serves_each_layer_with_its_own_geometry(reader, pack, v4_hybrid, bind):
+    rc, out = run_reader(reader, v4_hybrid, pack if bind else None)
+    assert rc == 0 and '\nOK ' in out, out
+    m = manifest_of(v4_hybrid)
+    assert 'V4 fit_layers=3' in out and 'present=6' in out and f'base_verified={int(bind)}' in out
+    assert geom_lines(out) == expected_geom_lines(m['geometry'])
+    assert [ln for ln in out.splitlines() if ln.startswith('TAIL')] == expected_geom_lines(m['tail_geometry'], 'TAIL')
+
+
+@pytest.mark.parametrize(('value', 'text'), [
+    (None, 'fit_layers'), (0, 'fit_layers'), (4, 'fit_layers'),
+    (2, 'header metadata'),  # in range, but layer 2 holds v3 records
+])
+def test_c_reader_v4_rejects_a_cutoff_that_does_not_match_the_files(reader, v4_hybrid, tmp_path, value, text):
+    root = clone(v4_hybrid, tmp_path)
+    m = manifest_of(root)
+    if value is None:
+        del m['fit_layers']
+    else:
+        m['fit_layers'] = value
+    write_manifest(root, m)
+    rc, out = run_reader(reader, root)
+    assert rc == 2 and 'open rc=2:' in out and text in out, out
+
+
+def test_c_reader_v4_rejects_a_tail_geometry_that_is_not_v1(reader, v4_hybrid, tmp_path):
+    root = clone(v4_hybrid, tmp_path)
+    m = manifest_of(root)
+    m['tail_geometry'] = m['geometry']
+    write_manifest(root, m)
+    rc, out = run_reader(reader, root)
+    assert rc == 2 and 'open rc=2:' in out and 'tail_geometry' in out, out
+
+
+@pytest.mark.parametrize(('index', 'version'), [(0, 3), (2, 1)])
+def test_c_reader_v4_requires_wire_version_4_in_every_file_header(reader, v4_hybrid, tmp_path, index, version):
+    root = clone(v4_hybrid, tmp_path)
+    layer = manifest_of(root)['layers'][index]
+    rewrite_header(root / layer['hi_file'], version=version)
+    rc, out = run_reader(reader, root)
+    assert rc == 2 and 'open rc=2:' in out and 'version' in out, out

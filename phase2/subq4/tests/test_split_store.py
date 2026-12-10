@@ -1,15 +1,17 @@
-"""The v3 split sidecar as a KL arm: its wire bytes decode to the fitted gate_up the candidate store holds."""
+"""A fitted split sidecar (wire v3, v4) as a KL arm: its wire bytes decode to the fitted gate_up the candidate store holds."""
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from phase2.bitplane.pack import GROUP
 from phase2.subq4.codes import decode_fit, fit_affine
-from phase2.subq4.store import split_gate_up
+from phase2.subq4.store import SplitStore, split_gate_up
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'phase1/pack'))
 import split  # noqa: E402
@@ -35,3 +37,25 @@ def test_split_gate_up_decodes_the_fitted_code_within_half_an_fp16_step_of_the_b
     err = (got - want).abs().reshape(rows, groups, GROUP).amax(-1).double()
     assert (err <= bound).all()
     assert float(err.max()) < float(s.min()) / 100
+
+
+def test_split_store_serves_only_the_fitted_layers_of_a_v4_split(tmp_path):
+    geom = split.split_geometry(2 * GROUP, GROUP, 1, version=3)
+    t = geom['tensors']['gate_up']
+    rng = np.random.default_rng(4)
+    codes = rng.integers(0, 8, (t['rows'], t['cols']), dtype=np.uint8)
+    affine = (rng.uniform(low, 1, (t['rows'], t['cols'] // GROUP)).astype('<f2') for low in (0.25, -1))
+    hi, lo = split.split_blob(bytes(geom['base']['blob_bytes']), geom, gate_up_fit=(codes[:, 0::2] | codes[:, 1::2] << 4, *affine))
+    files = {}
+    for kind, record in (('hi', hi), ('lo', lo)):
+        files[f'{kind}_file'] = f'{kind}/layer_00.bin'
+        (tmp_path / kind).mkdir()
+        (tmp_path / files[f'{kind}_file']).write_bytes(bytes(geom[kind]['first']) + record)
+    layers = [{'layer': layer, 'mtp': False, 'expert_ids': [0], **files} for layer in (0, 1)]
+    (tmp_path / 'split_manifest.json').write_text(json.dumps(
+        {'format_version': 4, 'complete': True, 'fit_layers': 1, 'geometry': geom, 'layers': layers}))
+    store = SplitStore(tmp_path)
+    want = split_gate_up(np.frombuffer(hi, dtype=np.uint8), np.frombuffer(lo, dtype=np.uint8), geom)
+    assert torch.equal(store.weight(0, 0, 'gate_up'), want)
+    with pytest.raises(KeyError, match='gu@0-0'):
+        store.weight(1, 0, 'gate_up')

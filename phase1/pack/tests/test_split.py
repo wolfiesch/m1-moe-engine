@@ -832,6 +832,82 @@ def test_v3_rounds_subnormal_affines_to_even_and_preserves_zero_signs(pack, fit_
     assert rep.ok, rep.checks
 
 
+# ------------------------------------------------------------------ v4: cutoff hybrid
+
+@pytest.fixture(scope='module')
+def v4_hybrid(pack, fit_store, tmp_path_factory):
+    """Fitted gate_up in layers 0 and 2, v1 records in layer 3; layer 1 is not covered."""
+    out = tmp_path_factory.mktemp('v4-hybrid') / 's'
+    split.build_split(pack, out, layers=[0, 2, 3], experts=[1, 5], jobs=2, min_free_gib=0,
+                      gate_up_fit=fit_store, fit_layers=3)
+    return out
+
+
+def test_v4_holds_v3_records_below_fit_layers_and_v1_records_after(pack, fit_store, v3_sparse, v4_hybrid, tmp_path):
+    m, v3 = manifest_of(v4_hybrid), manifest_of(v3_sparse)
+    assert (m['format_version'], m['fit_layers']) == (4, 3)
+    assert m['geometry'] == v3['geometry'] and m['tail_geometry'] == split.Base(pack).geom
+    assert m['gate_up_fit'] == v3['gate_up_fit'] and m['split_id'] != v3['split_id']
+    v1 = tmp_path / 'v1'
+    split.build_split(pack, v1, layers=[3], experts=[1, 5], min_free_gib=0)
+    for e in m['layers']:
+        same = v3_sparse if e['layer'] < 3 else v1
+        for side in ('hi', 'lo'):
+            data = (v4_hybrid / e[f'{side}_file']).read_bytes()
+            assert fmt.PREFIX.unpack_from(data)[1] == 4
+            assert data[PAGE:] == (same / e[f'{side}_file']).read_bytes()[PAGE:]
+    rep = verify(pack, v4_hybrid, gate_up_fit=fit_store)
+    assert rep.ok, rep.checks
+    detail = {c['name']: c['detail'] for c in rep.checks}
+    assert detail['byte-exact roundtrip'].startswith('2 experts')
+    assert detail['source-correct v3 down payload'].startswith('4 experts')
+    assert detail['source-correct v3 gate_up payload'].startswith('4 of 4 experts')
+
+
+def test_v4_split_id_binds_fit_layers(pack, fit_store, tmp_path):
+    # Layers 0 and 3 hold the same records for a cutoff of 1 or 2; only the identity tells the two splits apart.
+    args = dict(layers=[0, 3], experts=[1], min_free_gib=0, gate_up_fit=fit_store)
+    one = split.build_split(pack, tmp_path / 'one', fit_layers=1, **args)
+    two = split.build_split(pack, tmp_path / 'two', fit_layers=2, **args)
+    assert one['split_id'] != two['split_id'] and one['gate_up_fit'] == two['gate_up_fit']
+    m = manifest_of(tmp_path / 'one')
+    m['fit_layers'] = 2
+    write_manifest(tmp_path / 'one', m)
+    assert 'split_id' in failed_checks(verify(pack, tmp_path / 'one', gate_up_fit=fit_store))
+
+
+@pytest.mark.parametrize(('index', 'check'), [(0, 'source-correct v3 down payload'), (2, 'byte-exact roundtrip')])
+def test_v4_checks_each_layer_against_its_own_record_kind(pack, fit_store, v4_hybrid, tmp_path, index, check):
+    bad = clone(v4_hybrid, tmp_path)
+    m = manifest_of(bad)
+    e = m['layers'][index]
+    g = split.layer_geometry(e['layer'], m['geometry'], m['tail_geometry'], m['fit_layers'])
+    path = bad / e['lo_file']
+    start = PAGE + e['expert_ids'][0] * g['lo']['stride']
+    flip(path, start + g['tensors']['down']['lo'][0], 1)
+    raw = path.read_bytes()
+    e['lo_crc32'][0] = zlib.crc32(raw[start:start + g['lo']['blob_bytes']])
+    m['files'][e['lo_file']]['sha256'] = hashlib.sha256(raw).hexdigest()
+    write_manifest(bad, m)
+    assert failed_checks(verify(pack, bad, gate_up_fit=fit_store)) == {check}
+
+
+def test_v4_cli_requires_a_fit_and_a_cutoff_inside_the_main_layers(pack, fit_store, tmp_path, capsys):
+    out = tmp_path / 'v4'
+    args = ['convert', '--pack', str(pack), '--out', str(out), '--layers', '0,2,3', '--experts', '1', '--min-free-gib', '0']
+    assert split.main(args + ['--fit-layers', '3']) == 2
+    assert '--fit-layers requires --gate-up-fit' in capsys.readouterr().err
+    for cutoff in ('0', '4'):
+        assert split.main(args + ['--gate-up-fit', str(fit_store), '--fit-layers', cutoff]) == 2
+        assert '--fit-layers must lie in 1..3' in capsys.readouterr().err
+        assert not out.exists()
+    assert split.main(args + ['--gate-up-fit', str(fit_store), '--fit-layers', '3']) == 0
+    capsys.readouterr()
+    assert split.main(['verify', '--pack', str(pack), '--split', str(out), '--gate-up-fit', str(fit_store)]) == 0
+    text = capsys.readouterr().out
+    assert 'byte-exact roundtrip' in text and 'source-correct v3 gate_up payload' in text
+
+
 # ------------------------------------------------------------------ the C reader
 
 @pytest.fixture(scope='session')
@@ -857,17 +933,17 @@ def geom_lines(out):
     return [ln for ln in out.splitlines() if ln.startswith('GEOM')]
 
 
-def expected_geom_lines(g):
+def expected_geom_lines(g, tag='GEOM'):
     def pair(r):
         return f'{r[0]},{r[1]}'
-    head = (f'GEOM experts={g["experts"]} hidden={g["hidden"]} inter={g["inter"]} group={g["group"]} hi_first={g["hi"]["first"]} '
+    head = (f'{tag} experts={g["experts"]} hidden={g["hidden"]} inter={g["inter"]} group={g["group"]} hi_first={g["hi"]["first"]} '
             f'hi_stride={g["hi"]["stride"]} hi_record={g["hi"]["record_bytes"]} lo_first={g["lo"]["first"]} '
             f'lo_stride={g["lo"]["stride"]} lo_blob={g["lo"]["blob_bytes"]} base_stride={g["base"]["stride"]} '
             f'base_blob={g["base"]["blob_bytes"]}')
     lines = [head]
     for name in ('gate_up', 'down'):
         t, b = g['tensors'][name], g['base']['tensors'][name]
-        lines.append(f'GEOM {name} rows={t["rows"]} cols={t["cols"]} hi={pair(t["hi"])} scale={pair(t["scale"])} bias={pair(t["bias"])} '
+        lines.append(f'{tag} {name} rows={t["rows"]} cols={t["cols"]} hi={pair(t["hi"])} scale={pair(t["scale"])} bias={pair(t["bias"])} '
                      f'lo={pair(t["lo"])} base_q={pair(b["q"])} base_scale={pair(b["scale"])} base_bias={pair(b["bias"])}')
     return lines
 

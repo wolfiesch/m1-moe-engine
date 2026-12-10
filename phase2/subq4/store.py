@@ -132,25 +132,33 @@ def split_gate_up(hi: np.ndarray, lo: np.ndarray, geom: dict) -> torch.Tensor:
 
 
 class SplitStore:
-    """A v3 split sidecar (`phase1/pack/split.py convert --gate-up-fit`) as a gate_up code: what the engine decodes."""
+    """A fitted split sidecar (`phase1/pack/split.py convert --gate-up-fit`, wire v3 or v4) as a gate_up code.
+
+    What the engine decodes. A v4 split holds the fitted gate_up only in the main layers below its `fit_layers`.
+    """
 
     def __init__(self, root):
         self.root = Path(root)
         m = json.loads((self.root / 'split_manifest.json').read_text())
-        if m.get('format_version') != 3 or not m.get('complete'):
-            raise ValueError(f'{root}: not a complete v3 split')
+        if m.get('format_version') not in (3, 4) or not m.get('complete'):
+            raise ValueError(f'{root}: not a complete v3 or v4 split')
+        self.fit_layers = m.get('fit_layers')
         self.geom = m['geometry']
         self.files = {e['layer']: e for e in m['layers'] if not e['mtp']}
         self._layer, self._maps = None, None
 
     def code_bytes(self, proj: str) -> int:
         if proj != 'gate_up':
-            raise KeyError(f'{self.root}: a v3 split codes gate_up only; down is the base pack')
+            raise KeyError(f'{self.root}: a fitted split codes gate_up only; down is the base pack')
         t = self.geom['tensors'][proj]
         return t['hi'][1] + t['lo'][1]
 
     def weight(self, layer: int, e: int, proj: str) -> torch.Tensor:
         self.code_bytes(proj)
+        if self.fit_layers is not None and layer >= self.fit_layers:
+            last = self.fit_layers - 1
+            raise KeyError(f'{self.root}: layer {layer} keeps the base gate_up (fit_layers {self.fit_layers}); '
+                           f'limit the arm to the fitted layers, e.g. NAME/gu@0-{last}')
         entry = self.files.get(layer)
         if entry is None or e not in entry['expert_ids']:
             raise KeyError(f'{self.root}: layer {layer} expert {e} is not in the split')

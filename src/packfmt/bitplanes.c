@@ -18,7 +18,7 @@
 enum {
     PLANE_ALIGN = 256, MAX_LAYERS = 1024, MAX_EXPERTS = 1 << 16, MAX_DIM = 1 << 20,
     PLANE_CHUNK = 16384, FIXED_HEADER = 56, JSON_BASE_LIMIT = 16 * 1024 * 1024,
-    SPLIT_V1 = 1, SPLIT_V2 = 2, SPLIT_V3 = 3, BASE_VERSION = 1, BASE_KIND_EXPERTS = 2
+    SPLIT_V1 = 1, SPLIT_V2 = 2, SPLIT_V3 = 3, SPLIT_V4 = 4, BASE_VERSION = 1, BASE_KIND_EXPERTS = 2
 };
 static const char FORMAT_NAME[] = "m1moe-bitplanes";
 static const char BASE_FORMAT_NAME[] = "m1moe-pack";
@@ -33,6 +33,7 @@ struct layer {
 };
 struct q4bp {
     q4bp_info info;
+    q4bp_geometry tail;     /* v4: layers at or past info.fit_layers; unset otherwise */
     struct layer *layers;
     size_t meta_bytes;
 };
@@ -264,6 +265,11 @@ static int open_data(const struct ctx *c, int dirfd, const char *rel, uint32_t k
 
 /* ------------------------------------------------------------------------------------- layers */
 
+/* v4 keeps v1 records in the main layers at or past fit_layers; every other layer uses info.geometry. */
+static const q4bp_geometry *layer_geometry(const q4bp *sc, uint32_t layer) {
+    return sc->info.fit_layers && layer >= sc->info.fit_layers ? &sc->tail : &sc->info.geometry;
+}
+
 static bool name_eq(const mj_doc *d, const mj_token *obj, const char *key, const char *dir, bool mtp, uint32_t layer) {
     char want[64];
     snprintf(want, sizeof want, "%s/%s_%02u.bin", dir, mtp ? "mtp" : "layer", layer);
@@ -272,7 +278,7 @@ static bool name_eq(const mj_doc *d, const mj_token *obj, const char *key, const
 
 static int load_layer(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *d, const mj_token *files,
                       const mj_token *e, uint32_t index, uint32_t version, const unsigned char split_id[16]) {
-    const q4bp_geometry *g = &sc->info.geometry;
+    const q4bp_geometry *g = &sc->info.geometry;    /* experts and the base layout are shared by both v4 classes */
     struct layer *L = &sc->layers[index];
     L->hi_fd = L->lo_fd = -1;
     const mj_token *flag = mj_key(d, e, "mtp");
@@ -284,6 +290,7 @@ static int load_layer(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *d,
     L->layer = layer;
     L->mtp = mtp;
     L->present = present;
+    g = layer_geometry(sc, layer);
     if (!name_eq(d, e, "hi_file", "hi", mtp, layer) || !name_eq(d, e, "lo_file", "lo", mtp, layer) ||
         !name_eq(d, e, "base_file", "experts", mtp, layer) ||
         !eq(d, e, "base_file_bytes", Q4BP_PAGE_BYTES + (uint64_t)g->experts * g->base_stride))
@@ -458,7 +465,7 @@ static int load(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *m, const
     uint32_t version, hidden, inter, experts, base_layers, base_files;
     unsigned char split_id[16];
     if (!mj_is(root, MJ_OBJECT) || !streq(m, root, "format", FORMAT_NAME) ||
-        !get32(m, root, "format_version", &version) || (version != SPLIT_V1 && version != SPLIT_V2 && version != SPLIT_V3) ||
+        !get32(m, root, "format_version", &version) || version < SPLIT_V1 || version > SPLIT_V4 ||
         !mj_is(mj_key(m, root, "complete"), MJ_TRUE) || !mj_hex(mj_key(m, root, "split_id"), split_id, 16) ||
         !mj_hex(mj_key(m, base, "pack_id"), info->base_pack_id, 16) || !get32(m, model, "hidden", &hidden) ||
         !get32(m, model, "moe_intermediate", &inter) || !get32(m, model, "experts", &experts) ||
@@ -467,12 +474,20 @@ static int load(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *m, const
         !mj_is(files, MJ_OBJECT) || files->size != 2 * layers->size || !mj_is(inv, MJ_OBJECT) ||
         !get32(m, inv, "base_expert_files", &base_files) || !eq(m, inv, "covered_expert_files", layers->size) ||
         !eq(m, inv, "base_main_layers", base_layers) || !eq(m, inv, "experts_per_base_file", experts))
-        return fail(c, Q4BP_INVALID, "split_manifest.json: not a complete %s v1, v2 or v3 manifest", FORMAT_NAME);
-    if (version == SPLIT_V3 && !mj_is(mj_key(m, root, "gate_up_fit"), MJ_OBJECT))
-        return fail(c, Q4BP_INVALID, "split_manifest.json: v3 requires a gate_up_fit object");
-    if (!derive(version, hidden, inter, experts, &info->geometry) ||
+        return fail(c, Q4BP_INVALID, "split_manifest.json: not a complete %s v1 to v4 manifest", FORMAT_NAME);
+    const bool hybrid = version == SPLIT_V4, fitted = hybrid || version == SPLIT_V3;
+    if (fitted && !mj_is(mj_key(m, root, "gate_up_fit"), MJ_OBJECT))
+        return fail(c, Q4BP_INVALID, "split_manifest.json: v3 and v4 require a gate_up_fit object");
+    if (!derive(hybrid ? SPLIT_V3 : version, hidden, inter, experts, &info->geometry) ||
         !geometry_matches(m, mj_key(m, root, "geometry"), &info->geometry))
         return fail(c, Q4BP_INVALID, "split_manifest.json: geometry differs from the one derived from hidden/inter/experts");
+    if (hybrid) {
+        if (!get32(m, root, "fit_layers", &info->fit_layers) || !info->fit_layers || info->fit_layers >= base_layers)
+            return fail(c, Q4BP_INVALID, "split_manifest.json: v4 fit_layers must lie strictly between 0 and the base pack's %u main layers", base_layers);
+        if (!derive(SPLIT_V1, hidden, inter, experts, &sc->tail) ||
+            !geometry_matches(m, mj_key(m, root, "tail_geometry"), &sc->tail))
+            return fail(c, Q4BP_INVALID, "split_manifest.json: tail_geometry differs from the v1 geometry derived from hidden/inter/experts");
+    }
     memcpy(info->split_id, split_id, 16);
     info->layer_count = (uint32_t)layers->size;
     info->base_main_layers = base_layers;
@@ -494,8 +509,8 @@ static int load(const struct ctx *c, q4bp *sc, int dirfd, const mj_doc *m, const
         int rc = load_layer(c, sc, dirfd, m, files, e, i, version, split_id);
         if (rc) return rc;
         const struct layer *L = &sc->layers[i];
-        if (version == SPLIT_V3 && L->mtp)
-            return fail(c, Q4BP_INVALID, "split_manifest.json: v3 does not support MTP coverage");
+        if (fitted && L->mtp)
+            return fail(c, Q4BP_INVALID, "split_manifest.json: v3 and v4 do not support MTP coverage");
         if (i && (L->mtp < sc->layers[i - 1].mtp || (L->mtp == sc->layers[i - 1].mtp && L->layer <= sc->layers[i - 1].layer)))
             return fail(c, Q4BP_INVALID, "split_manifest.json: layers are not ordered main layers ascending, then mtp ascending");
         main_count += !L->mtp;
@@ -590,7 +605,7 @@ int q4bp_layer(const q4bp *sc, uint32_t slot, q4bp_layer_view *out) {
     if (!sc || !out) return Q4BP_INVALID;
     if (slot >= sc->info.layer_count) return Q4BP_NOT_FOUND;
     const struct layer *L = &sc->layers[slot];
-    const q4bp_geometry *g = &sc->info.geometry;
+    const q4bp_geometry *g = layer_geometry(sc, L->layer);
     *out = (q4bp_layer_view){.layer = L->layer, .mtp = L->mtp, .slot = slot, .experts_present = L->present,
                              .hi_fd = L->hi_fd, .lo_fd = L->lo_fd,
                              .hi_file_bytes = g->hi_first + (uint64_t)g->experts * g->hi_stride,
@@ -598,6 +613,10 @@ int q4bp_layer(const q4bp *sc, uint32_t slot, q4bp_layer_view *out) {
                              .hi_experts = {g->hi_first, (uint64_t)g->experts * g->hi_stride},
                              .lo_experts = {g->lo_first, (uint64_t)g->experts * g->lo_stride}};
     return Q4BP_OK;
+}
+
+const q4bp_geometry *q4bp_layer_geometry(const q4bp *sc, uint32_t slot) {
+    return sc && slot < sc->info.layer_count ? layer_geometry(sc, sc->layers[slot].layer) : NULL;
 }
 
 int q4bp_has_expert(const q4bp *sc, uint32_t slot, uint32_t expert) {
@@ -621,7 +640,7 @@ int q4bp_expert(const q4bp *sc, uint32_t slot, uint32_t expert, q4bp_expert_view
     if (!sc || !out) return Q4BP_INVALID;
     if (!q4bp_has_expert(sc, slot, expert)) return Q4BP_NOT_FOUND;
     const struct layer *L = &sc->layers[slot];
-    const q4bp_geometry *g = &sc->info.geometry;
+    const q4bp_geometry *g = layer_geometry(sc, L->layer);
     const uint64_t hi_base = g->hi_first + (uint64_t)expert * g->hi_stride;
     const uint64_t lo_base = g->lo_first + (uint64_t)expert * g->lo_stride;
     *out = (q4bp_expert_view){
