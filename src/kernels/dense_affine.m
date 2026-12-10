@@ -31,6 +31,11 @@ static BOOL fits(id<MTLBuffer> b, NSUInteger offset, uint64_t floats) {
 
 - (void)invalidate { memset(_slots, 0, sizeof _slots); }
 
+- (void)releaseBuffers {
+    [self invalidate];
+    _buffer = nil;
+}
+
 - (BOOL)encodeExpand:(id<MTLComputeCommandEncoder>)encoder
              sources:(const q4_dense_affine_source *)sources count:(NSUInteger)count {
     if (!encoder || !sources || !count || count > Q4_DENSE_AFFINE_SLOTS) return NO;
@@ -40,11 +45,12 @@ static BOOL fits(id<MTLBuffer> b, NSUInteger offset, uint64_t floats) {
         total += (uint64_t)sources[i].view.rows * sources[i].view.cols;
     }
     if (total > _buffer.length / sizeof(float)) {
+        _buffer = nil;
+        [self invalidate];
         id<MTLBuffer> grown = total <= _device.maxBufferLength / sizeof(float) ?
             [_device newBufferWithLength:(NSUInteger)(total * sizeof(float)) options:MTLResourceStorageModePrivate] : nil;
         if (!grown) return NO;
         _buffer = grown;
-        [self invalidate];
     }
     uint64_t offset = 0;
     for (NSUInteger i = 0; i < count; ++i) {
