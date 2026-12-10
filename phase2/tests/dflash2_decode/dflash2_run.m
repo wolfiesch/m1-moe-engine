@@ -838,8 +838,10 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         return die(@"Use --arm self-spec or --cold-first-turn self-spec instead of combining --self-spec");
     if (selfSpecSub && !selfSpecMode)
         return die(@"--self-spec-* options require --arm self-spec, --cold-first-turn self-spec, or --self-spec");
-    if (selfSpecMode && (draftPacked || draftBatchHead || draftScalarHead || draftHeadAudit || targetOptions.commitOnlyLo2))
-        return die(@"Self-speculation cannot be combined with DFlash2 draft options or --target-commit-only-lo2");
+    if (selfSpecMode && (draftPacked || draftBatchHead || draftScalarHead || draftHeadAudit ||
+                         targetOptions.commitOnlyLo2 || targetOptions.finalTailMMA ||
+                         targetOptions.expertMode == Q4DecoderExpertSplitResearchMidpoint))
+        return die(@"Self-speculation requires resident or split-exact mode and cannot be combined with DFlash2 draft options, --target-commit-only-lo2, or --final-tail-mma");
     const BOOL selfSpecNeedDraft = selfSpecMode && selfSpecPolicy != Q4SelfSpecPolicyPlain;
     if (selfSpecNeedDraft && targetOptions.expertMode == Q4DecoderExpertSplitExact &&
         !targetOptions.wholeExpertLRU && !targetOptions.noAppLRU) {
@@ -900,8 +902,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         const uint64_t cap = maxPrompt + (uint64_t)maxNew;
         const BOOL streamEligible = targetOptions.expertMode == Q4DecoderExpertSplitExact &&
                                     targetOptions.forceExactSplit && !targetOptions.noStreamPrefill && !expertTracePath;
-        const BOOL runsPlain = !arm || [arm isEqualToString:@"plain"] || adaptivePlain;
-        const uint64_t chunkCap = runsPlain ? 3072ull : 1536ull;
+        const BOOL runsUntapped = !loadDraft || !arm || [arm isEqualToString:@"plain"] || adaptivePlain;
+        const uint64_t chunkCap = runsUntapped ? 3072ull : 1536ull;
         const uint64_t streamM = (streamEligible && maxPrompt > targetOptions.tileLimit) ? MIN(maxPrompt, chunkCap) : 0;
         const BOOL denseActive = densePrefill && streamM >= 64;
         const uint64_t effTile = MIN((uint64_t)targetOptions.tileLimit, cap);

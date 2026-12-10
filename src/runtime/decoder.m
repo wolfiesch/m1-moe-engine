@@ -433,8 +433,8 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     }
     if ((seedFile && (!split || !seedFile[0])) ||
         (options.heavyExact && options.expertMode != Q4DecoderExpertSplitResearchMidpoint) ||
-        (options.enableSelfSpecDraft && !exact)) {
-        reject(error,@"Low-plane seed requires split mode; heavy exact requires research; self-spec draft requires split-exact"); return nil;
+        (options.enableSelfSpecDraft && (!exact || options.finalTailMMA))) {
+        reject(error,@"Low-plane seed requires split mode; heavy exact requires research; self-spec draft requires split-exact without final-tail MMA"); return nil;
     }
     if (split && !validate_sidecar(path,splitPath,exact || options.heavyExact,error)) return nil;
     char why[512] = {0};
