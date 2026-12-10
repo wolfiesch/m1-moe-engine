@@ -260,6 +260,119 @@ static void failure_test(const char *base_dir, const char *split_dir, id<MTLDevi
     assert(!q4_bitcache_destroy(cache));
 }
 
+static const q4_bitcache_key e = {0, 48}, f = {1, 48};
+
+/* Whole-expert cache of exactly `slots` paired slots. */
+static q4_bitcache *make_whole(const char *base, const char *split, id<MTLDevice> dev, unsigned slots,
+                               bool per_layer, bool adapt) {
+    q4_bitcache_options o = options(0);
+    o.slab.mem_budget_bytes = slots * (low_stride + high_stride) + 512 * 1024;
+    o.slab.pressure_adapt = adapt;
+    o.whole_expert_lru = true;
+    o.per_layer_lru = per_layer;
+    q4_bitcache *cache = NULL;
+    assert(!q4_bitcache_open(base, split, dev, &o, &cache));
+    assert(q4_bitcache_get_sizes(cache).low.slots == slots);
+    return cache;
+}
+
+/* One exact request; returns the reads it queued. */
+static uint64_t step(q4_bitcache *cache, const q4_bitcache_key *keys, size_t count, q4_cache_trace_note *notes) {
+    q4_bitcache_command *cmd;
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(!q4_bitcache_freeze_exact_traced(cmd, keys, count, notes));
+    const uint64_t queued = q4_bitcache_get_stats(cmd).queued;
+    q4_bitcache_release(cmd);
+    return queued;
+}
+
+/* Resident experts, most recent first. */
+static void assert_lru(q4_bitcache *cache, const q4_bitcache_key *want, size_t count) {
+    uint32_t got[8];
+    size_t n;
+    assert(!q4_bitcache_copy_ready_lru(cache, got, 8, &n) && n == count);
+    for (size_t i = 0; i < count; ++i) assert(got[i] == 256 * want[i].layer + want[i].expert);
+}
+
+static bool noted(const q4_cache_trace_note *note, unsigned kind) { return note->access == kind; }
+
+static void assert_layer_lru(q4_bitcache *cache, uint64_t quota, uint64_t own, uint64_t reclaimed, uint64_t borrowed) {
+    const q4_bitcache_layer_lru s = q4_bitcache_get_layer_lru(cache);
+    assert(s.quota == quota && s.own == own && s.reclaimed == reclaimed && s.borrowed == borrowed);
+}
+
+static void layer_lru_test(const char *base, const char *split, id<MTLDevice> dev) {
+    q4_bitcache_options bad = options(2);
+    bad.per_layer_lru = true;   /* needs whole-expert slots */
+    q4_bitcache *cache = NULL;
+    assert(q4_bitcache_open(base, split, dev, &bad, &cache) == EINVAL && !cache);
+
+    const q4_bitcache_key ac[] = {a, c};
+    /* Global LRU: the least recent expert goes, whichever layer holds it. */
+    cache = make_whole(base, split, dev, 4, false, false);
+    assert(step(cache, &b, 1, NULL) == 1 && step(cache, ac, 2, NULL) == 2 && step(cache, &e, 1, NULL) == 1);
+    assert(step(cache, &d, 1, NULL) == 1);
+    assert_lru(cache, (q4_bitcache_key[]){d, e, c, a}, 4);
+    assert_layer_lru(cache, 0, 0, 0, 0);
+    assert(!q4_bitcache_destroy(cache));
+
+    /* Two layers share four slots: quota 2. Free slots let layer 0 reach three. */
+    cache = make_whole(base, split, dev, 4, true, false);
+    assert(step(cache, &b, 1, NULL) == 1 && step(cache, ac, 2, NULL) == 2 && step(cache, &e, 1, NULL) == 1);
+    assert_layer_lru(cache, 2, 0, 0, 0);
+    /* Layer 1 is under quota: it reclaims layer 0's least recent expert, not its own older one. */
+    assert(step(cache, &d, 1, NULL) == 1);
+    assert_lru(cache, (q4_bitcache_key[]){d, e, c, b}, 4);
+    assert_layer_lru(cache, 2, 0, 1, 0);
+    /* Layer 0 is at quota: it evicts its own least recent expert although layer 1 holds an older one. */
+    assert(step(cache, &a, 1, NULL) == 1);
+    assert_lru(cache, (q4_bitcache_key[]){a, d, e, b}, 4);
+    assert_layer_lru(cache, 2, 1, 1, 0);
+    /* A request wider than the quota keeps the experts it already holds (one read, not two) and borrows the
+     * globally least recent idle slot. The repeated key is a duplicate, not a second take. */
+    const q4_bitcache_key wide[] = {c, a, c, e};
+    q4_cache_trace_note notes[4];
+    assert(step(cache, wide, 4, notes) == 1);
+    assert_lru(cache, (q4_bitcache_key[]){c, e, a, d}, 4);
+    assert_layer_lru(cache, 2, 1, 1, 1);
+    assert(noted(&notes[0], Q4_XTRACE_MISS) && notes[0].evicted && notes[0].victim_layer == b.layer &&
+           notes[0].victim_expert == b.expert);
+    assert(noted(&notes[1], Q4_XTRACE_HIT) && noted(&notes[2], Q4_XTRACE_DUP) && noted(&notes[3], Q4_XTRACE_HIT));
+    assert(!q4_bitcache_destroy(cache));
+
+    /* A pressure resize moves the quota with the usable slots and keeps the per-layer counts exact. */
+    cache = make_whole(base, split, dev, 4, true, true);
+    assert(step(cache, &b, 1, NULL) == 1 && step(cache, ac, 2, NULL) == 2 && step(cache, &e, 1, NULL) == 1);
+    q4_slab_resize_report report;
+    assert(!q4_bitcache_resize(cache, 2, &report) && report.evicted == 2);
+    assert_lru(cache, (q4_bitcache_key[]){e, c}, 2);
+    assert_layer_lru(cache, 1, 0, 0, 0);
+    assert(step(cache, &b, 1, NULL) == 1);   /* layer 1 holds nothing after the shrink: reclaim from layer 0 */
+    assert_lru(cache, (q4_bitcache_key[]){b, e}, 2);
+    assert_layer_lru(cache, 1, 0, 1, 0);
+    assert(step(cache, &d, 1, NULL) == 1);   /* layer 1 is at the smaller quota: its own expert goes */
+    assert_lru(cache, (q4_bitcache_key[]){d, e}, 2);
+    assert_layer_lru(cache, 1, 1, 1, 0);
+    assert(!q4_bitcache_resize(cache, 4, &report));
+    assert(step(cache, &b, 1, NULL) == 1);
+    assert_lru(cache, (q4_bitcache_key[]){b, d, e}, 3);
+    assert_layer_lru(cache, 2, 1, 1, 0);
+    assert(!q4_bitcache_destroy(cache));
+
+    /* A prefetched expert counts toward its layer, so the layer it pushed over quota is the one reclaimed from. */
+    cache = make_whole(base, split, dev, 4, true, false);
+    assert(!q4_bitcache_prefetch_configure(cache, 4, 1));
+    assert(step(cache, &d, 1, NULL) == 1 && step(cache, &b, 1, NULL) == 1 && step(cache, &a, 1, NULL) == 1 &&
+           step(cache, &c, 1, NULL) == 1);
+    q4_bitcache_prefetch_begin_forward(cache);
+    assert(!q4_bitcache_prefetch_whole(cache, &e, 1, NULL, 0));
+    assert_lru(cache, (q4_bitcache_key[]){e, c, a, b}, 4);
+    assert(step(cache, &f, 1, NULL) == 1);
+    assert_lru(cache, (q4_bitcache_key[]){f, e, c, b}, 4);
+    assert_layer_lru(cache, 2, 0, 1, 0);
+    assert(!q4_bitcache_destroy(cache));
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     @autoreleasepool {
@@ -269,10 +382,11 @@ int main(int argc, char **argv) {
         assert(!packfmt_open(argv[1], &base, NULL, 0));
         assert(!make_cache(argv[1], argv[2], dev, 0));
         snapshot_test(argv[1], argv[2], base, dev);
+        layer_lru_test(argv[1], argv[2], dev);   /* before the tests that damage the staged planes */
         deferred_high_crc_test(argv[1], argv[2], dev);
         failure_test(argv[1], argv[2], dev);
         packfmt_close(base);
-        printf("bitcache: budget, exact split GPU parity, multi-layer snapshots, and payload integrity checks passed on %s\n",
+        printf("bitcache: budget, exact split GPU parity, multi-layer snapshots, per-layer LRU, and payload integrity checks passed on %s\n",
                dev.name.UTF8String);
     }
     return 0;

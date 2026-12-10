@@ -64,6 +64,17 @@ q4_bitcache_sizes q4_bitcache_get_sizes(const q4_bitcache *cache) {
     return cache ? cache->sizes : (q4_bitcache_sizes){0};
 }
 
+q4_bitcache_layer_lru q4_bitcache_get_layer_lru(q4_bitcache *cache) {
+    q4_bitcache_layer_lru out = {0};
+    if (!cache || !cache->slab->layer) return out;
+    q4_slab *s = cache->slab;
+    pthread_mutex_lock(&s->lock);
+    out = (q4_bitcache_layer_lru){.quota = slab_layer_quota(s), .own = s->layer->evictions[0],
+                                  .reclaimed = s->layer->evictions[1], .borrowed = s->layer->evictions[2]};
+    pthread_mutex_unlock(&s->lock);
+    return out;
+}
+
 const q4bp_info *q4_bitcache_get_format(const q4_bitcache *cache) {
     return cache ? q4bp_get_info(cache->split) : NULL;
 }
@@ -108,7 +119,7 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
     *out = NULL;
     if (!base_directory || !sidecar_directory || !device || !options || options->commands > 64) return EINVAL;
     if (options->no_app_lru && (options->whole_expert_lru || !options->inflight_slots)) return EINVAL;
-    if (options->slab.pressure_adapt && !options->whole_expert_lru) return EINVAL;
+    if ((options->slab.pressure_adapt || options->per_layer_lru) && !options->whole_expert_lru) return EINVAL;
     unsigned commands = options->commands ? options->commands : 4;
     q4bp *split;
     int err = split_error(q4bp_open(sidecar_directory, base_directory, &split, NULL, 0));
@@ -121,7 +132,7 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
         q4bp_close(split);
         return EINVAL;
     }
-    uint64_t hi_layer = 0, hi_bytes = 0, table, lookup_bytes, overhead;
+    uint64_t hi_layer = 0, hi_bytes = 0, layer_lru_bytes = 0, table, lookup_bytes, overhead;
     uint64_t hi_stride = options->whole_expert_lru ? g->hi_stride : 0;
     uint64_t page = (uint64_t)getpagesize();
     size_t control = sizeof(q4_bitcache) + commands * sizeof(q4_bitcache_command), hi_handles = 0;
@@ -135,6 +146,8 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
         __builtin_add_overflow(overhead, control, &overhead) ||
         __builtin_add_overflow(overhead, hi_handles, &overhead) ||
         __builtin_add_overflow(overhead, q4bp_metadata_bytes(split), &overhead) ||
+        (options->per_layer_lru && (!slab_layer_lru_bytes(info->layer_count, &layer_lru_bytes) ||
+                                    __builtin_add_overflow(overhead, layer_lru_bytes, &overhead))) ||
         __builtin_add_overflow(slab_options.resident_bytes, hi_bytes, &slab_options.resident_bytes) ||
         __builtin_add_overflow(slab_options.resident_bytes, overhead, &slab_options.resident_bytes)) {
         q4bp_close(split);
@@ -192,6 +205,7 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
                       options->no_app_lru, &cache->slab);
     if (err) goto fail;
     cache->sizes.low = q4_slab_get_sizes(cache->slab);
+    if (options->per_layer_lru && (err = slab_set_layer_lru(cache->slab, cache->sizes.layers))) goto fail;
     if (hi_stride) cache->sizes.hi_bytes = hi_stride * cache->sizes.low.slots;
     for (unsigned i = 0; i < commands; ++i) {
         id<MTLBuffer> buffer = slab_alloc_buffer(device, (size_t)lookup_bytes, &err);
@@ -462,7 +476,9 @@ static void unpin_locked(q4_bitcache_command *cmd) {
 int q4_bitcache_freeze_exact_traced(q4_bitcache_command *cmd, const q4_bitcache_key *keys, size_t count,
                                     q4_cache_trace_note *notes) {
     if (!cmd || !cmd->held || cmd->frozen || !keys || !count) return EINVAL;
-    if (notes) memset(notes, 0, count * sizeof *notes);
+    /* Unseen until its key is requested, so the per-layer second pass can tell a repeat from an earlier take. */
+    enum { UNSEEN = UINT8_MAX };
+    if (notes) for (size_t i = 0; i < count; ++i) notes[i] = (q4_cache_trace_note){.access = UNSEEN};
     q4_bitcache *cache = cmd->owner;
     for (size_t i = 0; i < count; ++i) if (!valid_key(cache, keys[i])) return ENOENT;
     if (count > cache->slab->active_slots) {
@@ -480,20 +496,25 @@ int q4_bitcache_freeze_exact_traced(q4_bitcache_command *cmd, const q4_bitcache_
     uint32_t acquired[64];
     size_t acquired_n = 0;
     bool overflow = false;
-    for (size_t i = 0; i < count; ++i) {
-        size_t at = key_at(cache, keys[i]);
-        if (cmd->table[at] != NONE) {
-            if (notes) notes[i].access = Q4_XTRACE_DUP;
-            continue;
+    /* Per-layer LRU takes this request's resident experts first: a layer at quota evicts its own least recent
+     * idle slot, which must not be an expert the same request is about to use. The global policy keeps one pass. */
+    for (unsigned pass = s->layer ? 0 : 1; pass < 2 && !err; ++pass) {
+        for (size_t i = 0; i < count; ++i) {
+            size_t at = key_at(cache, keys[i]);
+            if (!pass && !slab_has_key_locked(s, slab_key(keys[i]))) continue;
+            if (cmd->table[at] != NONE) {
+                if (notes && notes[i].access == UNSEEN) notes[i] = (q4_cache_trace_note){.access = Q4_XTRACE_DUP};
+                continue;
+            }
+            err = request_locked(cmd, keys[i], true, true, &cmd->table[at], notes ? &notes[i] : NULL);
+            if (err) break;
+            if (cmd->touched_count < sizeof(cmd->touched_keys) / sizeof(cmd->touched_keys[0]) && at <= UINT32_MAX)
+                cmd->touched_keys[cmd->touched_count++] = (uint32_t)at;
+            else
+                cmd->touched_overflow = true;
+            if (acquired_n < sizeof(acquired) / sizeof(acquired[0])) acquired[acquired_n++] = cmd->table[at];
+            else overflow = true;
         }
-        err = request_locked(cmd, keys[i], true, true, &cmd->table[at], notes ? &notes[i] : NULL);
-        if (err) break;
-        if (cmd->touched_count < sizeof(cmd->touched_keys) / sizeof(cmd->touched_keys[0]) && at <= UINT32_MAX)
-            cmd->touched_keys[cmd->touched_count++] = (uint32_t)at;
-        else
-            cmd->touched_overflow = true;
-        if (acquired_n < sizeof(acquired) / sizeof(acquired[0])) acquired[acquired_n++] = cmd->table[at];
-        else overflow = true;
     }
     if (!overflow) {
         for (size_t i = 0; !err && i < acquired_n; ++i) {
@@ -560,20 +581,25 @@ int q4_bitcache_enqueue_exact(q4_bitcache_command *cmd, const q4_bitcache_key *k
     q4_slab *s = cache->slab;
     pthread_mutex_lock(&s->lock);
     int err = 0;
-    for (size_t i = 0; i < count; ++i) {
-        size_t at = key_at(cache, keys[i]);
-        if (cmd->table[at] != NONE) {
-            if (!promote || promote[i]) s->slots[cmd->table[at]].demote = 0;
-            continue;
+    /* Resident experts first under per-layer LRU, as in freeze_exact; a revisited key repeats its own promote
+     * decision, so the demote outcome matches the single pass. */
+    for (unsigned pass = s->layer ? 0 : 1; pass < 2 && !err; ++pass) {
+        for (size_t i = 0; i < count; ++i) {
+            size_t at = key_at(cache, keys[i]);
+            if (!pass && !slab_has_key_locked(s, slab_key(keys[i]))) continue;
+            if (cmd->table[at] != NONE) {
+                if (!promote || promote[i]) s->slots[cmd->table[at]].demote = 0;
+                continue;
+            }
+            err = request_locked(cmd, keys[i], true, true, &cmd->table[at], NULL);
+            if (err) break;
+            if (promote && !promote[i] && s->slots[cmd->table[at]].pins == 1)
+                s->slots[cmd->table[at]].demote = 1;
+            if (cmd->touched_count < sizeof(cmd->touched_keys) / sizeof(cmd->touched_keys[0]) && at <= UINT32_MAX)
+                cmd->touched_keys[cmd->touched_count++] = (uint32_t)at;
+            else
+                cmd->touched_overflow = true;
         }
-        err = request_locked(cmd, keys[i], true, true, &cmd->table[at], NULL);
-        if (err) break;
-        if (promote && !promote[i] && s->slots[cmd->table[at]].pins == 1)
-            s->slots[cmd->table[at]].demote = 1;
-        if (cmd->touched_count < sizeof(cmd->touched_keys) / sizeof(cmd->touched_keys[0]) && at <= UINT32_MAX)
-            cmd->touched_keys[cmd->touched_count++] = (uint32_t)at;
-        else
-            cmd->touched_overflow = true;
     }
     if (!err) {
         cmd->enqueued = true;

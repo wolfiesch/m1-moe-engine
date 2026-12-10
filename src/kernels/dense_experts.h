@@ -29,5 +29,7 @@ enum { Q4_DENSE_EXPERT_SLOTS = 8 };
                  moe:(M1MoE *)moe split:(const moe_split_buffers *)split
                input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
                batch:(const moe_stream_batch *)batch commandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+/* Drops the private FP32 expert and batch scratch buffers so decode does not retain prefill GPU memory. */
+- (void)releaseBuffers;
 @end
 #endif

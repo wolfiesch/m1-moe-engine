@@ -17,6 +17,7 @@ typedef struct {
     unsigned commands;        /* simultaneous prediction/snapshot records: 0 selects 4; max 64 */
     bool allow_os_cache;      /* if true, skip F_NOCACHE(1) on lo/hi FDs */
     bool whole_expert_lru;    /* cache one hi record and one lo blob per slot */
+    bool per_layer_lru;       /* whole_expert_lru only: equal slot quota per layer instead of one global LRU */
     bool no_app_lru;          /* split only: keep lo ownership only during IO or while pinned */
     size_t inflight_slots;    /* nonzero for no_app_lru; caps slots at tile limit * router K */
 } q4_bitcache_options;
@@ -41,8 +42,14 @@ typedef struct {
 } q4_bitcache_stats;
 
 typedef struct { uint64_t matches, misses; } q4_bitcache_matches;
+/* per_layer_lru: the quota is usable slots / layers (at least 1) and follows a pressure resize. A layer at its
+ * quota evicts its own least recent idle expert (own); a layer below it takes from layers above theirs
+ * (reclaimed); a request that pins every candidate takes the globally least recent idle expert (borrowed).
+ * All zero when the policy is off. */
+typedef struct { uint64_t quota, own, reclaimed, borrowed; } q4_bitcache_layer_lru;
 
 q4_bitcache_sizes q4_bitcache_get_sizes(const q4_bitcache *cache);
+q4_bitcache_layer_lru q4_bitcache_get_layer_lru(q4_bitcache *cache);
 const q4bp_info *q4_bitcache_get_format(const q4_bitcache *cache);
 int q4_bitcache_layer_slot(const q4_bitcache *cache, uint32_t layer, bool mtp, uint32_t *out);
 bool q4_bitcache_has_expert(const q4_bitcache *cache, q4_bitcache_key key);

@@ -103,7 +103,10 @@ typedef struct {
     void (*observe_round)(void *target_ctx, uint64_t committed, int32_t pending,
                           const int32_t *drafts, const int32_t *decisions, uint32_t n,
                           const sd_verdict *verdict);
-    int adaptive_k; /* after 2 zero-match rounds: 3 K=0 rounds, then a K=1 probe; with round_miss_ratio, also steps down on high miss + low acc */
+    /* Under split-cache miss pressure (or without telemetry), two zero-match rounds
+     * trigger three K=0 rounds and a K=1 probe. A cool cache permits full K again
+     * even after a failed probe. High misses plus low acceptance can also halve K. */
+    int adaptive_k;
     /* Optional (adaptive_k only): returns the completed round's expert cache miss ratio in [0, 1],
      * or a negative value when unavailable (resident mode). */
     double (*round_miss_ratio)(void *target_ctx);

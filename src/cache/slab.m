@@ -151,8 +151,45 @@ static void ghost_push(q4_slab *s, struct expert_key key) {
 }
 
 static void unindex(q4_slab *s, uint32_t index) {
+    if (s->layer) --s->layer->slots[s->slots[index].key.layer];
     remove_key(s, s->slots[index].key);
     queue_remove(s, index);
+}
+
+/* Per-layer victim, least recent first: a layer at its quota evicts its own slot; a layer under quota reclaims
+ * from layers above theirs. When that class has no idle slot (a request wider than the quota pins them all), it
+ * borrows the globally least recent idle slot instead. Returns NONE when every slot is pinned or loading. */
+static uint32_t layer_victim(q4_slab *s, uint32_t layer) {
+    const uint32_t quota = slab_layer_quota(s);
+    const bool own = s->layer->slots[layer] >= quota;
+    uint32_t borrow = NONE;
+    for (uint32_t index = s->q_tail[SLAB_QUEUE_MAIN]; index != NONE; index = s->slots[index].prev) {
+        const struct slot *slot = &s->slots[index];
+        if (slot->pins || slot->state != SLOT_READY) continue;
+        if (own ? slot->key.layer == layer
+                : slot->key.layer != layer && s->layer->slots[slot->key.layer] > quota) {
+            ++s->layer->evictions[own ? 0 : 1];
+            return index;
+        }
+        if (borrow == NONE) borrow = index;
+    }
+    if (borrow != NONE) ++s->layer->evictions[2];
+    return borrow;
+}
+
+int slab_set_layer_lru(q4_slab *s, uint32_t groups) {
+    if (!s || !groups || s->no_app_lru || s->layer || s->q_count[SLAB_QUEUE_SMALL] || s->q_count[SLAB_QUEUE_MAIN]) return EINVAL;
+    uint64_t bytes = 0;
+    if (!slab_layer_lru_bytes(groups, &bytes) || bytes > SIZE_MAX) return EOVERFLOW;
+    struct slab_layer_lru *layer = calloc(1, (size_t)bytes);
+    if (!layer) return ENOMEM;
+    layer->groups = groups;
+    s->layer = layer;
+    return 0;
+}
+
+bool slab_has_key_locked(const q4_slab *s, struct expert_key key) {
+    return s->lookup[find_bucket(s, key)] != NONE;
 }
 
 static void free_slot_locked(q4_slab *s, uint32_t index) {
@@ -300,6 +337,12 @@ static void rebase(q4_affine_view *v, uint64_t disk, uint64_t memory) {
 /* The first demand use of a fill is its admission; later ones are re-references. */
 static void slot_demand_locked(q4_slab *s, uint32_t index) {
     struct slot *slot = &s->slots[index];
+    if (s->layer) {
+        slot->used = 1;
+        queue_remove(s, index);
+        queue_front(s, index, SLAB_QUEUE_MAIN);
+        return;
+    }
     if (!slot->used) {
         slot->used = 1;
         return;
@@ -429,7 +472,12 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
                 s->free_slot = s->slots[index].link;
             } else {
                 if (s->no_app_lru) return EAGAIN;
-                index = evict_slot_locked(s, false);
+                if (s->layer) {
+                    index = layer_victim(s, key.layer);
+                    if (index != NONE) unindex(s, index);
+                } else {
+                    index = evict_slot_locked(s, false);
+                }
                 if (index == NONE) {
                     if (!wait_for_slot) return EAGAIN;
                     pthread_cond_wait(&s->changed, &s->lock);
@@ -448,7 +496,8 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
             if (s->hi_stride) s->hi_sources[index] = *hi_source;
             if (account) ++account->pending;
             s->lookup[find_bucket(s, key)] = index;
-            queue_front(s, index, admit_main ? SLAB_QUEUE_MAIN : SLAB_QUEUE_SMALL);
+            if (s->layer) ++s->layer->slots[key.layer];
+            queue_front(s, index, (s->layer || admit_main) ? SLAB_QUEUE_MAIN : SLAB_QUEUE_SMALL);
             if (s->touched) s->touched[index] = s->generation;
             io_push(s, index, urgent ? LANE_URGENT : LANE_BACKGROUND);
             ++s->io_pending;
@@ -510,7 +559,8 @@ void slab_prefetch_locked(q4_slab *s, struct expert_key key, struct slab_source 
     s->slots[index] = (struct slot){.key = key, .state = SLOT_LOADING, .source = source, .pf = 1};
     if (s->hi_stride) s->hi_sources[index] = *hi_source;
     s->lookup[find_bucket(s, key)] = index;
-    queue_front(s, index, admit_main ? SLAB_QUEUE_MAIN : SLAB_QUEUE_SMALL);
+    if (s->layer) ++s->layer->slots[key.layer];
+    queue_front(s, index, (s->layer || admit_main) ? SLAB_QUEUE_MAIN : SLAB_QUEUE_SMALL);
     s->touched[index] = s->generation;
     io_push(s, index, LANE_BACKGROUND);
     ++s->io_pending;
@@ -654,6 +704,7 @@ static void dispose(q4_slab *s) {
     free(s->hi_sources);
     free(s->gpu_pins);
     free(s->touched);
+    free(s->layer);
     free(s);
 }
 

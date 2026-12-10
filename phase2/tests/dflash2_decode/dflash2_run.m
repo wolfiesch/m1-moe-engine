@@ -329,6 +329,9 @@ static NSDictionary *target_profile_dict(const q4_decoder_profile *p, const q4_d
              @"split_rank_misses":@[@(p->split_rank_misses[0]), @(p->split_rank_misses[1]), @(p->split_rank_misses[2]), @(p->split_rank_misses[3]),
                                      @(p->split_rank_misses[4]), @(p->split_rank_misses[5]), @(p->split_rank_misses[6]), @(p->split_rank_misses[7])],
              @"split_low_slots":@(memory->split_low_slots), @"split_charged_bytes":@(memory->split_cache_charged_bytes),
+             @"split_layer_quota":@(memory->split_layer_quota),
+             @"split_layer_evictions":@{@"own":@(memory->split_layer_evictions[0]), @"reclaimed":@(memory->split_layer_evictions[1]),
+                                        @"borrowed":@(memory->split_layer_evictions[2])},
              @"low_io_join_ns":@(p->cache_join_ns),
              @"deferred_forward_buffers":@(p->deferred_buffers), @"cpu_ple_join_ns":@(p->ple_join_ns),
              @"gpu_elapsed_ns":@(p->gpu_elapsed_ns), @"gpu_host_wait_ns":@(p->gpu_host_wait_ns),
@@ -493,7 +496,7 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma | --target-trunk-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB] [--target-no-app-lru | --target-whole-expert-lru [--target-whole-prefetch off|lookahead|lookahead-remix [--target-whole-prefetch-depth 1..4] [--target-whole-prefetch-max-live N] [--target-whole-prefetch-bg-workers N] [--target-whole-prefetch-max-rows N] [--target-whole-prefetch-topk 1..8]]] [--target-allow-os-cache] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--target-pressure-adapt [--target-pressure-warn-fraction F] [--target-pressure-floor-slots N] [--target-pressure-regrow-step F] [--target-pressure-regrow-interval S] [--target-pressure-script SEC:LEVEL,#TILE:LEVEL,..]] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma | --target-trunk-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB|auto] [--target-no-app-lru | --target-whole-expert-lru [--target-layer-lru] [--target-whole-prefetch off|lookahead|lookahead-remix [--target-whole-prefetch-depth 1..4] [--target-whole-prefetch-max-live N] [--target-whole-prefetch-bg-workers N] [--target-whole-prefetch-max-rows N] [--target-whole-prefetch-topk 1..8]]] [--target-allow-os-cache] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--target-pressure-adapt [--target-pressure-warn-fraction F] [--target-pressure-floor-slots N] [--target-pressure-regrow-step F] [--target-pressure-regrow-interval S] [--target-pressure-script SEC:LEVEL,#TILE:LEVEL,..]] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
@@ -515,8 +518,10 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     BOOL draftHeadAudit = NO;
     BOOL draftSerial = NO, draftNoFusedGate = NO, draftNoFusedRound = NO;
     BOOL noExactEventCB = NO;
-    /* Dense prefill GEMMs add about 0.3 GiB of footprint: on by default from 16 GiB of physical memory. */
-    BOOL densePrefill = NSProcessInfo.processInfo.physicalMemory >= 16ull << 30;
+    /* Dense prefill GEMMs add ~420-530 MiB of peak prefill footprint (the 242 MiB GPU scratch is freed when
+     * prefill finishes). Default ON only on >=16 GiB hosts when unbudgeted or split budget >= 8 GiB. */
+    int densePrefillOpt = -1; /* -1 = auto, 0 = force off, 1 = force on */
+    BOOL autoStateReserve = NO;
     for (int i = 4; i < argc; ++i) {
         const char *a = argv[i]; BOOL more = i + 1 < argc;
         if (!strcmp(a, "--trace")) trace = YES;
@@ -531,10 +536,15 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             else if ([mode isEqualToString:@"research"]) targetOptions.expertMode = Q4DecoderExpertSplitResearchMidpoint;
             else return die(@"--target-split mode must be exact or research");
             expertMode = [@"split-" stringByAppendingString:mode];
-            if (!splitDir.length || !parse_mib(argv[++i], &targetOptions.splitMemoryBudgetBytes) ||
-                !parse_mib(argv[++i], &targetOptions.splitStateReserveBytes) ||
-                targetOptions.splitStateReserveBytes >= targetOptions.splitMemoryBudgetBytes)
-                return die(@"--target-split requires DIR and 0 <= STATE_MIB < BUDGET_MIB");
+            const char *budgetArg = argv[++i], *stateArg = argv[++i];
+            if (!splitDir.length || !parse_mib(budgetArg, &targetOptions.splitMemoryBudgetBytes))
+                return die(@"--target-split requires DIR and 0 <= STATE_MIB|auto < BUDGET_MIB");
+            if (!strcmp(stateArg, "auto")) {
+                autoStateReserve = YES;
+                targetOptions.splitStateReserveBytes = 0;
+            } else if (!parse_mib(stateArg, &targetOptions.splitStateReserveBytes) ||
+                       targetOptions.splitStateReserveBytes >= targetOptions.splitMemoryBudgetBytes)
+                return die(@"--target-split requires DIR and 0 <= STATE_MIB|auto < BUDGET_MIB");
             targetOptions.tileLimit = 8;
         }
         else if (!strcmp(a, "--target-lo2-seed") && more && !targetOptions.lo2SeedFile) targetOptions.lo2SeedFile = argv[++i];
@@ -543,8 +553,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--target-force-exact-split")) targetOptions.forceExactSplit = YES;
         else if (!strcmp(a, "--no-target-stream-prefill")) targetOptions.noStreamPrefill = YES;
         else if (!strcmp(a, "--target-stream-prefill")) targetOptions.noStreamPrefill = NO;
-        else if (!strcmp(a, "--target-dense-prefill")) densePrefill = YES;
-        else if (!strcmp(a, "--no-target-dense-prefill")) densePrefill = NO;
+        else if (!strcmp(a, "--target-dense-prefill")) densePrefillOpt = 1;
+        else if (!strcmp(a, "--no-target-dense-prefill")) densePrefillOpt = 0;
         else if (!strcmp(a, "--target-tile-limit") && more) {
             long tl = strtol(argv[++i], NULL, 10);
             if (tl < 1 || tl > Q4_DECODER_MAX_TILE) return die(@"--target-tile-limit must be 1..512");
@@ -588,6 +598,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--target-allow-os-cache")) targetOptions.allowOSCache = YES;
         else if (!strcmp(a, "--target-no-app-lru")) targetOptions.noAppLRU = YES;
         else if (!strcmp(a, "--target-whole-expert-lru")) targetOptions.wholeExpertLRU = YES;
+        else if (!strcmp(a, "--target-layer-lru")) targetOptions.perLayerLRU = YES;
         else if (!strcmp(a, "--target-whole-prefetch") && more) {
             const char *mode = argv[++i];
             if (!strcmp(mode, "off")) targetOptions.wholePrefetch = Q4DecoderWholePrefetchOff;
@@ -675,6 +686,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if ((arm && (coldMode || trace || repeats != 1)) || (turnFile && !arm))
         return die(@"--arm uses one process, no warmup, no --trace or --cold-first-turn, and --repeats 1");
     if (explicitTileLimit) targetOptions.tileLimit = explicitTileLimit;
+    if (targetOptions.perLayerLRU && !targetOptions.wholeExpertLRU)
+        return die(@"--target-layer-lru requires --target-whole-expert-lru");
     if (targetOptions.wholePrefetch && !targetOptions.wholeExpertLRU)
         return die(@"--target-whole-prefetch requires --target-whole-expert-lru");
     if (targetOptions.noAppLRU || targetOptions.wholeExpertLRU) {
@@ -776,6 +789,44 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
      * and payload digest. Do not require or fault the 790 MB BF16 file for packed runs. */
     double t0;
 
+    const BOOL hostDenseOK = NSProcessInfo.processInfo.physicalMemory >= 16ull << 30;
+    const BOOL budgetDenseOK = !splitDir || targetOptions.splitMemoryBudgetBytes >= (8ull << 30);
+    const BOOL densePrefill = densePrefillOpt >= 0 ? (densePrefillOpt != 0) : (hostDenseOK && budgetDenseOK);
+    if (splitDir && autoStateReserve) {
+        uint64_t maxPrompt = 0;
+        for (NSString *n in names) {
+            const uint64_t len = (uint64_t)[prompts[n][@"input_ids"] count];
+            if (len > maxPrompt) maxPrompt = len;
+        }
+        const uint64_t cap = maxPrompt + (uint64_t)maxNew;
+        const BOOL streamEligible = targetOptions.expertMode == Q4DecoderExpertSplitExact &&
+                                    targetOptions.forceExactSplit && !targetOptions.noStreamPrefill && !expertTracePath;
+        const BOOL runsPlain = !arm || [arm isEqualToString:@"plain"] || adaptivePlain;
+        const uint64_t chunkCap = runsPlain ? 3072ull : 1536ull;
+        const uint64_t streamM = (streamEligible && maxPrompt > targetOptions.tileLimit) ? MIN(maxPrompt, chunkCap) : 0;
+        const BOOL denseActive = densePrefill && streamM >= 64;
+        const uint64_t effTile = MIN((uint64_t)targetOptions.tileLimit, cap);
+        const uint64_t extraTile = effTile > 8 ? effTile - 8 : 0;
+        /* Match Q4SparseAttentionCache / Q4SparseAttentionScratch (CompressRatio=4, IndexBudget=2048 -> sparse_start=2051):
+         * 10 sparse caches (~497 KB/tok q_gate+gated+raw, ~41 KB/tok index_q+selected, 40*blocks B/tok scores),
+         * bind shared scratch (~317 KB/tok), decoder residuals (~66 KB/tok), plus shared stream score excess >4K cap. */
+        const uint64_t blocks = cap / 4ull;
+        const uint64_t sparseRows = cap > 2051ull ? MIN(effTile, cap - 2051ull) : 0;
+        const uint64_t extraSparse = sparseRows > 8 ? sparseRows - 8 : 0;
+        const uint64_t streamSparse = (streamM && cap > 2051ull) ? MIN(streamM, cap - 2051ull) : 0;
+        const uint64_t streamScoreExcess = blocks > 1024ull ? streamSparse * (blocks - 1024ull) * 4ull : 0;
+        const uint64_t tileBytes = extraTile * 878708ull + extraSparse * 40960ull +
+                                   sparseRows * blocks * 40ull + streamScoreExcess;
+        const uint64_t tileMiB = (tileBytes + (1ull << 20) - 1ull) >> 20;
+        /* Measured on M5 (8efc6d13): steady + runtime ~192 MiB + 0.041*cap MiB (FP32 KV+pooled) + 0.046*M MiB
+         * (streaming macro buffers); dense prefill adds ~340 + 0.060*M MiB peak (GPU scratch + MPS + B=256 tile). */
+        uint64_t autoMiB = 192 + (41 * cap + 999) / 1000 + (46 * streamM + 999) / 1000 + tileMiB;
+        if (denseActive) autoMiB += 340 + (60 * streamM + 999) / 1000;
+        if (targetOptions.heavyExact) autoMiB += 64; /* 30 DeltaNet rollback snapshots */
+        targetOptions.splitStateReserveBytes = autoMiB << 20;
+        if (targetOptions.splitStateReserveBytes >= targetOptions.splitMemoryBudgetBytes)
+            return die(@"Auto state reserve exhausts split budget");
+    }
     uint64_t baseReserve = targetOptions.splitStateReserveBytes;
     uint64_t draftReserve = 0;
     /* Prefix checkpoints are written only by speculative verify tiles; without a draft the arena is never
@@ -898,6 +949,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                                 (targetOptions.expertMode == Q4DecoderExpertSplitResearchMidpoint ? @"unity" : @"not_applicable"),
                             @"step_profile":@(profileTarget), @"expert_mode":(targetOptions.mmapExperts ? @"resident-mmap" : expertMode), @"mmap_experts":@(targetOptions.mmapExperts), @"allow_os_cache":@(targetOptions.allowOSCache),
                             @"no_app_lru":@(targetOptions.noAppLRU), @"whole_expert_lru":@(targetOptions.wholeExpertLRU),
+                            @"per_layer_lru":@(targetOptions.perLayerLRU),
                             @"whole_prefetch_mode":(@[@"off",@"lookahead",@"lookahead-remix"])[MIN(targetOptions.wholePrefetch,2u)],
                             @"pressure_adapt":@(targetOptions.pressureAdapt),
                             @"pressure_warn_fraction":@(targetOptions.pressureWarnFraction),
@@ -907,6 +959,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                             @"pressure_script":targetOptions.pressureScript ? @(targetOptions.pressureScript) : (id)NSNull.null,
                             @"force_exact_split":@(targetOptions.forceExactSplit),
                             @"stream_prefill":@(!targetOptions.noStreamPrefill), @"dense_prefill":@(densePrefill),
+                            @"auto_state_reserve":@(autoStateReserve),
                             @"budget_bytes":@(targetOptions.splitMemoryBudgetBytes), @"base_state_bytes":@(baseReserve),
                             @"state_plus_draft_payload_bytes":@(targetOptions.splitStateReserveBytes)},
         @"load_s": @{@"trunk": @(decS), @"dflash2": @(dfS)}, @"memory": memory,

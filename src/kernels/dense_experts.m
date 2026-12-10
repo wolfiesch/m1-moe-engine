@@ -40,6 +40,10 @@ static MPSMatrix *matrix(id<MTLBuffer> buffer, NSUInteger offset, NSUInteger row
     return self;
 }
 
+- (void)releaseBuffers {
+    _gateUp = _down = _rows = _products = nil;
+}
+
 - (BOOL)reserve:(moe_shape)s assignments:(NSUInteger)assignments {
     if (memcmp(&s, &_shape, sizeof s)) {
         _gateUp = _down = _rows = _products = nil;
@@ -50,8 +54,8 @@ static MPSMatrix *matrix(id<MTLBuffer> buffer, NSUInteger offset, NSUInteger row
     if (!_gateUp) _gateUp = [_device newBufferWithLength:2 * weights options:MTLResourceStorageModePrivate];
     if (!_down) _down = [_device newBufferWithLength:weights options:MTLResourceStorageModePrivate];
     const NSUInteger rows = assignments * s.hidden * sizeof(float), products = assignments * 2 * s.intermediate * sizeof(float);
-    if (_rows.length < rows) _rows = [_device newBufferWithLength:rows options:MTLResourceStorageModePrivate];
-    if (_products.length < products) _products = [_device newBufferWithLength:products options:MTLResourceStorageModePrivate];
+    if (_rows.length < rows) { _rows = nil; _rows = [_device newBufferWithLength:rows options:MTLResourceStorageModePrivate]; }
+    if (_products.length < products) { _products = nil; _products = [_device newBufferWithLength:products options:MTLResourceStorageModePrivate]; }
     return _gateUp && _down && _rows && _products;
 }
 
