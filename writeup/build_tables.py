@@ -230,9 +230,9 @@ FAILED_16 = [
          bench=None),
 ]
 PENDING_16 = [
-    dict(id="splash_v180_q4km_16gb", label="`incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe", engine="splash",
+    dict(id="splash_v180_q4km_16gb", label="`incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe", engine="splash",
          kl="splash_q4km", expect_note="KL and speed arm pending on clean NVMe"),
-    dict(id="splash_v180_iq2_16gb", label="`incoai/splash` `v1.8.0` `IQ2`, clean NVMe", engine="splash",
+    dict(id="splash_v180_iq2_16gb", label="`incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe", engine="splash",
          kl="splash_iq2", expect_note="KL and speed arm pending on clean NVMe"),
     dict(id="llamacpp_q4km_moecache_16gb", label="`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`)",
          engine="llamacpp", kl="q4km", expect_note="Q4_K_M KL is already measured; scored gen20 speed arm pending"),
@@ -266,9 +266,9 @@ FAILED_12 = [
          bench="`llama.cpp` `Q4_K_M` | Watchdog-killed"),
 ]
 PENDING_12 = [
-    dict(id="splash_v180_q4km_12gb", label="`incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe", engine="splash",
+    dict(id="splash_v180_q4km_12gb", label="`incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe", engine="splash",
          kl="splash_q4km", expect_note="KL and speed arm pending on clean NVMe"),
-    dict(id="splash_v180_iq2_12gb", label="`incoai/splash` `v1.8.0` `IQ2`, clean NVMe", engine="splash",
+    dict(id="splash_v180_iq2_12gb", label="`incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe", engine="splash",
          kl="splash_iq2", expect_note="KL and speed arm pending on clean NVMe"),
     dict(id="llamacpp_q4km_moecache_12gb", label="`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`)",
          engine="llamacpp", kl="q4km", expect_note="Q4_K_M KL is already measured; 12 GB speed arm pending"),
@@ -286,16 +286,26 @@ PENDING_REQUIRED = ["decode_tok_s", "e2e_tok_s", "long_ledger_ttft_s", "peak_wir
 def load_pending(pend_dir: Path, spec: dict, kl_reg: dict) -> dict:
     """Resolve a pending arm: filled from a drop-in file when present, else the pending tag."""
     out = dict(spec)
+    out["kl_group"] = spec["kl"]
     p = pend_dir / f"{spec['id']}.json"
     out["status"] = "pending"
     if not p.exists():
         return out
     d = load_json(p)
+
+    def register_kl():
+        kl_reg[spec["id"]] = dict(label=spec["label"], kl=d["kl"], ci=d.get("kl_ci95"), top1=d.get("top1"),
+                                  src=d["receipt"], kind="receipt", engine=spec["engine"], paired=None)
+        out["kl"] = spec["id"]
+
     if d.get("outcome") == "failed":
         out["status"] = "failed"
         out["outcome"] = d.get("reason", "failed")
+        out["cell"] = d.get("cell", "**Failed**")
         out["receipt"] = d.get("receipt")
         check(f"pending drop-in {p.name}: failed arm has a receipt name", bool(d.get("receipt")))
+        if d.get("kl") is not None:
+            register_kl()
         return out
     missing = [k for k in PENDING_REQUIRED if d.get(k) is None]
     check(f"pending drop-in {p.name}: required fields present", not missing, f"missing {missing}")
@@ -310,12 +320,19 @@ def load_pending(pend_dir: Path, spec: dict, kl_reg: dict) -> dict:
                ptps=d.get("long_ledger_ptps"), wired=d["peak_wired_mib"], avail=d["min_avail_mib"],
                swap=d["swap_delta_mib"], p2=d["p2_s"], cfg=d.get("config"))
     if d.get("kl") is not None:
-        kl_reg[spec["id"]] = dict(label=spec["label"], kl=d["kl"], ci=d.get("kl_ci95"), top1=d.get("top1"),
-                                  src=d["receipt"], kind="receipt", engine=spec["engine"], paired=None)
-        out["kl"] = spec["id"]
+        register_kl()
     elif spec["kl"].startswith("splash"):
-        check(f"pending drop-in {p.name}: KL present (required for this arm)", False, "kl missing")
+        check(f"pending drop-in {p.name}: KL present or explicitly pending with a reason",
+              bool(d.get("kl_pending")), "kl missing")
     return out
+
+
+def share_pending_kl(pending: list[dict], kl_reg: dict) -> None:
+    """A KL scored once for an arm family (e.g. Splash IQ2) applies to that family's rows at every cap."""
+    scored = {x["kl_group"]: x["kl"] for x in pending if x["kl"] in kl_reg and x["kl"] != x["kl_group"]}
+    for x in pending:
+        if x["kl"] not in kl_reg and x["kl_group"] in scored:
+            x["kl"] = scored[x["kl_group"]]
 
 
 # --------------------------------------------------------------------------- Pareto
@@ -340,7 +357,9 @@ def points_from(rows, kl_reg, overrides=None):
         if row.get("status", "ok") not in ("ok", "filled") or row["dec"] is None:
             continue
         key = row["kl"]
-        k = (overrides or {}).get(row["id"], kl_reg[key]["kl"])
+        if row["id"] not in (overrides or {}) and key not in kl_reg:
+            continue  # KL still pending: the row cannot be placed on the frontier yet
+        k = (overrides or {}).get(row["id"]) or kl_reg[key]["kl"]
         pts.append(dict(id=row["id"], kl=k, dec=row["dec"][0], e2e=row["e2e"][0]))
     return pts
 
@@ -602,10 +621,11 @@ def render_cap(title_id, rows, failed, pending, kl_reg, pareto_res, pareto_alt, 
         return "**yes**" if not doms else f"no (dominated by {SHORT.get(doms[0]) or labels.get(doms[0], doms[0])})"
 
     for row in rows + [x for x in pending if x["status"] == "filled"]:
-        e = kl_reg[row["kl"]]
+        e = kl_reg.get(row["kl"])
         cells = [row["label"], decode_cell(row), e2e_cell(row), ttft_cell(row),
-                 f"{row['wired']:,} / {row['avail']:,}", f"{row['swap']:,} / {row['p2']}", f"{e['kl']:.5f}", pct(e["top1"]),
-                 frontier_text(row["id"])]
+                 f"{row['wired']:,} / {row['avail']:,}", f"{row['swap']:,} / {row['p2']}",
+                 f"{e['kl']:.5f}" if e else PENDING_TAG, pct(e["top1"]) if e else PENDING_TAG,
+                 frontier_text(row["id"]) if e else "n/a (KL pending)"]
         if cfg_col:
             cells.insert(1, row.get("cfg") or "")
         body.append(cells)
@@ -620,7 +640,7 @@ def render_cap(title_id, rows, failed, pending, kl_reg, pareto_res, pareto_alt, 
         if row["status"] == "filled":
             continue
         if row["status"] == "failed":
-            cells = [row["label"], "**Failed**", "**Failed**", "n/a", "n/a", "n/a",
+            cells = [row["label"], row["cell"], row["cell"], "n/a", "n/a", "n/a",
                      f"{kl_reg[row['kl']]['kl']:.5f}" if row["kl"] in kl_reg else "n/a",
                      pct(kl_reg[row["kl"]]["top1"]) if row["kl"] in kl_reg else "n/a", f"excluded: {row['outcome']}"]
         else:
@@ -695,6 +715,7 @@ def main(argv=None) -> int:
     pend_dir = Path(args.pending)
     pending16 = [load_pending(pend_dir, s, kl_reg) for s in PENDING_16]
     pending12 = [load_pending(pend_dir, s, kl_reg) for s in PENDING_12]
+    share_pending_kl(pending16 + pending12, kl_reg)
 
     # 16 GB rows: normalize the ones with no e2e CI
     pts16 = points_from(ROWS_16 + [x for x in pending16 if x["status"] == "filled"], kl_reg)
@@ -799,7 +820,7 @@ def main(argv=None) -> int:
         if x["status"] == "filled":
             q4.append([x["label"], kls, f(x["dec"][0]), f(x["e2e"][0])])
         elif x["status"] == "failed":
-            q4.append([x["label"], kls, "**Failed**", "**Failed**"])
+            q4.append([x["label"], kls, x["cell"], x["cell"]])
         else:
             q4.append([x["label"], kls, PENDING_TAG, PENDING_TAG])
     md.append(md_table(["Engine / arm", "KL", "Decode tok/s", "End-to-end tok/s"], ["l", "r", "r", "r"], q4))
@@ -824,9 +845,14 @@ def main(argv=None) -> int:
                 continue
             dec_x = derived[f"{cap}gb_vs_{x['id']}_decode"] = ratio(ours_row["dec"][0], x["dec"][0])
             e2e_x = derived[f"{cap}gb_vs_{x['id']}_e2e"] = ratio(ours_row["e2e"][0], x["e2e"][0])
-            gap = derived[f"{cap}gb_{x['id']}_kl_gap_to_ours"] = r(kl_reg["ours"]["kl"] - kl_reg[x["kl"]]["kl"], 5)
+            ttft_x = derived[f"{cap}gb_{x['id']}_ttft_over_ours"] = ratio(x["ttft"], ours_row["ttft"])
+            if x["kl"] in kl_reg:
+                gap = derived[f"{cap}gb_{x['id']}_kl_gap_to_ours"] = r(kl_reg["ours"]["kl"] - kl_reg[x["kl"]]["kl"], 5)
+                kl_txt = f"its KL is `{abs(gap):.5f}` {'below' if gap > 0 else 'above'} ours"
+            else:
+                kl_txt = "its KL is pending"
             md.append(f"- {ours_label} versus {x['label']}: `{dec_x:.2f}x` decode, `{e2e_x:.2f}x` end-to-end; "
-                      f"its KL is `{gap:.5f}` below ours.\n")
+                      f"its `long_ledger` TTFT is `{ttft_x:.2f}x` ours; {kl_txt}.\n")
 
     pending_ratios(16, o, "Move 1 @ 10240", pending16)
     md.append("## 2. `12 GB` cap: blowout\n")

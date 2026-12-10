@@ -1,0 +1,9 @@
+{
+  "outcome": "failed",
+  "cell": "**Not run**",
+  "reason": "Speed arm not run after the `12 GB` host panic; KL scored",
+  "receipt": "out_splash_v180_nvme/kl/splash180-nvme-iq2-receipt.json",
+  "kl": 0.12283,
+  "kl_ci95": [0.07260, 0.18241],
+  "top1": 0.91602
+}

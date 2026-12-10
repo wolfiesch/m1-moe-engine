@@ -408,15 +408,15 @@
     "pending": [
       {
         "id": "splash_v180_q4km_16gb",
-        "label": "`incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe",
-        "state": "pending",
-        "tag": "[PENDING M4 RECEIPT]"
+        "label": "`incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe",
+        "state": "filled",
+        "tag": null
       },
       {
         "id": "splash_v180_iq2_16gb",
-        "label": "`incoai/splash` `v1.8.0` `IQ2`, clean NVMe",
-        "state": "pending",
-        "tag": "[PENDING M4 RECEIPT]"
+        "label": "`incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe",
+        "state": "failed",
+        "tag": null
       },
       {
         "id": "llamacpp_q4km_moecache_16gb",
@@ -720,15 +720,15 @@
     "pending": [
       {
         "id": "splash_v180_q4km_12gb",
-        "label": "`incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe",
-        "state": "pending",
-        "tag": "[PENDING M4 RECEIPT]"
+        "label": "`incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe",
+        "state": "failed",
+        "tag": null
       },
       {
         "id": "splash_v180_iq2_12gb",
-        "label": "`incoai/splash` `v1.8.0` `IQ2`, clean NVMe",
-        "state": "pending",
-        "tag": "[PENDING M4 RECEIPT]"
+        "label": "`incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe",
+        "state": "failed",
+        "tag": null
       },
       {
         "id": "llamacpp_q4km_moecache_12gb",
@@ -980,6 +980,22 @@
           0.14361227226856388
         ]
       }
+    },
+    {
+      "id": "splash_v180_iq2_16gb",
+      "label": "`incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe",
+      "engine": "splash",
+      "kl": 0.12283,
+      "ci95": [
+        0.0726,
+        0.18241
+      ],
+      "top1": 0.91602,
+      "top1_ci95": null,
+      "gate_pass": false,
+      "source": "out_splash_v180_nvme/kl/splash180-nvme-iq2-receipt.json",
+      "source_kind": "receipt",
+      "paired_vs_ours": null
     },
     {
       "id": "iq2xxs",
@@ -1396,27 +1412,32 @@
     "16gb_iq2xxs_decode_over_ours": 1.12,
     "16gb_move1_vs_oq4e_ttft_gap_s": 1.64,
     "m1_8gb_footprint_gib_4gib_cache": 3.4,
+    "16gb_vs_splash_v180_q4km_16gb_decode": 1.12,
+    "16gb_vs_splash_v180_q4km_16gb_e2e": 1.04,
+    "16gb_splash_v180_q4km_16gb_ttft_over_ours": 0.32,
     "16gb_vs_llamacpp_q4km_moecache_16gb_decode": 12.23,
     "16gb_vs_llamacpp_q4km_moecache_16gb_e2e": 14.19,
+    "16gb_llamacpp_q4km_moecache_16gb_ttft_over_ours": 17.34,
     "16gb_llamacpp_q4km_moecache_16gb_kl_gap_to_ours": 0.00027,
     "12gb_vs_llamacpp_q4km_moecache_12gb_decode": 7.52,
     "12gb_vs_llamacpp_q4km_moecache_12gb_e2e": 8.79,
+    "12gb_llamacpp_q4km_moecache_12gb_ttft_over_ours": 17.32,
     "12gb_llamacpp_q4km_moecache_12gb_kl_gap_to_ours": 0.00027,
     "prefill_profiled_baseline_read_amplification": 11.1
   },
   "pending_arms": [
     {
       "id": "splash_v180_q4km_16gb",
-      "label": "`incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe",
-      "state": "pending",
-      "tag": "[PENDING M4 RECEIPT]",
+      "label": "`incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe",
+      "state": "filled",
+      "tag": null,
       "drop_in": "pending/splash_v180_q4km_16gb.json"
     },
     {
       "id": "splash_v180_iq2_16gb",
-      "label": "`incoai/splash` `v1.8.0` `IQ2`, clean NVMe",
-      "state": "pending",
-      "tag": "[PENDING M4 RECEIPT]",
+      "label": "`incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe",
+      "state": "failed",
+      "tag": null,
       "drop_in": "pending/splash_v180_iq2_16gb.json"
     },
     {
@@ -1435,16 +1456,16 @@
     },
     {
       "id": "splash_v180_q4km_12gb",
-      "label": "`incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe",
-      "state": "pending",
-      "tag": "[PENDING M4 RECEIPT]",
+      "label": "`incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe",
+      "state": "failed",
+      "tag": null,
       "drop_in": "pending/splash_v180_q4km_12gb.json"
     },
     {
       "id": "splash_v180_iq2_12gb",
-      "label": "`incoai/splash` `v1.8.0` `IQ2`, clean NVMe",
-      "state": "pending",
-      "tag": "[PENDING M4 RECEIPT]",
+      "label": "`incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe",
+      "state": "failed",
+      "tag": null,
       "drop_in": "pending/splash_v180_iq2_12gb.json"
     },
     {
@@ -1492,7 +1513,7 @@
     }
   ],
   "validation": {
-    "checks_total": 212,
+    "checks_total": 217,
     "checks_failed": 0,
     "checks": [
       {
@@ -1936,9 +1957,34 @@
         "detail": "`llama.cpp` `Q4_K_M` | Watchdog-killed"
       },
       {
+        "check": "pending drop-in splash_v180_q4km_16gb.json: required fields present",
+        "ok": true,
+        "detail": "missing []"
+      },
+      {
+        "check": "pending drop-in splash_v180_q4km_16gb.json: KL present or explicitly pending with a reason",
+        "ok": true,
+        "detail": "kl missing"
+      },
+      {
+        "check": "pending drop-in splash_v180_iq2_16gb.json: failed arm has a receipt name",
+        "ok": true,
+        "detail": ""
+      },
+      {
         "check": "pending drop-in llamacpp_q4km_moecache_16gb.json: required fields present",
         "ok": true,
         "detail": "missing []"
+      },
+      {
+        "check": "pending drop-in splash_v180_q4km_12gb.json: failed arm has a receipt name",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "pending drop-in splash_v180_iq2_12gb.json: failed arm has a receipt name",
+        "ok": true,
+        "detail": ""
       },
       {
         "check": "pending drop-in llamacpp_q4km_moecache_12gb.json: required fields present",

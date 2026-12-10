@@ -1,0 +1,6 @@
+{
+  "outcome": "failed",
+  "cell": "**Host panic**",
+  "reason": "Host panic (watchdog timeout) on the first point (`--expert-memory auto`), not retried",
+  "receipt": "out_splash_v180_nvme/cap12g_q4km_sweep_auto_host_panic.json"
+}

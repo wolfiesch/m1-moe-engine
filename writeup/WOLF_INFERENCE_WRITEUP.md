@@ -1,16 +1,16 @@
 # Wolf Inference: Qwen4-35B-A3B with less RAM than the model
 
-Wolf Inference is a native Metal engine for one job: running `Qwen4-35B-A3B` at Q4-class quality on Apple Silicon Macs whose RAM is smaller than the model. On a `24 GB` M4 Pro emulating a `16 GB` Mac it decodes at `25.93` tok/s and finishes a full turn at `18.45` tok/s end to end, at a BF16 KL of `0.03703`. Under a `12 GB` cap it runs at `11.73` tok/s, `7.52x` the decode rate of the one `Q4_K_M` rival that completed there (`llama.cpp` with `--no-repack` and an expert cache). On a real `8 GB` M1 it serves the model at `3.55` tok/s inside a `3,477` MiB footprint.
+Wolf Inference is a native Metal engine for one job: running `Qwen4-35B-A3B` at Q4-class quality on Apple Silicon Macs whose RAM is smaller than the model. On a `24 GB` M4 Pro emulating a `16 GB` Mac it decodes at `25.93` tok/s and finishes a full turn at `18.45` tok/s end to end, at a BF16 KL of `0.03703`. The closest rival there, `Splash v1.8.0` with DFlash2 speculative decoding, decodes at `23.11` tok/s and reaches the first token of a long prompt sooner than we do; its KL is still being measured. Under a `12 GB` cap Wolf Inference runs at `11.73` tok/s, `7.52x` the decode rate of the one `Q4_K_M` rival with a scored run there (`llama.cpp` with `--no-repack` and an expert cache). On a real `8 GB` M1 it serves the model at `3.55` tok/s inside a `3,477` MiB footprint.
 
 ## Summary
 
-- **`16 GB` cap.** The speed-at-quality frontier holds three engines: Wolf Inference, `llama.cpp` `UD-IQ2_XXS`, and `llama.cpp` `Q4_K_M` with `--moe-cache-mib`. Against the Q4-matched `oQ4e-mtp` build served by `oMLX`, Wolf Inference leads `1.92x` on decode and `1.81x` end to end. Against `mlx-vlm` expert offload it leads `3.23x` and `3.18x`. `UD-IQ2_XXS` decodes `1.12x` faster than us at `3.43x` our KL and `0.74x` our end-to-end rate.[^1] `Q4_K_M` with `--moe-cache-mib` matches our quality, and Wolf Inference leads it `12.23x` on decode and `14.19x` end to end.[^9]
-- **`12 GB` cap.** `llama.cpp` `Q4_K_M` completed a scored run on the `--no-repack --load-mode mmap` path with `--moe-cache-mib 2048`; the default repack path failed during load. That arm matches our quality, and Wolf Inference leads it `7.52x` on decode and `8.79x` end to end.[^10] The fastest completed `2-bit` class rival, `UD-IQ2_XXS` on CPU, reaches `8.78` tok/s decode and `3.55` tok/s end to end, which puts us at `1.34x` and `2.67x`.
-- **Prompt processing.** Time to first token on a 2,693-token prompt fell from `132.8 s` to `11.4 s` to `7.35 s` across three changes.
+- **`16 GB` cap.** Our lead here is on decode, not overall. `Splash v1.8.0` (`Q4_K_M`, DFlash2 speculative) is the closest rival: we lead it `1.12x` on decode and `1.04x` end to end, and it reaches the first token on `long_ledger` in `3.65 s` against our `11.4 s`. Its KL is pending, so it is not yet placed on the frontier.[^11] Among rows with a KL, the speed-at-quality frontier holds three engines: Wolf Inference, `llama.cpp` `UD-IQ2_XXS`, and `llama.cpp` `Q4_K_M` with `--moe-cache-mib`. Against the Q4-matched `oQ4e-mtp` build served by `oMLX`, Wolf Inference leads `1.92x` on decode and `1.81x` end to end. Against `mlx-vlm` expert offload it leads `3.23x` and `3.18x`. `UD-IQ2_XXS` decodes `1.12x` faster than us at `3.43x` our KL and `0.74x` our end-to-end rate.[^1] `Q4_K_M` with `--moe-cache-mib` matches our quality, and Wolf Inference leads it `12.23x` on decode and `14.19x` end to end.[^9]
+- **`12 GB` cap.** `llama.cpp` `Q4_K_M` completed a scored run on the `--no-repack --load-mode mmap` path with `--moe-cache-mib 2048`; the default repack path failed during load. That arm matches our quality, and Wolf Inference leads it `7.52x` on decode and `8.79x` end to end.[^10] The fastest completed `2-bit` class rival, `UD-IQ2_XXS` on CPU, reaches `8.78` tok/s decode and `3.55` tok/s end to end, which puts us at `1.34x` and `2.67x`. `Splash v1.8.0` has no `12 GB` result: its first point (`--expert-memory auto`) hung the host into a kernel panic, and the fixed expert budgets were not run.[^11]
+- **Prompt processing.** Time to first token on a 2,693-token prompt fell from `132.8 s` to `11.4 s` to `7.35 s` across three changes. `Splash v1.8.0` reaches the first token on the same prompt in `3.65 s`.
 - **Quality.** Sixteen engine and quant variants were scored against the BF16 model on the same 2,442 token positions. Four meet the `0.055` KL gate: Wolf Inference, `oQ4e-mtp`, `Q4_K_M`, and `UD-IQ3_XXS`.
 - **`8 GB` M1.** Five default-repack configurations of `llama.cpp` `Q4_K_M` never finished loading on the same machine (`--no-repack` was not tested on the M1). Wolf Inference completed every turn, token for token identical to the reference.
 
-Two arms are still pending and render as `[PENDING M4 RECEIPT]` below: `Splash v1.8.0` on a clean NVMe volume (`Q4_K_M` and `IQ2` targets at `16 GB` and `12 GB`), and a scored `llama.cpp` `Q4_K_M` run on the `--no-repack --load-mode mmap` path without `--moe-cache-mib` (which avoids the default CPU repack memory spike). Short probes suggest that path runs more than 2x faster than the expert-cache rows, so the expert-cache rows are not `llama.cpp`'s best configuration.[^9] We claim a lead over the engines in the completed tables, and the pending arms will extend those tables when their receipts land.
+Some arms are still pending and render as `[PENDING M4 RECEIPT]` below: the `Splash v1.8.0` `Q4_K_M` KL, and a scored `llama.cpp` `Q4_K_M` run on the `--no-repack --load-mode mmap` path without `--moe-cache-mib` (which avoids the default CPU repack memory spike). Short probes suggest that path runs more than 2x faster than the expert-cache rows, so the expert-cache rows are not `llama.cpp`'s best configuration.[^9] The `Splash` `IQ2` speed arm and the `Splash` `12 GB` fixed-budget points were not run. We claim a decode lead over the engines in the completed tables, and the pending arms will extend those tables when their receipts land.
 
 ## Where this competes
 
@@ -35,14 +35,14 @@ All capped results come from a `Mac16,8` (M4 Pro, `24 GB`, macOS 26.6.2). A wire
 | `llama.cpp` `UD-IQ2_XS` (`N=16`) | 0.10008 | 16.56 [15.97, 16.69] | 7.86 [7.66, 7.88] | 49.12 s |
 | `llama.cpp` `UD-IQ3_XXS` (`N=32`) | 0.04988 | 9.42 [8.42, 10.45] | 4.09 | 111.47 s |
 | `llama.cpp` and `ik_llama.cpp` `Q4_K_M` (default repack path) | 0.03676 | **Failed** | **Failed** | n/a |
-| `Splash v1.8.0` `Q4_K_M`, clean NVMe | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
-| `Splash v1.8.0` `IQ2`, clean NVMe | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
+| `Splash v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe | [PENDING M4 RECEIPT] | 23.11 [22.18, 23.33] | 17.66 [16.69, 17.80] | **3.65 s** |
+| `Splash v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe | 0.12283 | **Not run** | **Not run** | n/a |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib 256`) | 0.03676 | 2.12 [2.11, 2.26] | 1.30 [1.22, 1.39] | 197.67 s |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache) | 0.03676 | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
 
 Decode and end-to-end figures are medians with `[min, max]` over three clean repeats where the range appears.[^2] The remaining `llama.cpp` quants (`UD-Q2_K_XL`, `UD-IQ2_M`, `UD-IQ2_S`) sit below and to the left of Wolf Inference on all three axes and are in `generated/tables.md`.
 
-Two readings of the table matter. First, among engines at Q4-class KL, Wolf Inference decodes `1.92x` faster than `oQ4e-mtp` and finishes turns `1.81x` faster.[^3] At the high-margin `9216` budget, which leaves `1,565 MiB` of free plus inactive memory against `1,006 MiB` at `10240`, the lead is `1.76x` and `1.68x`. Second, the only engine ahead of us on any axis is a `2-bit` class quant whose KL is `3.43x` ours.
+Two readings of the table matter. First, among engines with a Q4-class KL receipt, Wolf Inference decodes `1.92x` faster than `oQ4e-mtp` and finishes turns `1.81x` faster.[^3] At the high-margin `9216` budget, which leaves `1,565 MiB` of free plus inactive memory against `1,006 MiB` at `10240`, the lead is `1.76x` and `1.68x`. Second, two rivals are ahead of us on one axis each. A `2-bit` class quant whose KL is `3.43x` ours decodes faster. `Splash v1.8.0` reaches the first token on `long_ledger` in `3.65 s` against our `11.4 s`, while we lead it `1.12x` on decode and `1.04x` end to end.
 
 Before Move 1 the same engine ran at `25.70` tok/s decode and `6.74` tok/s end to end, a prefill problem that the next section addresses.
 
@@ -57,12 +57,12 @@ Before Move 1 the same engine ran at `25.70` tok/s decode and `6.74` tok/s end t
 | `llama.cpp` `UD-Q2_K_XL` | CPU only | 0.05726 | 4.95 [4.23, 5.78] | 2.21 | 182.28 s |
 | `jundot/omlx` `oQ3e-mtp` | five configurations | 0.07281 | **Failed** (HTTP `507`) | **Failed** | n/a |
 | `llama.cpp` `Q4_K_M` (default repack path) | `-ngl 0` and `N=40` | 0.03676 | **Failed** (swap) | **Failed** | n/a |
-| `Splash v1.8.0` `Q4_K_M`, clean NVMe | clean NVMe | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
-| `Splash v1.8.0` `IQ2`, clean NVMe | clean NVMe | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
+| `Splash v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe | `--expert-memory auto` | [PENDING M4 RECEIPT] | **Host panic** | **Host panic** | n/a |
+| `Splash v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe | not run | 0.12283 | **Not run** | **Not run** | n/a |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib 2048`) | one repeat | 0.03676 | 1.56 | 1.08 | 196.38 s |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache) | pending | 0.03676 | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
 
-Two engines sit on the `12 GB` frontier among completed receipts: Wolf Inference and `llama.cpp` `Q4_K_M` with `--moe-cache-mib 2048`, which is there only because its KL is `0.00027` below ours. Against it we lead `7.52x` on decode and `8.79x` end to end, with a `long_ledger` time to first token of `11.34 s` against `196.38 s`. The fastest completed `2-bit` class rival gives up `3.43x` in KL and still runs `2.67x` slower end to end. Ours ran with `1,422 MiB` of free plus inactive memory, zero seconds at pressure level 2, and a swap delta of `-8 MiB`.
+Two engines sit on the `12 GB` frontier among completed receipts: Wolf Inference and `llama.cpp` `Q4_K_M` with `--moe-cache-mib 2048`, which is there only because its KL is `0.00027` below ours. Against it we lead `7.52x` on decode and `8.79x` end to end, with a `long_ledger` time to first token of `11.34 s` against `196.38 s`. The fastest completed `2-bit` class rival gives up `3.43x` in KL and still runs `2.67x` slower end to end. Ours ran with `1,422 MiB` of free plus inactive memory, zero seconds at pressure level 2, and a swap delta of `-8 MiB`. `Splash v1.8.0` is not on this frontier because it has no `12 GB` measurement, and its fixed expert budgets remain untested at this cap.
 
 ## Quality gate
 
@@ -82,7 +82,7 @@ Every engine is scored against the BF16 model on the same 2,442 positions of the
 | LookAtMyQuant `3.5-17.1GB` split, `stock` router | 0.12136 | [0.06148, 0.19615] | 92.70% | fail |
 | LookAtMyQuant `3.5-17.1GB` split, `fast` router | 0.31914 | [0.17795, 0.48765] | 85.41% | fail |
 | `Splash v1.8.0` `Q4_K_M` | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
-| `Splash v1.8.0` `IQ2` | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
+| `Splash v1.8.0` `IQ2` | 0.12283 | [0.07260, 0.18241] | 91.60% | fail |
 
 Paired against Wolf Inference, all three LookAtMyQuant variants have a 95% interval that excludes zero, so the quality gap is resolved by the sample: `+0.06936`, `+0.08433`, and `+0.28211` KL.[^4] The `oQ4e-mtp` pairing is `+0.00085` with an interval of `[-0.00564, +0.00864]`, which spans zero. Those two builds are quality-matched, and the speed comparison between them is a like-for-like one. The full table, with `Ora` `2.6 bpw`, `Locals`, and the remaining `llama.cpp` quants, is in `generated/tables.md`.
 
@@ -131,7 +131,7 @@ Decode speed tracks the cache hit rate. Doubling the hit rate from `34.5%` to `7
 ## Scope and open arms
 
 - **Machine.** Capped results are from an M4 Pro with an emulated cap. The real `8 GB` result is an M1. The M5 Pro result is the fully resident ceiling and is a context number for scale. Engines that depend on the M5 matrix units are outside the M4 comparison.
-- **Pending arms.** `Splash v1.8.0` on a clean NVMe volume (`Q4_K_M` and `IQ2` targets at `16 GB` and `12 GB`) and a scored `llama.cpp` `Q4_K_M` run with `--no-repack --load-mode mmap` and no expert cache at both caps are the top-tier rivals without sealed receipts yet. Both run under the same balloon, watchdog, prompts, and 2,442-position KL harness, and their rows render as `[PENDING M4 RECEIPT]` until receipts land.
+- **Pending arms.** The `Splash v1.8.0` `Q4_K_M` KL and a scored `llama.cpp` `Q4_K_M` run with `--no-repack --load-mode mmap` and no expert cache at both caps are the top-tier results without sealed receipts yet. They run under the same balloon, watchdog, prompts, and 2,442-position KL harness, and their cells render as `[PENDING M4 RECEIPT]` until receipts land. The `Splash` `IQ2` speed arm and the `Splash` `12 GB` fixed-budget points were not run.
 - **Quality-only rivals.** LookAtMyQuant and `Ora` are scored for KL, and all but `Ora` `3.5 bpw` have receipts in this set (the `Ora` figures are a secondary record). Their speed arms are not measured here.[^8]
 
 ## Appendix A: methodology
@@ -171,3 +171,5 @@ Decode speed tracks the cache hit rate. Doubling the hit rate from `34.5%` to `7
 [^9]: `Q4_K_M` with `--moe-cache-mib 256` sits on the frontier only because its KL (`0.03676`) is `0.00027` below ours (`0.03703`), well inside our 95% interval of `[0.02287, 0.05368]`. Its decode (`2.12` tok/s), end-to-end rate (`1.30`), and `long_ledger` time to first token (`197.67 s` against our `11.4 s`) are the median of three stable runs. It spent up to `1534.4 s` of a run at VM pressure level 2, and was never killed by the watchdog. A two-prompt probe of the same path without `--moe-cache-mib` ran more than 2x faster at both caps; probes are too short to publish as rows, so the scored no-cache run is listed as pending.
 
 [^10]: The `12 GB` `--moe-cache-mib 2048` row is a single stable run; repeats were cut to free the M4 for other work. It spent `1996.8 s` at VM pressure level 2, grew swap by `1,893 MiB` against the `3,072 MiB` watchdog limit, and bottomed out at `564 MiB` of free plus inactive memory against the `512 MiB` kill line. The `--moe-cache-mib 4096` point at this cap was killed by the watchdog at pressure level 4.
+
+[^11]: `Splash v1.8.0` has no plain decode mode for the Qwen4 family, so every `Splash` row uses its DFlash2 speculative draft. The `16 GB` row is the median of three stable runs at `--expert-memory 3072 --ple-memory 512`, chosen by a probe sweep in which `--expert-memory auto` was killed by the watchdog and `4096` refused to start. The `Q4_K_M` KL pass was killed by the memory watchdog and needs a rerun on an idle machine; until it lands, the row has no quality position. At `12 GB`, the first point (`--expert-memory auto` under the `12288 MiB` balloon) hung the host into a kernel panic, and the fixed budgets were not retried, so this writeup makes no `12 GB` claim against `Splash`. The `IQ2` KL is `0.12283`, outside the gate.

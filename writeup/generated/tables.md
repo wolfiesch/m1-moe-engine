@@ -22,11 +22,11 @@ Decode and end-to-end are medians with `[min, max]` over repeats when three clea
 | `llama.cpp` `UD-IQ2_S` (`N=24`) | 19.21 [17.08, 21.36] | 7.89 | 64.17s | 17,810 / 1,372 | 0 / 108.4 | 0.08736 | 92.27% | no (dominated by Wolf Inference Move 1 @ 10240) |
 | `llama.cpp` `UD-IQ2_XS` (`N=16`) | 16.56 [15.97, 16.69] | 7.86 [7.66, 7.88] | 49.12s (55) | 19,450 / 902 | 1,395 / 270.8 | 0.10008 | 91.86% | no (dominated by Wolf Inference Move 1 @ 10240) |
 | `llama.cpp` `UD-IQ2_XXS` (`N=8`) | 29.12 [27.39, 30.27] | 13.65 [13.49, 15.11] | 31.41s (84) | 20,504 / 688 | 1,685 / 150.4 | 0.12708 | 91.33% | **yes** |
+| `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe | 23.11 [22.18, 23.33] | 17.66 [16.69, 17.80] | 3.65s (737) | 19,776 / 1,602 | 0 / 0.0 | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | n/a (KL pending) |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`) | 2.12 [2.11, 2.26] | 1.30 [1.22, 1.39] | 197.67s (14) | 15,639 / 1,971 | 20 / 1534.4 | 0.03676 | 95.30% | **yes** |
 | `llama.cpp` and `ik_llama.cpp` `Q4_K_M` (default repack path) | **Failed** | **Failed** | n/a | n/a | n/a | 0.03676 | 95.30% | excluded: Watchdog kill at the `5 GiB` balloon (`~19 GB` cap) on both builds using the default CPU repack load path; the `9 GiB` arm was not run |
 | `Locals` MLX `mixed-3-4bit` | **Failed** | **Failed** | n/a | n/a | n/a | 0.14430 | 91.03% | excluded: Killed within 5 s of launch (VM pressure level 4); needs about `17.5` to `18` GiB |
-| `incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
-| `incoai/splash` `v1.8.0` `IQ2`, clean NVMe | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
+| `incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe | **Not run** | **Not run** | n/a | n/a | n/a | 0.12283 | 91.60% | excluded: Speed arm not run after the `12 GB` host panic; KL scored |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache) | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | 0.03676 | 95.30% | [PENDING M4 RECEIPT] |
 
 Frontier members: Wolf Inference Move 1 (`plain @ 10240`), `llama.cpp` `UD-IQ2_XXS` (`N=8`), `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`).
@@ -43,8 +43,7 @@ Sensitivity: with the earlier measurement KL for `oQ4e-mtp` (0.03357 instead of 
 | Wolf Inference baseline, pre-streaming-prefill (`plain @ 10240`) | 0.03703 | 25.70 | 6.74 |
 | `llama.cpp` `UD-IQ3_XXS` (`N=32`) | 0.04988 | 9.42 | 4.09 |
 | `llama.cpp` and `ik_llama.cpp` `Q4_K_M` (default repack path) | 0.03676 | **Failed** | **Failed** |
-| `incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
-| `incoai/splash` `v1.8.0` `IQ2`, clean NVMe | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
+| `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe | [PENDING M4 RECEIPT] | 23.11 | 17.66 |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`) | 0.03676 | 2.12 | 1.30 |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache) | 0.03676 | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
 
@@ -60,7 +59,9 @@ Derived ratios (Move 1 @ 10240 versus each rival, computed from the rows above):
 - Move 1 at the high-margin `9216` budget versus `oQ4e-mtp`: `1.76x` decode, `1.68x` end-to-end.
 - `UD-IQ2_XXS` decode over Move 1 @ 10240: `1.12x`, at `3.43x` the KL and `0.74x` the end-to-end rate.
 
-- Move 1 @ 10240 versus `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`): `12.23x` decode, `14.19x` end-to-end; its KL is `0.00027` below ours.
+- Move 1 @ 10240 versus `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe: `1.12x` decode, `1.04x` end-to-end; its `long_ledger` TTFT is `0.32x` ours; its KL is pending.
+
+- Move 1 @ 10240 versus `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`): `12.23x` decode, `14.19x` end-to-end; its `long_ledger` TTFT is `17.34x` ours; its KL is `0.00027` below ours.
 
 ## 2. `12 GB` cap: blowout
 
@@ -74,15 +75,15 @@ Derived ratios (Move 1 @ 10240 versus each rival, computed from the rows above):
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`) | `--moe-cache-mib 2048`, `--n-cpu-moe 40`; one repeat (shortened to free the M4); `4096` watchdog-killed | 1.56 | 1.08 | 196.38s (14) | 20,878 / 564 | 1,893 / 1996.8 | 0.03676 | 95.30% | **yes** |
 | `jundot/omlx` `oQ3e-mtp` |  | **Failed** | **Failed** | n/a | n/a | n/a | 0.07281 | 93.16% | excluded: All 5 configurations failed (HTTP `507`) |
 | `llama.cpp` `Q4_K_M` (default repack path) |  | **Failed** | **Failed** | n/a | n/a | n/a | 0.03676 | 95.30% | excluded: Watchdog kill on `-ngl 0` and `N=40` under default CPU repack (swap growth above `3,072` MiB) |
-| `incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe |  | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
-| `incoai/splash` `v1.8.0` `IQ2`, clean NVMe |  | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] |
+| `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe |  | **Host panic** | **Host panic** | n/a | n/a | n/a | n/a | n/a | excluded: Host panic (watchdog timeout) on the first point (`--expert-memory auto`), not retried |
+| `incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe |  | **Not run** | **Not run** | n/a | n/a | n/a | 0.12283 | 91.60% | excluded: Not run after the `12 GB` `Q4_K_M` host panic |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache) |  | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | 0.03676 | 95.30% | [PENDING M4 RECEIPT] |
 
 Frontier members: Wolf Inference Move 1 (`plain @ 5120 MiB`), `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`).
 
 At `12 GB` Move 1 plain runs `1.34x` the decode and `2.67x` the end-to-end rate of the fastest completed `2-bit` class rival (`UD-IQ2_XXS`, CPU only), at `3.43x` lower KL. Speculative decode at this cap runs at `0.72x` the plain decode rate.
 
-- Move 1 plain @ 5120 versus `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`): `7.52x` decode, `8.79x` end-to-end; its KL is `0.00027` below ours.
+- Move 1 plain @ 5120 versus `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`): `7.52x` decode, `8.79x` end-to-end; its `long_ledger` TTFT is `17.32x` ours; its KL is `0.00027` below ours.
 
 ## 3. Quality gate: exact 2,442-position BF16 KL, all measured engines
 
@@ -102,12 +103,12 @@ Gate: macro KL <= 0.055. Receipts are 10k-prompt bootstrap, seed 0, 95% CI. `Pai
 | `llama.cpp` `UD-IQ2_XS` | 0.10008 | [0.05960, 0.14990] | 91.86% | fail | n/a | ledger row |
 | LookAtMyQuant `14.0GB` tier | 0.10639 | [0.04225, 0.19709] | 92.51% | fail | +0.06936 [+0.01745, +0.14552] | sealed receipt |
 | LookAtMyQuant `3.5-17.1GB` split, `stock` router | 0.12136 | [0.06148, 0.19615] | 92.70% | fail | +0.08433 [+0.03734, +0.14361] | sealed receipt |
+| `incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe | 0.12283 | [0.07260, 0.18241] | 91.60% | fail | n/a | sealed receipt |
 | `llama.cpp` `UD-IQ2_XXS` | 0.12708 | [0.07560, 0.18870] | 91.33% | fail | n/a | ledger row |
 | `Locals` MLX `mixed-3-4bit` | 0.14430 | [0.09364, 0.20459] | 91.03% | fail | n/a | sealed receipt |
 | `Ora` `2.6 bpw` (`11.9 GB`) | 0.14615 | [0.08322, 0.22452] | 91.11% | fail | n/a | secondary record |
 | LookAtMyQuant `3.5-17.1GB` split, `fast` router | 0.31914 | [0.17795, 0.48765] | 85.41% | fail | +0.28211 [+0.15376, +0.43567] | sealed receipt |
 | `incoai/splash` `v1.8.0` `Q4_K_M` | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | n/a | pending |
-| `incoai/splash` `v1.8.0` `IQ2` | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | [PENDING M4 RECEIPT] | n/a | pending |
 
 Notes: `oQ3e-mtp` weights are shared by the `jundot/omlx` and `mlx-vlm` rows. The `oQ4e-mtp` row is the sealed receipt; the earlier ledger value is 0.03357 [0.02022, 0.05074] with Top-1 95.69%. The `Ora` rows are a secondary record without a receipt in this set. `Q4_K_M` is quoted as a point estimate without a CI.
 
@@ -189,11 +190,11 @@ The resident model uses `18.7 GiB` of footprint and decodes at `40.15` tok/s on 
 
 | Arm id | Arm | State | Drop-in file |
 |---|---|---|---|
-| `splash_v180_q4km_16gb` | `incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe | [PENDING M4 RECEIPT] | `pending/splash_v180_q4km_16gb.json` |
-| `splash_v180_iq2_16gb` | `incoai/splash` `v1.8.0` `IQ2`, clean NVMe | [PENDING M4 RECEIPT] | `pending/splash_v180_iq2_16gb.json` |
+| `splash_v180_q4km_16gb` | `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe | filled | `pending/splash_v180_q4km_16gb.json` |
+| `splash_v180_iq2_16gb` | `incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe | failed (recorded) | `pending/splash_v180_iq2_16gb.json` |
 | `llamacpp_q4km_moecache_16gb` | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`) | filled | `pending/llamacpp_q4km_moecache_16gb.json` |
 | `llamacpp_q4km_norepack_16gb` | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache) | [PENDING M4 RECEIPT] | `pending/llamacpp_q4km_norepack_16gb.json` |
-| `splash_v180_q4km_12gb` | `incoai/splash` `v1.8.0` `Q4_K_M`, clean NVMe | [PENDING M4 RECEIPT] | `pending/splash_v180_q4km_12gb.json` |
-| `splash_v180_iq2_12gb` | `incoai/splash` `v1.8.0` `IQ2`, clean NVMe | [PENDING M4 RECEIPT] | `pending/splash_v180_iq2_12gb.json` |
+| `splash_v180_q4km_12gb` | `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe | failed (recorded) | `pending/splash_v180_q4km_12gb.json` |
+| `splash_v180_iq2_12gb` | `incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe | failed (recorded) | `pending/splash_v180_iq2_12gb.json` |
 | `llamacpp_q4km_moecache_12gb` | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`) | filled | `pending/llamacpp_q4km_moecache_12gb.json` |
 | `llamacpp_q4km_norepack_12gb` | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache) | [PENDING M4 RECEIPT] | `pending/llamacpp_q4km_norepack_12gb.json` |

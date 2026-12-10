@@ -1,0 +1,18 @@
+{
+  "receipt": "out_splash_v180_nvme/cap16g_q4km_gen20_e3072_p512_r{1,2,3}_receipt.json (Splash 1.8.0, clean NVMe)",
+  "repeats": 3,
+  "config": "`--expert-memory 3072 --ple-memory 512`; DFlash2 speculative (no plain mode for Qwen4); median of 3 by decode, memory columns worst of 3",
+  "decode_tok_s": 23.11,
+  "decode_tok_s_min": 22.18,
+  "decode_tok_s_max": 23.33,
+  "e2e_tok_s": 17.66,
+  "e2e_tok_s_min": 16.69,
+  "e2e_tok_s_max": 17.80,
+  "long_ledger_ttft_s": 3.65,
+  "long_ledger_ptps": 737,
+  "peak_wired_mib": 19776,
+  "min_avail_mib": 1602,
+  "swap_delta_mib": 0,
+  "p2_s": 0.0,
+  "kl_pending": "Q4_K_M KL run killed by the memory watchdog; rerun pending on an idle M4"
+}
