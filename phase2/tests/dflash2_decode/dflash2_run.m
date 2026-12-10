@@ -226,6 +226,7 @@ static NSDictionary *stats_dict(const Q4DFlash2Stats *s) {
              @"target_decode_passes": @(s->target_decode_passes), @"target_replay_rounds": @(s->target_replay_rounds),
              @"adaptive_fallbacks":@(s->adaptive_fallbacks), @"adaptive_b1_rounds":@(s->adaptive_b1_rounds),
              @"adaptive_probe_rounds":@(s->adaptive_probe_rounds), @"adaptive_reenables":@(s->adaptive_reenables),
+             @"adaptive_half_rounds":@(s->adaptive_half_rounds),
              @"context_appends": @(s->context_appends), @"context_rows": @(s->context_rows), @"propose_calls": @(s->propose_calls),
              @"propose_by_width": width_stats(s->propose_count, s->propose_wall_s, Q4_SPEC_MAX_DRAFT),
              @"verify_by_width": width_stats(s->verify_count, s->verify_wall_s, Q4_SPEC_MAX_BATCH),
@@ -509,6 +510,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     BOOL draftScalarHead = NO;
     BOOL draftHeadAudit = NO;
     BOOL draftSerial = NO, draftNoFusedGate = NO, draftNoFusedRound = NO;
+    BOOL noExactEventCB = NO;
     for (int i = 4; i < argc; ++i) {
         const char *a = argv[i]; BOOL more = i + 1 < argc;
         if (!strcmp(a, "--trace")) trace = YES;
@@ -546,6 +548,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             targetOptions.splitIoWorkers = (uint32_t)workers;
         }
         else if (!strcmp(a, "--target-exact-event-cb")) targetOptions.exactRecoveryCBLayers = Q4_DECODER_LAYERS;
+        else if (!strcmp(a, "--target-no-exact-event-cb")) noExactEventCB = YES;
         else if (!strcmp(a, "--target-exact-event-width-mask") && more && !targetOptions.exactRecoveryCBWidthMask) {
             const char *arg = argv[++i];
             char *end = NULL;
@@ -699,6 +702,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if ((targetOptions.lo2SeedFile && (!splitDir || !targetOptions.lo2SeedFile[0])) ||
         (targetOptions.heavyExact && targetOptions.expertMode != Q4DecoderExpertSplitResearchMidpoint))
         return die(@"--target-lo2-seed requires split mode; --target-heavy-exact requires research split");
+    if (noExactEventCB && targetOptions.exactRecoveryCBLayers)
+        return die(@"--target-exact-event-cb and --target-no-exact-event-cb are mutually exclusive");
+    if (!noExactEventCB && !targetOptions.exactRecoveryCBLayers &&
+        targetOptions.expertMode == Q4DecoderExpertSplitExact)
+        targetOptions.exactRecoveryCBLayers = Q4_DECODER_LAYERS;
     if (targetOptions.exactRecoveryCBLayers && targetOptions.expertMode != Q4DecoderExpertSplitExact &&
         !targetOptions.heavyExact)
         return die(@"--target-exact-event-cb requires split-exact or --target-heavy-exact");
@@ -762,13 +770,13 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
 
     uint64_t baseReserve = targetOptions.splitStateReserveBytes;
     uint64_t draftReserve = 0;
-    if (splitDir) {
+    if (splitDir && (loadDraft || targetOptions.commitOnlyLo2)) {
         NSString *payload = draftPacked ? [draftPacked stringByAppendingPathComponent:@"weights.bin"] :
                                           [dfDir stringByAppendingPathComponent:@"model.safetensors"];
-        NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:payload error:&err];
-        uint64_t bytes = [attrs fileSize];
-        if (!attrs || !bytes || bytes >= targetOptions.splitMemoryBudgetBytes - baseReserve)
-            return die(@"Draft payload plus state reserve exhausts split budget or payload is missing");
+        const uint64_t wiredWeights = dflash2_weights_metal_budget_bytes(payload.UTF8String, draftPacked ? draftBits : 0);
+        const uint64_t bytes = wiredWeights ? wiredWeights + [Q4DFlash2 workingBufferBytes] : 0;
+        if (!bytes || bytes >= targetOptions.splitMemoryBudgetBytes - baseReserve)
+            return die(@"Draft Metal reserve plus state reserve exhausts split budget or payload is missing");
         targetOptions.splitStateReserveBytes += bytes;
         draftReserve = bytes;
     }
@@ -852,7 +860,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                            @"float_mma_head_active":@(df && df.floatMMAHead && df.floatMMAHeadAvailable), @"float_mma_head_available":@(df && df.floatMMAHeadAvailable),
                            @"concurrent_dispatch":@(df.concurrentDispatch), @"fused_gate_up":@(df.fusedGateUp),
                            @"fused_round":@(df && runner.combinedRoundAppend), @"payload_bytes":@(df.weightPayloadBytes),
-                           @"payload_sha256":df.weightPayloadSHA256 ?: (id)NSNull.null, @"budget_reserved_bytes":@(draftReserve)},
+                           @"payload_sha256":df.weightPayloadSHA256 ?: (id)NSNull.null, @"budget_reserved_bytes":@(draftReserve),
+                           @"wired_weight_bytes":@(df ? df.wiredWeightBytes : 0),
+                           @"metal_allocated_bytes":@(df ? df.metalAllocatedBytes : 0)},
         @"options": @{@"prompts": names, @"prompt_file": turnFile ? @"pinned native-turns.json" :
                            (promptFile ? [NSString stringWithFormat:@"%@ (sha256 %@)", promptFile, promptFileSha] : @"prompt_tokens.json next to the executable"),
                       @"prompt_file_sha256":promptFileSha ?: (id)NSNull.null, @"k": arm && !loadDraft ? @[@0] : ks,

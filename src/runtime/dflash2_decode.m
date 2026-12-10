@@ -41,6 +41,7 @@ static NSError *where(NSError *e, NSString *context) {
     q4_dflash2_target_taps _held;
     BOOL _haveHeld;
     uint32_t _heldExpected;
+    uint64_t _prevDemandHits, _prevDemandFills;
 }
 
 - (instancetype)initWithTarget:(id<Q4DFlash2Target>)target draft:(id<Q4DFlash2Draft>)draft
@@ -117,6 +118,18 @@ static NSError *where(NSError *e, NSString *context) {
     for (uint32_t i = 0; i < n; ++i) argmax[i] = (int32_t)rows[i];
     *consumed = n;
     return 0;
+}
+
+- (double)roundMissRatio {
+    if (![_target respondsToSelector:@selector(getSplitDemandCountsHits:fills:)]) return -1.0;
+    uint64_t hits = 0, fills = 0;
+    if (![_target getSplitDemandCountsHits:&hits fills:&fills]) return -1.0;
+    const uint64_t dh = hits >= _prevDemandHits ? hits - _prevDemandHits : 0;
+    const uint64_t df = fills >= _prevDemandFills ? fills - _prevDemandFills : 0;
+    _prevDemandHits = hits;
+    _prevDemandFills = fills;
+    const uint64_t total = dh + df;
+    return total ? (double)df / (double)total : -1.0;
 }
 
 - (int)advanceCausal:(int32_t)input next:(int32_t *)next {
@@ -213,8 +226,9 @@ static NSError *where(NSError *e, NSString *context) {
             return 1;
         }
     }
-    if (_trellisFP && [_draft isKindOfClass:[Q4DFlash2 class]]) {
-        NSDictionary<NSString *, id<MTLBuffer>> *dbg = ((Q4DFlash2 *)_draft).debugBuffers;
+    Class df2Class = NSClassFromString(@"Q4DFlash2");
+    if (_trellisFP && df2Class && [_draft isKindOfClass:df2Class]) {
+        NSDictionary<NSString *, id<MTLBuffer>> *dbg = [(id)_draft debugBuffers];
         id<MTLBuffer> bCandId = dbg[@"cand_ids"];
         id<MTLBuffer> bCandV  = dbg[@"cand_logits"];
         id<MTLBuffer> bScore  = dbg[@"scores"];
@@ -256,6 +270,9 @@ static int cb_advance(void *ctx, int32_t input, int32_t *next) {
 static void cb_observe(void *ctx, uint64_t committed, int32_t pending, const int32_t *drafts,
                        const int32_t *decisions, uint32_t n, const sd_verdict *v) {
     [(__bridge Q4DFlash2Runner *)ctx recordRound:committed pending:pending drafts:drafts decisions:decisions count:n verdict:v];
+}
+static double cb_round_miss_ratio(void *ctx) {
+    return [(__bridge Q4DFlash2Runner *)ctx roundMissRatio];
 }
 
 #pragma mark - ledger component
@@ -378,11 +395,16 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
         ledger ? sd_ledger_add(ledger, "target", SD_ROLE_TARGET, &target_ops, (__bridge void *)self) : SD_ERR_STATE;
     sd_decode_result res = {0};
     if (status == SD_OK) {
+        _prevDemandHits = 0;
+        _prevDemandFills = 0;
+        if ([_target respondsToSelector:@selector(getSplitDemandCountsHits:fills:)])
+            [_target getSplitDemandCountsHits:&_prevDemandHits fills:&_prevDemandFills];
         sd_decode_args args = {.target = &target, .draft = &draft, .ledger = ledger,
             .limits = {.eos = o.eos, .n_eos = o.n_eos, .max_new = o.max_new, .max_positions = capacity},
             .k = o.k, .prompt = prompt32, .n_prompt = count, .first_token = (int32_t)first, .committed = count,
             .out = out32, .out_capacity = o.max_new,
-            .advance_committed = o.causalTarget ? cb_advance : NULL, .observe_round = cb_observe, .adaptive_k = o.adaptiveK};
+            .advance_committed = o.causalTarget ? cb_advance : NULL, .observe_round = cb_observe,
+            .adaptive_k = o.adaptiveK, .round_miss_ratio = o.adaptiveK ? cb_round_miss_ratio : NULL};
         t0 = now_s();
         status = sd_decode(&args, &res);
         stats->decode_s = now_s() - t0;
@@ -398,6 +420,7 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     stats->adaptive_b1_rounds = res.stats.adaptive_b1_rounds;
     stats->adaptive_probe_rounds = res.stats.adaptive_probe_rounds;
     stats->adaptive_reenables = res.stats.adaptive_reenables;
+    stats->adaptive_half_rounds = res.stats.adaptive_half_rounds;
     stats->context_length = _draft.contextLength;
     for (uint64_t i = 0; i < res.n_tokens; ++i) out[i] = (uint32_t)out32[i];
     free(buf);

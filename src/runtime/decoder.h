@@ -192,6 +192,9 @@ typedef struct {
 - (BOOL)getPrefillStepProfile:(q4_decoder_profile *)out;
 - (BOOL)getDecodeStepProfile:(q4_decoder_profile *)out;
 - (BOOL)getMemoryFootprint:(q4_decoder_memory *)out;
+/* Cumulative split-exact expert cache demand hits and disk fills (always tracked,
+ * independent of step profiling). Returns NO outside split modes. */
+- (BOOL)getSplitDemandCountsHits:(uint64_t *)hits fills:(uint64_t *)fills;
 /* NO unless wholePrefetch is on; counters are cleared with clearStepProfile. */
 - (BOOL)getWholePrefetchStats:(q4_decoder_whole_prefetch *)out;
 /* Startup only, not cleared with the per-step profile. NO if no seed was supplied. */

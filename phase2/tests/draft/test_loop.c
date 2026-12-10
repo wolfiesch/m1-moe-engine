@@ -450,6 +450,136 @@ static void test_edges(void) {
     rig_destroy(&g);
 }
 
+typedef struct {
+    double miss_schedule[64];
+    size_t count;
+    size_t idx;
+} miss_ctx_t;
+
+static double scheduled_miss(void *ctx) {
+    (void)ctx;
+    return -1.0;
+}
+
+static miss_ctx_t g_miss;
+
+static double global_miss_cb(void *ctx) {
+    (void)ctx;
+    if (g_miss.idx < g_miss.count) return g_miss.miss_schedule[g_miss.idx++];
+    return g_miss.count ? g_miss.miss_schedule[g_miss.count - 1] : -1.0;
+}
+
+static int toy_propose_match1(void *ctx, int32_t pending, uint32_t max_k,
+                              int32_t *out, uint32_t *out_n, uint32_t *consumed) {
+    int rc = toy_propose(ctx, pending, max_k, out, out_n, consumed);
+    if (rc == 0 && *out_n >= 2) out[1] = (out[1] + 1) % TOY_V;
+    return rc;
+}
+
+static void test_adaptive_miss_ratio(void) {
+    /* Scenario 1: high miss (>=0.35) + low acceptance (<0.55, non-zero so no 2-zero streak)
+     * steps K=4 -> K/2=2, then recovers to K=4 once miss drops below 0.30. */
+    {
+        cfg_t c = {4, 0, 0, 1, 24, 128, 4, 0, 0, 11};
+        sd_limits lim = make_limits(&c);
+        ref_t ref;
+        int32_t prompt[MAX_TOK];
+        make_prompt(&c, prompt);
+        ref_generate(prompt, c.n_prompt, &lim, &ref);
+
+        rig_t g;
+        CHECK_EQ(rig_init(&g, &c), 0);
+        g.draft.propose = toy_propose_match1;
+        memset(&g_miss, 0, sizeof g_miss);
+        for (size_t i = 0; i < 4; ++i) g_miss.miss_schedule[i] = 0.45;
+        for (size_t i = 4; i < 32; ++i) g_miss.miss_schedule[i] = 0.05;
+        g_miss.count = 32;
+
+        int32_t out[MAX_TOK];
+        sd_decode_args a = rig_args(&g, &c, out, c.max_new);
+        a.adaptive_k = 1;
+        a.round_miss_ratio = global_miss_cb;
+        sd_decode_result res;
+        CHECK_EQ(sd_decode(&a, &res), SD_OK);
+        CHECK_EQ(res.n_tokens, ref.n);
+        CHECK(memcmp(out, ref.tokens, ref.n * sizeof *out) == 0);
+        CHECK(res.stats.adaptive_half_rounds > 0);
+        CHECK(res.stats.adaptive_reenables > 0);
+        rig_destroy(&g);
+    }
+    /* Scenario 2: severe thrash (miss=0.65, low acc) steps K=4 -> K/2 -> K=0 cooldown + probe. */
+    {
+        cfg_t c = {4, 0, 0, 1, 24, 128, 4, 0, 0, 13};
+        sd_limits lim = make_limits(&c);
+        ref_t ref;
+        int32_t prompt[MAX_TOK];
+        make_prompt(&c, prompt);
+        ref_generate(prompt, c.n_prompt, &lim, &ref);
+
+        rig_t g;
+        CHECK_EQ(rig_init(&g, &c), 0);
+        g.draft.propose = toy_propose_match1;
+        memset(&g_miss, 0, sizeof g_miss);
+        for (size_t i = 0; i < 32; ++i) g_miss.miss_schedule[i] = 0.65;
+        g_miss.count = 32;
+
+        int32_t out[MAX_TOK];
+        sd_decode_args a = rig_args(&g, &c, out, c.max_new);
+        a.adaptive_k = 1;
+        a.round_miss_ratio = global_miss_cb;
+        sd_decode_result res;
+        CHECK_EQ(sd_decode(&a, &res), SD_OK);
+        CHECK_EQ(res.n_tokens, ref.n);
+        CHECK(memcmp(out, ref.tokens, ref.n * sizeof *out) == 0);
+        CHECK(res.stats.adaptive_half_rounds > 0);
+        CHECK(res.stats.adaptive_fallbacks > 0);
+        CHECK(res.stats.adaptive_b1_rounds > 0);
+        rig_destroy(&g);
+    }
+    /* Scenario 3: high miss (0.65) + perfect acceptance (1.0) stays at full K. */
+    {
+        cfg_t c = {4, 0, 0, 1, 24, 128, 4, 0, 0, 17};
+        sd_limits lim = make_limits(&c);
+        ref_t ref;
+        int32_t prompt[MAX_TOK];
+        make_prompt(&c, prompt);
+        ref_generate(prompt, c.n_prompt, &lim, &ref);
+
+        rig_t g;
+        CHECK_EQ(rig_init(&g, &c), 0);
+        memset(&g_miss, 0, sizeof g_miss);
+        for (size_t i = 0; i < 32; ++i) g_miss.miss_schedule[i] = 0.65;
+        g_miss.count = 32;
+
+        int32_t out[MAX_TOK];
+        sd_decode_args a = rig_args(&g, &c, out, c.max_new);
+        a.adaptive_k = 1;
+        a.round_miss_ratio = global_miss_cb;
+        sd_decode_result res;
+        CHECK_EQ(sd_decode(&a, &res), SD_OK);
+        CHECK_EQ(res.n_tokens, ref.n);
+        CHECK(memcmp(out, ref.tokens, ref.n * sizeof *out) == 0);
+        CHECK_EQ(res.stats.adaptive_half_rounds, 0);
+        CHECK_EQ(res.stats.adaptive_fallbacks, 0);
+        rig_destroy(&g);
+    }
+    /* Scenario 4: negative miss (resident mode) never enters half-K. */
+    {
+        cfg_t c = {4, 0, 0, 1, 20, 128, 4, 0, 0, 19};
+        rig_t g;
+        CHECK_EQ(rig_init(&g, &c), 0);
+        g.draft.propose = toy_propose_match1;
+        int32_t out[MAX_TOK];
+        sd_decode_args a = rig_args(&g, &c, out, c.max_new);
+        a.adaptive_k = 1;
+        a.round_miss_ratio = scheduled_miss;
+        sd_decode_result res;
+        CHECK_EQ(sd_decode(&a, &res), SD_OK);
+        CHECK_EQ(res.stats.adaptive_half_rounds, 0);
+        rig_destroy(&g);
+    }
+}
+
 int main(void) {
     test_matrix();
     test_perfect_and_hopeless_draft();
@@ -458,5 +588,6 @@ int main(void) {
     test_faults_and_resume();
     test_ledger_component_failure();
     test_edges();
+    test_adaptive_miss_ratio();
     return check_report("test_loop");
 }

@@ -71,7 +71,7 @@ typedef struct {
     uint64_t matched;         /* draft tokens that equalled the target */
     uint64_t emitted;         /* tokens emitted by rounds (first token excluded) */
     uint64_t verified_inputs; /* physical target inputs (tentative rows included for batch verify) */
-    uint64_t adaptive_fallbacks, adaptive_b1_rounds, adaptive_probe_rounds, adaptive_reenables;
+    uint64_t adaptive_fallbacks, adaptive_b1_rounds, adaptive_probe_rounds, adaptive_reenables, adaptive_half_rounds;
 } sd_decode_stats;
 
 typedef struct {
@@ -103,7 +103,10 @@ typedef struct {
     void (*observe_round)(void *target_ctx, uint64_t committed, int32_t pending,
                           const int32_t *drafts, const int32_t *decisions, uint32_t n,
                           const sd_verdict *verdict);
-    int adaptive_k; /* after 2 zero-match rounds: 3 K=0 rounds, then a K=1 probe */
+    int adaptive_k; /* after 2 zero-match rounds: 3 K=0 rounds, then a K=1 probe; with round_miss_ratio, also steps down on high miss + low acc */
+    /* Optional (adaptive_k only): returns the completed round's expert cache miss ratio in [0, 1],
+     * or a negative value when unavailable (resident mode). */
+    double (*round_miss_ratio)(void *target_ctx);
 } sd_decode_args;
 
 /* Checks that the draft artifact names this target and carries a digest;

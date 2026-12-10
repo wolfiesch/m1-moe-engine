@@ -615,7 +615,7 @@ static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
                     if (lm->delta) {
                         check([lm->delta encode:enc1 weights:lm->delta_weights input:attnRead.buffer inputOffset:attnRead.offset
                                          output:preBlock outputOffset:0 state:deltaState[l] workspace:preDeltaWork
-                                   prefixStates:nil prefixOffset:0 tokens:b], "stream delta");
+                                      prefixLog:nil prefixOffset:0 tokens:b], "stream delta");
                     } else {
                         [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         check(q4_sparse_attn_encode_with_scratch(lm->sparse, sparseCache, preSparseScratch, cb1, enc1,

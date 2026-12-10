@@ -4,7 +4,7 @@
 
 // The first slots are the public trace stages; the rest are internal scratch.
 enum { Convolved = Q4DeltaNetAfterNorm + 1, Gates, ScratchCount };
-enum { ConvKernel, GateKernel, QKKernel, UpdateKernel, NormKernel, ConvPrefixKernel, UpdatePrefixKernel, KernelCount };
+enum { ConvKernel, GateKernel, QKKernel, UpdateKernel, NormKernel, CaptureLogKernel, ReplayHistoryKernel, ReplayStateKernel, KernelCount };
 
 static void bad_shape(NSError **error) {
     if (error) *error = [NSError errorWithDomain:@"m1moe.deltanet" code:1
@@ -81,7 +81,8 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     const uint64_t maxElements = device.maxBufferLength / sizeof(float);
     const uint64_t channels = 2 * kw + vw;
     const uint64_t r = (uint64_t)s.key_dim * vw, h = (uint64_t)(s.conv_width - 1) * channels;
-    if (r > maxElements || h > maxElements - r) {
+    const uint64_t logElems = (s.conv_width > 1 ? 2 * channels : channels) + 2 * (uint64_t)s.value_heads;
+    if (r > maxElements || h > maxElements - r || logElems > maxElements) {
         bad_shape(error);
         return nil;
     }
@@ -90,6 +91,7 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     _valueWidth = (uint32_t)vw;
     _recurrentBytes = r * sizeof(float);
     _stateBytes = (r + h) * sizeof(float);
+    _prefixLogRowBytes = (NSUInteger)(logElems * sizeof(float));
     _device = device;
     _projector = q4_affine_pipeline(device, library, error);
     if (!_projector) return nil;
@@ -98,7 +100,7 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     _denseProjectors[0] = q4_affine_dense_mma_pipeline(device, library, 4);
     _denseProjectors[1] = q4_affine_dense_mma_pipeline(device, library, 8);
     NSString *names[KernelCount] = {@"deltanet_conv", @"deltanet_gates", @"deltanet_qk_l2", @"deltanet_update",
-        @"deltanet_norm", @"deltanet_conv_prefix", @"deltanet_update_prefix"};
+        @"deltanet_norm", @"deltanet_capture_prefix_log", @"deltanet_replay_history", @"deltanet_replay_state"};
     for (unsigned i = 0; i < KernelCount; ++i) {
         id<MTLFunction> f = [library newFunctionWithName:names[i]];
         if (!f) {
@@ -147,14 +149,14 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
         output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
          state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)scratch tokens:(q4_u32)tokens {
     return [self encode:e weights:w input:input inputOffset:inputOffset output:output outputOffset:outputOffset
-                  state:state workspace:scratch prefixStates:nil prefixOffset:0 tokens:tokens];
+                  state:state workspace:scratch prefixLog:nil prefixOffset:0 tokens:tokens];
 }
 
 - (BOOL)encode:(id<MTLComputeCommandEncoder>)e weights:(const q4_deltanet_weights *)w
          input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
         output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
          state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)scratch
-  prefixStates:(id<MTLBuffer>)prefixStates prefixOffset:(NSUInteger)prefixOffset tokens:(q4_u32)tokens {
+     prefixLog:(id<MTLBuffer>)prefixLog prefixOffset:(NSUInteger)prefixOffset tokens:(q4_u32)tokens {
     q4_range r[ScratchCount];
     const NSUInteger scratchBytes = [self layoutForTokens:tokens ranges:r];
     const q4_deltanet_shape s = _shape;
@@ -171,13 +173,13 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
         !dense_bf16(w->conv, _device, 3, (uint32_t[]){_channels, 1, s.conv_width}) ||
         !dense_bf16(w->a_log, _device, 1, &s.value_heads) || !dense_bf16(w->dt_bias, _device, 1, &s.value_heads) ||
         !dense_bf16(w->norm, _device, 1, &s.value_dim)) return NO;
-    if (prefixStates) {
-        if (tokens > Q4_DELTANET_PREFIX_MAX_TOKENS || prefixStates.device != _device ||
-            prefixStates == state || prefixStates == scratch || prefixStates == input || prefixStates == output ||
-            (prefixOffset & 3) || prefixOffset > prefixStates.length ||
-            tokens - 1 > (prefixStates.length - prefixOffset) / _stateBytes) return NO;
+    if (prefixLog) {
+        if (tokens > Q4_DELTANET_PREFIX_MAX_TOKENS || prefixLog.device != _device ||
+            prefixLog == state || prefixLog == scratch || prefixLog == input || prefixLog == output ||
+            (prefixOffset & 3) || prefixOffset > prefixLog.length ||
+            (tokens > 1 && tokens - 1 > (prefixLog.length - prefixOffset) / _prefixLogRowBytes)) return NO;
     } else if (prefixOffset) return NO;
-    const BOOL capture = prefixStates && tokens > 1;
+    const BOOL capture = prefixLog && tokens > 1;
 
     id<MTLComputePipelineState> const __strong *dense =
         tokens >= 4 && tokens <= 8 && q4_affine_dense_mma_enabled() ? _denseProjectors : NULL;
@@ -187,8 +189,7 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
         !project(e, _projector, _batchProjector, dense, w->alpha, input, inputOffset, scratch, r[Q4DeltaNetAlphaLogits].offset, tokens)) return NO;
     barrier(e);
 
-    const BOOL captureHistory = capture && s.conv_width > 1;
-    id<MTLComputePipelineState> conv = _kernels[captureHistory ? ConvPrefixKernel : ConvKernel];
+    id<MTLComputePipelineState> conv = _kernels[ConvKernel];
     [e setComputePipelineState:conv];
     [e setBuffer:scratch offset:r[Q4DeltaNetQKV].offset atIndex:0];
     [e setBuffer:w->conv.buffer offset:w->conv.view.range.offset atIndex:1];
@@ -197,7 +198,6 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     [e setBuffer:scratch offset:r[Convolved].offset atIndex:3];
     [e setBytes:&s length:sizeof(s) atIndex:4];
     [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
-    if (captureHistory) [e setBuffer:prefixStates offset:prefixOffset + _recurrentBytes atIndex:6];
     grid(e, conv, _channels, 1);
 
     [e setComputePipelineState:_kernels[GateKernel]];
@@ -216,7 +216,7 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     rows(e, _kernels[QKKernel], 2 * s.key_heads, tokens);
     barrier(e);
 
-    id<MTLComputePipelineState> update = _kernels[capture ? UpdatePrefixKernel : UpdateKernel];
+    id<MTLComputePipelineState> update = _kernels[UpdateKernel];
     [e setComputePipelineState:update];
     [e setBuffer:scratch offset:r[Convolved].offset atIndex:0];
     [e setBuffer:scratch offset:r[Gates].offset atIndex:1];
@@ -224,9 +224,21 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     [e setBuffer:scratch offset:r[Q4DeltaNetBeforeNorm].offset atIndex:3];
     [e setBytes:&s length:sizeof(s) atIndex:4];
     [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
-    if (capture) [e setBuffer:prefixStates offset:prefixOffset atIndex:6];
     const BOOL sharded = s.key_dim == 128 && s.value_dim % 4 == 0 && update.threadExecutionWidth == 32;
     grid(e, update, (NSUInteger)s.value_dim * (sharded ? 8 : 1), s.value_heads);
+    if (capture) {
+        const uint32_t capturedRows = tokens - 1;
+        const NSUInteger rowElems = _prefixLogRowBytes / sizeof(float);
+        id<MTLComputePipelineState> cap = _kernels[CaptureLogKernel];
+        [e setComputePipelineState:cap];
+        [e setBuffer:scratch offset:r[Q4DeltaNetQKV].offset atIndex:0];
+        [e setBuffer:scratch offset:r[Convolved].offset atIndex:1];
+        [e setBuffer:scratch offset:r[Gates].offset atIndex:2];
+        [e setBuffer:prefixLog offset:prefixOffset atIndex:3];
+        [e setBytes:&s length:sizeof(s) atIndex:4];
+        [e setBytes:&capturedRows length:sizeof(capturedRows) atIndex:5];
+        grid(e, cap, rowElems, capturedRows);
+    }
     barrier(e);
 
     [e setComputePipelineState:_kernels[NormKernel]];
@@ -240,6 +252,42 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
 
     if (!project(e, _projector, _batchProjector, dense, w->out, scratch, r[Q4DeltaNetAfterNorm].offset, output, outputOffset, tokens)) return NO;
     barrier(e);
+    return YES;
+}
+
+- (BOOL)encodeRestore:(id<MTLComputeCommandEncoder>)e
+             snapshot:(id<MTLBuffer>)snapshot snapshotOffset:(NSUInteger)snapshotOffset
+            prefixLog:(id<MTLBuffer>)prefixLog prefixOffset:(NSUInteger)prefixOffset
+                state:(id<MTLBuffer>)state
+                 keep:(q4_u32)keep {
+    const q4_deltanet_shape s = _shape;
+    if (!e || !snapshot || !prefixLog || !state || !keep || keep >= Q4_DELTANET_PREFIX_MAX_TOKENS ||
+        snapshot.device != _device || prefixLog.device != _device || state.device != _device ||
+        prefixLog == snapshot || prefixLog == state || (snapshot == state && snapshotOffset != 0) ||
+        ((snapshotOffset | prefixOffset) & 3) ||
+        !span(snapshot, snapshotOffset, _stateBytes) || state.length < _stateBytes ||
+        !span(prefixLog, prefixOffset, (uint64_t)keep * _prefixLogRowBytes)) return NO;
+
+    id<MTLComputePipelineState> replayState = _kernels[ReplayStateKernel];
+    [e setComputePipelineState:replayState];
+    [e setBuffer:snapshot offset:snapshotOffset atIndex:0];
+    [e setBuffer:prefixLog offset:prefixOffset atIndex:1];
+    [e setBuffer:state offset:0 atIndex:2];
+    [e setBytes:&s length:sizeof(s) atIndex:3];
+    [e setBytes:&keep length:sizeof(keep) atIndex:4];
+    const BOOL sharded = s.key_dim == 128 && s.value_dim % 4 == 0 && replayState.threadExecutionWidth == 32;
+    grid(e, replayState, (NSUInteger)s.value_dim * (sharded ? 8 : 1), s.value_heads);
+
+    if (s.conv_width > 1) {
+        id<MTLComputePipelineState> replayHist = _kernels[ReplayHistoryKernel];
+        [e setComputePipelineState:replayHist];
+        [e setBuffer:snapshot offset:snapshotOffset + _recurrentBytes atIndex:0];
+        [e setBuffer:prefixLog offset:prefixOffset atIndex:1];
+        [e setBuffer:state offset:_recurrentBytes atIndex:2];
+        [e setBytes:&s length:sizeof(s) atIndex:3];
+        [e setBytes:&keep length:sizeof(keep) atIndex:4];
+        grid(e, replayHist, _channels, 1);
+    }
     return YES;
 }
 @end

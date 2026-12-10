@@ -403,40 +403,6 @@ kernel void df2_topk_merge(device const float *part_v [[buffer(0)]], device cons
     topk16_rounds(v, id, sv, sid, cand_v + row * kTopK, cand_id + row * kTopK, tid, sg, lane);
 }
 
-/* ---------------------------------------------------------------- candidate selector */
-
-struct df2_score_args {
-    ulong pred_off, succ_off;   /* gathered codebook rows [vocab, 256], always raw BF16 */
-    uint rows;                  /* proposals (hidden rows 1...rows) */
-    uint rank;
-    uint pad0, pad1;
-};
-
-/* score[i][p][c] = cand_v[i][c] + sum_r pred[pid(i,p)][r] * gate[i][r] * succ[cand_id[i][c]][r]
- * pid(0, 0) = anchor (ids[0]); pid(i >= 1, p) = cand_id[i-1][p]. Row 0 has only p = 0 (others 0).
- * One simdgroup per (i, p, c); four per group. */
-kernel void df2_scores(device const uchar *w [[buffer(0)]], device const float *cand_v [[buffer(1)]],
-                       device const uint *cand_id [[buffer(2)]], device const float *gate [[buffer(3)]],
-                       device const uint *ids [[buffer(4)]], device float *score [[buffer(5)]],
-                       constant df2_score_args &a [[buffer(6)]], uint tg [[threadgroup_position_in_grid]],
-                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint gid = tg * 4 + sg;
-    const uint c = gid % kTopK, p = (gid / kTopK) % kTopK, i = gid / (kTopK * kTopK);
-    if (i >= a.rows) return;
-    if (i == 0 && p != 0) {
-        if (lane == 0) score[gid] = 0.0f;
-        return;
-    }
-    const uint pid = i == 0 ? ids[0] : cand_id[(i - 1) * kTopK + p];
-    const uint sid = cand_id[i * kTopK + c];
-    float s = 0;
-    for (uint r = lane; r < a.rank; r += 32)
-        s = fma(bf16f(w, a.pred_off, pid * a.rank + r) * gate[i * a.rank + r],
-                bf16f(w, a.succ_off, sid * a.rank + r), s);
-    s = simd_sum(s);
-    if (lane == 0) score[gid] = cand_v[i * kTopK + c] + s;
-}
-
 /* Draft lm_head over 4...8 rows (Q4 group 64): simdgroup_float8x8 multiply-accumulate with FP32 activations, FP32
  * reconstructed weights fma(code, scale, bias) (the baseline kernel's decode) and FP32 accumulation. Each 128-thread group
  * covers 64 rows (four SIMD32 groups, two 8-row fragments each); fragment lanes follow the shared 8x8 layout probe.

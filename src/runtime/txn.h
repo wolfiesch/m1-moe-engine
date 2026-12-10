@@ -44,6 +44,12 @@ enum { Q4_NATIVE_TRANSACTION_MAX = Q4_SPARSE_ATTN_SPECULATION_MAX };
 /* Sizing from immutable layer geometry; callable before any sequence reset.
  * Returns zero for width one or unsupported geometry/width. */
 + (NSUInteger)prefixCapacityBytesForLayers:(Q4NativeLayers *)layers tokens:(uint32_t)width;
+/* Rollback snapshot capacity (sum of DeltaNet stateBytes across all DeltaNet layers). */
++ (NSUInteger)rollbackSnapshotBytesForLayers:(Q4NativeLayers *)layers;
+/* Reset for a new sequence while retaining the preallocated snapshot and prefix-log
+ * arenas when idle. Returns NO (and invalidates) if a branch is active, poisoned, or
+ * has an uncompleted/failed restore command. */
+- (BOOL)resetForNewSequence;
 
 /* Drain and check ALL speculative GPU work before either resolution. A
  * rollback encodes state restoration on the original queue; replay can be

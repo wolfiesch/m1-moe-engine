@@ -178,12 +178,17 @@ static void append(FixtureLayers *layers, id<MTLCommandBuffer> cb, id<MTLBuffer>
 static void check_selected_prefix(Q4NativeTransaction *txn, FixtureLayers *layers, id<MTLCommandQueue> queue,
                                   id<MTLBuffer> clean, id<MTLBuffer> draft, id<MTLBuffer> reference) {
     const uint32_t keep = 2, end = Prefix + keep;
-    const NSUInteger stateBytes = [layers modelAtLayer:0]->delta.stateBytes;
-    const NSUInteger expected = (Layers - Layers / 4) * (Branch - 1) * stateBytes;
+    Q4DeltaNet *delta = [layers modelAtLayer:0]->delta;
+    const NSUInteger stateBytes = delta.stateBytes;
+    const NSUInteger rowLogBytes = delta.prefixLogRowBytes;
+    const NSUInteger expectedRollback = (Layers - Layers / 4) * stateBytes;
+    const NSUInteger expected = (Layers - Layers / 4) * (Branch - 1) * rowLogBytes;
+    need([Q4NativeTransaction rollbackSnapshotBytesForLayers:(id)layers] == expectedRollback,
+         @"Native rollback snapshot sizing must match total DeltaNet stateBytes");
     need(!txn.prefixCheckpointBytes &&
          [Q4NativeTransaction prefixCapacityBytesForLayers:(id)layers tokens:1] == 0 &&
          [Q4NativeTransaction prefixCapacityBytesForLayers:(id)layers tokens:Branch] == expected,
-         @"Native prefix sizing must not allocate and must match layer geometry");
+         @"Native prefix sizing must not allocate and must match compact prefix-log geometry");
     memcpy((char *)draft.contents + Prefix * rowBytes, (const char *)clean.contents + Prefix * rowBytes, keep * rowBytes);
     NSError *error = nil;
     id<MTLCommandBuffer> snapshot = queue.commandBuffer;
@@ -194,28 +199,50 @@ static void check_selected_prefix(Q4NativeTransaction *txn, FixtureLayers *layer
     need(txn.prefixCheckpointBytes == expected, @"Native prefix arena differs from planned capacity");
     complete(snapshot);
 
+    // Stage deterministic finite float prefix-log rows for each DeltaNet layer.
+    const NSUInteger layerLogBytes = (Branch - 1) * rowLogBytes;
+    id<MTLBuffer> staging = [queue.device newBufferWithLength:expected options:MTLResourceStorageModeShared];
+    need(staging != nil, @"Could not allocate prefix-log staging buffer");
+    const NSUInteger rowFloats = rowLogBytes / sizeof(float);
+    const NSUInteger gateFloats = 64; /* 2 * 32 value heads */
+    unsigned dIdx = 0;
+    for (unsigned layer = 0; layer < Layers; ++layer) if (!sparse_layer(layer)) {
+        float *dst = (float *)((uint8_t *)staging.contents + dIdx * layerLogBytes);
+        for (unsigned r = 0; r < Branch - 1; ++r) {
+            float *row = dst + r * rowFloats;
+            for (NSUInteger j = 0; j < rowFloats - gateFloats; ++j)
+                row[j] = 0.01f * (float)(((j + r * 17 + layer * 7) % 19) - 9);
+            for (NSUInteger h = 0; h < gateFloats; h += 2) {
+                row[rowFloats - gateFloats + h] = 0.25f + 0.01f * (float)((h + r + layer) % 50);
+                row[rowFloats - gateFloats + h + 1] = 0.60f + 0.005f * (float)((h + r * 3 + layer) % 60);
+            }
+        }
+        ++dIdx;
+    }
+
     id<MTLCommandBuffer> produced = queue.commandBuffer;
     id<MTLBlitCommandEncoder> blit = produced.blitCommandEncoder;
-    need(blit != nil, @"Could not write isolated Delta checkpoint witnesses");
+    need(blit != nil, @"Could not stage Delta prefix-log witnesses");
+    dIdx = 0;
     for (unsigned layer = 0; layer < Layers; ++layer) {
         q4_layer_frame f = {0};
         need([layers prepareFrame:&f layer:layer tokens:Branch capacity:Capacity error:&error], @"Invalid prefix fixture frame");
         [txn bindPrefixFrame:&f layer:layer];
         if (sparse_layer(layer)) {
-            need(!f.delta_prefix_states && !f.delta_prefix_offset, @"Bound Delta checkpoint to sparse layer");
+            need(!f.delta_prefix_log && !f.delta_prefix_log_offset, @"Bound Delta prefix log to sparse layer");
         } else {
-            need(f.delta_prefix_states.storageMode == MTLStorageModePrivate && f.delta_prefix_offset % 4 == 0 &&
-                 f.delta_prefix_offset + (Branch - 1) * stateBytes <= f.delta_prefix_states.length,
-                 @"Native Delta prefix checkpoint span invalid");
-            for (unsigned i = 0; i < Branch - 1; ++i)
-                [blit fillBuffer:f.delta_prefix_states range:NSMakeRange(f.delta_prefix_offset + i * stateBytes, stateBytes)
-                           value:(uint8_t)(0x30 + 7 * i + layer)];
+            need(f.delta_prefix_log.storageMode == MTLStorageModePrivate && f.delta_prefix_log_offset % 4 == 0 &&
+                 f.delta_prefix_log_offset + layerLogBytes <= f.delta_prefix_log.length,
+                 @"Native Delta prefix-log span invalid");
+            [blit copyFromBuffer:staging sourceOffset:dIdx * layerLogBytes
+                        toBuffer:f.delta_prefix_log destinationOffset:f.delta_prefix_log_offset size:layerLogBytes];
+            ++dIdx;
         }
     }
     [blit endEncoding];
     fill_delta(layers, produced, 0xa0);
     append(layers, produced, draft, Prefix, Branch);
-    need(![txn sealPrefixAfterCommand:produced error:&error], @"Sealed an incomplete Delta checkpoint producer");
+    need(![txn sealPrefixAfterCommand:produced error:&error], @"Sealed an incomplete Delta prefix-log producer");
     complete(produced);
 
     id<MTLCommandBuffer> restore = queue.commandBuffer;
@@ -234,11 +261,46 @@ static void check_selected_prefix(Q4NativeTransaction *txn, FixtureLayers *layer
     need([txn restorePrefix:keep command:restore error:&error], @"Native prefix selection failed");
     append(layers, restore, clean, end, T - end);
     complete(restore);
-    check_delta(layers, 0x30 + 7 * (keep - 1), 0xa0);
+
+    // Verify every DeltaNet layer matches an independent direct encodeRestore from the 0x10+layer snapshot,
+    // and that the trailing 4-byte guard in each state buffer remains 0xa0+layer.
+    id<MTLBuffer> refSnap = [queue.device newBufferWithLength:stateBytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> refState = [queue.device newBufferWithLength:stateBytes options:MTLResourceStorageModeShared];
+    need(refSnap && refState, @"Could not allocate reference replay buffers");
+    dIdx = 0;
+    for (unsigned layer = 0; layer < Layers; ++layer) if (!sparse_layer(layer)) {
+        memset(refSnap.contents, (uint8_t)(0x10 + layer), stateBytes);
+        id<MTLCommandBuffer> rcb = queue.commandBuffer;
+        id<MTLComputeCommandEncoder> renc = rcb.computeCommandEncoder;
+        need([delta encodeRestore:renc snapshot:refSnap snapshotOffset:0
+                        prefixLog:staging prefixOffset:dIdx * layerLogBytes state:refState keep:keep],
+             @"Reference DeltaNet encodeRestore failed");
+        [renc endEncoding];
+        complete(rcb);
+        id<MTLBuffer> actual = frame(layers, layer).delta_state;
+        need(!memcmp(actual.contents, refState.contents, stateBytes),
+             [NSString stringWithFormat:@"Replayed DeltaNet state mismatch in layer %u", layer]);
+        const uint8_t *guard = (const uint8_t *)actual.contents + stateBytes;
+        for (NSUInteger g = 0; g < actual.length - stateBytes; ++g)
+            need(guard[g] == (uint8_t)(0xa0 + layer),
+                 [NSString stringWithFormat:@"DeltaNet replay overwrote trailing guard in layer %u", layer]);
+        ++dIdx;
+    }
     for (unsigned layer = 0; layer < Layers; ++layer) if (sparse_layer(layer))
         need(!memcmp([layers outputAtLayer:layer].contents, reference.contents, T * rowBytes),
              @"Native selected prefix without replay differs from the independent sparse sequence");
-    puts("Native prefix selection: all Delta checkpoint slots and all sparse continuations restored without accepted-row replay.");
+
+    // Verify resetForNewSequence retains the snapshot and prefix-log arenas when idle/completed.
+    need([txn resetForNewSequence], @"resetForNewSequence failed after completed restore");
+    need(txn.prefixCheckpointBytes == expected, @"resetForNewSequence dropped retained prefix arena");
+    id<MTLCommandBuffer> reuse = queue.commandBuffer;
+    need([txn begin:reuse tokens:Branch capacity:Capacity prefixSnapshots:YES error:&error],
+         @"Could not begin new branch after resetForNewSequence");
+    need(txn.prefixCheckpointBytes == expected, @"Reuse branch reallocated prefix arena");
+    complete(reuse);
+    need([txn commit:&error], @"Commit failed after resetForNewSequence reuse");
+    need([txn resetForNewSequence], @"resetForNewSequence failed from Ready state");
+    puts("Native prefix-log replay & resetForNewSequence: all 30 DeltaNet states bitwise, guards and arena reuse intact.");
 }
 
 int main(int argc, const char **argv) {
@@ -332,6 +394,7 @@ int main(int argc, const char **argv) {
             complete(cmd);
             need(q4_sparse_attn_speculation_commit(cache, &error), @"Could not resolve verification reservation");
         }
+        need(![txn resetForNewSequence], @"Poisoned transaction unexpectedly survived resetForNewSequence");
         puts("Native transaction: all 30 DeltaNet state ranges restored exactly; 10 sparse rollback/replays match clean GPU output; commit and partial failure passed.");
     }
     return 0;

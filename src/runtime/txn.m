@@ -19,7 +19,9 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
     Q4NativeLayers *_layers;
     id<MTLDevice> _device;
     id<MTLBuffer> _snapshot, _delta[DeltaCount];
+    Q4DeltaNet *_deltaModel[DeltaCount];
     q4_range _deltaRange[DeltaCount];
+    NSUInteger _prefixRowBytes[DeltaCount];
     Q4SparseAttentionCache *_sparse[SparseCount];
     unsigned _reservations;
     id<MTLCommandBuffer> _command;  // Snapshot when Active; restore when RestorePending.
@@ -39,6 +41,23 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
     return self;
 }
 
++ (NSUInteger)rollbackSnapshotBytesForLayers:(Q4NativeLayers *)layers {
+    const NSUInteger limit = layers.residentBuffer.device.maxBufferLength;
+    NSUInteger bytes = 0;
+    unsigned deltas = 0;
+    for (unsigned layer = 0; layer < LayerCount; ++layer) {
+        const q4_layer_model *m = [layers modelAtLayer:layer];
+        if (!m || !!m->delta == !!m->sparse) return 0;
+        if (m->delta) {
+            const NSUInteger size = m->delta.stateBytes;
+            if (!size || size % 4 || size > limit - bytes) return 0;
+            bytes += size;
+            ++deltas;
+        }
+    }
+    return deltas == DeltaCount ? bytes : 0;
+}
+
 + (NSUInteger)prefixCapacityBytesForLayers:(Q4NativeLayers *)layers tokens:(uint32_t)width {
     if (width < 2 || width > Q4_NATIVE_TRANSACTION_MAX) return 0;
     const NSUInteger limit = layers.residentBuffer.device.maxBufferLength;
@@ -49,7 +68,7 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
         const q4_layer_model *m = [layers modelAtLayer:layer];
         if (!m || !!m->delta == !!m->sparse) return 0;
         if (m->delta) {
-            const NSUInteger size = m->delta.stateBytes;
+            const NSUInteger size = m->delta.prefixLogRowBytes;
             if (!size || size % 4 || size > limit / rows || size > limit - bytes) return 0;
             bytes += size;
             ++deltas;
@@ -59,10 +78,29 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
 }
 
 - (void)clearBindings {
-    for (unsigned i = 0; i < DeltaCount; ++i) _delta[i] = nil;
+    for (unsigned i = 0; i < DeltaCount; ++i) { _delta[i] = nil; _deltaModel[i] = nil; }
     for (unsigned i = 0; i < SparseCount; ++i) _sparse[i] = nil;
     _prefixSeal = nil;
     _capturePrefix = NO;
+}
+
+- (BOOL)resetForNewSequence {
+    if (_phase == Invalid || _phase == Active) {
+        [self invalidate];
+        return NO;
+    }
+    if (_phase == RestorePending) {
+        if (_command.status != MTLCommandBufferStatusCompleted) {
+            [self invalidate];
+            return NO;
+        }
+        _command = nil;
+        _phase = Ready;
+    }
+    [self clearBindings];
+    _prefixBound = 0;
+    _badPrefixBinding = NO;
+    return YES;
 }
 
 - (void)invalidate {
@@ -87,7 +125,7 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
     return reject(error, @"Previous transaction command has not completed");
 }
 
-- (BOOL)allocatePrefix:(const q4_range *)stateRanges width:(uint32_t)width error:(NSError **)error {
+- (BOOL)allocatePrefix:(const NSUInteger *)rowBytes width:(uint32_t)width error:(NSError **)error {
     if (_prefixCapacityWidth >= width) return YES;
     const NSUInteger limit = _device.maxBufferLength;
     const uint32_t rows = width - 1;
@@ -95,9 +133,9 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
     PrefixSlice layout[DeltaCount];
     unsigned slot = 0;
     for (unsigned i = 0; i < DeltaCount; ++i) {
-        if (stateRanges[i].bytes > limit / rows)
-            return reject(error, @"One layer's DeltaNet checkpoints exceed the Metal buffer limit");
-        const NSUInteger bytes = (NSUInteger)stateRanges[i].bytes * rows;
+        if (rowBytes[i] > limit / rows)
+            return reject(error, @"One layer's DeltaNet prefix log exceeds the Metal buffer limit");
+        const NSUInteger bytes = rowBytes[i] * rows;
         if (bytes > limit - lengths[slot]) ++slot;
         layout[i] = (PrefixSlice){lengths[slot], slot};
         lengths[slot] += bytes;
@@ -133,14 +171,14 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
     if (!binding) return;
     const unsigned i = binding - 1;
     if (_prefixSeal || frame->delta_state != _delta[i]) {
-        frame->delta_prefix_states = nil;
-        frame->delta_prefix_offset = 0;
+        frame->delta_prefix_log = nil;
+        frame->delta_prefix_log_offset = 0;
         _badPrefixBinding = YES;
         return;
     }
     const PrefixSlice slice = _prefixSlice[i];
-    frame->delta_prefix_states = _prefix[slice.slot];
-    frame->delta_prefix_offset = slice.offset;
+    frame->delta_prefix_log = _prefix[slice.slot];
+    frame->delta_prefix_log_offset = slice.offset;
     _prefixBound |= 1u << i;
 }
 
@@ -156,17 +194,13 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
     return YES;
 }
 
-- (BOOL)copyDeltaOn:(id<MTLCommandBuffer>)command restoring:(BOOL)restoring keep:(uint32_t)keep error:(NSError **)error {
+- (BOOL)copyDeltaOn:(id<MTLCommandBuffer>)command restoring:(BOOL)restoring error:(NSError **)error {
     id<MTLBlitCommandEncoder> blit = command.blitCommandEncoder;
     if (!blit) return reject(error, @"Could not encode DeltaNet state copy");
     blit.label = restoring ? @"Restore speculative DeltaNet states" : @"Snapshot speculative DeltaNet states";
     for (unsigned i = 0; i < DeltaCount; ++i) {
         const q4_range r = _deltaRange[i];
-        if (keep) {
-            const PrefixSlice slice = _prefixSlice[i];
-            const NSUInteger offset = slice.offset + (keep - 1) * r.bytes;
-            [blit copyFromBuffer:_prefix[slice.slot] sourceOffset:offset toBuffer:_delta[i] destinationOffset:0 size:r.bytes];
-        } else if (restoring) {
+        if (restoring) {
             [blit copyFromBuffer:_snapshot sourceOffset:r.offset toBuffer:_delta[i] destinationOffset:0 size:r.bytes];
         } else {
             [blit copyFromBuffer:_delta[i] sourceOffset:0 toBuffer:_snapshot destinationOffset:r.offset size:r.bytes];
@@ -174,6 +208,23 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
     }
     [blit endEncoding];
     return YES;
+}
+
+- (BOOL)replayDeltaOn:(id<MTLCommandBuffer>)command keep:(uint32_t)keep error:(NSError **)error {
+    id<MTLComputeCommandEncoder> enc = command.computeCommandEncoder;
+    if (!enc) return reject(error, @"Could not encode DeltaNet prefix replay");
+    enc.label = @"Replay speculative DeltaNet prefix";
+    BOOL ok = YES;
+    for (unsigned i = 0; ok && i < DeltaCount; ++i) {
+        const PrefixSlice slice = _prefixSlice[i];
+        ok = [_deltaModel[i] encodeRestore:enc
+                                  snapshot:_snapshot snapshotOffset:_deltaRange[i].offset
+                                 prefixLog:_prefix[slice.slot] prefixOffset:slice.offset
+                                     state:_delta[i]
+                                      keep:keep];
+    }
+    [enc endEncoding];
+    return ok || reject(error, @"Failed to encode DeltaNet prefix replay");
 }
 
 - (BOOL)begin:(id<MTLCommandBuffer>)command tokens:(uint32_t)width capacity:(uint32_t)capacity error:(NSError **)error {
@@ -196,7 +247,9 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
 
     // Preflight without changing any model state or installing reservations.
     id<MTLBuffer> delta[DeltaCount];
+    Q4DeltaNet *deltaModel[DeltaCount];
     q4_range ranges[DeltaCount];
+    NSUInteger prefixRowBytes[DeltaCount];
     Q4SparseAttentionCache *sparse[SparseCount];
     uint8_t deltaForLayer[LayerCount] = {0};
     NSUInteger bytes = 0, limit = _device.maxBufferLength;
@@ -208,10 +261,14 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
         if (![_layers prepareFrame:&f layer:layer tokens:width capacity:capacity error:error]) return NO;
         if (m->delta) {
             const NSUInteger size = m->delta.stateBytes;
+            const NSUInteger rowSize = m->delta.prefixLogRowBytes;
             if (d == DeltaCount || !size || size % 4 || size > limit - bytes ||
+                !rowSize || rowSize % 4 ||
                 f.delta_state.device != _device || size > f.delta_state.length)
                 return reject(error, @"Invalid DeltaNet state binding in native transaction");
             delta[d] = f.delta_state;
+            deltaModel[d] = m->delta;
+            prefixRowBytes[d] = rowSize;
             ranges[d++] = (q4_range){bytes, size};
             deltaForLayer[layer] = d;
             bytes += size;
@@ -228,7 +285,7 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
         _snapshot.label = @"DeltaNet speculative state snapshots";
     }
     const BOOL capturePrefix = prefixSnapshots && width > 1;
-    if (capturePrefix && ![self allocatePrefix:ranges width:width error:error]) return NO;
+    if (capturePrefix && ![self allocatePrefix:prefixRowBytes width:width error:error]) return NO;
     memcpy(_deltaForLayer, deltaForLayer, sizeof deltaForLayer);
     _capturePrefix = capturePrefix;
     _width = width;
@@ -236,11 +293,13 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
     _badPrefixBinding = NO;
     for (unsigned i = 0; i < DeltaCount; ++i) {
         _delta[i] = delta[i];
+        _deltaModel[i] = deltaModel[i];
         _deltaRange[i] = ranges[i];
+        _prefixRowBytes[i] = prefixRowBytes[i];
     }
     for (unsigned i = 0; i < SparseCount; ++i) _sparse[i] = sparse[i];
 
-    if (![self copyDeltaOn:command restoring:NO keep:0 error:error]) {
+    if (![self copyDeltaOn:command restoring:NO error:error]) {
         [self invalidate];
         return NO;
     }
@@ -263,7 +322,9 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
     if (!encodable(command, _device) || command.commandQueue != _command.commandQueue)
         return reject(error, @"Rollback requires a new command buffer on the original Metal queue");
     if (![self completedCommand:error]) return NO;
-    if (![self copyDeltaOn:command restoring:YES keep:keep error:error]) {
+    const BOOL deltaOK = keep ? [self replayDeltaOn:command keep:keep error:error]
+                              : [self copyDeltaOn:command restoring:YES error:error];
+    if (!deltaOK) {
         [self invalidate];
         return NO;
     }

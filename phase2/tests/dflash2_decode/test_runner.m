@@ -68,6 +68,7 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
 @interface FakeTarget : NSObject <Q4DFlash2Target> {
     id<MTLBuffer> _hid, _tap; uint32_t _cap, _cursor, _tile, _pendN, _pendIds[8]; uint64_t _h, _pendHash[8];
     Bank _comm, _tent;
+    uint64_t _demandHits, _demandFills;
 }
 @property int failVerifyAt, failResolveAt, failAppendAt;
 @property(nonatomic) uint32_t prefillTileLimit;
@@ -76,6 +77,8 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
 @property BOOL captureEnabled;
 @property(nonatomic) BOOL lastResolveReplayed;
 @property uint32_t verifyCalls, resolveCalls, replayCalls, appendCalls, toggleCalls, capturedTiles;
+@property BOOL reportSplitDemand;
+@property uint64_t demandHitsPerVerify, demandFillsPerVerify;
 @end
 @implementation FakeTarget
 - (instancetype)init {
@@ -112,6 +115,7 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
     if (!_cursor || !_cap || _pendN || !n || n > 8 || n > _cap - _cursor) { if (e) *e = err_of(@"verify rejected"); return NO; }
     [self poison]; uint64_t h = _h;
     for (uint32_t i = 0; i < n; ++i) { h = mix(h, ids[i]); _pendHash[i] = h; _pendIds[i] = ids[i]; rows[i] = F(h); }
+    if (_reportSplitDemand) { _demandHits += _demandHitsPerVerify; _demandFills += _demandFillsPerVerify; }
     _pendN = n; _tile = n;   /* a failed verify leaves the decoder with an open verification, like a device fault mid-tile */
     if ((int)_verifyCalls++ == _failVerifyAt) { _cap = 0; if (e) *e = err_of(@"injected verify failure"); return NO; }
     if (_captureEnabled) {
@@ -159,6 +163,12 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
 }
 - (hc_slice)lastTileHidden { return (hc_slice){_hid, 0}; }
 - (uint32_t)lastTileCount { return _tile; }
+- (BOOL)getSplitDemandCountsHits:(uint64_t *)hits fills:(uint64_t *)fills {
+    if (!_reportSplitDemand) return NO;
+    if (hits) *hits = _demandHits;
+    if (fills) *fills = _demandFills;
+    return YES;
+}
 @end
 
 /* ---- draft ---- */
@@ -511,6 +521,40 @@ static void test_adaptive_fusion_equivalence(void) {
     free(truth.seq); free(truth.hash);
 }
 
+static void test_adaptive_split_demand(void) {
+    enum { N = 16, NEW = 32 };
+    uint32_t prompt[N]; for (uint32_t i = 0; i < N; ++i) prompt[i] = 100 + i;
+    Truth truth = make_truth(prompt, N, NEW);
+    /* Mode M_TAIL matches 2 tokens out of k=4 (acc=0.50 < 0.55, no 2-zero streak).
+     * With 50% demand miss ratio (>= 0.35), runner should step down to K/2 (adaptive_half_rounds > 0). */
+    FakeTarget *tg = [FakeTarget new];
+    tg.reportSplitDemand = YES;
+    tg.demandHitsPerVerify = 100;
+    tg.demandFillsPerVerify = 100;
+    FakeDraft *d = new_draft(M_TAIL, truth);
+    Q4DFlash2Runner *r = make_runner(tg, d);
+    uint32_t got[NEW] = {0};
+    Q4DFlash2Stats st = {0};
+    Q4SpecOptions o = {.k = 4, .max_new = NEW, .adaptiveK = YES};
+    NSError *err = nil;
+    BOOL ok = [r generate:prompt count:N options:o output:got stats:&st error:&err];
+    CHECK(ok, "adaptive split-demand failed: %s", err.localizedDescription.UTF8String);
+    CHECK(st.n_tokens == NEW && !memcmp(got, truth.seq + N, sizeof got), "adaptive split-demand tokens differ");
+    CHECK(st.adaptive_half_rounds > 0, "expected adaptive_half_rounds > 0 under 50%% miss + low acc");
+
+    /* Without split-demand reporting (resident mode), adaptive_half_rounds stays 0. */
+    FakeTarget *tgRes = [FakeTarget new];
+    FakeDraft *dRes = new_draft(M_TAIL, truth);
+    Q4DFlash2Runner *rRes = make_runner(tgRes, dRes);
+    uint32_t gotRes[NEW] = {0};
+    Q4DFlash2Stats stRes = {0};
+    ok = [rRes generate:prompt count:N options:o output:gotRes stats:&stRes error:&err];
+    CHECK(ok, "adaptive resident failed: %s", err.localizedDescription.UTF8String);
+    CHECK(stRes.n_tokens == NEW && !memcmp(gotRes, truth.seq + N, sizeof gotRes), "adaptive resident tokens differ");
+    CHECK(stRes.adaptive_half_rounds == 0, "resident mode unexpectedly triggered half-K");
+    free(truth.seq); free(truth.hash);
+}
+
 int main(void) { @autoreleasepool {
     static const uint32_t counts[] = {1, 2, 31, 32, 33, 35, 46, 64, 70}, news[] = {1, 2, 3, 9, 40};
     int cases = 0;
@@ -527,6 +571,7 @@ int main(void) { @autoreleasepool {
     }
     test_fusion_switch();
     test_adaptive_fusion_equivalence();
+    test_adaptive_split_demand();
     printf("dflash2_decode runner: %d cases, %d checks, %d failures\n", cases, g_checks, g_fail);
     return g_fail ? 1 : 0;
 } }

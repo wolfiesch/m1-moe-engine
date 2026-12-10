@@ -84,15 +84,18 @@ int sd_decode(const sd_decode_args *a, sd_decode_result *res) {
     res->n_tokens = 1;
     res->committed = a->committed;
     int status = SD_OK;
-    unsigned zeros = 0, cooldown = 0;
-    int probe = 0;
+    unsigned zeros = 0, cooldown = 0, half_good = 0;
+    int probe = 0, half_k = 0;
+    double ewma_miss = -1.0, ewma_acc = -1.0;
 
     if (sd_is_eos(&a->limits, pending)) { res->stop = SD_STOP_EOS; goto done; }
 
     for (;;) {
         uint32_t k;
         int stop;
-        uint32_t requested = cooldown ? 0 : probe ? 1 : k_req;
+        const uint32_t k_half = k_req > 1 ? k_req / 2 : 0;
+        const int use_half = !cooldown && !probe && half_k && k_half > 0;
+        uint32_t requested = cooldown ? 0 : probe ? 1 : use_half ? k_half : k_req;
         status = sd_plan_round(&a->limits, &prog, requested, &k, &stop);
         if (status != SD_OK) break;
         if (stop != SD_STOP_NONE) { res->stop = stop; break; }
@@ -161,16 +164,56 @@ int sd_decode(const sd_decode_args *a, sd_decode_result *res) {
         res->stats.drafted += v.drafted;
         res->stats.matched += v.matched;
         if (a->adaptive_k) {
+            const double miss = a->round_miss_ratio ? a->round_miss_ratio(a->target->ctx) : -1.0;
+            const int have_miss = miss >= 0.0 && miss <= 1.0;
+            if (have_miss) ewma_miss = ewma_miss < 0.0 ? miss : (0.3 * miss + 0.7 * ewma_miss);
+            if (v.drafted) {
+                const double acc = (double)v.matched / (double)v.drafted;
+                ewma_acc = ewma_acc < 0.0 ? acc : (0.3 * acc + 0.7 * ewma_acc);
+            }
             if (cooldown) {
                 --cooldown;
                 res->stats.adaptive_b1_rounds++;
             } else if (k && probe) {
                 res->stats.adaptive_probe_rounds++;
-                if (v.matched) { probe = 0; zeros = 0; res->stats.adaptive_reenables++; }
-                else { cooldown = 3; res->stats.adaptive_fallbacks++; }
+                if (v.matched) {
+                    probe = 0; zeros = 0; res->stats.adaptive_reenables++;
+                    if (ewma_miss >= 0.35 && k_half > 0) { half_k = 1; half_good = 0; }
+                } else {
+                    cooldown = 3; res->stats.adaptive_fallbacks++;
+                }
             } else if (v.drafted) {
+                if (use_half) res->stats.adaptive_half_rounds++;
+                int fell_back = 0;
                 if (v.matched) zeros = 0;
-                else if (++zeros == 2) { cooldown = 3; probe = 1; res->stats.adaptive_fallbacks++; }
+                else if (++zeros == 2) {
+                    cooldown = 3; probe = 1; half_k = 0; half_good = 0;
+                    res->stats.adaptive_fallbacks++;
+                    fell_back = 1;
+                }
+                if (!fell_back && have_miss && ewma_acc >= 0.0) {
+                    if (ewma_miss >= 0.35 && ewma_acc < 0.55) {
+                        if (!half_k && k_half > 0) {
+                            half_k = 1;
+                            half_good = 0;
+                        } else if (ewma_miss >= 0.50 && ewma_acc < 0.35) {
+                            cooldown = 3; probe = 1; half_k = 0; half_good = 0;
+                            res->stats.adaptive_fallbacks++;
+                        } else {
+                            half_good = 0;
+                        }
+                    } else if (half_k) {
+                        if (ewma_miss < 0.30 || ewma_acc >= 0.65) {
+                            if (++half_good >= 3) {
+                                half_k = 0;
+                                half_good = 0;
+                                res->stats.adaptive_reenables++;
+                            }
+                        } else {
+                            half_good = 0;
+                        }
+                    }
+                }
             }
         }
         if (v.stop != SD_STOP_NONE) { res->stop = v.stop; break; }

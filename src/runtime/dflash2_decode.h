@@ -39,6 +39,7 @@ NS_ASSUME_NONNULL_BEGIN
 @optional
 @property(nonatomic, readonly) uint32_t streamPrefillTapLimit;
 - (void)releaseTransientPrefillTaps;
+- (BOOL)getSplitDemandCountsHits:(uint64_t *_Nullable)hits fills:(uint64_t *_Nullable)fills;
 @end
 
 @interface Q4Decoder (Q4DFlash2Target) <Q4DFlash2Target>
@@ -75,7 +76,7 @@ typedef struct {
     uint64_t target_decode_passes;   /* physical verifies or canonical B1 appends */
     uint64_t target_replay_rounds;   /* resolves which executed an accepted-prefix forward pass */
     uint64_t context_appends;        /* appendContext calls that had rows to add */
-    uint64_t adaptive_fallbacks, adaptive_b1_rounds, adaptive_probe_rounds, adaptive_reenables;
+    uint64_t adaptive_fallbacks, adaptive_b1_rounds, adaptive_probe_rounds, adaptive_reenables, adaptive_half_rounds;
     uint64_t context_rows;           /* committed rows the drafter actually added (prefill + rounds) */
     uint64_t propose_calls;
     /* Indexed by actual width; EOS/remaining-budget tails must not enter full-width averages. */

@@ -97,6 +97,10 @@ NS_ASSUME_NONNULL_BEGIN
  * payload bytes excluding page padding and target weights. */
 @property(nonatomic, readonly, nullable) NSString *weightPayloadSHA256;
 @property(nonatomic, readonly) NSUInteger weightPayloadBytes;
+@property(nonatomic, readonly) NSUInteger wiredWeightBytes;
+@property(nonatomic, readonly) NSUInteger metalAllocatedBytes;
+/* Exact page-rounded sum of Q4DFlash2's working/ring/logits Metal buffers (excluding weights). */
++ (NSUInteger)workingBufferBytes;
 /* Cumulative, successful dispatches, not reset with context. Each packed projection
  * counts once regardless of number of rows or dispatch kind; tiled is the subset
  * with at least four rows. The target head and codebook gathers are not projections. */

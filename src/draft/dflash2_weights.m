@@ -371,6 +371,56 @@ const dflash2_tensor *dflash2_weights_find(const dflash2_weights *w, const char 
     return NULL;
 }
 
+static uint64_t df2_tensor_end(const dflash2_tensor *t) {
+    if (t->affine.bits) {
+        const q4_range p[3] = {t->affine.q, t->affine.scale, t->affine.bias};
+        uint64_t end = 0;
+        for (int i = 0; i < 3; ++i)
+            if (p[i].offset + p[i].bytes > end) end = p[i].offset + p[i].bytes;
+        return end;
+    }
+    return t->file_offset + t->nbytes;
+}
+
+uint64_t dflash2_weights_metal_budget_bytes(const char *path, unsigned packed_bits) {
+    if (!path) return 0;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return 0;
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t map_bytes = ((uint64_t)st.st_size + page - 1) / page * page;
+    uint64_t hidden_end = 0, fc_start = 0;
+    if (packed_bits == 0) {
+        hidden_end = (uint64_t)DFLASH2_DATA_OFFSET +
+                     (uint64_t)DFLASH2_SELECTOR_RANK * DFLASH2_HIDDEN * sizeof(q4_bf16_bits);
+        const uint64_t codebooks = 2ull * DFLASH2_VOCAB * DFLASH2_SELECTOR_RANK * sizeof(q4_bf16_bits);
+        fc_start = hidden_end + codebooks;
+    } else if (packed_bits == 4 || packed_bits == 8) {
+        uint64_t cursor = DF2P_PAYLOAD;
+        const dflash2_tensor h = {
+            .name = "candidate_selector.hidden_projection.weight", .rank = 2,
+            .shape = {DFLASH2_SELECTOR_RANK, DFLASH2_HIDDEN, 0},
+            .elements = (uint64_t)DFLASH2_SELECTOR_RANK * DFLASH2_HIDDEN,
+        };
+        const dflash2_tensor cb = {
+            .name = "candidate_selector.predecessor_codebook", .rank = 2,
+            .shape = {DFLASH2_VOCAB, DFLASH2_SELECTOR_RANK, 0},
+            .elements = (uint64_t)DFLASH2_VOCAB * DFLASH2_SELECTOR_RANK,
+        };
+        (void)df2p_layout(&h, packed_bits, &cursor);
+        hidden_end = cursor;
+        (void)df2p_layout(&cb, packed_bits, &cursor);
+        (void)df2p_layout(&cb, packed_bits, &cursor);
+        fc_start = (cursor + DF2P_ALIGN - 1) & ~(uint64_t)(DF2P_ALIGN - 1);
+    } else {
+        return 0;
+    }
+    const uint64_t head_bytes = (hidden_end + page - 1) / page * page;
+    const uint64_t tail_base = fc_start / page * page;
+    if (tail_base > head_bytes && tail_base < map_bytes)
+        return head_bytes + (map_bytes - tail_base);
+    return map_bytes;
+}
+
 id<MTLBuffer> dflash2_weights_newBuffer(const dflash2_weights *w, id<MTLDevice> device) {
     if (!w || !w->file || !device) return nil;
     id<MTLBuffer> b = [device newBufferWithBytesNoCopy:(void *)w->file
@@ -379,4 +429,61 @@ id<MTLBuffer> dflash2_weights_newBuffer(const dflash2_weights *w, id<MTLDevice> 
                                            deallocator:nil];
     b.label = @"DFlash2 weights (read-only)";
     return b;
+}
+
+BOOL dflash2_weights_newMetalBuffers(const dflash2_weights *w, id<MTLDevice> device,
+                                     id<MTLBuffer> *headOut, id<MTLBuffer> *tailOut,
+                                     uint64_t *tailBaseOut, uint64_t *wiredBytesOut) {
+    if (!w || !w->file || !device || !headOut || !tailOut || !tailBaseOut || !wiredBytesOut) return NO;
+    *headOut = nil;
+    *tailOut = nil;
+    *tailBaseOut = 0;
+    *wiredBytesOut = 0;
+    const dflash2_tensor *pred = &w->model.predecessor, *succ = &w->model.successor;
+    const uint64_t cb_start = pred->file_offset < succ->file_offset ? pred->file_offset : succ->file_offset;
+    const uint64_t p_end = df2_tensor_end(pred), s_end = df2_tensor_end(succ);
+    const uint64_t cb_end = p_end > s_end ? p_end : s_end;
+    uint64_t head_end = 0, tail_start = UINT64_MAX;
+    BOOL clean_gap = YES;
+    for (int i = 0; i < DFLASH2_TENSOR_COUNT; ++i) {
+        const dflash2_tensor *t = dflash2_weights_at(w, i);
+        if (!t || t == pred || t == succ) continue;
+        const uint64_t s = t->file_offset, e = df2_tensor_end(t);
+        if (e <= cb_start) {
+            if (e > head_end) head_end = e;
+        } else if (s >= cb_end) {
+            if (s < tail_start) tail_start = s;
+        } else {
+            clean_gap = NO;
+            break;
+        }
+    }
+    const uint64_t page = (uint64_t)getpagesize();
+    const uint64_t head_bytes = head_end ? (head_end + page - 1) / page * page : 0;
+    const uint64_t tail_base = tail_start < UINT64_MAX ? (tail_start / page * page) : 0;
+    if (clean_gap && head_bytes > 0 && tail_base > head_bytes && tail_base < w->map_bytes) {
+        const size_t tail_bytes = w->map_bytes - (size_t)tail_base;
+        id<MTLBuffer> head = [device newBufferWithBytesNoCopy:(void *)w->file
+                                                       length:(NSUInteger)head_bytes
+                                                      options:MTLResourceStorageModeShared
+                                                  deallocator:nil];
+        id<MTLBuffer> tail = [device newBufferWithBytesNoCopy:(void *)(w->file + tail_base)
+                                                       length:(NSUInteger)tail_bytes
+                                                      options:MTLResourceStorageModeShared
+                                                  deallocator:nil];
+        if (!head || !tail) return NO;
+        head.label = @"DFlash2 weights head (read-only)";
+        tail.label = @"DFlash2 weights tail (read-only)";
+        *headOut = head;
+        *tailOut = tail;
+        *tailBaseOut = tail_base;
+        *wiredBytesOut = head_bytes + tail_bytes;
+        return YES;
+    }
+    id<MTLBuffer> full = dflash2_weights_newBuffer(w, device);
+    if (!full) return NO;
+    *tailOut = full;
+    *tailBaseOut = 0;
+    *wiredBytesOut = w->map_bytes;
+    return YES;
 }

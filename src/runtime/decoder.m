@@ -307,6 +307,7 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     tap_store _taps;
     q4_decoder_options _options;
     uint32_t _configuredTileLimit, _cacheSlots[Q4_DECODER_LAYERS];
+    uint64_t _splitDemandHits, _splitDemandFills;
     q4_bitcache *_cache;
     q4_bitcache_sizes _cacheSize;
     size_t _activeSlots;            /* == _cacheSize.low.slots unless pressure adaptation resized the cache */
@@ -463,7 +464,7 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
          * rollback snapshot. Heavy append and verify reuse that same arena
          * and the existing sparse scratch; the base state reserve covers it. */
         if (options.heavyExact) {
-            _heavyRollbackBytes = [Q4NativeTransaction prefixCapacityBytesForLayers:_layers tokens:2];
+            _heavyRollbackBytes = [Q4NativeTransaction rollbackSnapshotBytesForLayers:_layers];
             if (!_heavyRollbackBytes || _heavyRollbackBytes > options.splitStateReserveBytes) {
                 reject(error,@"Split state reserve must cover the heavy-exact rollback snapshot"); return nil;
             }
@@ -653,6 +654,12 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     };
     return YES;
 }
+- (BOOL)getSplitDemandCountsHits:(uint64_t *)hits fills:(uint64_t *)fills {
+    if (!_cache) return NO;
+    if (hits) *hits = _splitDemandHits;
+    if (fills) *fills = _splitDemandFills;
+    return YES;
+}
 - (void)resetPressureClock { [_pressure resetClock]; }
 - (void)flushPressure { [_pressure flush]; }
 - (NSDictionary *)pressureReport { return [_pressure report]; }
@@ -788,8 +795,13 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     _trace = (q4_decoder_route_trace){0};
     _causalValid = NO;
     if (_pending) { [_edges finishChunk:_pending success:NO error:NULL]; _pending = nil; }
-    [_txn invalidate];
-    _txn = nil; _lastBuffer = nil; _lastTileCount = 0;
+    if (_txn) {
+        if (![_txn respondsToSelector:@selector(resetForNewSequence)] || ![_txn resetForNewSequence]) {
+            [_txn invalidate];
+            _txn = nil;
+        }
+    }
+    _lastBuffer = nil; _lastTileCount = 0;
     tap_clear(&_taps);
     if (!capacity || capacity > _maxPositions) return reject(error,@"Sequence capacity outside model position limit");
     _pendingHeavyReplay = NO;
@@ -1096,9 +1108,13 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
         for (unsigned i=0; i<n*Q4_ROUTER_K; ++i) traceIds[i] = (uint16_t)keys[i].expert;
         q4_xtrace_layer(_xtrace,layer,n,Q4_ROUTER_K,traceIds,notes);
     }
+    const q4_bitcache_stats stats = q4_bitcache_get_stats(*snapshot);
+    if (!status) {
+        _splitDemandHits += stats.ready_hits;
+        _splitDemandFills += stats.reads_completed;
+    }
     if (joining) {
         _profile.cache_join_ns += [self profileClock]-joining;
-        const q4_bitcache_stats stats = q4_bitcache_get_stats(*snapshot);
         _profile.exact_pread_calls += stats.pread_calls;
         _profile.exact_ready_hits += stats.ready_hits;
         _profile.exact_demand_fills += stats.reads_completed;
@@ -1685,7 +1701,7 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                                                     input:attnRead.buffer inputOffset:attnRead.offset
                                                    output:preBlock outputOffset:0
                                                     state:frame.delta_state workspace:preDeltaWork
-                                             prefixStates:nil prefixOffset:0 tokens:b]) {
+                                                prefixLog:nil prefixOffset:0 tokens:b]) {
                                     [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 DeltaNet"); break;
                                 }
                             } else {

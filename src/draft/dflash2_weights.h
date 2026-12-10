@@ -131,6 +131,11 @@ const dflash2_tensor *dflash2_weights_find(const dflash2_weights *w, const char 
 /* All 81 tensors in file-offset order (index 0 .. DFLASH2_TENSOR_COUNT - 1). */
 const dflash2_tensor *dflash2_weights_at(const dflash2_weights *w, int index);
 
+/* Exact Metal wired bytes that dflash2_weights_newMetalBuffers will map for this file
+ * (excluding the two CPU-only BF16 vocab codebooks), rounded to system pages.
+ * packed_bits is 0 for raw model.safetensors, or 4/8 for packed weights.bin. Returns 0 on error. */
+uint64_t dflash2_weights_metal_budget_bytes(const char *path, unsigned packed_bits);
+
 #ifdef __cplusplus
 }
 #endif
@@ -141,6 +146,14 @@ const dflash2_tensor *dflash2_weights_at(const dflash2_weights *w, int index);
  * BF16 uses t->file_offset; affine uses t->affine with this same base buffer. Returns nil if
  * Metal refuses the mapping. Keep `w` open for the lifetime of the buffer. */
 id<MTLBuffer> dflash2_weights_newBuffer(const dflash2_weights *w, id<MTLDevice> device);
+/* Split no-copy GPU mapping that leaves the two CPU-only BF16 vocab codebooks
+ * (predecessor_codebook, successor_codebook; ~242.5 MiB) unmapped from Metal.
+ * Tensors with file_offset >= *tailBaseOut live in *tailOut at (offset - *tailBaseOut);
+ * tensors with file_offset < *tailBaseOut live in *headOut at offset. Keep `w` open
+ * for the lifetime of the returned buffers. */
+BOOL dflash2_weights_newMetalBuffers(const dflash2_weights *w, id<MTLDevice> device,
+                                     id<MTLBuffer> *headOut, id<MTLBuffer> *tailOut,
+                                     uint64_t *tailBaseOut, uint64_t *wiredBytesOut);
 #endif
 
 #endif

@@ -24,7 +24,7 @@ static id<MTLComputeCommandEncoder> encode_attention(id<MTLCommandBuffer> comman
     q4_layer_gpu_range range, NSError **error) {
     if (!command || !m || !f || !m->hc || !m->moe || !!m->delta == !!m->sparse ||
         (m->delta && !m->delta_weights) ||
-        (!m->delta && (f->delta_prefix_states || f->delta_prefix_offset)) || !input.buffer) {
+        (!m->delta && (f->delta_prefix_log || f->delta_prefix_log_offset)) || !input.buffer) {
         invalid(@"Incomplete decoder bindings", error);
         return nil;
     }
@@ -54,8 +54,8 @@ static id<MTLComputeCommandEncoder> encode_attention(id<MTLCommandBuffer> comman
                  outputOffset:0
                         state:f->delta_state
                     workspace:f->delta_work
-                 prefixStates:f->delta_prefix_states
-                 prefixOffset:f->delta_prefix_offset
+                    prefixLog:f->delta_prefix_log
+                 prefixOffset:f->delta_prefix_log_offset
                        tokens:tile.tokens])
             bad = @"DeltaNet";
     } else if (!bad && singleSparse) {

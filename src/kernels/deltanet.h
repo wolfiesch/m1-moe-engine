@@ -46,6 +46,9 @@ typedef NS_ENUM(NSUInteger, Q4DeltaNetStage) {
  * FP32 layout: [value_heads, key_dim, value_dim] recurrent state followed by
  * [conv_width - 1, conv_channels] unactivated QKV history, oldest first. */
 @property(nonatomic, readonly) NSUInteger stateBytes;
+/* Per-row byte stride of the compact prefix input log (raw QKV if conv_width > 1,
+ * post-L2 convolved QKV, and decay/beta gates). */
+@property(nonatomic, readonly) NSUInteger prefixLogRowBytes;
 
 /* Scratch may be reused between ordered calls. Ranges are byte offsets from
  * the workspace base, visible after encode completes, valid until next reuse.
@@ -69,18 +72,27 @@ typedef NS_ENUM(NSUInteger, Q4DeltaNetStage) {
          state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)workspace
         tokens:(q4_u32)tokens;
 
-/* Optional device-only snapshots for 1..Q4_DELTANET_PREFIX_MAX_TOKENS rows.
- * Slot i contains the complete state AFTER row i, for i=0..tokens-2, at
- * prefixOffset + i * stateBytes. The final state stays in state. For T=1
- * no slots are written. Use separate storage and a 4-byte aligned offset.
+/* Optional device-only prefix input log for 1..Q4_DELTANET_PREFIX_MAX_TOKENS rows.
+ * Row i (i = 0..tokens-2) at prefixOffset + i * prefixLogRowBytes stores the inputs
+ * required by encodeRestore: to replay rows 0..keep-1 onto the pre-branch snapshot.
+ * For T=1 no rows are written. Use separate storage and a 4-byte aligned offset.
  * A nil buffer with offset 0 selects the ordinary path at any valid width. */
 - (BOOL)encode:(id<MTLComputeCommandEncoder>)encoder
        weights:(const q4_deltanet_weights *)weights
          input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
         output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
          state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)workspace
-  prefixStates:(nullable id<MTLBuffer>)prefixStates prefixOffset:(NSUInteger)prefixOffset
+     prefixLog:(nullable id<MTLBuffer>)prefixLog prefixOffset:(NSUInteger)prefixOffset
         tokens:(q4_u32)tokens;
+
+/* Replay keep (1..Q4_DELTANET_PREFIX_MAX_TOKENS-1) logged rows onto a pre-branch
+ * snapshot into state (state may equal snapshot only when snapshotOffset == 0).
+ * Writes only to state; disjoint layers require no barrier between calls. */
+- (BOOL)encodeRestore:(id<MTLComputeCommandEncoder>)encoder
+             snapshot:(id<MTLBuffer>)snapshot snapshotOffset:(NSUInteger)snapshotOffset
+            prefixLog:(id<MTLBuffer>)prefixLog prefixOffset:(NSUInteger)prefixOffset
+                state:(id<MTLBuffer>)state
+                 keep:(q4_u32)keep;
 @end
 
 NS_ASSUME_NONNULL_END
