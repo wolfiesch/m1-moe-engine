@@ -297,10 +297,23 @@ static void rebase(q4_affine_view *v, uint64_t disk, uint64_t memory) {
     v->bias.offset = memory + (v->bias.offset - disk);
 }
 
-static void slot_hit_locked(q4_slab *s, uint32_t index) {
+/* The first demand use of a fill is its admission; later ones are re-references. */
+static void slot_demand_locked(q4_slab *s, uint32_t index) {
     struct slot *slot = &s->slots[index];
+    if (!slot->used) {
+        slot->used = 1;
+        return;
+    }
     if (slot->freq < SLAB_FREQ_MAX) ++slot->freq;
     if (slot->queue == SLAB_QUEUE_MAIN) {
+        queue_remove(s, index);
+        queue_front(s, index, SLAB_QUEUE_MAIN);
+    }
+}
+
+/* A prediction refreshes recency in Main but earns no credit. */
+static void slot_predict_locked(q4_slab *s, uint32_t index) {
+    if (s->slots[index].queue == SLAB_QUEUE_MAIN) {
         queue_remove(s, index);
         queue_front(s, index, SLAB_QUEUE_MAIN);
     }
@@ -312,8 +325,8 @@ static bool evictable(const q4_slab *s, uint32_t index, bool protect) {
     return !slot->pins && slot->state == SLOT_READY && !(protect && s->touched[index] == s->generation);
 }
 
-/* Small is a FIFO: a hit key moves to Main, a cold one is evicted and
- * remembered in the ghost ring. A prefetch nobody used is not remembered. */
+/* Small is a FIFO: a re-referenced key moves to Main, a cold one is evicted and
+ * remembered in the ghost ring. A key no demand ever used is not remembered. */
 static uint32_t evict_small_locked(q4_slab *s, bool protect) {
     uint32_t n = s->q_count[SLAB_QUEUE_SMALL], index = s->q_tail[SLAB_QUEUE_SMALL];
     while (n-- && index != NONE) {
@@ -325,7 +338,7 @@ static uint32_t evict_small_locked(q4_slab *s, bool protect) {
                 queue_remove(s, index);
                 queue_front(s, index, SLAB_QUEUE_MAIN);
             } else {
-                if (!slot->pf) ghost_push(s, slot->key);
+                if (slot->used) ghost_push(s, slot->key);
                 unindex(s, index);
                 return index;
             }
@@ -357,14 +370,12 @@ static uint32_t evict_main_locked(q4_slab *s, bool protect) {
     return NONE;
 }
 
-/* Unindexes and returns a victim slot, or NONE when every slot is in use. */
-static uint32_t evict_slot_locked(q4_slab *s, bool admit_main, bool protect) {
-    uint32_t index;
-    if (!admit_main && s->q_count[SLAB_QUEUE_SMALL] >= s->small_limit) {
-        index = evict_small_locked(s, protect);
-        return index != NONE ? index : evict_main_locked(s, protect);
-    }
-    index = evict_main_locked(s, protect);
+/* Unindexes and returns a victim slot, or NONE when every slot is in use. Small
+ * gives up a victim whenever it holds its share, whichever queue admits next. */
+static uint32_t evict_slot_locked(q4_slab *s, bool protect) {
+    uint32_t index = NONE;
+    if (s->q_count[SLAB_QUEUE_SMALL] >= s->small_limit) index = evict_small_locked(s, protect);
+    if (index == NONE) index = evict_main_locked(s, protect);
     if (index == NONE) index = evict_small_locked(s, protect);
     return index != NONE ? index : evict_main_locked(s, protect);
 }
@@ -374,7 +385,7 @@ void slab_touch_locked(q4_slab *s, struct expert_key key) {
     uint32_t index = s->lookup[find_bucket(s, key)];
     if (index != NONE && s->slots[index].state == SLOT_READY) {
         s->slots[index].demote = 0;
-        slot_hit_locked(s, index);
+        slot_demand_locked(s, index);
         if (s->touched) s->touched[index] = s->generation;
     }
 }
@@ -398,8 +409,6 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
                 /* Idle workers may be parked on the background cap. */
                 pthread_cond_signal(&s->io);
             }
-            /* A prefetched slot's first demand use is its admission, not a re-reference. */
-            const bool first_use = slot->pf;
             if (urgent && slot->pf) {
                 slot->pf = 0;
                 --s->pf_stats.live;
@@ -408,7 +417,11 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
             }
             if (s->touched) s->touched[index] = s->generation;
             slot->demote = 0;
-            if (!s->no_app_lru && !first_use) slot_hit_locked(s, index);
+            /* Pinned or urgent requests are demand; the rest are predictions. */
+            if (!s->no_app_lru) {
+                if (pin || urgent) slot_demand_locked(s, index);
+                else slot_predict_locked(s, index);
+            }
         } else {
             const bool admit_main = !s->no_app_lru && ghost_peek(s, key);
             if (s->free_slot != NONE) {
@@ -416,7 +429,7 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
                 s->free_slot = s->slots[index].link;
             } else {
                 if (s->no_app_lru) return EAGAIN;
-                index = evict_slot_locked(s, admit_main, false);
+                index = evict_slot_locked(s, false);
                 if (index == NONE) {
                     if (!wait_for_slot) return EAGAIN;
                     pthread_cond_wait(&s->changed, &s->lock);
@@ -431,7 +444,7 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
             }
             if (admit_main) ghost_take(s, key);
             s->slots[index] = (struct slot){.key = key, .state = SLOT_LOADING, .source = source,
-                                           .io_account = account};
+                                           .io_account = account, .used = pin || urgent};
             if (s->hi_stride) s->hi_sources[index] = *hi_source;
             if (account) ++account->pending;
             s->lookup[find_bucket(s, key)] = index;
@@ -458,11 +471,7 @@ void slab_prefetch_locked(q4_slab *s, struct expert_key key, struct slab_source 
         struct slot *slot = &s->slots[index];
         if (slot->state == SLOT_READY) {
             ++st->resident_hits;
-            /* A prediction refreshes recency in Main but is not a hit. */
-            if (slot->queue == SLAB_QUEUE_MAIN) {
-                queue_remove(s, index);
-                queue_front(s, index, SLAB_QUEUE_MAIN);
-            }
+            slot_predict_locked(s, index);
             s->touched[index] = s->generation;
         } else if (slot->state == SLOT_LOADING) {
             ++st->inflight_hits;
@@ -485,7 +494,7 @@ void slab_prefetch_locked(q4_slab *s, struct expert_key key, struct slab_source 
     } else {
         /* Only experts untouched by this forward may be displaced: a prediction
          * must never push out something the current token still needs. */
-        index = evict_slot_locked(s, admit_main, true);
+        index = evict_slot_locked(s, true);
         if (index == NONE) {
             ++st->skipped_nospace;
             return;
@@ -758,6 +767,8 @@ int slab_resize_locked(q4_slab *s, size_t target, int (*quiesce)(void *), void *
     unsigned char *used = target < from ? calloc(from, 1) : NULL;
     if (target < from && !used) return ENOMEM;
 
+    /* Shrink eviction must already honour the target's Small share. */
+    s->small_limit = small_limit_for(target);
     size_t evicted = 0, relocated = 0;
     uint64_t relocate_ns = 0;
     if (target < from) {
@@ -765,7 +776,7 @@ int slab_resize_locked(q4_slab *s, size_t target, int (*quiesce)(void *), void *
         /* Evict by the admission policy down to the new capacity, then compact
          * the survivors that sit above it into free slots below it. */
         while (live > target) {
-            const uint32_t victim = evict_slot_locked(s, false, false);
+            const uint32_t victim = evict_slot_locked(s, false);
             if (s->slots[victim].pf) { /* an unconsumed prefetch dropped by a shrink */
                 s->slots[victim].pf = 0;
                 --s->pf_stats.live;
@@ -810,7 +821,6 @@ int slab_resize_locked(q4_slab *s, size_t target, int (*quiesce)(void *), void *
     CFRelease(old_lo);
     CFRelease(old_hi);
     s->active_slots = target;
-    s->small_limit = small_limit_for(target);
     if (target < from) {
         a->attempts = 0;
         a->next_attempt_ns = uptime_ns() + RECLAIM_SETTLE_NS;

@@ -62,13 +62,13 @@ static bool insert(q4_slab *s, model *m, struct expert_key k) {
         index = s->free_slot;
         s->free_slot = s->slots[index].link;
     } else {
-        index = evict_slot_locked(s, admit_main, false);
+        index = evict_slot_locked(s, false);
         assert(index != NONE);
         model_remove(m, s->slots[index].key);
     }
     assert(index < s->active_slots);
     if (admit_main) ghost_take(s, k);
-    s->slots[index] = (struct slot){.key = k, .state = SLOT_READY, .prev = NONE, .next = NONE, .link = NONE};
+    s->slots[index] = (struct slot){.key = k, .state = SLOT_READY, .prev = NONE, .next = NONE, .link = NONE, .used = 1};
     s->lookup[find_bucket(s, k)] = index;
     queue_front(s, index, admit_main ? SLAB_QUEUE_MAIN : SLAB_QUEUE_SMALL);
     fill(s, index, k);
@@ -248,6 +248,19 @@ int main(void) {
         printf("stats: resizes=%llu evicted=%llu relocated=%llu reclaim_passes=%llu\n", (unsigned long long)st.resizes,
                (unsigned long long)st.evicted_slots, (unsigned long long)st.relocated_slots,
                (unsigned long long)st.reclaim_passes);
+
+        /* Shrink honours the target Small share: cold Small keys go before hot Main ones. */
+        assert(slab_resize_locked(s, COUNT, NULL, NULL, &r) == 0);
+        while (m.n < COUNT) assert(insert(s, &m, (struct expert_key){49, next_expert++, false}));
+        for (size_t i = 0; i < m.n; ++i) {
+            const uint32_t slot = s->lookup[find_bucket(s, m.keys[i])];
+            queue_remove(s, slot);
+            queue_front(s, slot, i >= 10 ? SLAB_QUEUE_MAIN : SLAB_QUEUE_SMALL);
+            s->slots[slot].freq = i >= 10;
+        }
+        assert(slab_resize_locked(s, 10, NULL, NULL, &r) == 0);
+        model_shrink(s, &m, 10);
+        assert(s->q_count[SLAB_QUEUE_SMALL] == 0 && s->q_count[SLAB_QUEUE_MAIN] == 10);
 
         /* 5) Prefetch bookkeeping across a shrink: unconsumed prefetched slots dropped by the shrink count as wasted,
          * the live gauge follows the survivors, the per-slot "touched" stamps move with relocated slots, and the

@@ -39,6 +39,13 @@ static uint32_t demand(q4_slab *s, uint32_t e, enum slab_access *access) {
     CHECK(!err);
     return slot;
 }
+/* An unpinned, non-urgent request: a prediction such as q4_bitcache_prefetch. */
+static void predict(q4_slab *s, uint32_t e) {
+    const struct slab_source hi = hi_source(e);
+    enum slab_access access;
+    uint32_t slot = NONE;
+    CHECK(!slab_acquire_locked(s, key(e), lo_source(e), &hi, false, false, false, NULL, &access, &slot, NULL));
+}
 static void wait_idle(q4_slab *s) {
     pthread_mutex_lock(&s->lock);
     while (s->io_pending) pthread_cond_wait(&s->changed, &s->lock);
@@ -174,11 +181,53 @@ static void test_never_evicts_current_forward(void) {
     for (uint32_t e = 52; e < 50 + SLOTS; ++e) slab_prefetch_protect_locked(s, key(e));
     prefetch(s, 6);                              /* victim: key 5 (tail) */
     CHECK(!present(s, 5) && present(s, 6) && present(s, 51) && s->pf_stats.evictions == 2);
+    CHECK(!ghost_peek(s, key(5)));               /* never demanded: not remembered */
     prefetch(s, 7);                              /* victims left: 51 (unprotected) */
     CHECK(!present(s, 51) && present(s, 7) && s->pf_stats.evictions == 3);
     prefetch(s, 8);                              /* the rest are protected or just touched */
     CHECK(!present(s, 8) && s->pf_stats.skipped_nospace == 2);
     for (uint32_t e = 52; e < 50 + SLOTS; ++e) CHECK(present(s, e));
+    pthread_mutex_unlock(&s->lock);
+    wait_idle(s);
+    q4_slab_destroy(s);
+}
+
+static void test_admission_credit(void) {
+    /* Repeated predictions earn no credit: the first demand miss evicts a cold Small key. */
+    q4_slab *s = make_slab(4);
+    enum slab_access a;
+    pthread_mutex_lock(&s->lock);
+    for (int pass = 0; pass < 2; ++pass)
+        for (uint32_t e = 0; e < SLOTS; ++e) predict(s, e);
+    pthread_mutex_unlock(&s->lock);
+    wait_idle(s);
+    pthread_mutex_lock(&s->lock);
+    demand(s, 90, &a);
+    CHECK(s->q_count[SLAB_QUEUE_MAIN] == 0 && !present(s, 0) && !ghost_peek(s, key(0)));
+    pthread_mutex_unlock(&s->lock);
+    wait_idle(s);
+    q4_slab_destroy(s);
+
+    /* A cache-sized set displaced by a scan comes back through the ghost ring
+     * by reclaiming the oversized Small queue, not by churning one Main slot. */
+    s = make_slab(4);
+    pthread_mutex_lock(&s->lock);
+    for (uint32_t e = 0; e < SLOTS; ++e) demand(s, e, &a);
+    pthread_mutex_unlock(&s->lock);
+    wait_idle(s);
+    pthread_mutex_lock(&s->lock);
+    for (uint32_t e = 32; e < 32 + SLOTS; ++e) demand(s, e, &a);
+    pthread_mutex_unlock(&s->lock);
+    wait_idle(s);
+    for (uint32_t e = 0; e < SLOTS; ++e) { /* one fill at a time, so earlier ones are evictable */
+        pthread_mutex_lock(&s->lock);
+        demand(s, e, &a);
+        pthread_mutex_unlock(&s->lock);
+        wait_idle(s);
+    }
+    pthread_mutex_lock(&s->lock);
+    for (uint32_t e = 0; e < SLOTS; ++e) CHECK(present(s, e));
+    CHECK(s->q_count[SLAB_QUEUE_MAIN] == SLOTS);
     pthread_mutex_unlock(&s->lock);
     wait_idle(s);
     q4_slab_destroy(s);
@@ -200,6 +249,7 @@ int main(void) {
         test_caps_and_accounting();
         test_background_cap_and_urgent_priority();
         test_never_evicts_current_forward();
+        test_admission_credit();
         close(data_fd);
         printf(failures ? "slab_prefetch_test: %d FAILED\n" : "slab_prefetch_test: all passed\n", failures);
         return failures != 0;

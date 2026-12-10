@@ -38,6 +38,7 @@ struct slot {
     uint8_t pf : 1;             /* queued by the prefetcher and not yet consumed by a demand request */
     uint8_t demote : 1;         /* move to its queue's tail on unpin (streaming prefill thrash guard) */
     uint8_t queue : 1;          /* enum slab_queue holding this slot */
+    uint8_t used : 1;           /* demanded since fill; predictions alone never earn credit or a ghost */
     uint8_t freq;               /* saturating hit counter, 0..SLAB_FREQ_MAX */
     uint64_t ready_value, pins;
     struct slab_io_account *io_account;
