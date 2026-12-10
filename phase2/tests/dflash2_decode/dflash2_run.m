@@ -22,6 +22,7 @@
 #import "../../../src/draft/dflash2.h"
 #import "../../../src/draft/spec_verify.h"
 #import "../../../src/kernels/dense_affine.h"
+#import "../../../src/kernels/dense_experts.h"
 #include <errno.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <libproc.h>
@@ -799,8 +800,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (!dec) return die(err.localizedDescription);
     if (densePrefill) {
         Q4DenseAffine *dense = [[Q4DenseAffine alloc] initWithDevice:device library:lib error:&err];
-        if (!dense) return die(err.localizedDescription ?: @"dense prefill projections are unavailable");
-        [dec setPrefillDense:dense];
+        Q4DenseExperts *denseExperts = dense ? [[Q4DenseExperts alloc] initWithDevice:device library:lib error:&err] : nil;
+        if (!denseExperts) return die(err.localizedDescription ?: @"dense prefill projections are unavailable");
+        [dec setPrefillDense:dense experts:denseExperts];
     }
     Q4CheckpointDecoder *proof = proofDir ? (Q4CheckpointDecoder *)dec : nil;
     if (proofDir) {

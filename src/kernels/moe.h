@@ -33,6 +33,8 @@ enum { MOE_GROUP_TILE_TOKENS = 8, MOE_GROUP_SHARED_TOKENS = 2, MOE_GROUP_GATE_UP
 // Pointer-free arguments shared by the grouped dispatch planner and projections.
 typedef struct { q4_u32 expert, first, count; } moe_batch_tile;
 typedef struct { q4_u32 x, y, z; } moe_batch_grid;
+/* moe_stream_split_expand: which routed expert, and its down (1) or interleaved gate_up (0) matrix. */
+typedef struct { q4_u32 expert, down; } moe_stream_expand_args;
 typedef struct {
     q4_u32 tokens, expert_count, low_slots, layer;
     q4_u32 has_eligibility, has_presence, policy, active_k;
@@ -233,12 +235,15 @@ BOOL moe_encode_router_and_shared_prefill(M1MoE *moe, id<MTLComputeCommandEncode
                                           id<MTLBuffer> moe_out, NSUInteger moe_out_offset,
                                           q4_u32 tokens);
 /* Streaming prefill Phase 3: compact split gate/up -> down -> race-free scatter-add into moe_out.
- * All experts referenced by batch->tiles must be pinned and READY in split->ready (verdicts unused). */
+ * All experts referenced by batch->tiles must be pinned and READY in split->ready (verdicts unused).
+ * Assignments no tile covers must already hold their rows in batch->down (tile_count may be 0). */
 BOOL moe_encode_stream_split_batch(M1MoE *moe, id<MTLComputeCommandEncoder> encoder,
                                    const moe_split_buffers *split,
                                    id<MTLBuffer> input, NSUInteger input_offset,
                                    id<MTLBuffer> moe_out, NSUInteger moe_out_offset,
                                    const moe_stream_batch *batch);
+/* YES when split is a geometry and buffer set the streaming Phase 3 kernels accept for this layer. */
+BOOL moe_stream_split_valid(M1MoE *moe, const moe_split_buffers *split);
 
 #ifdef M1MOE_MOE_BENCH_STAGES
 typedef enum {

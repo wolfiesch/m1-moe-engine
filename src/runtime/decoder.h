@@ -170,7 +170,7 @@ typedef struct {
     const moe_split_verdict *verdicts;
 } q4_decoder_route_trace;
 
-@class Q4DenseAffine;
+@class Q4DenseAffine, Q4DenseExperts;
 
 /* Native 40-layer target. Resident exact weights are the default. One
  * active sequence, synchronous tile boundaries. Resident mode does not
@@ -205,10 +205,10 @@ typedef struct {
 - (BOOL)getLo2SeedStartup:(q4_decoder_seed_startup *)out;
 /* Opt-in expert access trace (borrowed, NULL clears). Exact-recovery tiles only; the default path is unchanged. */
 - (void)setExpertTrace:(q4_xtrace *)trace;
-/* Opt-in (nil clears): streaming-prefill attention projections on long chunks run as dense FP32 GEMMs through
- * this object, which holds private GPU memory for one layer's matrices once used. Sums are reassociated
- * relative to the tile kernels. Set between turns only. */
-- (void)setPrefillDense:(Q4DenseAffine *)dense;
+/* Opt-in (nil clears either): on long streaming-prefill chunks, attention projections run as dense FP32 GEMMs
+ * through dense, and routed experts serving enough tokens of a batch through experts. Each object holds
+ * private GPU memory once used. Sums are reassociated relative to the tile kernels. Set between turns only. */
+- (void)setPrefillDense:(Q4DenseAffine *)dense experts:(Q4DenseExperts *)experts;
 /* Pressure adaptation (options.pressureAdapt). The cache is resized only at the top of a tile, where no
  * command buffer is in flight and no slot is leased. nil / no-ops when adaptation is off. */
 - (void)resetPressureClock;
