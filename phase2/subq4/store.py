@@ -107,3 +107,56 @@ class Store:
 
         codes = unpack_codes(plane('q'), 4, self.meta['tensors'][proj]['k'])
         return decode_fit(codes, f32('s'), f32('b'), f32('lut') if self.kind == LUT else None)
+
+
+def split_gate_up(hi: np.ndarray, lo: np.ndarray, geom: dict) -> torch.Tensor:
+    """gate_up float32 [2*inter, hidden] in checkpoint order [gate; up] from one expert's v3 split hi record and lo blob.
+
+    The kernel's low-hit arithmetic, read from the wire bytes alone: `(4 * hi2 + 2 * lo1 + 0.5) * scale + bias`, with
+    element j of a row at bit 2 * (j % 4) of hi byte j // 4 and bit j % 8 of lo byte j // 8, fp16 scale and bias per
+    group of 64, and packed rows interleaving gate and up.
+    """
+    t = geom['tensors']['gate_up']
+    rows, k = t['rows'], t['cols']
+
+    def plane(buf, name, dtype):
+        off, n = t[name]
+        return np.frombuffer(buf, dtype=dtype, count=n // np.dtype(dtype).itemsize, offset=off).reshape(rows, -1)
+
+    hi2 = (plane(hi, 'hi', 'u1')[:, :, None] >> np.arange(0, 8, 2, dtype=np.uint8) & 3).reshape(rows, k)
+    lo1 = np.unpackbits(plane(lo, 'lo', 'u1'), axis=1, bitorder='little')
+    v = torch.from_numpy((4 * hi2 + 2 * lo1).astype(np.float32) + 0.5).reshape(rows, k // GROUP, GROUP)
+    s, b = (torch.from_numpy(plane(hi, name, '<f2').astype(np.float32))[:, :, None] for name in ('scale', 'bias'))
+    w = (v * s + b).reshape(rows, k)
+    return torch.cat((w[0::2], w[1::2]))
+
+
+class SplitStore:
+    """A v3 split sidecar (`phase1/pack/split.py convert --gate-up-fit`) as a gate_up code: what the engine decodes."""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        m = json.loads((self.root / 'split_manifest.json').read_text())
+        if m.get('format_version') != 3 or not m.get('complete'):
+            raise ValueError(f'{root}: not a complete v3 split')
+        self.geom = m['geometry']
+        self.files = {e['layer']: e for e in m['layers'] if not e['mtp']}
+        self._layer, self._maps = None, None
+
+    def code_bytes(self, proj: str) -> int:
+        if proj != 'gate_up':
+            raise KeyError(f'{self.root}: a v3 split codes gate_up only; down is the base pack')
+        t = self.geom['tensors'][proj]
+        return t['hi'][1] + t['lo'][1]
+
+    def weight(self, layer: int, e: int, proj: str) -> torch.Tensor:
+        self.code_bytes(proj)
+        entry = self.files.get(layer)
+        if entry is None or e not in entry['expert_ids']:
+            raise KeyError(f'{self.root}: layer {layer} expert {e} is not in the split')
+        if self._layer != layer:
+            self._layer = layer
+            self._maps = tuple(np.memmap(self.root / entry[f'{kind}_file'], dtype=np.uint8, mode='r') for kind in ('hi', 'lo'))
+        records = (m[g['first'] + e * g['stride']:][:g[size]] for m, g, size in zip(
+            self._maps, (self.geom['hi'], self.geom['lo']), ('record_bytes', 'blob_bytes')))
+        return split_gate_up(*records, self.geom)

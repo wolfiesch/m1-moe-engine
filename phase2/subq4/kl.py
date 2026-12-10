@@ -8,7 +8,8 @@ Each arm runs the whole CPU fp32 forward of `phase2.bitplane` with every routed 
         --config-dir DIR --out OUT --arms q4,n3,r3,r3/gu,r3/dn,r3@0-19,r3@20-39,r2
 
 `--store NAME=DIR` (repeatable) adds a candidate store written by `phase2.subq4.fit`; NAME is then a code an arm can
-name, e.g. `--store b3=fits/b3 --arms q4,b3,b3/gu`.
+name, e.g. `--store b3=fits/b3 --arms q4,b3,b3/gu`. `--split NAME=DIR` adds a v3 split sidecar of this pack the same
+way, decoded from its bytes as the engine does; it codes gate_up only, so name it as `NAME/gu`.
 
 Scores per arm: macro KL(golden || arm) (mean over prompts of the per-prompt mean), the added KL against the q4 arm with
 a paired prompt bootstrap, top-1 agreement with the golden, and the PLAN P2 tolerances of `phase2.bitplane.report`.
@@ -37,7 +38,7 @@ from phase2.bitplane.pack import GROUP, ExpertFile, Pack, unpack_codes
 from phase2.bitplane.report import GATE, _bootstrap
 
 from .codes import BITS, PROJECTIONS, Q4, WEIGHTED, Arm, decode, parse_arm
-from .store import Store
+from .store import SplitStore, Store
 
 FORMAT = 'm1-subq4-kl-v1'
 LOGIT_CHUNK = 64
@@ -232,6 +233,8 @@ def main(argv=None) -> int:
                                      'per-input-column importance the w3 and w2 arms need')
     p.add_argument('--store', action='append', default=[], metavar='NAME=DIR',
                    help='candidate store of phase2.subq4.fit, usable as the code NAME in --arms; repeatable')
+    p.add_argument('--split', action='append', default=[], metavar='NAME=DIR',
+                   help='v3 split sidecar of --pack, usable as the gate_up code NAME/gu in --arms; repeatable')
     p.add_argument('--bootstrap', type=int, default=10000)
     p.add_argument('--prompt-names', default='', help='development: comma list of prompt names to keep')
     args = p.parse_args(argv)
@@ -245,6 +248,11 @@ def main(argv=None) -> int:
     keep = [n for n in args.prompt_names.split(',') if n]
     prompts = [q for q in json.loads(Path(args.prompts).read_text())['prompts'] if not keep or q['name'] in keep]
     stores = {name: Store(root) for name, _, root in (s.partition('=') for s in args.store)}
+    for name, _, root in (s.partition('=') for s in args.split):
+        stores[name] = SplitStore(root)
+        base = {f['layer']: f['sha256'] for f in pack.manifest['experts']['files'] if not f['mtp']}
+        if any(base.get(layer) != e['base_file_sha256'] for layer, e in stores[name].files.items()):
+            raise ValueError(f"--split {name}: its down planes are not this pack's expert files")
     if set(stores) & set(BITS):
         raise ValueError(f'--store names must not be built-in codes: {sorted(set(stores) & set(BITS))}')
     arms = [parse_arm(s.strip(), cfg.num_hidden_layers, stores) for s in args.arms.split(',') if s.strip()]
