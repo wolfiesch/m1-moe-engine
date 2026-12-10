@@ -1,0 +1,19 @@
+{
+  "receipt": "m4_splash_v180_16gb.json",
+  "repeats": 3,
+  "decode_tok_s": 0.0,
+  "decode_tok_s_min": 0.0,
+  "decode_tok_s_max": 0.0,
+  "e2e_tok_s": 0.0,
+  "e2e_tok_s_min": 0.0,
+  "e2e_tok_s_max": 0.0,
+  "long_ledger_ttft_s": 0.0,
+  "long_ledger_ptps": 0,
+  "peak_wired_mib": 0,
+  "min_avail_mib": 0,
+  "swap_delta_mib": 0,
+  "p2_s": 0.0,
+  "kl": 0.0,
+  "kl_ci95": [0.0, 0.0],
+  "top1": 0.0
+}

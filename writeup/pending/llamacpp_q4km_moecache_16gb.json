@@ -1,0 +1,17 @@
+{
+  "receipt": "cap16g_gen20_cache256_r{1,2,3}_receipt.json (llama.cpp c09e86b)",
+  "repeats": 3,
+  "config": "`--moe-cache-mib 256`, `--n-cpu-moe 40`; median of 3 by decode, memory columns worst of 3",
+  "decode_tok_s": 2.12,
+  "decode_tok_s_min": 2.11,
+  "decode_tok_s_max": 2.26,
+  "e2e_tok_s": 1.30,
+  "e2e_tok_s_min": 1.22,
+  "e2e_tok_s_max": 1.39,
+  "long_ledger_ttft_s": 197.67,
+  "long_ledger_ptps": 14,
+  "peak_wired_mib": 15639,
+  "min_avail_mib": 1971,
+  "swap_delta_mib": 20,
+  "p2_s": 1534.4
+}
