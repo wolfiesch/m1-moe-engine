@@ -303,6 +303,50 @@ static void check_selected_prefix(Q4NativeTransaction *txn, FixtureLayers *layer
     puts("Native prefix-log replay & resetForNewSequence: all 30 DeltaNet states bitwise, guards and arena reuse intact.");
 }
 
+static void check_fused_restart(Q4NativeTransaction *txn, FixtureLayers *layers, id<MTLCommandQueue> queue,
+                                id<MTLBuffer> clean, id<MTLBuffer> draft, id<MTLBuffer> reference) {
+    NSError *error = nil;
+    id<MTLCommandBuffer> cmd = queue.commandBuffer;
+    need(![txn restartFromSnapshotOnCommand:cmd tokens:Branch capacity:Capacity prefixSnapshots:NO error:&error],
+         @"Fused restart succeeded without an active branch");
+
+    // Seed prefix state (0x10) and open a draft branch that mutates DeltaNet (0x80) and sparse outputs.
+    append(layers, cmd, clean, 0, Prefix);
+    fill_delta(layers, cmd, 0x10);
+    need([txn begin:cmd tokens:Branch capacity:Capacity prefixSnapshots:NO error:&error],
+         @"Could not begin draft branch for fused restart");
+    fill_delta(layers, cmd, 0x80);
+    append(layers, cmd, draft, Prefix, Branch);
+    complete(cmd);
+
+    // Reject invalid width before performing the real fused restart.
+    cmd = queue.commandBuffer;
+    need(![txn restartFromSnapshotOnCommand:cmd tokens:0 capacity:Capacity prefixSnapshots:NO error:&error],
+         @"Fused restart accepted zero width");
+
+    // Fused rollback -> verify restart on one CB: restores 0x10 snapshot and opens a new Branch reservation.
+    need([txn restartFromSnapshotOnCommand:cmd tokens:Branch capacity:Capacity prefixSnapshots:NO error:&error],
+         error.localizedDescription ?: @"Fused restartFromSnapshotOnCommand failed");
+    complete(cmd);
+    check_delta(layers, 0x10, 0x80);
+
+    // Mutate inside the restarted verify branch, then rollback again to confirm the reused snapshot stayed intact.
+    cmd = queue.commandBuffer;
+    fill_delta(layers, cmd, 0x55);
+    append(layers, cmd, draft, Prefix, Branch);
+    complete(cmd);
+    cmd = queue.commandBuffer;
+    need([txn rollback:cmd error:&error], @"Second rollback after fused restart failed");
+    append(layers, cmd, clean, Prefix, T - Prefix);
+    complete(cmd);
+    check_delta(layers, 0x10, 0x55);
+    for (unsigned layer = 0; layer < Layers; ++layer) if (sparse_layer(layer))
+        need(!memcmp([layers outputAtLayer:layer].contents, reference.contents, T * rowBytes),
+             [NSString stringWithFormat:@"Fused restart sparse output diverged in layer %u", layer]);
+    need([txn resetForNewSequence], @"resetForNewSequence failed after fused restart");
+    puts("Native fused restartFromSnapshotOnCommand: DeltaNet snapshot reuse and sparse rollback/re-begin verified bitwise.");
+}
+
 int main(int argc, const char **argv) {
     if (argc != 4) return 2;
     @autoreleasepool {
@@ -376,6 +420,7 @@ int main(int argc, const char **argv) {
                  [NSString stringWithFormat:@"Native sparse rollback/replay changed GPU outputs in layer %u", layer]);
 
         check_selected_prefix(txn, layers, queue, clean, draft, reference);
+        check_fused_restart(txn, layers, queue, clean, draft, reference);
 
         // Force a failure only after the first nine real sparse reservations.
         cmd = queue.commandBuffer;
