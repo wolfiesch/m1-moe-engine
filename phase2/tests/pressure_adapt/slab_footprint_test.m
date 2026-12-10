@@ -18,7 +18,11 @@ int main(void) {
         q4_slab *s = calloc(1, sizeof *s);
         s->hi_stride = HI; s->active_slots = COUNT;
         s->sizes = (q4_slab_sizes){.slots = COUNT, .slot_bytes = STRIDE, .slab_bytes = COUNT * STRIDE};
-        s->lru_head = s->lru_tail = NONE; s->buckets = 2 * COUNT;
+        s->q_head[0] = s->q_tail[0] = s->q_head[1] = s->q_tail[1] = NONE; s->buckets = 2 * COUNT;
+        s->small_limit = small_limit_for(COUNT); s->ghost_cap = COUNT; s->ghost_buckets = 2 * COUNT;
+        s->ghost = calloc(COUNT, sizeof *s->ghost);
+        s->ghost_lookup = malloc(s->ghost_buckets * sizeof *s->ghost_lookup);
+        memset(s->ghost_lookup, 0xff, s->ghost_buckets * sizeof *s->ghost_lookup);
         s->gpu_free_count = s->gpu_limit = GPU_PINS;
         s->slots = calloc(COUNT, sizeof *s->slots);
         s->lookup = malloc(s->buckets * sizeof *s->lookup);
@@ -35,7 +39,7 @@ int main(void) {
             memset(s->data + (size_t)i * STRIDE, (int)(i & 0xff), STRIDE);
             memset(s->hi_data + (size_t)i * HI, (int)(i & 0xff), HI);
             s->slots[i] = (struct slot){.key = k, .state = SLOT_READY, .prev = NONE, .next = NONE, .link = NONE};
-            s->lookup[find_bucket(s, k)] = i; lru_front(s, i);
+            s->lookup[find_bucket(s, k)] = i; queue_front(s, i, SLAB_QUEUE_SMALL);
         }
         s->free_slot = NONE;
         id<MTLBuffer> sink = [dev newBufferWithLength:1 << 20 options:MTLResourceStorageModeShared];

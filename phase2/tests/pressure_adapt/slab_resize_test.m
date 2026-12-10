@@ -25,56 +25,76 @@ static void check_slot(q4_slab *s, uint32_t slot, struct expert_key k) {
     assert(s->hi_sources[slot].fd == (int)(k.layer * 1000 + k.expert) && s->hi_sources[slot].offset == k.expert * 3ull);
 }
 
-/* Model of the LRU: keys[0] is the most recently used. */
+/* Model of the live set. The admission policy picks victims; the model only
+ * tracks which keys are resident. */
 typedef struct { struct expert_key keys[COUNT]; size_t n; } model;
 
-static void model_touch(model *m, size_t at) {
-    struct expert_key k = m->keys[at];
-    memmove(m->keys + 1, m->keys, at * sizeof k);
-    m->keys[0] = k;
+static size_t model_find(const model *m, struct expert_key k) {
+    for (size_t i = 0; i < m->n; ++i) if (same_key(m->keys[i], k)) return i;
+    return SIZE_MAX;
 }
 
-/* What acquire does for a miss on a free slot (no I/O involved). */
+static void model_remove(model *m, struct expert_key k) {
+    const size_t at = model_find(m, k);
+    assert(at != SIZE_MAX);
+    m->keys[at] = m->keys[--m->n];
+}
+
+/* After a shrink the survivors are the policy's choice: a subset of the old set, as many as fit. */
+static void model_shrink(q4_slab *s, model *m, size_t target) {
+    model next = {0};
+    for (unsigned q = 0; q < 2; ++q) {
+        for (uint32_t i = s->q_head[q]; i != NONE; i = s->slots[i].next) {
+            assert(model_find(m, s->slots[i].key) != SIZE_MAX);
+            next.keys[next.n++] = s->slots[i].key;
+        }
+    }
+    assert(next.n == (m->n < target ? m->n : target));
+    *m = next;
+}
+
+/* What acquire does for a miss (no I/O involved). */
 static bool insert(q4_slab *s, model *m, struct expert_key k) {
     if (s->lookup[find_bucket(s, k)] != NONE) return false;
+    const bool admit_main = ghost_peek(s, k);
     uint32_t index;
     if (s->free_slot != NONE) {
         index = s->free_slot;
         s->free_slot = s->slots[index].link;
     } else {
-        index = s->lru_tail;
+        index = evict_slot_locked(s, admit_main, false);
         assert(index != NONE);
-        unindex(s, index);
-        assert(m->n);
-        --m->n;
-        s->free_slot = NONE;
+        model_remove(m, s->slots[index].key);
     }
     assert(index < s->active_slots);
+    if (admit_main) ghost_take(s, k);
     s->slots[index] = (struct slot){.key = k, .state = SLOT_READY, .prev = NONE, .next = NONE, .link = NONE};
     s->lookup[find_bucket(s, k)] = index;
-    lru_front(s, index);
+    queue_front(s, index, admit_main ? SLAB_QUEUE_MAIN : SLAB_QUEUE_SMALL);
     fill(s, index, k);
-    memmove(m->keys + 1, m->keys, m->n * sizeof k);
-    m->keys[0] = k;
-    ++m->n;
+    m->keys[m->n++] = k;
     return true;
 }
 
 static void check(q4_slab *s, const model *m) {
-    /* LRU order and hash index agree with the model; every live slot is below active. */
-    size_t n = 0;
-    uint32_t prev = NONE;
-    for (uint32_t i = s->lru_head; i != NONE; prev = i, i = s->slots[i].next, ++n) {
-        assert(n < m->n && i < s->active_slots);
-        assert(s->slots[i].prev == prev && s->slots[i].state == SLOT_READY);
-        assert(same_key(s->slots[i].key, m->keys[n]));
-        assert(s->lookup[find_bucket(s, m->keys[n])] == i);
-        check_slot(s, i, m->keys[n]);
-    }
-    assert(n == m->n && s->lru_tail == prev);
-    /* Free list: distinct, in range, disjoint from live slots, and complete. */
+    /* Both queues are well linked, the hash index agrees with the model, and every live slot is below active. */
     unsigned char seen[COUNT] = {0};
-    for (uint32_t i = s->lru_head; i != NONE; i = s->slots[i].next) seen[i] = 1;
+    size_t n = 0;
+    for (unsigned q = 0; q < 2; ++q) {
+        uint32_t prev = NONE, count = 0;
+        for (uint32_t i = s->q_head[q]; i != NONE; prev = i, i = s->slots[i].next, ++count) {
+            assert(n < m->n && i < s->active_slots && !seen[i]);
+            assert(s->slots[i].prev == prev && s->slots[i].queue == q && s->slots[i].state == SLOT_READY);
+            assert(model_find(m, s->slots[i].key) != SIZE_MAX);
+            assert(s->lookup[find_bucket(s, s->slots[i].key)] == i);
+            check_slot(s, i, s->slots[i].key);
+            seen[i] = 1;
+            ++n;
+        }
+        assert(s->q_tail[q] == prev && s->q_count[q] == count);
+    }
+    assert(n == m->n);
+    /* Free list: distinct, in range, disjoint from live slots, and complete. */
     size_t free_n = 0;
     for (uint32_t i = s->free_slot; i != NONE; i = s->slots[i].link) {
         assert(i < s->active_slots && !seen[i]);
@@ -118,7 +138,13 @@ int main(void) {
         s->hi_stride = HI;
         s->active_slots = COUNT;
         s->sizes = (q4_slab_sizes){.slots = COUNT, .slot_bytes = STRIDE, .slab_bytes = COUNT * STRIDE};
-        s->lru_head = s->lru_tail = NONE;
+        s->q_head[0] = s->q_tail[0] = s->q_head[1] = s->q_tail[1] = NONE;
+        s->small_limit = small_limit_for(COUNT);
+        s->ghost_cap = COUNT;
+        s->ghost_buckets = 2 * COUNT;
+        s->ghost = calloc(COUNT, sizeof *s->ghost);
+        s->ghost_lookup = malloc(s->ghost_buckets * sizeof *s->ghost_lookup);
+        memset(s->ghost_lookup, 0xff, s->ghost_buckets * sizeof *s->ghost_lookup);
         s->buckets = 2 * COUNT;
         s->gpu_free_count = s->gpu_limit = GPU_PINS;
         s->slots = calloc(COUNT, sizeof *s->slots);
@@ -136,17 +162,15 @@ int main(void) {
         unsigned next_expert = 0;
         for (unsigned i = 0; i < COUNT; ++i) assert(insert(s, &m, (struct expert_key){i % 5, next_expert++, false}));
         check(s, &m);
-        for (unsigned i = 0; i < 40; ++i) { size_t at = (size_t)rand() % m.n; slab_touch_locked(s, m.keys[at]); model_touch(&m, at); }
+        for (unsigned i = 0; i < 40; ++i) slab_touch_locked(s, m.keys[(size_t)rand() % m.n]);
         check(s, &m);
-        gpu_read(s, dev, queue, s->lru_head, m.keys[0]);
+        gpu_read(s, dev, queue, s->lookup[find_bucket(s, m.keys[0])], m.keys[0]);
 
-        /* 1) Deterministic shrink: survivors are exactly the most-recent target keys. */
+        /* 1) Deterministic shrink: the policy keeps 40 of the resident keys. */
         q4_slab_resize_report r;
-        model before = m;
         assert(slab_resize_locked(s, 40, NULL, NULL, &r) == 0);
         assert(r.from_slots == COUNT && r.to_slots == 40 && r.evicted == COUNT - 40);
-        m.n = 40;
-        for (size_t i = 0; i < 40; ++i) assert(same_key(m.keys[i], before.keys[i]));
+        model_shrink(s, &m, 40);
         check(s, &m);
         printf("shrink 96->40: evicted %zu relocated %zu (%.2f MiB in %.3f ms)\n", r.evicted, r.relocated,
                (double)r.relocated_bytes / 1048576.0, (double)r.relocate_ns / 1e6);
@@ -186,9 +210,9 @@ int main(void) {
         s->cpu_pins = 1;
         assert(slab_resize_locked(s, COUNT - 1, NULL, NULL, &r) == EBUSY);
         s->cpu_pins = 0;
-        s->slots[s->lru_head].pins = 1;
+        s->slots[s->lookup[find_bucket(s, m.keys[0])]].pins = 1;
         assert(slab_resize_locked(s, COUNT - 1, NULL, NULL, &r) == EBUSY && s->active_slots == COUNT);
-        s->slots[s->lru_head].pins = 0;
+        s->slots[s->lookup[find_bucket(s, m.keys[0])]].pins = 0;
         check(s, &m);
 
         /* 4) Fuzz: random shrink / grow / insert / touch against the model, with GPU reads. */
@@ -198,16 +222,14 @@ int main(void) {
         for (unsigned step = 0; step < 4000; ++step) {
             switch (rand() % 8) {
                 case 0: case 1: case 2: insert(s, &m, (struct expert_key){(unsigned)rand() % 40, (unsigned)rand() % 256, false}); break;
-                case 3: case 4: if (m.n) { size_t at = (size_t)rand() % m.n; slab_touch_locked(s, m.keys[at]); model_touch(&m, at); } break;
+                case 3: case 4: if (m.n) slab_touch_locked(s, m.keys[(size_t)rand() % m.n]); break;
                 case 5: case 6: {
                     size_t target = 1 + (size_t)rand() % COUNT;
                     if (target == s->active_slots) break;
                     const size_t cap_before = s->active_slots;
-                    model snap = m;
                     assert(slab_resize_locked(s, target, NULL, NULL, &r) == 0);
                     if (target < cap_before) {
-                        if (m.n > target) m.n = target;
-                        for (size_t i = 0; i < m.n; ++i) assert(same_key(m.keys[i], snap.keys[i]));
+                        model_shrink(s, &m, target);
                         ++shrinks; relocated += r.relocated;
                     } else {
                         ++grows;
@@ -239,11 +261,13 @@ int main(void) {
         s->pf_stats = (q4_slab_prefetch_stats){.live = COUNT};
         uint32_t stamp_of[COUNT];
         for (size_t i = 0; i < m.n; ++i) stamp_of[i] = (uint32_t)s->touched[s->lookup[find_bucket(s, m.keys[i])]];
+        const model full = m;
         assert(slab_resize_locked(s, 40, NULL, NULL, &r) == 0 && r.relocated > 0);
         assert(s->pf_stats.live == 40 && s->pf_stats.wasted == COUNT - 40);
-        for (size_t i = 0; i < 40; ++i) {
+        model_shrink(s, &m, 40);
+        for (size_t i = 0; i < m.n; ++i) {
             const uint32_t slot = s->lookup[find_bucket(s, m.keys[i])];
-            assert(slot < 40 && s->slots[slot].pf && s->touched[slot] == stamp_of[i]);
+            assert(slot < 40 && s->slots[slot].pf && s->touched[slot] == stamp_of[model_find(&full, m.keys[i])]);
         }
         s->pf_stats.live = 15; /* below the opened-capacity cap (24), at or above the cap for 40 usable slots (10) */
         const uint64_t skipped = s->pf_stats.skipped_cap, issued = s->pf_stats.issued;

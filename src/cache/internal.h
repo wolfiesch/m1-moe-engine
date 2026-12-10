@@ -10,6 +10,10 @@
 
 enum { MAX_WORKERS = 32, DEFAULT_WORKERS = 4, DEFAULT_GPU_PINS = 128 };
 enum slot_state { SLOT_LOADING, SLOT_READY, SLOT_FAILED };
+/* S3-FIFO admission: new keys enter the probationary Small FIFO; keys hit
+ * there, or recently evicted from it (ghost), live in the Main LRU. */
+enum slab_queue { SLAB_QUEUE_SMALL = 0, SLAB_QUEUE_MAIN = 1 };
+enum { SLAB_FREQ_MAX = 3 };
 
 enum slab_access { SLAB_READY, SLAB_PENDING, SLAB_QUEUED, SLAB_PROMOTED };
 /* Workers drain URGENT before BACKGROUND. URGENT reads have a caller blocked
@@ -23,18 +27,21 @@ struct slab_io_account {
 };
 struct slab_source { int fd; uint64_t offset; bool verify_crc; uint32_t crc; };
 struct expert_key { uint32_t layer, expert; bool mtp; };
+struct ghost_entry { struct expert_key key; bool valid; };
 struct slot {
     struct expert_key key;
     enum slot_state state;
     struct slab_source source;
     int error;
     uint8_t lane;               /* queue of a LOADING slot; LANE_NONE once a worker owns it */
-    uint8_t bg_run;             /* a worker is reading this slot from the background lane */
-    uint8_t pf;                 /* queued by the prefetcher and not yet consumed by a demand request */
-    uint8_t demote;             /* move to LRU tail on unpin (streaming prefill thrash guard) */
+    uint8_t bg_run : 1;         /* a worker is reading this slot from the background lane */
+    uint8_t pf : 1;             /* queued by the prefetcher and not yet consumed by a demand request */
+    uint8_t demote : 1;         /* move to its queue's tail on unpin (streaming prefill thrash guard) */
+    uint8_t queue : 1;          /* enum slab_queue holding this slot */
+    uint8_t freq;               /* saturating hit counter, 0..SLAB_FREQ_MAX */
     uint64_t ready_value, pins;
     struct slab_io_account *io_account;
-    uint32_t prev, next, link, qprev;  /* LRU links; link is free-list or IO-queue next, qprev IO-queue prev */
+    uint32_t prev, next, link, qprev;  /* queue links; link is free-list or IO-queue next, qprev IO-queue prev */
 };
 /* The slab plan charges sizeof(struct slot) per slot; prefetch bookkeeping must
  * not change the default slot count at any budget. */
@@ -68,8 +75,11 @@ struct q4_slab {
     q4_slab_sizes sizes;
     struct slot *slots;
     uint32_t *lookup;           /* slot indices; NONE is empty */
+    struct ghost_entry *ghost;  /* FIFO ring of keys evicted from Small */
+    uint32_t *ghost_lookup;     /* ghost ring indices; NONE is empty */
     struct gpu_pin *gpu_pins;
-    uint32_t free_slot, lru_head, lru_tail;
+    uint32_t free_slot, q_head[2], q_tail[2], q_count[2], small_limit;
+    uint32_t ghost_cap, ghost_head;
     /* Prefetch policy; zero caps leave the baseline behavior unchanged. */
     uint64_t generation;          /* bumped once per forward; prefetch never evicts slots touched in it */
     uint64_t *touched;            /* per-slot generation of the last touch; allocated by prefetch configure */
@@ -78,7 +88,7 @@ struct q4_slab {
     q4_slab_prefetch_stats pf_stats;
     struct io_queue io_queue[LANE_COUNT];
     uint32_t gpu_free, gpu_free_count, gpu_limit;
-    size_t buckets, io_pending;  /* io_pending includes queued and active reads */
+    size_t buckets, ghost_buckets, io_pending;  /* io_pending includes queued and active reads */
     uint64_t ready_value, cpu_pins;
     atomic_int first_io_error; /* published by workers, independent of command records */
     bool stopping, no_app_lru;
@@ -97,7 +107,8 @@ static inline uint32_t slab_gpu_pins(const q4_slab_options *o) {
     return o->gpu_pins ? o->gpu_pins : DEFAULT_GPU_PINS;
 }
 static inline size_t slab_slot_metadata(bool paired) {
-    return sizeof(struct slot) + 2 * sizeof(uint32_t) + (paired ? sizeof(struct slab_source) : 0);
+    return sizeof(struct slot) + 2 * sizeof(uint32_t) + (paired ? sizeof(struct slab_source) : 0) +
+           sizeof(struct ghost_entry) + 2 * sizeof(uint32_t);
 }
 static inline size_t slab_stack_size(size_t page) {
     size_t bytes = 64 * 1024;

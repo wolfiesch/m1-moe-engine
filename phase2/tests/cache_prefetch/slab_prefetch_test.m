@@ -94,7 +94,7 @@ static void test_caps_and_accounting(void) {
     st = slab_prefetch_get_stats(s);
     CHECK(st.wasted == 3 && st.live == 0);
     pthread_mutex_lock(&s->lock);
-    CHECK(s->lru_tail != NONE && !s->slots[s->lru_tail].pf);
+    CHECK(s->q_tail[SLAB_QUEUE_SMALL] != NONE && !s->slots[s->q_tail[SLAB_QUEUE_SMALL]].pf);
     prefetch(s, 2);
     CHECK(s->pf_stats.resident_hits == 1 && s->pf_stats.issued == 4);
     pthread_mutex_unlock(&s->lock);
@@ -168,9 +168,9 @@ static void test_never_evicts_current_forward(void) {
     pthread_mutex_unlock(&s->lock);
     wait_idle(s);
 
-    slab_prefetch_begin_forward(s);              /* key 5 is unconsumed: wasted, demoted to the LRU tail */
+    slab_prefetch_begin_forward(s);              /* key 5 is unconsumed: wasted, demoted to the Small tail */
     pthread_mutex_lock(&s->lock);
-    CHECK(s->pf_stats.wasted == 1 && s->slots[s->lru_tail].key.expert == 5);
+    CHECK(s->pf_stats.wasted == 1 && s->slots[s->q_tail[SLAB_QUEUE_SMALL]].key.expert == 5);
     for (uint32_t e = 52; e < 50 + SLOTS; ++e) slab_prefetch_protect_locked(s, key(e));
     prefetch(s, 6);                              /* victim: key 5 (tail) */
     CHECK(!present(s, 5) && present(s, 6) && present(s, 51) && s->pf_stats.evictions == 2);
