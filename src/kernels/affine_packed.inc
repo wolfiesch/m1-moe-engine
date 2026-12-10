@@ -227,3 +227,13 @@ kernel void Name(device const uchar *w [[buffer(0)]], device const uchar *x [[bu
 
 Q8_DIR_SK_KERNEL(q4_affine_q8_dir_8sg,  8)
 Q8_DIR_SK_KERNEL(q4_affine_q8_dir_16sg, 16)
+
+kernel void q4_affine_q8_gate_up_silu_sk4_r16(device const uchar *w [[buffer(0)]], device const uchar *x [[buffer(1)]],
+                                              device uchar *y [[buffer(2)]], constant q4_affine_view &vg [[buffer(3)]],
+                                              constant ulong2 &offsets [[buffer(4)]], constant uint &tokens [[buffer(5)]],
+                                              constant q4_affine_view &vu [[buffer(6)]],
+                                              uint2 pos [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                                              uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[4u * 4u * 64u];
+    q8_gate_up_silu_mma_f32_splitk<4u, 2u>(w, x, y, vg, vu, offsets, tokens, scratch, pos, sg, lane);
+}

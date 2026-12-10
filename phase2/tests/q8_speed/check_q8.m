@@ -334,6 +334,136 @@ static void test_parity(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary>
           [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
         CHECK(used, "hc final_mix used pure-FP32 upMMA");
         printf("hc_engram_q8: B=5 mix_rel_l2=%.2e inject_rel_l2=%.2e final_up_mma=%d\n", rlM, rlI, used);
+
+        // Verify hc_encode_combine_norm fast 4-SIMD path vs unfused hc_encode_combine + hc_norm
+        id<MTLBuffer> blk = [dev newBufferWithLength:(NSUInteger)B * 2048 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> outRef = [dev newBufferWithLength:(NSUInteger)B * 8192 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> outGot = [dev newBufferWithLength:(NSUInteger)B * 8192 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> wkRef = [dev newBufferWithLength:hc_mix_workspace_bytes(tile, 256) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> wkGot = [dev newBufferWithLength:hc_mix_workspace_bytes(tile, 256) options:MTLResourceStorageModeShared];
+        fill_f32((float *)blk.contents, (uint64_t)B * 2048, 0x71Cu, 0.3f);
+        q4_affine_set_batch_enabled(YES);
+        { id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+          CHECK(hc_encode_combine(hc, e, tile, (hc_slice){hid, 0}, (hc_slice){blk, 0}, (hc_slice){iGot, 0}, (hc_slice){outRef, 0}), "comb ref");
+          CHECK(hc_encode_mix(hc, e, tile, &mw, (hc_slice){outRef, 0}, (hc_slice){mRef, 0}, (hc_slice){iRef, 0}, (hc_slice){wkRef, 0}), "mix ref");
+          CHECK(hc_encode_combine_norm(hc, e, tile, (hc_slice){hid, 0}, (hc_slice){blk, 0}, (hc_slice){iGot, 0}, (hc_slice){outGot, 0}, &mw, (hc_slice){wkGot, 0}), "comb_norm");
+          CHECK(hc_encode_mix_from_norm(hc, e, tile, &mw, (hc_slice){outGot, 0}, (hc_slice){mGot, 0}, (hc_slice){iGot, 0}, (hc_slice){wkGot, 0}), "mix_from_norm");
+          [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
+        double rlO = rel_l2((const float *)outRef.contents, (const float *)outGot.contents, (uint64_t)B * 8192, &ma);
+        double rlN = rel_l2((const float *)wkRef.contents, (const float *)wkGot.contents, (uint64_t)B * 8192, &ma);
+        double rlMF = rel_l2((const float *)mRef.contents, (const float *)mGot.contents, (uint64_t)B * 2048, &ma);
+        CHECK(rlO < 1e-6 && rlN < 1e-6 && rlMF < 1e-6, "hc_combine_norm rlO=%.2e rlN=%.2e rlMF=%.2e", rlO, rlN, rlMF);
+        printf("hc_combine_norm: B=5 out_rel_l2=%.2e norm_rel_l2=%.2e mix_rel_l2=%.2e\n", rlO, rlN, rlMF);
+    }
+
+    // Q8 fused gate_up_silu Split-K MMA vs unfused scalar gate + up + silu
+    {
+        const uint32_t R = 6144, K = 2048;
+        NSMutableData *blob = [NSMutableData data];
+        q4_affine_view vg = append_affine(blob, R, K, 8, 0, 0x6A7Eu);
+        q4_affine_view vu = append_affine(blob, R, K, 8, 0, 0x0B5Eu);
+        id<MTLBuffer> wb = [dev newBufferWithBytes:blob.bytes length:blob.length options:MTLResourceStorageModeShared];
+        id<MTLComputePipelineState> pGU = q4_affine_gate_up_silu_pipeline(dev, lib, &err);
+        CHECK(pGU != nil, "gate_up_silu pipeline");
+        const uint32_t ms[] = {4, 5, 8};
+        double worstGU = 0;
+        for (size_t mi = 0; mi < 3; ++mi) {
+            const uint32_t M = ms[mi];
+            id<MTLBuffer> x = [dev newBufferWithLength:(NSUInteger)M * K * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> yg = [dev newBufferWithLength:(NSUInteger)M * R * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> yu = [dev newBufferWithLength:(NSUInteger)M * R * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> yGot = [dev newBufferWithLength:(NSUInteger)M * R * 4 options:MTLResourceStorageModeShared];
+            fill_f32((float *)x.contents, (uint64_t)M * K, 0xF00u + M, 0.3f);
+            id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            CHECK(q4_affine_encode(e, pBase, wb, vg, x, 0, yg, 0, M, Q4_DTYPE_F32, Q4_DTYPE_F32), "gu ref g");
+            CHECK(q4_affine_encode(e, pBase, wb, vu, x, 0, yu, 0, M, Q4_DTYPE_F32, Q4_DTYPE_F32), "gu ref u");
+            CHECK(q4_affine_encode_gate_up_silu_f32(e, pGU, wb, vg, vu, x, 0, yGot, 0, M), "gu mma");
+            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            float *ref = malloc((size_t)M * R * sizeof(float));
+            const float *gp = (const float *)yg.contents, *up = (const float *)yu.contents;
+            for (size_t i = 0; i < (size_t)M * R; ++i) ref[i] = gp[i] / (1.0f + expf(-gp[i])) * up[i];
+            double ma = 0, rl = rel_l2(ref, (const float *)yGot.contents, (uint64_t)M * R, &ma);
+            free(ref);
+            if (rl > worstGU) worstGU = rl;
+            CHECK(rl < 1e-6, "q8 gate_up_silu M=%u rel_l2=%.2e", M, rl);
+        }
+        printf("q8_gate_up_silu_mma: M=4,5,8 (6144x2048) worst_rel_l2=%.2e\n", worstGU);
+    }
+
+    // Sparse attention qsa_attend_d256 vs qsa_attend AND qsa_topk bitonic/tg-heap vs CPU exact sort
+    {
+        id<MTLComputePipelineState> pAtt = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qsa_attend"] error:&err];
+        id<MTLComputePipelineState> pD256 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qsa_attend_d256"] error:&err];
+        id<MTLComputePipelineState> pTopk = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"qsa_topk"] error:&err];
+        CHECK(pAtt && pD256 && pTopk, "qsa kernels");
+        const q4_sparse_attn_config c = {.hidden = 2048, .query_heads = 16, .kv_heads = 2, .head_dim = 256,
+            .index_heads = 4, .index_dim = 128, .rope_dims = 64, .compress_ratio = 4, .token_budget = 2048,
+            .rms_epsilon = 1e-6f, .rope_theta = 1e7f};
+        const uint32_t maxSeq = 2056;
+        id<MTLBuffer> qg = [dev newBufferWithLength:(NSUInteger)B * 16 * 512 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> kb = [dev newBufferWithLength:(NSUInteger)maxSeq * 2 * 256 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> vb = [dev newBufferWithLength:(NSUInteger)maxSeq * 2 * 256 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> sel = [dev newBufferWithLength:(NSUInteger)B * 512 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> yRef = [dev newBufferWithLength:(NSUInteger)B * 16 * 256 * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> yGot = [dev newBufferWithLength:(NSUInteger)B * 16 * 256 * 4 options:MTLResourceStorageModeShared];
+        fill_f32((float *)qg.contents, (uint64_t)B * 16 * 512, 0xA1u, 0.4f);
+        fill_f32((float *)kb.contents, (uint64_t)maxSeq * 2 * 256, 0xA2u, 0.4f);
+        fill_f32((float *)vb.contents, (uint64_t)maxSeq * 2 * 256, 0xA3u, 0.4f);
+        for (uint32_t t = 0; t < B; ++t) for (uint32_t j = 0; j < 512; ++j) ((uint32_t *)sel.contents)[t * 512 + j] = (j * 13u + t) % 512u;
+        const uint32_t testSeqs[] = {0, 3, 16, 256, 2048};
+        double worstAtt = 0;
+        for (size_t si = 0; si < 5; ++si) {
+            const uint32_t first = testSeqs[si];
+            const uint32_t denseRows = first == 2048 ? 3 : B;
+            qsa_batch bb = {first, B, denseRows, (first + B) / 4};
+            id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:pAtt];
+            [e setBuffer:qg offset:0 atIndex:0]; [e setBuffer:kb offset:0 atIndex:1]; [e setBuffer:vb offset:0 atIndex:2];
+            [e setBuffer:sel offset:0 atIndex:3]; [e setBuffer:yRef offset:0 atIndex:4];
+            [e setBytes:&c length:sizeof(c) atIndex:5]; [e setBytes:&bb length:sizeof(bb) atIndex:6];
+            [e dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [e setComputePipelineState:pD256];
+            [e setBuffer:yGot offset:0 atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake(16, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            double ma = 0, rl = rel_l2((const float *)yRef.contents, (const float *)yGot.contents, (uint64_t)B * 16 * 256, &ma);
+            if (rl > worstAtt) worstAtt = rl;
+            CHECK(rl < 2e-6, "qsa_attend_d256 first=%u rel_l2=%.2e", first, rl);
+        }
+        // qsa_topk exact bitwise test across bitonic (complete <= 1024) and tg-heap (complete > 1024), including ties
+        const uint32_t completes[] = {513, 768, 1024, 1025, 1300};
+        uint32_t topkOk = 0;
+        for (size_t ci = 0; ci < 5; ++ci) {
+            const uint32_t comp = completes[ci];
+            id<MTLBuffer> scBuf = [dev newBufferWithLength:(NSUInteger)comp * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> outIdx = [dev newBufferWithLength:(NSUInteger)512 * 4 options:MTLResourceStorageModeShared];
+            float *sc = (float *)scBuf.contents;
+            uint32_t rng = 0x5050u + comp;
+            for (uint32_t i = 0; i < comp; ++i) sc[i] = (float)((int)(xorshift(&rng) % 40) - 20) * 0.25f; // deliberate ties!
+            qsa_batch bb = {comp * 4u - 1u, 1, 0, comp};
+            id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            [e setComputePipelineState:pTopk];
+            [e setBuffer:scBuf offset:0 atIndex:0]; [e setBuffer:outIdx offset:0 atIndex:1];
+            [e setBytes:&c length:sizeof(c) atIndex:2]; [e setBytes:&bb length:sizeof(bb) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            // CPU exact sort descending by (score, -id)
+            uint32_t *refIdx = malloc(comp * sizeof(uint32_t));
+            for (uint32_t i = 0; i < comp; ++i) refIdx[i] = i;
+            for (uint32_t i = 0; i < 512; ++i) {
+                uint32_t best = i;
+                for (uint32_t j = i + 1; j < comp; ++j) {
+                    if (sc[refIdx[j]] > sc[refIdx[best]] ||
+                        (sc[refIdx[j]] == sc[refIdx[best]] && refIdx[j] < refIdx[best])) best = j;
+                }
+                uint32_t tmp = refIdx[i]; refIdx[i] = refIdx[best]; refIdx[best] = tmp;
+            }
+            const BOOL match = memcmp(refIdx, outIdx.contents, 512 * sizeof(uint32_t)) == 0;
+            free(refIdx);
+            CHECK(match, "qsa_topk exact bitwise comp=%u", comp);
+            topkOk += match;
+        }
+        printf("qsa_d256_and_topk: attend worst_rel_l2=%.2e topk_bitwise=%u/5\n", worstAtt, topkOk);
     }
 }
 

@@ -18,7 +18,7 @@ _Static_assert(sizeof(moe_batch_tile) == 12, "MoE tile ABI");
     /* moe_router_shared_gate_up's per-token last-router-row counters; zero between dispatches. */
     id<MTLBuffer> router_done;
     id<MTLComputePipelineState> split_classify, split_gate_up, split_down, split_combine;
-    id<MTLComputePipelineState> group_split_route, group_split_gate_up, group_split_down;
+    id<MTLComputePipelineState> group_split_route, group_split_classify_route, group_split_gate_up, group_split_down;
     id<MTLComputePipelineState> group_router_shared_gate_up, group_topk_shared_down, group_route, group_gate_up, group_down;
     id<MTLComputePipelineState> hybrid_gate_up, hybrid_down;
     #ifdef M1MOE_MOE_BENCH_STAGES
@@ -172,6 +172,7 @@ M1MoE *moe_create_batched(id<MTLDevice> device, id<MTLLibrary> library,
         do { moe->field = pipeline(device, library, @"moe_" #field, error); if (!moe->field) return nil; } while (0)
     if (split) {
         BATCH_PIPELINE(group_split_route);
+        BATCH_PIPELINE(group_split_classify_route);
         BATCH_PIPELINE(group_split_gate_up);
         BATCH_PIPELINE(group_split_down);
     } else {
@@ -197,7 +198,9 @@ M1MoE *moe_create_batched(id<MTLDevice> device, id<MTLLibrary> library,
         }
     }
     id<MTLComputePipelineState> route = split ? moe->group_split_route : moe->group_route;
-    if (route.threadExecutionWidth != 32 || route.maxTotalThreadsPerThreadgroup < 32) {
+    if (route.threadExecutionWidth != 32 || route.maxTotalThreadsPerThreadgroup < 32 ||
+        (split && (moe->group_split_classify_route.threadExecutionWidth != 32 ||
+                   moe->group_split_classify_route.maxTotalThreadsPerThreadgroup < 256))) {
         if (error) *error = moe_error(@"Unsupported grouped MoE routing geometry");
         return nil;
     }
@@ -766,6 +769,41 @@ static void encode_group_experts(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<
     encode_combine(moe, e, b, tokens, w, NULL);
 }
 
+static void encode_group_split_classify_route(M1MoE *moe, id<MTLComputeCommandEncoder> e,
+                                              const moe_split_buffers *split, const moe_buffers *b,
+                                              q4_u32 tokens, const moe_workspace *w,
+                                              const batch_workspace *bw, q4_u32 active_k) {
+    const q4_u32 simds = (q4_u32)moe->simd_threads / 32;
+    const q4_u32 gate_rows = MAX(moe->shape.intermediate, moe->shape.shared_intermediate);
+    const q4_u32 gate_pairs = 32 / MIN(moe->shape.hidden / 8, 32u) * simds * MOE_GROUP_GATE_UP_ROWS;
+    const q4_u32 down_pairs = 32 / MIN(gate_rows / 8, 32u) * simds * MOE_GROUP_DOWN_PAIRS;
+    const q4_u32 eligible = !split->whole_expert_lru && split->policy == MOE_SPLIT_BOUNDED_BOTTOM && split->eligible != nil;
+    const q4_u32 presence = split->high_present != nil;
+    const moe_split_classify_route_args args = {
+        .tokens = tokens, .expert_count = moe->shape.experts,
+        .low_slots = split->low_slots, .layer = split->layer,
+        .has_eligibility = eligible, .has_presence = presence,
+        .policy = split->policy, .active_k = active_k,
+        .row_groups_x = (gate_rows + gate_pairs - 1) / gate_pairs,
+        .row_groups_y = (moe->shape.hidden / 2 + down_pairs - 1) / down_pairs,
+    };
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [e setComputePipelineState:moe->group_split_classify_route];
+    WORK(0, topk);
+    [e setBuffer:split->ready offset:split->ready_offset atIndex:1];
+    [e setBuffer:eligible ? split->eligible : split->ready
+           offset:eligible ? split->eligible_offset : split->ready_offset atIndex:2];
+    [e setBuffer:split->verdicts offset:split->verdicts_offset atIndex:3];
+    WORK(4, missing);
+    BATCH(5, lists);
+    BATCH(6, tiles);
+    BATCH(7, grids);
+    [e setBuffer:presence ? split->high_present : split->ready
+           offset:presence ? split->high_present_offset : split->ready_offset atIndex:8];
+    BYTES(9, args);
+    [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 // Routed and shared experts over split planes after the router: classify,
 // per-expert tiles, both projections and the combine. Every expert tile
 // reads its weights once for up to MOE_GROUP_TILE_TOKENS rows.
@@ -776,8 +814,12 @@ static void encode_group_split_experts(M1MoE *moe, id<MTLComputeCommandEncoder> 
     NSUInteger grids = b->workspace_offset + bw->grids;
     const q4_u32 ak = (split->active_k > 0 && split->active_k < Q4_ROUTER_K) ? split->active_k : Q4_ROUTER_K;
     const q4_u32 whole_expert_lru = split->whole_expert_lru;
-    encode_split_classify(moe, e, split, b, tokens, w);
-    encode_group_route(moe, e, nil, b, tokens, w, bw, ak);
+    if (tokens <= 32 && moe->group_split_classify_route) {
+        encode_group_split_classify_route(moe, e, split, b, tokens, w, bw, ak);
+    } else {
+        encode_split_classify(moe, e, split, b, tokens, w);
+        encode_group_route(moe, e, nil, b, tokens, w, bw, ak);
+    }
 
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     [e setComputePipelineState:moe->group_split_gate_up];

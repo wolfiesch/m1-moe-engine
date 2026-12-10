@@ -27,6 +27,7 @@ BOOL q4_affine_encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineSta
 /* Set the mode for subsequent encodes on this calling thread (initially YES).
  * Returns the previous mode for scoped restoration. NO forces the old GEMV
  * without changing any PSOs, command buffers, or other threads. */
+BOOL q4_affine_batch_enabled(void);
 BOOL q4_affine_set_batch_enabled(BOOL enabled);
 
 /* Opt-in for target callers on this thread, initially NO. The getter also

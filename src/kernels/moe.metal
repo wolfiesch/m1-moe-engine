@@ -1045,9 +1045,8 @@ static inline void group_decode(uint2 c, thread float4 &lo, thread float4 &hi) {
     }
 }
 
-// Tile rows computed per pass. Larger passes hold more sums in registers and
-// cost occupancy; later passes re-read the tile's codes from cache, so DRAM
-// still sees them once per tile.
+// Tile rows computed per pass for routed tiles (small register footprint for
+// the common 1-token and 2-token routed tiles).
 constant constexpr uint GROUP_CHUNK = 2;
 
 // Tile row i: (token, slot). Rows past the count repeat the last row.
@@ -1145,6 +1144,110 @@ kernel void moe_group_split_route(device const q4_router_topk *topk [[buffer(0)]
                      active_k, counts, expert, lane);
 }
 
+// Single-threadgroup fused classify + grouped split route planner for tokens <= 32.
+// Eliminates 256 redundant threadgroups, 10k+ threadgroup atomics, and the barrier
+// between classify and route while writing bitwise-identical verdicts, lists, tiles, and grids.
+kernel void moe_group_split_classify_route(device const q4_router_topk *topk [[buffer(0)]],
+                                           device const uint *ready [[buffer(1)]],
+                                           device const uint *eligible [[buffer(2)]],
+                                           device moe_split_verdict *verdicts [[buffer(3)]],
+                                           device uint *replay [[buffer(4)]],
+                                           device uint *lists [[buffer(5)]],
+                                           device moe_batch_tile *tiles [[buffer(6)]],
+                                           device moe_batch_grid *grids [[buffer(7)]],
+                                           device const uint *high_present [[buffer(8)]],
+                                           constant moe_split_classify_route_args &a [[buffer(9)]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint sg [[simdgroup_index_in_threadgroup]],
+                                           uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kMaxTok = 32u;
+    constexpr uint size = MOE_GROUP_TILE_TOKENS;
+    threadgroup uint tg_ids[kMaxTok * Q4_ROUTER_K];
+    threadgroup uint tg_replay[kMaxTok];
+    threadgroup uint tg_sg_sums[8];
+    const uint tokens = a.tokens, experts = a.expert_count;
+    if (tid < tokens) {
+        device moe_split_verdict &v = verdicts[tid];
+        uint missing_mask = 0;
+        bool malformed = false;
+        #pragma unroll
+        for (uint rank = 0; rank < Q4_ROUTER_K; ++rank) {
+            uint id = topk[tid].ids[rank];
+            v.ids[rank] = id;
+            tg_ids[tid * Q4_ROUTER_K + rank] = id;
+            if (id >= experts || (a.has_presence && high_present[id] != 1u)) {
+                missing_mask |= 1u << rank;
+                malformed = true;
+                continue;
+            }
+            uint slot = ready[id];
+            if (slot == 0xffffffffu) {
+                missing_mask |= 1u << rank;
+            } else if (slot >= a.low_slots) {
+                missing_mask |= 1u << rank;
+                malformed = true;
+            }
+        }
+        constexpr uint bottom = 1u << (Q4_ROUTER_K - 1);
+        uint midpoint = 0;
+        if (!malformed) {
+            if (a.policy == MOE_SPLIT_RESEARCH_ACTUAL_MISSES) midpoint = missing_mask;
+            else if (missing_mask == bottom && a.has_eligibility && eligible[tid] == 1u) midpoint = bottom;
+        }
+        const uint rep = missing_mask & ~midpoint;
+        v.layer = a.layer;
+        v.token = tid;
+        v.missing_mask = missing_mask;
+        v.midpoint_mask = midpoint;
+        v.replay_mask = rep;
+        replay[tid] = rep;
+        tg_replay[tid] = rep;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint ak = (a.active_k > 0 && a.active_k < Q4_ROUTER_K) ? a.active_k : Q4_ROUTER_K;
+    uint count = 0;
+    if (tid < experts) {
+        for (uint t = 0; t < tokens; ++t) {
+            if (tg_replay[t]) continue;
+            uint rank = Q4_ROUTER_K;
+            for (uint k = 0; k < ak; ++k) {
+                if (tg_ids[t * Q4_ROUTER_K + k] == tid) rank = k;
+            }
+            if (rank != Q4_ROUTER_K) {
+                lists[tid * tokens + count] = t * Q4_ROUTER_K + rank;
+                ++count;
+            }
+        }
+    }
+    const uint my_tiles = tid < experts ? (count + size - 1) / size : 0u;
+    const uint in_sg = simd_prefix_exclusive_sum(my_tiles);
+    const uint sg_tot = simd_sum(my_tiles);
+    if (lane == 0) tg_sg_sums[sg] = sg_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint offset = in_sg;
+    for (uint s = 0; s < sg; ++s) offset += tg_sg_sums[s];
+    uint routed_total = 0;
+    #pragma unroll
+    for (uint s = 0; s < 8u; ++s) routed_total += tg_sg_sums[s];
+
+    if (tid < experts) {
+        for (uint j = 0; j < my_tiles; ++j) {
+            tiles[offset + j] = {tid, j * size, min(size, count - j * size)};
+        }
+    }
+    const uint shared_tiles = (tokens + size - 1) / size;
+    if (tid < shared_tiles) {
+        tiles[routed_total + tid] = {experts, tid * size, min(size, tokens - tid * size)};
+    }
+    if (tid == 0) {
+        const uint total = routed_total + shared_tiles;
+        grids[0] = {a.row_groups_x, total, 1};
+        grids[1] = {a.row_groups_y, total, 1};
+    }
+}
+
 // Rows per lane group in the grouped projections: MOE_GROUP_GATE_UP_ROWS
 // intermediate rows (gate and up each) and MOE_GROUP_DOWN_PAIRS hidden row
 // pairs. Each input load feeds every row of the block, so cached input
@@ -1173,23 +1276,90 @@ struct GroupAffine {
     float2 meta(Row r, uint g) { return float2(float(m.scale[r.meta + g]), float(m.bias[r.meta + g])); }
 };
 
+template <uint Bits>
+struct GroupAffinePair {
+    AffineRow g, u;
+    struct Row { device const uchar *codes; device const half *scale, *bias; uint meta; };
+    uint words() { return g.groups * (Q4_GROUP_SIZE / 8); }
+    uint group(uint w) { return w / (Q4_GROUP_SIZE / 8); }
+    Row row(uint r) {
+        const bool is_up = (r & 1u) != 0;
+        const AffineRow m = is_up ? u : g;
+        uint meta = (r >> 1) * m.groups;
+        return {m.codes + ulong(meta) * (8 * Bits), m.scale, m.bias, meta};
+    }
+    void decode(Row r, uint w, thread float4 &lo, thread float4 &hi) {
+        group_decode<Bits>(group_load<Bits>(r.codes, w), lo, hi);
+    }
+    float2 meta(Row r, uint grp) { return float2(float(r.scale[r.meta + grp]), float(r.bias[r.meta + grp])); }
+};
+
 template <bool Superscale, DecodeMode Mode>
 struct GroupSplit {
-    device const uchar *hi, *lo;
-    constant q4bp_matrix *m;
-    typedef SplitAffineRow Row;
-    uint words() { return m->cols / 8; }
-    uint group(uint w) { return w / (Q4BP_GROUP_SIZE / 8); }
-    Row row(uint r) { return split_affine_row<Superscale>(hi, lo, *m, r); }
+    device const uchar *hi_base, *lo_base, *scale_base, *bias_base;
+    device const half *scale_max_base, *bias_max_base;
+    uint cols_u16, groups;
+    typedef uint Row;
+    uint words() { return cols_u16; }
+    uint group(uint w) { return w >> 3; }
+    Row row(uint r) { return r; }
     void decode(Row r, uint w, thread float4 &lo4, thread float4 &hi4) {
-        group_decode<4>(uint2(split_code_word<Mode>(r.hi, r.lo, w), 0u), lo4, hi4);
-        if (Mode != Exact) {
-            lo4 += code_midpoint<Mode>();
-            hi4 += code_midpoint<Mode>();
+        const ulong idx = ulong(r) * cols_u16 + w;
+        const uint h = reinterpret_cast<device const ushort *>(hi_base)[idx];
+        if (Mode == Exact) {
+            const uint l = reinterpret_cast<device const ushort *>(lo_base)[idx];
+            const uint q0 = ((h & 0x0003u) << 2) | (l & 0x0003u) | ((h & 0x0300u) << 10) | ((l & 0x0300u) << 8);
+            const uint q1 =  (h & 0x000Cu)       | ((l & 0x000Cu) >> 2) | ((h & 0x0C00u) << 8) | ((l & 0x0C00u) << 6);
+            const uint q2 = ((h & 0x0030u) >> 2) | ((l & 0x0030u) >> 4) | ((h & 0x3000u) << 6) | ((l & 0x3000u) << 4);
+            const uint q3 = ((h & 0x00C0u) >> 4) | ((l & 0x00C0u) >> 6) | ((h & 0xC000u) << 4) | ((l & 0xC000u) << 2);
+            const half2 n04 = as_type<half2>(q0 | 0x64006400u) - half2(1024.0h);
+            const half2 n15 = as_type<half2>(q1 | 0x64006400u) - half2(1024.0h);
+            const half2 n26 = as_type<half2>(q2 | 0x64006400u) - half2(1024.0h);
+            const half2 n37 = as_type<half2>(q3 | 0x64006400u) - half2(1024.0h);
+            lo4 = float4(n04.x, n15.x, n26.x, n37.x);
+            hi4 = float4(n04.y, n15.y, n26.y, n37.y);
+        } else if (Mode == Mid3) {
+            const uint l = lo_base[idx];
+            lo4 = float4((((h & 0x0003u) << 2) | ((l & 0x01u) << 1)),
+                         (( h & 0x000Cu)       | ( l & 0x02u)),
+                         (((h >> 2) & 0xCu)    | ((l >> 1) & 0x2u)),
+                         (((h >> 4) & 0xCu)    | ((l >> 2) & 0x2u))) + 0.5f;
+            hi4 = float4((((h >> 6) & 0xCu)    | ((l >> 3) & 0x2u)),
+                         (((h >> 8) & 0xCu)    | ((l >> 4) & 0x2u)),
+                         (((h >> 10) & 0xCu)   | ((l >> 5) & 0x2u)),
+                         (((h >> 12) & 0xCu)   | ((l >> 6) & 0x2u))) + 0.5f;
+        } else {
+            lo4 = float4((h & 0x0003u) << 2,
+                          h & 0x000Cu,
+                         (h >> 2) & 0xCu,
+                         (h >> 4) & 0xCu) + 1.5f;
+            hi4 = float4((h >> 6) & 0xCu,
+                         (h >> 8) & 0xCu,
+                         (h >> 10) & 0xCu,
+                         (h >> 12) & 0xCu) + 1.5f;
         }
     }
-    float2 meta(Row r, uint g) { return group_meta<Superscale>(r.meta, g); }
+    float2 meta(Row r, uint g) {
+        const ulong m = ulong(r) * groups + g;
+        if (Superscale) {
+            const float sa = float(scale_max_base[r]) * (1.0f / 255.0f);
+            const float ba = float(bias_max_base[r]) * (1.0f / 127.0f);
+            return float2(float(scale_base[m]) * sa, float(as_type<char>(bias_base[m])) * ba);
+        }
+        return float2(float(reinterpret_cast<device const half *>(scale_base)[m]),
+                      float(reinterpret_cast<device const half *>(bias_base)[m]));
+    }
 };
+
+template <bool Superscale, DecodeMode Mode>
+static inline GroupSplit<Superscale, Mode> make_group_split(device const uchar *hi, device const uchar *lo,
+                                                            constant q4bp_matrix *m) {
+    return {hi + m->hi.offset, lo ? lo + m->lo.offset : nullptr,
+            hi + m->scale.offset, hi + m->bias.offset,
+            Superscale ? reinterpret_cast<device const half *>(hi + m->scale_max.offset) : nullptr,
+            Superscale ? reinterpret_cast<device const half *>(hi + m->bias_max.offset) : nullptr,
+            m->cols / 8, m->cols / Q4BP_GROUP_SIZE};
+}
 
 // Full sums of rows first .. first + R - 1 (clamped to last) of src, for C
 // tile rows, in every lane of the lane group; offset[t] is row t's input
@@ -1254,6 +1424,28 @@ static inline void group_block_any(AffineRow m, uint count, uint first, uint las
     else group_block(GroupAffine<8>{m}, count, first, last, lanes, lane, x, offset, acc);
 }
 
+template <uint R>
+static inline void group_block_pair_any(AffineRow g, AffineRow u, uint count, uint first, uint last, uint lanes, uint lane,
+                                        device const float4 *x, thread const uint (&offset)[GROUP_CHUNK],
+                                        thread float (&acc)[R][GROUP_CHUNK]) {
+    if (g.bits == 4 && u.bits == 4)
+        group_block(GroupAffinePair<4>{g, u}, count, first, last, lanes, lane, x, offset, acc);
+    else if (g.bits == 8 && u.bits == 8)
+        group_block(GroupAffinePair<8>{g, u}, count, first, last, lanes, lane, x, offset, acc);
+    else {
+        float ga[R / 2][GROUP_CHUNK], ua[R / 2][GROUP_CHUNK];
+        group_block_any(g, count, first / 2, last / 2, lanes, lane, x, offset, ga);
+        group_block_any(u, count, first / 2, last / 2, lanes, lane, x, offset, ua);
+        #pragma unroll
+        for (uint p = 0; p < R / 2; ++p)
+            #pragma unroll
+            for (uint t = 0; t < GROUP_CHUNK; ++t) {
+                acc[2 * p][t] = ga[p][t];
+                acc[2 * p + 1][t] = ua[p][t];
+            }
+    }
+}
+
 // Routed experts of the grouped projections: SlabExperts reads an expert's
 // resident Q4 matrices, SplitExperts its split planes. All routed rows of a
 // split expert share one decode: classify replays every token with a missing
@@ -1285,13 +1477,13 @@ struct SplitExperts {
         uint hi_index = whole_expert_lru ? slot : expert;
         device const uchar *hi = high + ulong(hi_index) * layout->hi_stride;
         if (slot == 0xffffffffu) {
-            if (superscale) group_block(GroupSplit<true, Mid2>{hi, nullptr, m}, count, first, last, lanes, lane, x, offset, acc);
-            else group_block(GroupSplit<false, Mid2>{hi, nullptr, m}, count, first, last, lanes, lane, x, offset, acc);
+            if (superscale) group_block(make_group_split<true, Mid2>(hi, nullptr, m), count, first, last, lanes, lane, x, offset, acc);
+            else group_block(make_group_split<false, Mid2>(hi, nullptr, m), count, first, last, lanes, lane, x, offset, acc);
             return;
         }
         device const uchar *lo = low + ulong(slot) * layout->lo_stride;
-        if (superscale) group_block(GroupSplit<true, Mid3>{hi, lo, m}, count, first, last, lanes, lane, x, offset, acc);
-        else group_block(GroupSplit<false, Exact>{hi, lo, m}, count, first, last, lanes, lane, x, offset, acc);
+        if (superscale) group_block(make_group_split<true, Mid3>(hi, lo, m), count, first, last, lanes, lane, x, offset, acc);
+        else group_block(make_group_split<false, Exact>(hi, lo, m), count, first, last, lanes, lane, x, offset, acc);
     }
 };
 
@@ -1329,16 +1521,8 @@ static inline void group_gate_up_tile(device const uchar *resident, Routed route
         // Block row 2p is gate row first + p, 2p + 1 its up row (the routed interleave).
         float acc[2 * P][GROUP_CHUNK];
         if (shared) {
-            float g[P][GROUP_CHUNK], u[P][GROUP_CHUNK];
-            group_block_any(affine_row(resident, views.shared_gate, 0), n, first, total - 1, lanes, lane, x, offset, g);
-            group_block_any(affine_row(resident, views.shared_up, 0), n, first, total - 1, lanes, lane, x, offset, u);
-            #pragma unroll
-            for (uint p = 0; p < P; ++p)
-                #pragma unroll
-                for (uint t = 0; t < GROUP_CHUNK; ++t) {
-                    acc[2 * p][t] = g[p][t];
-                    acc[2 * p + 1][t] = u[p][t];
-                }
+            group_block_pair_any(affine_row(resident, views.shared_gate, 0), affine_row(resident, views.shared_up, 0),
+                                 n, 2 * first, 2 * total - 1, lanes, lane, x, offset, acc);
         } else {
             routed.template block<2 * P>(false, tile.expert, n, 2 * first, 2 * total - 1, lanes, lane, x, offset, acc);
         }
@@ -1484,7 +1668,7 @@ template <bool Superscale, DecodeMode Mode>
 static inline void probe_split_codes(device const uchar *hi, device const uchar *lo, uint word, device float *out) {
     uint q = split_code_word<Mode>(hi, lo, word);
     float4 c0, c1;
-    GroupSplit<Superscale, Mode>{hi, lo, nullptr}.decode({hi, lo, {}}, word, c0, c1);
+    GroupSplit<Superscale, Mode>{hi, lo, nullptr, nullptr, nullptr, nullptr, 0, 0}.decode(0u, word, c0, c1);
     for (uint i = 0; i < 4; ++i) {
         float4 basis = 0.0f;
         basis[i] = 1.0f;

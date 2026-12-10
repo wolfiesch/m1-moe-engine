@@ -16,10 +16,15 @@
 @end
 
 static char kQ8PipelinesKey;
+static char kQ8GateUpKey;
 
 static _Thread_local BOOL batch_enabled = YES;
 static _Thread_local BOOL dense_mma_enabled;
 static _Thread_local const q4_affine_b1_scope *b1_scope;
+
+BOOL q4_affine_batch_enabled(void) {
+    return batch_enabled;
+}
 
 BOOL q4_affine_set_batch_enabled(BOOL enabled) {
     const BOOL previous = batch_enabled;
@@ -328,6 +333,10 @@ id<MTLComputePipelineState> q4_affine_gate_up_silu_pipeline(id<MTLDevice> device
                                            userInfo:@{NSLocalizedDescriptionKey:@"Metal affine gate/up/silu tile cannot fit four SIMD-groups"}];
         return nil;
     }
+    if (p.threadExecutionWidth == 32 && [device supportsFamily:MTLGPUFamilyApple7]) {
+        id<MTLComputePipelineState> q8gu = labeled_pipeline(device, lib, @"q4_affine_q8_gate_up_silu_sk4_r16", 128);
+        if (q8gu) objc_setAssociatedObject(p, &kQ8GateUpKey, q8gu, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     return p;
 }
 
@@ -341,6 +350,19 @@ BOOL q4_affine_encode_gate_up_silu_f32(id<MTLComputeCommandEncoder> enc, id<MTLC
         !activation(input.length, inputOffset, sizeof(float), (uint64_t)tokens * gate.cols) ||
         !activation(output.length, outputOffset, sizeof(float), (uint64_t)tokens * gate.rows)) return NO;
     const uint64_t offsets[] = {inputOffset, outputOffset};
+    if (gate.bits == 8 && up.bits == 8) {
+        id<MTLComputePipelineState> q8gu = objc_getAssociatedObject(p, &kQ8GateUpKey);
+        if (q8gu) {
+            [enc setComputePipelineState:q8gu];
+            [enc setBuffer:weights offset:0 atIndex:0]; [enc setBuffer:input offset:0 atIndex:1]; [enc setBuffer:output offset:0 atIndex:2];
+            [enc setBytes:&gate length:sizeof gate atIndex:3]; [enc setBytes:offsets length:sizeof offsets atIndex:4];
+            [enc setBytes:&tokens length:sizeof tokens atIndex:5]; [enc setBytes:&up length:sizeof up atIndex:6];
+            const NSUInteger rows = ((NSUInteger)gate.rows + 15) / 16;
+            const NSUInteger tiles = ((NSUInteger)tokens + Q4_AFFINE_BATCH_TOKENS - 1) / Q4_AFFINE_BATCH_TOKENS;
+            [enc dispatchThreadgroups:MTLSizeMake(rows, tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return YES;
+        }
+    }
     [enc setComputePipelineState:p];
     [enc setBuffer:weights offset:0 atIndex:0]; [enc setBuffer:input offset:0 atIndex:1]; [enc setBuffer:output offset:0 atIndex:2];
     [enc setBytes:&gate length:sizeof gate atIndex:3]; [enc setBytes:offsets length:sizeof offsets atIndex:4];

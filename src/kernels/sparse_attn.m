@@ -8,7 +8,7 @@
     id<MTLBuffer> weights, frequencies;
     id<MTLComputePipelineState> project, batch_project, norm, pool, save_tail, score, topk, attend, indices;
     id<MTLComputePipelineState> dense_project[2];
-    id<MTLComputePipelineState> attend_gqa;
+    id<MTLComputePipelineState> attend_gqa, attend_d256;
     BOOL fuses_encoder;
     q4_sparse_attn_config config;
     q4_sparse_attn_weights views;
@@ -139,9 +139,16 @@ Q4SparseAttention *q4_sparse_attn_create(id<MTLDevice> device, id<MTLLibrary> li
         !(a->pool = make_pipeline(device, lib, @"qsa_pool", YES, error)) ||
         !(a->save_tail = make_pipeline(device, lib, @"qsa_save_tail", NO, error)) ||
         !(a->score = make_pipeline(device, lib, @"qsa_score", YES, error)) ||
-        !(a->topk = make_pipeline(device, lib, @"qsa_topk", NO, error)) ||
+        !(a->topk = make_pipeline(device, lib, @"qsa_topk", YES, error)) ||
+        a->topk.maxTotalThreadsPerThreadgroup < 256 ||
         !(a->attend = make_pipeline(device, lib, @"qsa_attend", YES, error)) ||
         !(a->indices = make_pipeline(device, lib, @"qsa_indices", NO, error))) return nil;
+    if (c.head_dim == 256) {
+        id<MTLComputePipelineState> p = make_pipeline(device, lib, @"qsa_attend_d256", NO, NULL);
+        if (p && p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 256 &&
+            p.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength)
+            a->attend_d256 = p;
+    }
     return a;
 }
 
@@ -456,13 +463,14 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<MT
         [e setBuffer:s->selected offset:0 atIndex:1];
         [e setBytes:&c length:sizeof c atIndex:2];
         [e setBytes:&b length:sizeof b atIndex:3];
-        thread_grid(e, a->topk, sparse_rows, 1);
+        [e dispatchThreadgroups:MTLSizeMake(sparse_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
     id<MTLBuffer> selected = s->selected ?: s->k; // unread whenever this cache cannot reach the cutoff
-    const BOOL gqa = a->attend_gqa && tokens <= QSA_GQA_MAX_ROWS;
-    [e setComputePipelineState:gqa ? a->attend_gqa : a->attend];
+    const BOOL d256 = a->attend_d256 != nil;
+    const BOOL gqa = !d256 && a->attend_gqa && tokens <= QSA_GQA_MAX_ROWS;
+    [e setComputePipelineState:d256 ? a->attend_d256 : (gqa ? a->attend_gqa : a->attend)];
     [e setBuffer:s->q_gate offset:0 atIndex:0];
     [e setBuffer:s->k offset:0 atIndex:1];
     [e setBuffer:s->v offset:0 atIndex:2];
@@ -470,7 +478,10 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, id<MT
     [e setBuffer:s->gated offset:0 atIndex:4];
     [e setBytes:&c length:sizeof c atIndex:5];
     [e setBytes:&b length:sizeof b atIndex:6];
-    if (gqa) {
+    if (d256) {
+        [e dispatchThreadgroups:MTLSizeMake(c.query_heads, tokens, 1)
+           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else if (gqa) {
         [e setThreadgroupMemoryLength:gqa_memory(c) atIndex:0];
         [e dispatchThreadgroups:MTLSizeMake(c.kv_heads, tokens, 1)
            threadsPerThreadgroup:MTLSizeMake(QSA_GQA_THREADS, 1, 1)];

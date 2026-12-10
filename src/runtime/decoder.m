@@ -360,10 +360,11 @@ static BOOL tap_snapshot(const tap_store *s, uint32_t tileLimit, uint32_t hidden
     _layers = [[Q4NativeLayers alloc] initWithPack:_pack config:cfg device:device library:lib
                                      splitExperts:split batchedMoE:options.batchedMoE mmapExperts:options.mmapExperts error:error];
     if (!_layers) return nil;
-    if (options.fusedVerifyLayers || (!split && options.batchedAffine)) {
+    if (options.fusedVerifyLayers || options.batchedAffine) {
+        const BOOL hcVerify = options.fusedVerifyLayers || (!split && options.batchedAffine);
         for (unsigned layer = 0; layer < _layerCount; ++layer) {
             const q4_layer_model *model = [_layers modelAtLayer:layer];
-            if (![model->hc prepareVerifyFusionsWithLibrary:lib error:error] ||
+            if ((hcVerify && ![model->hc prepareVerifyFusionsWithLibrary:lib error:error]) ||
                 (model->sparse && !q4_sparse_attn_prepare_verify_fusions(model->sparse, lib, error)))
                 return nil;
         }

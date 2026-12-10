@@ -20,6 +20,9 @@ struct q4_bitcache_command {
     q4_bitcache_stats stats;
     const void *prepared;
     uint64_t ready_value;
+    uint32_t touched_keys[64];
+    uint16_t touched_count;
+    bool touched_overflow;
     bool held, frozen, submitted, running;
 };
 
@@ -196,6 +199,7 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
         cache->records[i].owner = cache;
         cache->records[i].buffer = (__bridge_retained void *)buffer;
         cache->records[i].table = buffer.contents;
+        memset(buffer.contents, 0xff, (size_t)lookup_bytes);
     }
     if (cache->hi_layers) prefetch_high_layers(cache);
     *out = cache;
@@ -234,7 +238,13 @@ int q4_bitcache_begin(q4_bitcache *cache, q4_bitcache_command **out) {
         cmd->ready_value = 0;
         cmd->held = true;
         cmd->frozen = cmd->submitted = false;
-        memset(cmd->table, 0xff, cache->keys * sizeof *cmd->table);
+        if (cmd->touched_overflow) {
+            memset(cmd->table, 0xff, cache->keys * sizeof *cmd->table);
+        } else {
+            for (uint16_t k = 0; k < cmd->touched_count; ++k) cmd->table[cmd->touched_keys[k]] = NONE;
+        }
+        cmd->touched_count = 0;
+        cmd->touched_overflow = false;
         *out = cmd;
         break;
     }
@@ -426,6 +436,7 @@ int q4_bitcache_freeze(q4_bitcache_command *cmd, uint32_t first, uint32_t count)
         ++slot->pins;
         mark_ready(cmd, slot);
     }
+    cmd->touched_overflow = true;
     cmd->frozen = true;
     pthread_mutex_unlock(&s->lock);
     return 0;
@@ -433,6 +444,13 @@ int q4_bitcache_freeze(q4_bitcache_command *cmd, uint32_t first, uint32_t count)
 
 static void unpin_locked(q4_bitcache_command *cmd) {
     q4_bitcache *cache = cmd->owner;
+    if (!cmd->touched_overflow) {
+        for (uint16_t i = 0; i < cmd->touched_count; ++i) {
+            uint32_t slot = cmd->table[cmd->touched_keys[i]];
+            if (slot != NONE) slab_unpin_locked(cache->slab, slot);
+        }
+        return;
+    }
     for (size_t i = 0; i < cache->keys; ++i)
         if (cmd->table[i] != NONE) slab_unpin_locked(cache->slab, cmd->table[i]);
 }
@@ -466,6 +484,10 @@ int q4_bitcache_freeze_exact_traced(q4_bitcache_command *cmd, const q4_bitcache_
         }
         err = request_locked(cmd, keys[i], true, true, &cmd->table[at], notes ? &notes[i] : NULL);
         if (err) break;
+        if (cmd->touched_count < sizeof(cmd->touched_keys) / sizeof(cmd->touched_keys[0]) && at <= UINT32_MAX)
+            cmd->touched_keys[cmd->touched_count++] = (uint32_t)at;
+        else
+            cmd->touched_overflow = true;
         if (acquired_n < sizeof(acquired) / sizeof(acquired[0])) acquired[acquired_n++] = cmd->table[at];
         else overflow = true;
     }
@@ -486,7 +508,13 @@ int q4_bitcache_freeze_exact_traced(q4_bitcache_command *cmd, const q4_bitcache_
     if (!err) cmd->frozen = true;
     else {
         unpin_locked(cmd);
-        memset(cmd->table, 0xff, cache->keys * sizeof *cmd->table);
+        if (cmd->touched_overflow) {
+            memset(cmd->table, 0xff, cache->keys * sizeof *cmd->table);
+        } else {
+            for (uint16_t k = 0; k < cmd->touched_count; ++k) cmd->table[cmd->touched_keys[k]] = NONE;
+        }
+        cmd->touched_count = 0;
+        cmd->touched_overflow = false;
         cmd->stats.snapshot_ready = 0;
         cmd->ready_value = 0;
     }

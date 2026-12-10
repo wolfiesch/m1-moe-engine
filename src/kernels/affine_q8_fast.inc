@@ -168,4 +168,115 @@ static inline void q8_direct_splitk_1row(device const uchar *w, device const uch
     }
 }
 
+// Pure-FP32 Q8 Split-K MMA fused SwiGLU (gate + up + silu * mul) sharing activation loads.
+// Matches q8_mma_f32_splitk<SimdsPerTG, FragsPerSG> per-row reduction order bitwise.
+template <uint SimdsPerTG, uint FragsPerSG>
+static inline void q8_gate_up_silu_mma_f32_splitk(device const uchar *w, device const uchar *x, device uchar *y,
+                                                  constant q4_affine_view &vg, constant q4_affine_view &vu,
+                                                  ulong2 offsets, uint tokens, threadgroup float *scratch,
+                                                  uint2 pos, uint sg, uint lane) {
+    const uint tokenBase = pos.y * 8u;
+    const uint tileTokens = min(8u, tokens - tokenBase);
+    const uint m = q8_frag_row(lane), t = q8_frag_col(lane);
+    const ulong firstRow = ulong(pos.x) * (FragsPerSG * 8u);
+    const ulong groups = vg.cols / Q4_GROUP_SIZE;
+    const ulong qstride = ulong(vg.cols);
+    const bool alignedG = (vg.q.offset & 1u) == 0;
+    const bool alignedU = (vu.q.offset & 1u) == 0;
+    device const float *in = reinterpret_cast<device const float *>(x + offsets.x) + ulong(tokenBase) * vg.cols;
+    device float *out = reinterpret_cast<device float *>(y + offsets.y) + ulong(tokenBase) * vg.rows;
+
+    device const uchar *qg[FragsPerSG], *qu[FragsPerSG];
+    device const half *sgp[FragsPerSG], *bgp[FragsPerSG], *sup[FragsPerSG], *bup[FragsPerSG];
+    bool valid[FragsPerSG];
+    simdgroup_float8x8 totG[FragsPerSG], totU[FragsPerSG];
+    #pragma unroll
+    for (uint j = 0; j < FragsPerSG; ++j) {
+        const ulong row = firstRow + m + j * 8u;
+        valid[j] = row < vg.rows;
+        const ulong safeRow = valid[j] ? row : 0;
+        qg[j]  = w + vg.q.offset + safeRow * qstride;
+        sgp[j] = reinterpret_cast<device const half *>(w + vg.scale.offset) + safeRow * groups;
+        bgp[j] = reinterpret_cast<device const half *>(w + vg.bias.offset)  + safeRow * groups;
+        qu[j]  = w + vu.q.offset + safeRow * qstride;
+        sup[j] = reinterpret_cast<device const half *>(w + vu.scale.offset) + safeRow * groups;
+        bup[j] = reinterpret_cast<device const half *>(w + vu.bias.offset)  + safeRow * groups;
+        totG[j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        totU[j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    }
+
+    const bool t0Valid = t < tileTokens;
+    const bool t1Valid = (t + 1u) < tileTokens;
+    device const float *in0 = t0Valid ? in + ulong(t) * vg.cols + m : in;
+    device const float *in1 = t1Valid ? in + ulong(t + 1u) * vg.cols + m : in;
+
+    for (ulong g = sg; g < groups; g += SimdsPerTG) {
+        float scG[FragsPerSG], biG[FragsPerSG], scU[FragsPerSG], biU[FragsPerSG];
+        #pragma unroll
+        for (uint j = 0; j < FragsPerSG; ++j) {
+            scG[j] = float(sgp[j][g]); biG[j] = float(bgp[j][g]);
+            scU[j] = float(sup[j][g]); biU[j] = float(bup[j][g]);
+        }
+        const ulong base = g * Q4_GROUP_SIZE;
+        #pragma unroll
+        for (uint kk = 0; kk < Q4_GROUP_SIZE; kk += 8) {
+            simdgroup_float8x8 act;
+            act.thread_elements()[0] = t0Valid ? in0[base + kk] : 0.0f;
+            act.thread_elements()[1] = t1Valid ? in1[base + kk] : 0.0f;
+            const ulong k = base + kk + t;
+            #pragma unroll
+            for (uint j = 0; j < FragsPerSG; ++j) {
+                uint loG, hiG, loU, hiU;
+                if (alignedG) {
+                    const ushort p = *reinterpret_cast<device const ushort *>(qg[j] + k);
+                    loG = p & 255u; hiG = p >> 8;
+                } else {
+                    loG = qg[j][k]; hiG = qg[j][k + 1u];
+                }
+                if (alignedU) {
+                    const ushort p = *reinterpret_cast<device const ushort *>(qu[j] + k);
+                    loU = p & 255u; hiU = p >> 8;
+                } else {
+                    loU = qu[j][k]; hiU = qu[j][k + 1u];
+                }
+                simdgroup_float8x8 wG, wU;
+                wG.thread_elements()[0] = fma(float(loG), scG[j], biG[j]);
+                wG.thread_elements()[1] = fma(float(hiG), scG[j], biG[j]);
+                wU.thread_elements()[0] = fma(float(loU), scU[j], biU[j]);
+                wU.thread_elements()[1] = fma(float(hiU), scU[j], biU[j]);
+                simdgroup_multiply_accumulate(totG[j], wG, act, totG[j]);
+                simdgroup_multiply_accumulate(totU[j], wU, act, totU[j]);
+            }
+        }
+    }
+
+    const uint baseIdx = (sg * (2u * FragsPerSG)) * 64u + lane * 2u;
+    #pragma unroll
+    for (uint j = 0; j < FragsPerSG; ++j) {
+        scratch[baseIdx + (2u * j + 0u) * 64u + 0u] = totG[j].thread_elements()[0];
+        scratch[baseIdx + (2u * j + 0u) * 64u + 1u] = totG[j].thread_elements()[1];
+        scratch[baseIdx + (2u * j + 1u) * 64u + 0u] = totU[j].thread_elements()[0];
+        scratch[baseIdx + (2u * j + 1u) * 64u + 1u] = totU[j].thread_elements()[1];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        #pragma unroll
+        for (uint j = 0; j < FragsPerSG; ++j) {
+            const ulong row = firstRow + m + j * 8u;
+            if (!valid[j]) continue;
+            float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+            #pragma unroll
+            for (uint k = 0; k < SimdsPerTG; ++k) {
+                const uint kBase = (k * (2u * FragsPerSG)) * 64u + lane * 2u;
+                g0 += scratch[kBase + (2u * j + 0u) * 64u + 0u];
+                g1 += scratch[kBase + (2u * j + 0u) * 64u + 1u];
+                u0 += scratch[kBase + (2u * j + 1u) * 64u + 0u];
+                u1 += scratch[kBase + (2u * j + 1u) * 64u + 1u];
+            }
+            if (t0Valid) out[ulong(t) * vg.rows + row] = g0 / (1.0f + precise::exp(-g0)) * u0;
+            if (t1Valid) out[ulong(t + 1u) * vg.rows + row] = g1 / (1.0f + precise::exp(-g1)) * u1;
+        }
+    }
+}
+
 #endif

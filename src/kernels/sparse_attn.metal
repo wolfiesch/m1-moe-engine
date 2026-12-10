@@ -125,28 +125,111 @@ static inline void qsa_sift(device uint *heap, device const float *scores, uint 
     heap[root] = id;
 }
 
+static inline bool qsa_better_val(float sa, uint a, float sb, uint b) {
+    return sa > sb || (sa == sb && a < b);
+}
+
+static inline void qsa_sift_tg(threadgroup uint *heap_id, threadgroup float *heap_sc, uint root, uint n) {
+    const uint id = heap_id[root];
+    const float sc = heap_sc[root];
+    for (uint child = 2 * root + 1; child < n; child = 2 * root + 1) {
+        if (child + 1 < n && qsa_better_val(heap_sc[child], heap_id[child], heap_sc[child + 1], heap_id[child + 1]))
+            ++child;
+        if (!qsa_better_val(sc, id, heap_sc[child], heap_id[child])) break;
+        heap_id[root] = heap_id[child];
+        heap_sc[root] = heap_sc[child];
+        root = child;
+    }
+    heap_id[root] = id;
+    heap_sc[root] = sc;
+}
+
 kernel void qsa_topk(device const float *scores [[buffer(0)]],
                      device uint *selected [[buffer(1)]],
                      constant q4_sparse_attn_config &c [[buffer(2)]],
                      constant qsa_batch &b [[buffer(3)]],
-                     uint t [[thread_position_in_grid]]) {
+                     uint t [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint kBitonicMax = 1024u;
+    constexpr uint kThreads = 256u;
+    threadgroup uint tg_id[kBitonicMax];
+    threadgroup float tg_sc[kBitonicMax];
     const uint n = c.token_budget / c.compress_ratio;
     const uint complete = (b.first + b.dense_rows + t + 1) / c.compress_ratio;
     device const float *row = scores + size_t(t) * b.score_stride;
-    device uint *heap = selected + size_t(t) * n;
-    for (uint i = 0; i < n; ++i) heap[i] = i;
-    for (uint i = n / 2; i > 0; --i) qsa_sift(heap, row, i - 1, n);
+    device uint *out = selected + size_t(t) * n;
+    if (complete <= kBitonicMax) {
+        uint p = 1u;
+        while (p < complete) p <<= 1;
+        for (uint i = tid; i < p; i += kThreads) {
+            tg_id[i] = i < complete ? i : 0xffffffffu;
+            tg_sc[i] = i < complete ? row[i] : -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 2u; k <= p; k <<= 1) {
+            for (uint j = k >> 1; j > 0u; j >>= 1) {
+                for (uint pair = tid; pair < (p >> 1); pair += kThreads) {
+                    const uint low = pair & (j - 1u);
+                    const uint i = ((pair - low) << 1) | low;
+                    const uint ixj = i | j;
+                    const bool desc = (i & k) == 0u;
+                    const bool a_better = qsa_better_val(tg_sc[i], tg_id[i], tg_sc[ixj], tg_id[ixj]);
+                    if (desc ? !a_better : a_better) {
+                        const uint ti = tg_id[i]; const float ts = tg_sc[i];
+                        tg_id[i] = tg_id[ixj]; tg_sc[i] = tg_sc[ixj];
+                        tg_id[ixj] = ti; tg_sc[ixj] = ts;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        for (uint i = tid; i < n; i += kThreads) out[i] = tg_id[i];
+        return;
+    }
+    if (n <= kBitonicMax) {
+        for (uint i = tid; i < n; i += kThreads) {
+            tg_id[i] = i;
+            tg_sc[i] = row[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            for (uint i = n / 2; i > 0; --i) qsa_sift_tg(tg_id, tg_sc, i - 1, n);
+            for (uint i = n; i < complete; ++i) {
+                const float sc = row[i];
+                if (qsa_better_val(sc, i, tg_sc[0], tg_id[0])) {
+                    tg_id[0] = i;
+                    tg_sc[0] = sc;
+                    qsa_sift_tg(tg_id, tg_sc, 0, n);
+                }
+            }
+            for (uint i = n - 1; i > 0; --i) {
+                const uint wid = tg_id[0];
+                const float wsc = tg_sc[0];
+                tg_id[0] = tg_id[i];
+                tg_sc[0] = tg_sc[i];
+                tg_id[i] = wid;
+                tg_sc[i] = wsc;
+                qsa_sift_tg(tg_id, tg_sc, 0, i);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < n; i += kThreads) out[i] = tg_id[i];
+        return;
+    }
+    if (tid != 0) return;
+    for (uint i = 0; i < n; ++i) out[i] = i;
+    for (uint i = n / 2; i > 0; --i) qsa_sift(out, row, i - 1, n);
     for (uint i = n; i < complete; ++i) {
-        if (qsa_better(row, i, heap[0])) {
-            heap[0] = i;
-            qsa_sift(heap, row, 0, n);
+        if (qsa_better(row, i, out[0])) {
+            out[0] = i;
+            qsa_sift(out, row, 0, n);
         }
     }
     for (uint i = n - 1; i > 0; --i) {
-        const uint worst = heap[0];
-        heap[0] = heap[i];
-        heap[i] = worst;
-        qsa_sift(heap, row, 0, i);
+        const uint worst = out[0];
+        out[0] = out[i];
+        out[i] = worst;
+        qsa_sift(out, row, 0, i);
     }
 }
 
@@ -261,6 +344,73 @@ kernel void qsa_attend_gqa(device const float *q_gate [[buffer(0)]],
             threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     qsa_gate_store(q, gated + q_row, dim, lane, denom, acc);
+}
+
+// Fast Split-KV FlashDecoding for Qwen4 head_dim == 256: 8 SIMD-groups (256 threads)
+// per (query_head, token) split KV positions strided by 8. Q and online-softmax
+// accumulators stay in float4 registers (zero stack spill), with coalesced 128-bit
+// K/V loads and exact FP32 cross-SIMD merge + sigmoid output gate. Batch-size
+// independent so any token produces bitwise-identical output at B=1..512.
+kernel void qsa_attend_d256(device const float *q_gate [[buffer(0)]],
+                            device const float *k [[buffer(1)]],
+                            device const float *v [[buffer(2)]],
+                            device const uint *selected [[buffer(3)]],
+                            device float *gated [[buffer(4)]],
+                            constant q4_sparse_attn_config &c [[buffer(5)]],
+                            constant qsa_batch &b [[buffer(6)]],
+                            uint2 cell [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kSimds = 8u;
+    constexpr uint kDim = 256u;
+    threadgroup float tm[kSimds], tl[kSimds], tacc[kSimds][kDim];
+    const uint t = cell.y, h = cell.x;
+    const uint kv_head = h / (c.query_heads / c.kv_heads);
+    const qsa_attention_span span = qsa_span(selected, c, b, t);
+    const size_t q_row = (size_t(t) * c.query_heads + h) * kDim;
+    device const float *q = q_gate + q_row * 2;
+    const uint d0 = lane * 4u, d1 = 128u + lane * 4u;
+    const float4 q0 = *reinterpret_cast<device const float4 *>(q + d0);
+    const float4 q1 = *reinterpret_cast<device const float4 *>(q + d1);
+    const float scale = 0.0625f; // rsqrt(256.0f) exact
+    float peak = -INFINITY, denom = 0.0f;
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+    for (uint i = sg; i < span.count; i += kSimds) {
+        const uint token = qsa_token(span, i, c.compress_ratio);
+        const size_t kv_row = (size_t(token) * c.kv_heads + kv_head) * kDim;
+        const float4 k0 = *reinterpret_cast<device const float4 *>(k + kv_row + d0);
+        const float4 k1 = *reinterpret_cast<device const float4 *>(k + kv_row + d1);
+        const float4 v0 = *reinterpret_cast<device const float4 *>(v + kv_row + d0);
+        const float4 v1 = *reinterpret_cast<device const float4 *>(v + kv_row + d1);
+        const float logit = simd_sum(dot(q0, k0) + dot(q1, k1)) * scale;
+        const float next_peak = max(peak, logit);
+        const float keep_scale = exp(peak - next_peak), prob = exp(logit - next_peak);
+        denom = fma(keep_scale, denom, prob);
+        acc0 = fma(prob, v0, keep_scale * acc0);
+        acc1 = fma(prob, v1, keep_scale * acc1);
+        peak = next_peak;
+    }
+    if (lane == 0) {
+        tm[sg] = peak;
+        tl[sg] = denom;
+    }
+    *reinterpret_cast<threadgroup float4 *>(tacc[sg] + d0) = acc0;
+    *reinterpret_cast<threadgroup float4 *>(tacc[sg] + d1) = acc1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float gm = -INFINITY;
+    #pragma unroll
+    for (uint s = 0; s < kSimds; ++s) gm = max(gm, tm[s]);
+    float num = 0.0f, den = 0.0f;
+    #pragma unroll
+    for (uint s = 0; s < kSimds; ++s) {
+        if (tl[s] <= 0.0f) continue;
+        const float wgt = exp(tm[s] - gm);
+        num = fma(wgt, tacc[s][tid], num);
+        den = fma(wgt, tl[s], den);
+    }
+    const float gate = 1.0f / (1.0f + exp(-q[kDim + tid]));
+    gated[q_row + tid] = (num / den) * gate;
 }
 
 kernel void qsa_indices(device const uint *selected [[buffer(0)]],

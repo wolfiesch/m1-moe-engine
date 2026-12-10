@@ -33,6 +33,11 @@ enum { MOE_GROUP_TILE_TOKENS = 8, MOE_GROUP_SHARED_TOKENS = 2, MOE_GROUP_GATE_UP
 // Pointer-free arguments shared by the grouped dispatch planner and projections.
 typedef struct { q4_u32 expert, first, count; } moe_batch_tile;
 typedef struct { q4_u32 x, y, z; } moe_batch_grid;
+typedef struct {
+    q4_u32 tokens, expert_count, low_slots, layer;
+    q4_u32 has_eligibility, has_presence, policy, active_k;
+    q4_u32 row_groups_x, row_groups_y;
+} moe_split_classify_route_args;
 
 typedef enum {
     MOE_SPLIT_BOUNDED_BOTTOM = 0,
