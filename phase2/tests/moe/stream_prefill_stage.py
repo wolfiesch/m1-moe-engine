@@ -222,6 +222,8 @@ def build_all(out_root: Path) -> None:
     write_fit(out_root / 'fit', cfg)
     split_mod.main(['convert', '--pack', str(pack_dir), '--out', str(out_root / 'split_v3'), '--layers', 'all',
                     '--min-free-gib', '0', '--gate-up-fit', str(out_root / 'fit')])
+    split_mod.main(['convert', '--pack', str(pack_dir), '--out', str(out_root / 'split_v4'), '--layers', 'all',
+                    '--min-free-gib', '0', '--gate-up-fit', str(out_root / 'fit'), '--fit-layers', '2'])
 
 
 if __name__ == '__main__':

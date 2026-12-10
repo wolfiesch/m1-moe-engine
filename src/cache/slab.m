@@ -177,10 +177,11 @@ static uint32_t layer_victim(q4_slab *s, uint32_t layer) {
     return borrow;
 }
 
-int slab_set_layer_lru(q4_slab *s, uint32_t groups) {
-    if (!s || !groups || s->no_app_lru || s->layer || s->q_count[SLAB_QUEUE_SMALL] || s->q_count[SLAB_QUEUE_MAIN]) return EINVAL;
+int slab_set_layer_lru(q4_slab *s, uint32_t layer_cap, uint32_t groups) {
+    if (!s || !layer_cap || !groups || groups > layer_cap || s->no_app_lru || s->layer ||
+        s->q_count[SLAB_QUEUE_SMALL] || s->q_count[SLAB_QUEUE_MAIN]) return EINVAL;
     uint64_t bytes = 0;
-    if (!slab_layer_lru_bytes(groups, &bytes) || bytes > SIZE_MAX) return EOVERFLOW;
+    if (!slab_layer_lru_bytes(layer_cap, &bytes) || bytes > SIZE_MAX) return EOVERFLOW;
     struct slab_layer_lru *layer = calloc(1, (size_t)bytes);
     if (!layer) return ENOMEM;
     layer->groups = groups;

@@ -120,6 +120,7 @@ static BOOL prewarm_lo2(q4_bitcache *cache, const char *path, const uint32_t *la
          * ascending experts at ascending offsets. Enqueue one file at a
          * time, in offset order, then drain its FIFO reads before the next.
          * On this empty slab the distinct selected set fits without eviction. */
+        uint64_t expectedBytes = 0;
         for (unsigned layer=0; !status && layer<Q4_DECODER_LAYERS; ++layer) {
             q4_bitcache_key keys[ExpertCount];
             size_t count = 0;
@@ -127,6 +128,8 @@ static BOOL prewarm_lo2(q4_bitcache *cache, const char *path, const uint32_t *la
                 if (has_seed_key(seed.selected,layer*ExpertCount+e))
                     keys[count++] = (q4_bitcache_key){layerSlots[layer],e};
             if (!count) continue;
+            const q4bp_geometry *lg = q4_bitcache_layer_geometry(cache,layerSlots[layer]);
+            expectedBytes += (uint64_t)count * (lg ? lg->lo_blob_bytes : sizes.low.slot_bytes);
             status = q4_bitcache_prefetch(cmd,keys,count);
             if (!status) status = q4_bitcache_wait_reads(cmd);
         }
@@ -134,7 +137,7 @@ static BOOL prewarm_lo2(q4_bitcache *cache, const char *path, const uint32_t *la
         q4_bitcache_release(cmd);
         if (status) return cache_error(error,@"Reading ranked low-plane seed",status);
         if (stats.queued != seed.slots || stats.reads_completed != seed.slots ||
-            stats.pread_bytes != seed.slots*sizes.low.slot_bytes)
+            stats.pread_bytes != expectedBytes)
             return reject(error,@"Low-plane seed did not fill each selected slot exactly once");
     }
     *out = (q4_decoder_seed_startup){seed.ranked,seed.slots,stats.pread_calls,stats.pread_bytes,
@@ -735,10 +738,15 @@ typedef struct {
             }
         }
         const q4bp_info *f = q4_bitcache_get_format(_cache);
+        size_t minPoolSlots = _cacheSize.low.slots;
+        for (uint32_t l=0; l<_cacheSize.layers; ++l) {
+            const size_t ps = q4_bitcache_active_slots_for_layer(_cache,l);
+            if (ps < minPoolSlots) minPoolSlots = ps;
+        }
         if (!f->base_verified || f->scope != Q4BP_SCOPE_ALL_LAYERS || f->base_main_layers != _layerCount ||
             _cacheSize.experts_per_layer != ExpertCount || f->geometry.hidden != _edges.hiddenSize ||
             ((exact || options.heavyExact) && ((f->geometry.lo_bits == 1 && !f->geometry.down_lo_bits) ||
-             _cacheSize.low.slots < (uint64_t)_configuredTileLimit*Q4_ROUTER_K))) {
+             minPoolSlots < (uint64_t)_configuredTileLimit*Q4_ROUTER_K))) {
             reject(error,@"Split target geometry or low budget cannot hold one exact layer tile"); return nil;
         }
         _activeSlots = (size_t)_cacheSize.low.slots;
@@ -760,9 +768,10 @@ typedef struct {
             if (!_pressure) return nil;
         }
         if (!exact || options.enableSelfSpecDraft) {
+            const BOOL anyLo2 = f->geometry.lo_bits == Q4BP_PLANE_BITS || f->fit_layers > 0;
             _calibratedMidpoint = (!exact || options.enableSelfSpecDraft) && !options.legacyMidpointGain &&
                 f->geometry.scale_format == Q4BP_SCALE_F16 &&
-                f->geometry.lo_bits == Q4BP_PLANE_BITS &&
+                anyLo2 &&
                 !memcmp(f->base_pack_id,calibrated_midpoint_pack_id,sizeof calibrated_midpoint_pack_id);
             _highPresent = [device newBufferWithLength:_cacheSize.layers*ExpertCount*sizeof(uint32_t)
                                                options:MTLResourceStorageModeShared];
@@ -1228,20 +1237,22 @@ typedef struct {
     const BOOL research = draftMode || (_options.expertMode != Q4DecoderExpertSplitExact);
     const uint32_t slot = _cacheSlots[layer];
     const NSUInteger offset = (NSUInteger)slot*_cacheSize.experts_per_layer*sizeof(uint32_t);
+    /* Whole-expert mode addresses each pool's high buffer by slot; split mode maps one buffer per layer. */
+    const q4bp_geometry *lg = q4_bitcache_layer_geometry(_cache, slot);
+    const BOOL layerCalibrated = _calibratedMidpoint && lg && lg->lo_bits == Q4BP_PLANE_BITS;
     const float draftGain = _options.selfSpecDraftMidpointGain > 0.0f ? _options.selfSpecDraftMidpointGain
-        : (_calibratedMidpoint ? q4bp_qwen4_hi2_miss_gain(layer) : 1.0f);
-    /* Whole-expert mode addresses one slab-wide high buffer by slot; split mode maps one buffer per layer. */
+        : (layerCalibrated ? q4bp_qwen4_hi2_miss_gain(layer) : 1.0f);
     return (moe_split_buffers){
-        .high = _options.wholeExpertLRU ? q4_bitcache_hi_buffer(_cache) : q4_bitcache_hi_layer_buffer(_cache, slot),
-        .low = q4_bitcache_lo_buffer(_cache),
+        .high = _options.wholeExpertLRU ? q4_bitcache_hi_buffer_for_layer(_cache, slot) : q4_bitcache_hi_layer_buffer(_cache, slot),
+        .low = q4_bitcache_lo_buffer_for_layer(_cache, slot),
         .ready = ready, .verdicts = _verdictBuffer,
         .high_offset = 0, .ready_offset = offset,
         .whole_expert_lru = (bool)_options.wholeExpertLRU,
         .verdicts_offset = (NSUInteger)layer*_tileLimit*sizeof(moe_split_verdict),
-        .layer = layer, .low_slots = (q4_u32)_activeSlots, .geometry = &q4_bitcache_get_format(_cache)->geometry,
+        .layer = layer, .low_slots = (q4_u32)q4_bitcache_active_slots_for_layer(_cache, slot), .geometry = lg,
         .policy = research ? MOE_SPLIT_RESEARCH_ACTUAL_MISSES : MOE_SPLIT_BOUNDED_BOTTOM,
         .high_present = research ? _highPresent : nil, .high_present_offset = research ? offset : 0,
-        .midpoint_gain = draftMode ? draftGain : (_calibratedMidpoint ? q4bp_qwen4_hi2_miss_gain(layer) : 1.0f),
+        .midpoint_gain = draftMode ? draftGain : (layerCalibrated ? q4bp_qwen4_hi2_miss_gain(layer) : 1.0f),
         .active_k = draftMode ? _options.selfSpecDraftTopK : Q4_ROUTER_K,
     };
 }
@@ -1717,7 +1728,7 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
                         .layer = L,
                         .tokens = tile.tokens,
                         .experts = _cacheSize.experts_per_layer,
-                        .low_slots = (uint32_t)_activeSlots,
+                        .low_slots = (uint32_t)q4_bitcache_active_slots_for_layer(_cache, _cacheSlots[L]),
                         .zero_from_slot = zeroFromSlot,
                         .route_stride = routeStride,
                         .clear_batch_grids = hasBatchGrids ? 1u : 0u,
@@ -2405,8 +2416,14 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                             }
                         }
 
-                        const size_t pinnedByUser = (size_t)_pinLayerCount * ExpertCount;
-                        const size_t availSlots = _activeSlots > pinnedByUser ? _activeSlots - pinnedByUser : 0;
+                        const uint32_t layerSlot = _cacheSlots[layer];
+                        const uint32_t layerPool = q4_bitcache_layer_pool(_cache, layerSlot);
+                        size_t pinnedLayersInPool = 0;
+                        for (uint32_t pl = 0; pl < _pinLayerCount; ++pl)
+                            if (q4_bitcache_layer_pool(_cache, _cacheSlots[pl]) == layerPool) ++pinnedLayersInPool;
+                        const size_t pinnedByUser = pinnedLayersInPool * ExpertCount;
+                        const size_t poolActive = q4_bitcache_active_slots_for_layer(_cache, layerSlot);
+                        const size_t availSlots = poolActive > pinnedByUser ? poolActive - pinnedByUser : 0;
                         uint32_t maxG = (uint32_t)MIN((size_t)StreamPrefillMaxExperts, availSlots / 2);
                         const BOOL doubleBuffer = maxG >= 1;
                         if (!doubleBuffer) maxG = 1;
@@ -2421,9 +2438,9 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                         }
                         const size_t workSlots = doubleBuffer ? (size_t)2 * maxG : (size_t)maxG;
                         const size_t keepBudget = availSlots > workSlots ? availSlots - workSlots : availSlots;
-                        const size_t kKeep = keepBudget / _layerCount;
+                        const uint32_t poolLayers = q4_bitcache_pool_layers_for_layer(_cache, layerSlot);
+                        const size_t kKeep = poolLayers ? keepBudget / poolLayers : 0;
                         if (kKeep >= activeCount) {
-                            for (uint32_t i = 0; i < activeCount; ++i) keepExpert[activeFreq[i].expert] = true;
                         } else if (kKeep > 0) {
                             qsort(activeFreq, activeCount, sizeof(stream_expert_freq), compare_stream_freq);
                             for (size_t i = 0; i < kKeep; ++i) keepExpert[activeFreq[i].expert] = true;

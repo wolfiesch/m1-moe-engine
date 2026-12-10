@@ -144,8 +144,8 @@ int slab_plan(const q4_slab_options *options, uint64_t stride, uint64_t hi_strid
 int slab_create(const packfmt *pack, id<MTLDevice> device, const q4_slab_options *options,
                 uint64_t stride, uint64_t hi_stride, uint64_t slot_limit, bool no_app_lru,
                 q4_slab **out);
-/* Before the first acquire: equal slot quota per key.layer; every key.layer must be below groups. */
-int slab_set_layer_lru(q4_slab *s, uint32_t groups);
+/* Before the first acquire: equal slot quota across `groups` active layers; every key.layer must be below layer_cap. */
+int slab_set_layer_lru(q4_slab *s, uint32_t layer_cap, uint32_t groups);
 /* Requires slab->lock: whether the key holds a slot in any state. */
 bool slab_has_key_locked(const q4_slab *s, struct expert_key key);
 id<MTLBuffer> slab_alloc_buffer(id<MTLDevice> device, size_t length, int *error);
