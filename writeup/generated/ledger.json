@@ -387,6 +387,62 @@
         "top1": 0.9133,
         "kl_source": "docs/BENCHMARKS.md",
         "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "splash_v180_q4km_16gb",
+        "cap": "16GB",
+        "engine": "splash",
+        "label": "`incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe",
+        "decode_tok_s": {
+          "median": 23.11,
+          "min": 22.18,
+          "max": 23.33
+        },
+        "e2e_tok_s": {
+          "median": 17.66,
+          "min": 16.69,
+          "max": 17.8
+        },
+        "long_ledger_ttft_s": 3.65,
+        "long_ledger_prompt_tok_s": 737,
+        "peak_wired_mib": 19776,
+        "min_avail_mib": 1602,
+        "swap_delta_mib": 0,
+        "p2_s": 0.0,
+        "repeats": "3",
+        "kl": null,
+        "kl_ci95": null,
+        "top1": null,
+        "kl_source": null,
+        "row_source": "out_splash_v180_nvme/cap16g_q4km_gen20_e3072_p512_r{1,2,3}_receipt.json (Splash 1.8.0, clean NVMe)"
+      },
+      {
+        "id": "llamacpp_q4km_moecache_16gb",
+        "cap": "16GB",
+        "engine": "llamacpp",
+        "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`)",
+        "decode_tok_s": {
+          "median": 2.12,
+          "min": 2.11,
+          "max": 2.26
+        },
+        "e2e_tok_s": {
+          "median": 1.3,
+          "min": 1.22,
+          "max": 1.39
+        },
+        "long_ledger_ttft_s": 197.67,
+        "long_ledger_prompt_tok_s": 14,
+        "peak_wired_mib": 15639,
+        "min_avail_mib": 1971,
+        "swap_delta_mib": 20,
+        "p2_s": 1534.4,
+        "repeats": "3",
+        "kl": 0.03676,
+        "kl_ci95": null,
+        "top1": 0.953,
+        "kl_source": "docs/BENCHMARKS.md",
+        "row_source": "cap16g_gen20_cache256_r{1,2,3}_receipt.json (llama.cpp c09e86b)"
       }
     ],
     "failed": [
@@ -699,6 +755,34 @@
         "top1": 0.9133,
         "kl_source": "docs/BENCHMARKS.md",
         "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "llamacpp_q4km_moecache_12gb",
+        "cap": "12GB",
+        "engine": "llamacpp",
+        "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`)",
+        "decode_tok_s": {
+          "median": 1.56,
+          "min": null,
+          "max": null
+        },
+        "e2e_tok_s": {
+          "median": 1.08,
+          "min": null,
+          "max": null
+        },
+        "long_ledger_ttft_s": 196.38,
+        "long_ledger_prompt_tok_s": 14,
+        "peak_wired_mib": 20878,
+        "min_avail_mib": 564,
+        "swap_delta_mib": 1893,
+        "p2_s": 1996.8,
+        "repeats": "1",
+        "kl": 0.03676,
+        "kl_ci95": null,
+        "top1": 0.953,
+        "kl_source": "docs/BENCHMARKS.md",
+        "row_source": "cap12g_gen20_cache2048_r1_receipt.json (llama.cpp c09e86b)"
       }
     ],
     "failed": [

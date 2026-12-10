@@ -16,12 +16,12 @@ import numpy as np
 MAGIC_ROW, MAGIC_DONE = 0x31574F52, 0x454E4F44
 HDR = struct.Struct("<IIII")
 N_VOCAB = 248320
-DEFAULT_BIN = Path("~/m1moe/sprint4-gguf-kl/llama_logit_stream_norepack")
-LLAMA_REPO = Path("~/m1moe/llama.cpp")
-LIB_DIR = Path("~/m1moe/llama.cpp/build/bin")
-PFILE = Path("~/m1moe/udq4-kl.3KSXWU/out/udq4-run/prompts.m1p")
-GOLDEN_DIR = Path("~/m1moe/sprint4-gguf-kl/golden")
-COMBO_NPZ = Path("~/m1moe/sprint4-imatrix/out_combo/final.npz")
+DEFAULT_BIN = Path("~/m1moe/sprint4-gguf-kl/llama_logit_stream_norepack").expanduser()
+LLAMA_REPO = Path("~/m1moe/llama.cpp").expanduser()
+LIB_DIR = Path("~/m1moe/llama.cpp/build/bin").expanduser()
+PFILE = Path("~/m1moe/udq4-kl.3KSXWU/out/udq4-run/prompts.m1p").expanduser()
+GOLDEN_DIR = Path("~/m1moe/sprint4-gguf-kl/golden").expanduser()
+COMBO_NPZ = Path("~/m1moe/sprint4-imatrix/out_combo/final.npz").expanduser()
 
 
 def sha_file(p: Path) -> str:
@@ -105,7 +105,7 @@ def main() -> int:
     ap.add_argument("--threads", type=int, default=16)
     args = ap.parse_args()
 
-    model, out, bin_p, v = Path(args.model), Path(args.out), Path(args.bin), args.variant
+    model, out, bin_p, v = Path(args.model).expanduser(), Path(args.out).expanduser(), Path(args.bin).expanduser(), args.variant
     out.mkdir(parents=True, exist_ok=True)
     lock = json.loads((GOLDEN_DIR / "lock.json").read_text())["prompts"]
     gp = {p["name"]: p for p in json.loads((GOLDEN_DIR / "prompts.json").read_text())["prompts"]}
@@ -226,7 +226,7 @@ def main() -> int:
     print(f"[{v}] DONE rc={rc} pos={len(all_kl_cat)} non_finite={non_finite} "
           f"macro_kl={receipt['macro_kl']:.5f} CI95={[round(x,5) for x in receipt['macro_kl_ci95_seed0_10k']]} "
           f"top1={receipt['top1_macro']*100:.2f}% elapsed={elapsed:.1f}s", flush=True)
-    return 0 if rc == 0 and len(all_kl_cat) == 2442 else 1
+    return 0 if rc == 0 and len(all_kl_cat) == 2442 and non_finite == 0 else 1
 
 
 if __name__ == "__main__":

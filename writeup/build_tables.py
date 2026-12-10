@@ -972,7 +972,7 @@ def main(argv=None) -> int:
         return None if t is None else dict(median=t[0], min=t[1], max=t[2])
 
     def rowjson(x, cap):
-        e = kl_reg[x["kl"]]
+        e = kl_reg.get(x["kl"], dict(kl=None, ci=None, top1=None, src=None))
         return dict(id=x["id"], cap=cap, engine=x["engine"], label=x["label"].replace("**", ""), decode_tok_s=trip(x["dec"]),
                     e2e_tok_s=trip(x["e2e"]), long_ledger_ttft_s=x["ttft"], long_ledger_prompt_tok_s=x.get("ptps"),
                     peak_wired_mib=x["wired"], min_avail_mib=x["avail"], swap_delta_mib=x["swap"], p2_s=x["p2"],
@@ -984,11 +984,11 @@ def main(argv=None) -> int:
         scenario=dict(machine="MacBook Pro Mac16,8, Apple M4 Pro, 24 GB, macOS 26.6.2", model="Qwen4-35B-A3B",
                       protocol="parity-v2-5hz-ctypes", caps={"16GB": "8192 MiB wired balloon", "12GB": "12288 MiB wired balloon"},
                       quality_gate=dict(metric="exact 2,442-position BF16 macro KL", threshold=KL_GATE, bootstrap="10k prompts, seed 0, 95% CI")),
-        cap_16gb=dict(rows=[rowjson(x, "16GB") for x in ROWS_16],
+        cap_16gb=dict(rows=[rowjson(x, "16GB") for x in ROWS_16 + [p for p in pending16 if p["status"] == "filled"]],
                       failed=[dict(id=x["id"], label=x["label"], outcome=x["outcome"], kl=kl_reg[x["kl"]]["kl"], top1=kl_reg[x["kl"]]["top1"]) for x in FAILED_16],
                       pending=[dict(id=x["id"], label=x["label"], state=x["status"], tag=PENDING_TAG if x["status"] == "pending" else None) for x in pending16],
                       frontier=dict(point_estimate=par16, sensitivity_oq4e_kl_0p03357=par16_alt)),
-        cap_12gb=dict(rows=[rowjson(x, "12GB") for x in ROWS_12],
+        cap_12gb=dict(rows=[rowjson(x, "12GB") for x in ROWS_12 + [p for p in pending12 if p["status"] == "filled"]],
                       failed=[dict(id=x["id"], label=x["label"], outcome=x["outcome"], kl=kl_reg[x["kl"]]["kl"], top1=kl_reg[x["kl"]]["top1"]) for x in FAILED_12],
                       pending=[dict(id=x["id"], label=x["label"], state=x["status"], tag=PENDING_TAG if x["status"] == "pending" else None) for x in pending12],
                       frontier=dict(point_estimate=par12)),
