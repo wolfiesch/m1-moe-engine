@@ -162,6 +162,10 @@ id<MTLComputePipelineState> q4_affine_dense_mma_pipeline(id<MTLDevice> device, i
     return mma_pipeline_shape(p) && p.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength ? p : nil;
 }
 
+id<MTLComputePipelineState> q4_affine_decode_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, NSError **error) {
+    return pipeline(device, lib, @"q4_affine_decode_f32", error);
+}
+
 static BOOL span(NSUInteger total, q4_range r, uint64_t required) {
     return r.bytes == required && r.offset <= total && required <= total - r.offset;
 }
@@ -323,6 +327,18 @@ BOOL q4_affine_encode_dense_mma_f32(id<MTLComputeCommandEncoder> enc, id<MTLComp
     if (tokens < 4 || tokens > 8 || !mma_pipeline_shape(p) || p.device != enc.device ||
         ![p.label isEqualToString:dense_mma_function(v.bits)]) return NO;
     return encode(enc,p,DenseMMADispatch,weights,v,input,inputOffset,output,outputOffset,tokens,Q4_DTYPE_F32,Q4_DTYPE_F32);
+}
+
+BOOL q4_affine_encode_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
+                                 id<MTLBuffer> weights, q4_affine_view v, id<MTLBuffer> output, NSUInteger outputOffset) {
+    if (!enc || !p || !weights || !output || !view_valid(weights.length, v) || (v.cols & 7) || (outputOffset & 3) ||
+        outputOffset > output.length || (uint64_t)v.rows * v.cols > (output.length - outputOffset) / sizeof(float)) return NO;
+    [enc setComputePipelineState:p];
+    [enc setBuffer:weights offset:0 atIndex:0];
+    [enc setBuffer:output offset:outputOffset atIndex:1];
+    [enc setBytes:&v length:sizeof v atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(v.cols / 8, v.rows, 1) threadsPerThreadgroup:MTLSizeMake(p.threadExecutionWidth, 1, 1)];
+    return YES;
 }
 
 id<MTLComputePipelineState> q4_affine_gate_up_silu_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, NSError **error) {

@@ -75,6 +75,10 @@ BOOL q4_affine_encode_tail_mma_f32(id<MTLComputeCommandEncoder> enc, id<MTLCompu
  * Pass the pipeline returned for v.bits; NO leaves the encoder untouched.
  * Explicit dispatch does not consult or change the thread-local batch mode. */
 id<MTLComputePipelineState> q4_affine_dense_mma_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, uint32_t bits);
+/* Dense FP32 [rows, cols] copy of a native affine matrix, for callers that apply it with a GEMM. */
+id<MTLComputePipelineState> q4_affine_decode_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, NSError **error);
+BOOL q4_affine_encode_decode_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
+                                 id<MTLBuffer> weights, q4_affine_view v, id<MTLBuffer> output, NSUInteger outputOffset);
 BOOL q4_affine_encode_dense_mma_f32(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
                                     id<MTLBuffer> weights, q4_affine_view v,
                                     id<MTLBuffer> input, NSUInteger inputOffset,

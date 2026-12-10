@@ -140,6 +140,8 @@ typedef struct {
     uint64_t heavy_layer_steps, heavy_token_layer_steps, heavy_candidate_tiles, heavy_replay_tiles;
     uint64_t exact_recovery_tiles, exact_recovery_layer_steps, exact_prefix_replay_tiles;
     uint64_t stream_prefill_chunks, stream_prefill_tokens, stream_prefill_batches;
+    uint64_t stream_phase1_gpu_ns, stream_phase1_host_ns; /* attention + router + shared expert, one buffer per layer */
+    uint64_t stream_route_host_ns, stream_batch_host_ns;  /* CPU route grouping; routed expert batches incl. their reads */
     uint64_t split_rank_routes[Q4_ROUTER_K], split_rank_misses[Q4_ROUTER_K], split_rank_midpoints[Q4_ROUTER_K];
     uint64_t gpu_range_ticks[Q4_DECODE_RANGES], gpu_range_samples[Q4_DECODE_RANGES];
     BOOL gpu_ranges_available;
@@ -167,6 +169,8 @@ typedef struct {
     BOOL committed;
     const moe_split_verdict *verdicts;
 } q4_decoder_route_trace;
+
+@class Q4DenseAffine;
 
 /* Native 40-layer target. Resident exact weights are the default. One
  * active sequence, synchronous tile boundaries. Resident mode does not
@@ -201,6 +205,10 @@ typedef struct {
 - (BOOL)getLo2SeedStartup:(q4_decoder_seed_startup *)out;
 /* Opt-in expert access trace (borrowed, NULL clears). Exact-recovery tiles only; the default path is unchanged. */
 - (void)setExpertTrace:(q4_xtrace *)trace;
+/* Opt-in (nil clears): streaming-prefill attention projections on long chunks run as dense FP32 GEMMs through
+ * this object, which holds private GPU memory for one layer's matrices once used. Sums are reassociated
+ * relative to the tile kernels. Set between turns only. */
+- (void)setPrefillDense:(Q4DenseAffine *)dense;
 /* Pressure adaptation (options.pressureAdapt). The cache is resized only at the top of a tile, where no
  * command buffer is in flight and no slot is leased. nil / no-ops when adaptation is off. */
 - (void)resetPressureClock;

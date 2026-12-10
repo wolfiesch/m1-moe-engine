@@ -12,6 +12,7 @@ typedef struct {
 
 #ifndef __METAL_VERSION__
 #import <Metal/Metal.h>
+@class Q4DenseAffine;
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -93,6 +94,16 @@ typedef NS_ENUM(NSUInteger, Q4DeltaNetStage) {
             prefixLog:(id<MTLBuffer>)prefixLog prefixOffset:(NSUInteger)prefixOffset
                 state:(id<MTLBuffer>)state
                  keep:(q4_u32)keep;
+
+/* Prefill variant for wide tiles: the same computation with qkv, z and out applied as GEMMs through dense,
+ * so their sums are reassociated relative to encode:. Opens and closes its own encoders on the command
+ * buffer; the caller has none open. */
+- (BOOL)encodeWide:(id<MTLCommandBuffer>)commandBuffer dense:(Q4DenseAffine *)dense
+           weights:(const q4_deltanet_weights *)weights
+             input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
+            output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
+             state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)workspace
+            tokens:(q4_u32)tokens;
 @end
 
 NS_ASSUME_NONNULL_END

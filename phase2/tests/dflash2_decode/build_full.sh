@@ -46,7 +46,7 @@ if ((timing)); then
     python3 phase2/tests/dflash2_decode/timing_sources.py "$repo" "$d/timed"
     driver_flags=(-DM1MOE_ORDERED_TIMING)
 fi
-sources=("${host[@]}" src/runtime/{decoder,bind,edges,txn,mtp_decode,dflash2_decode}.m src/draft/dflash2.m src/draft/dflash2_weights.m src/draft/spec_{verify,state,loop}.c
+sources=("${host[@]}" src/kernels/dense_affine.m src/runtime/{decoder,bind,edges,txn,mtp_decode,dflash2_decode}.m src/draft/dflash2.m src/draft/dflash2_weights.m src/draft/spec_{verify,state,loop}.c
          src/layer.m src/engram.c src/packfmt/{internal,packfmt,bitplanes}.c src/cache/{slab.m,bitcache.m,budget.c,pressure.m,pressure_policy.c,xtrace.c})
 objects=()
 for src in "${sources[@]}"; do
@@ -56,5 +56,5 @@ for src in "${sources[@]}"; do
     xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE= -fobjc-arc -O2 -Wall -Wextra -Werror \
         -iquote "$repo/${src%/*}" -c "$input" -o "$obj"
 done
-xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework Metal -lz -lm \
+xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework Metal -framework MetalPerformanceShaders -lz -lm \
     "${objects[@]}" phase2/tests/dflash2_decode/dflash2_run.m "${driver_flags[@]}" -o "$out/dflash2_run"

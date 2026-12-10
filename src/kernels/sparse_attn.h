@@ -95,6 +95,15 @@ BOOL q4_sparse_attn_encode_with_scratch(Q4SparseAttention *attn, Q4SparseAttenti
                                         q4_u32 first_token, q4_u32 tokens,
                                         id<MTLBuffer> input, NSUInteger input_offset,
                                         id<MTLBuffer> output, NSUInteger output_offset, NSError **error);
+@class Q4DenseAffine;
+/* Same as encode_with_scratch for wide prefill tiles: the q/gate and output projections run as GEMMs
+ * through dense, so their sums are reassociated. Opens and closes its own encoders; the caller has none
+ * open on command. */
+BOOL q4_sparse_attn_encode_wide(Q4SparseAttention *attn, Q4SparseAttentionCache *cache,
+                                Q4SparseAttentionScratch *scratch, Q4DenseAffine *dense,
+                                id<MTLCommandBuffer> command, q4_u32 first_token, q4_u32 tokens,
+                                id<MTLBuffer> input, NSUInteger input_offset,
+                                id<MTLBuffer> output, NSUInteger output_offset, NSError **error);
 
 enum { Q4_SPARSE_ATTN_SPECULATION_MAX = 8 };
 
