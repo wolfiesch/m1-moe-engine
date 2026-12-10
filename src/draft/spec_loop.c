@@ -167,6 +167,10 @@ int sd_decode(const sd_decode_args *a, sd_decode_result *res) {
             const double miss = a->round_miss_ratio ? a->round_miss_ratio(a->target->ctx) : -1.0;
             const int have_miss = miss >= 0.0 && miss <= 1.0;
             if (have_miss) ewma_miss = ewma_miss < 0.0 ? miss : (0.3 * miss + 0.7 * ewma_miss);
+            const int miss_pressure = ewma_miss >= 0.35;
+            /* A hot split cache can afford a wider verify after a rejected draft.
+             * Without a current demand sample, retain the acceptance-only policy. */
+            const int allow_b1 = !have_miss || miss_pressure;
             if (v.drafted) {
                 const double acc = (double)v.matched / (double)v.drafted;
                 ewma_acc = ewma_acc < 0.0 ? acc : (0.3 * acc + 0.7 * ewma_acc);
@@ -176,23 +180,23 @@ int sd_decode(const sd_decode_args *a, sd_decode_result *res) {
                 res->stats.adaptive_b1_rounds++;
             } else if (k && probe) {
                 res->stats.adaptive_probe_rounds++;
-                if (v.matched) {
+                if (v.matched || !allow_b1) {
                     probe = 0; zeros = 0; res->stats.adaptive_reenables++;
-                    if (ewma_miss >= 0.35 && k_half > 0) { half_k = 1; half_good = 0; }
+                    if (have_miss && miss_pressure && k_half > 0) { half_k = 1; half_good = 0; }
                 } else {
                     cooldown = 3; res->stats.adaptive_fallbacks++;
                 }
             } else if (v.drafted) {
                 if (use_half) res->stats.adaptive_half_rounds++;
                 int fell_back = 0;
-                if (v.matched) zeros = 0;
+                if (v.matched || !allow_b1) zeros = 0;
                 else if (++zeros == 2) {
                     cooldown = 3; probe = 1; half_k = 0; half_good = 0;
                     res->stats.adaptive_fallbacks++;
                     fell_back = 1;
                 }
                 if (!fell_back && have_miss && ewma_acc >= 0.0) {
-                    if (ewma_miss >= 0.35 && ewma_acc < 0.55) {
+                    if (miss_pressure && ewma_acc < 0.55) {
                         if (!half_k && k_half > 0) {
                             half_k = 1;
                             half_good = 0;

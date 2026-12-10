@@ -476,7 +476,53 @@ static int toy_propose_match1(void *ctx, int32_t pending, uint32_t max_k,
     return rc;
 }
 
+static int toy_propose_reject_first(void *ctx, int32_t pending, uint32_t max_k,
+                                                                        int32_t *out, uint32_t *out_n,
+                                                                        uint32_t *consumed) {
+    int rc = toy_propose(ctx, pending, max_k, out, out_n, consumed);
+    if (rc == 0 && *out_n)
+        out[0] = (out[0] + 1) % TOY_V;
+    return rc;
+}
+
 static void test_adaptive_miss_ratio(void) {
+    /* A rejected first draft makes the width policy observable without changing
+      * the committed sequence. Two misses under pressure enter cooldown; if
+      * the cache cools during it, a failed probe must not renew it. */
+    static const struct {
+        double first, rest;
+        unsigned fallbacks, b1, probes;
+    } streaks[] = {
+            {0.05, 0.05, 0, 0, 0}, /* cheap verifies */
+            {0.40, 0.40, 2, 5, 1}, /* expensive verifies, failed probe */
+            {0.40, 0.00, 1, 3, 1}, /* expensive entry, cheap failed probe */
+            {-1.0, -1.0, 2, 5, 1}, /* no telemetry: acceptance-only */
+    };
+    for (size_t i = 0; i < sizeof streaks / sizeof *streaks; i++) {
+        cfg_t c = {4, 0, 0, 1, 9, 128, 4, 0, 0, 11};
+        rig_t g;
+        CHECK_EQ(rig_init(&g, &c), 0);
+        g.draft.propose = toy_propose_reject_first;
+        g_miss = (miss_ctx_t){
+                .miss_schedule = {streaks[i].first, streaks[i].first, streaks[i].rest},
+                .count = 3};
+        sd_limits lim = make_limits(&c);
+        ref_t ref;
+        ref_generate(g.prompt, c.n_prompt, &lim, &ref);
+        int32_t out[MAX_TOK];
+        sd_decode_args a = rig_args(&g, &c, out, c.max_new);
+        a.adaptive_k = 1;
+        a.round_miss_ratio = global_miss_cb;
+        sd_decode_result res;
+        CHECK_EQ(sd_decode(&a, &res), SD_OK);
+        CHECK_EQ(res.n_tokens, ref.n);
+        CHECK(memcmp(out, ref.tokens, ref.n * sizeof *out) == 0);
+        CHECK_EQ(res.stats.matched, 0);
+        CHECK_EQ(res.stats.adaptive_fallbacks, streaks[i].fallbacks);
+        CHECK_EQ(res.stats.adaptive_b1_rounds, streaks[i].b1);
+        CHECK_EQ(res.stats.adaptive_probe_rounds, streaks[i].probes);
+        rig_destroy(&g);
+    }
     /* Scenario 1: high miss (>=0.35) + low acceptance (<0.55, non-zero so no 2-zero streak)
      * steps K=4 -> K/2=2, then recovers to K=4 once miss drops below 0.30. */
     {
