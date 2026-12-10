@@ -30,5 +30,7 @@ typedef struct { __unsafe_unretained id<MTLBuffer> weights; q4_affine_view view;
                 output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset tokens:(NSUInteger)tokens;
 
 - (void)invalidate;
+/* Drops the expanded FP32 scratch buffer and clears slots so idle decode does not hold prefill GPU memory. */
+- (void)releaseBuffers;
 @end
 #endif

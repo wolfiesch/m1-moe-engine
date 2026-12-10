@@ -2164,6 +2164,8 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
         }
         return YES;
     } @finally {
+        [_prefillDense releaseBuffers];
+        [_prefillDenseExperts releaseBuffers];
         q4_affine_set_batch_enabled(previousBatch);
         q4_affine_set_dense_mma_enabled(previousDense);
         q4_affine_set_b1_scope(previousB1);
