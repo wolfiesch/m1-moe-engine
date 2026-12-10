@@ -689,7 +689,14 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
 - (void)flushPressure { [_pressure flush]; }
 - (NSDictionary *)pressureReport { return [_pressure report]; }
 - (BOOL)usesCalibratedMidpointGain { return _calibratedMidpoint; }
-- (uint32_t)prefillTileLimit { return _tileLimit; }
+- (BOOL)selfSpecDraftEnabled {
+    return _options.expertMode == Q4DecoderExpertSplitExact && _options.enableSelfSpecDraft;
+}
+- (BOOL)selfSpecInMemoryDraft { return _options.selfSpecInMemoryDraft; }
+- (void)setSelfSpecInMemoryDraft:(BOOL)enabled {
+    if (!_inSelfSpecDraft) _options.selfSpecInMemoryDraft = enabled;
+}
+- (uint32_t)prefillTileLimit { return _tileLimit ?: _configuredTileLimit; }
 - (BOOL)streamPrefillEligible {
     return _options.expertMode == Q4DecoderExpertSplitExact && _options.forceExactSplit &&
            !_options.noStreamPrefill && !_xtrace;

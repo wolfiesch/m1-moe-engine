@@ -19,6 +19,7 @@
  * draft identity is the pack's full target identity (repo@revision#config_sha256). Otherwise the runner's identity
  * check refuses the pair. The checkpoint hash must equal the pinned DFLASH2_SOURCE_SHA256. */
 #import "../../../src/runtime/dflash2_decode.h"
+#import "../../../src/runtime/self_spec_decode.h"
 #import "../../../src/draft/dflash2.h"
 #import "../../../src/draft/spec_verify.h"
 #import "../../../src/kernels/dense_affine.h"
@@ -238,6 +239,41 @@ static NSDictionary *stats_dict(const Q4DFlash2Stats *s) {
              @"fused_calls": @(s->fused_calls), @"fused_s": @(s->fused_s), @"prefill_context_s": @(s->prefill_context_s)};
 }
 
+static NSDictionary *self_spec_plan_dict(const q4_self_spec_plan *p, Q4SelfSpecPolicy policy, uint32_t slots) {
+    return @{@"policy": @(q4_self_spec_policy_name(policy)),
+             @"regime": @(q4_self_spec_regime_name(p->regime)),
+             @"split_low_slots": @(slots),
+             @"in_memory_draft": @(p->in_memory_draft),
+             @"adaptive_k": @(p->adaptive_k),
+             @"min_k": @(p->min_k),
+             @"init_k": @(p->init_k),
+             @"max_k": @(p->max_k),
+             @"lookahead": @(p->lookahead),
+             @"draft_top_k": @(p->draft_top_k)};
+}
+
+static NSDictionary *self_spec_stats_dict(const Q4SelfSpecStats *s, Q4SelfSpecPolicy policy) {
+    return @{@"stop": @(s->stop), @"n_tokens": @(s->n_tokens), @"rounds": @(s->rounds),
+             @"drafted": @(s->drafted), @"matched": @(s->matched), @"emitted": @(s->emitted),
+             @"verified_inputs": @(s->verified_inputs), @"matched_hist": hist_array(s->matched_hist),
+             @"no_draft_rounds": @(s->no_draft_rounds),
+             @"target_prefill_passes": @(s->target_prefill_passes),
+             @"target_decode_passes": @(s->target_decode_passes),
+             @"target_replay_rounds": @(s->target_replay_rounds),
+             @"bg_prefetch_pread_calls": @(s->bg_prefetch_pread_calls),
+             @"bg_prefetch_pread_bytes": @(s->bg_prefetch_pread_bytes),
+             @"draft_routes_submitted": @(s->draft_routes_submitted),
+             @"draft_routes_ready_hits": @(s->draft_routes_ready_hits),
+             @"sync_miss_pread_calls": @(s->sync_miss_pread_calls),
+             @"sync_miss_pread_bytes": @(s->sync_miss_pread_bytes),
+             @"sync_miss_promoted": @(s->sync_miss_promoted),
+             @"bg_drain_wait_ms": @(s->bg_drain_wait_ns * 1e-6),
+             @"sync_miss_wait_ms": @(s->sync_miss_wait_ns * 1e-6),
+             @"prefill_s": @(s->prefill_s), @"decode_s": @(s->decode_s),
+             @"draft_s": @(s->draft_s), @"verify_s": @(s->verify_s), @"resolve_s": @(s->resolve_s),
+             @"plan": self_spec_plan_dict(&s->plan, policy, s->split_low_slots)};
+}
+
 static int64_t first_divergence(const uint32_t *a, uint64_t na, const uint32_t *b, uint64_t nb) {
     uint64_t n = MIN(na, nb); for (uint64_t i = 0; i < n; ++i) if (a[i] != b[i]) return (int64_t)i;
     return na == nb ? -1 : (int64_t)n;
@@ -407,8 +443,9 @@ static void trace_finish(NSMutableDictionary *root, Q4Decoder *decoder, q4_xtrac
 }
 
 static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4SpecOptions o,
-                              BOOL profile, BOOL timed, Q4Decoder *decoder, Q4SpecRunner *plain,
-                              Q4DFlash2Runner *spec, NSError **error) {
+                              Q4SelfSpecOptions sso, BOOL profile, BOOL timed, Q4Decoder *decoder,
+                              Q4SpecRunner *plain, Q4DFlash2Runner *spec, Q4SelfSpecRunner *selfSpecRunner,
+                              NSError **error) {
     const uint32_t count = (uint32_t)ids.count;
     uint32_t *prompt = malloc(count * sizeof *prompt);
     uint32_t *tokens = malloc(o.max_new * sizeof *tokens);
@@ -418,9 +455,11 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
         return nil;
     }
     for (uint32_t i=0; i<count; ++i) prompt[i] = [ids[i] unsignedIntValue];
+    const BOOL isSelfSpec = [mode isEqualToString:@"self-spec"];
     const BOOL speculative = [mode isEqualToString:@"spec"] && !(o.causalTarget && o.adaptiveK);
-    Q4SpecStats ps;
-    Q4DFlash2Stats ss;
+    Q4SpecStats ps = {0};
+    Q4DFlash2Stats ss = {0};
+    Q4SelfSpecStats sss = {0};
     if (profile) [decoder clearStepProfile];
     double load = 0;
     getloadavg(&load,1);
@@ -433,7 +472,8 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
 #endif
     KernelIOSnap k0 = snap_kernel_io();
     const uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    const BOOL ok = speculative ? [spec generate:prompt count:count options:o output:tokens stats:&ss error:error]
+    const BOOL ok = isSelfSpec ? [selfSpecRunner generate:prompt count:count options:sso output:tokens stats:&sss error:error]
+                  : speculative ? [spec generate:prompt count:count options:o output:tokens stats:&ss error:error]
                                 : [plain generatePlain:prompt count:count options:o output:tokens stats:&ps error:error];
     const uint64_t end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     KernelIOSnap k1 = snap_kernel_io();
@@ -443,17 +483,18 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
     const double wall = (end - begin) * 1e-9;
     free(prompt);
     if (!ok) { free(tokens); return nil; }
-    const uint64_t n = speculative ? ss.n_tokens : ps.n_tokens;
-    const int stop = speculative ? ss.stop : ps.stop;
+    const uint64_t n = isSelfSpec ? sss.n_tokens : (speculative ? ss.n_tokens : ps.n_tokens);
+    const int stop = isSelfSpec ? sss.stop : (speculative ? ss.stop : ps.stop);
     NSMutableDictionary *record = [@{@"prompt":name, @"prompt_tokens":@(count), @"repeat":@0, @"mode":mode,
-        @"k":@(speculative ? o.k : 0), @"loadavg1":@(load), @"turn_wall_s":@(wall),
-        @"first_token_ready_s":@(speculative ? ss.prefill_s : ps.prefill_s),
+        @"k":@(isSelfSpec ? sss.plan.max_k : (speculative ? o.k : 0)), @"loadavg1":@(load), @"turn_wall_s":@(wall),
+        @"first_token_ready_s":@(isSelfSpec ? sss.prefill_s : (speculative ? ss.prefill_s : ps.prefill_s)),
         @"target_profile":target_profile(decoder,profile),
         @"prefill_target_profile":target_prefill_profile(decoder,profile),
         @"decode_target_profile":target_decode_profile(decoder,profile),
         @"tokens":u32_array(tokens,n),
-        @"stats":speculative ? stats_dict(&ss) : plain_stats_dict(&ps),
+        @"stats":isSelfSpec ? self_spec_stats_dict(&sss, sso.policy) : (speculative ? stats_dict(&ss) : plain_stats_dict(&ps)),
         @"eos_token_id":stop == SD_STOP_EOS && n ? @(tokens[n-1]) : NSNull.null} mutableCopy];
+    if (isSelfSpec) record[@"self_spec_plan"] = self_spec_plan_dict(&sss.plan, sso.policy, sss.split_low_slots);
     if (k0.ok && k1.ok) {
         record[@"kernel_io"] = @{
             @"diskio_bytesread_delta": @(k1.ri.ri_diskio_bytesread >= k0.ri.ri_diskio_bytesread ? k1.ri.ri_diskio_bytesread - k0.ri.ri_diskio_bytesread : 0),
@@ -467,9 +508,12 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
     }
 #ifdef M1MOE_ORDERED_TIMING
     if (timed) {
-        const uint64_t cycles = speculative ?
-            (o.causalTarget ? ss.target_decode_passes : ss.rounds) : ps.target_decode_passes;
-        const uint32_t perBatch = speculative && !o.causalTarget ? 1 + o.k : 1;
+        const uint64_t cycles = isSelfSpec
+            ? (sss.plan.regime == Q4SelfSpecRegimePlain ? sss.target_decode_passes : sss.rounds)
+            : (speculative ? (o.causalTarget ? ss.target_decode_passes : ss.rounds) : ps.target_decode_passes);
+        const uint32_t perBatch = isSelfSpec
+            ? (sss.plan.regime == Q4SelfSpecRegimePlain ? 1 : (1 + sss.plan.max_k))
+            : (speculative && !o.causalTarget ? 1 + o.k : 1);
         BOOL valid = n <= o.max_new && cycles < n &&
             ((stop == SD_STOP_LENGTH && n == o.max_new) ||
              (stop == SD_STOP_EOS && n && o.n_eos && sd_is_eos(&(sd_limits){.eos=o.eos,.n_eos=o.n_eos}, (int32_t)tokens[n-1])));
@@ -491,7 +535,8 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
     (void)timed;
 #endif
     free(tokens);
-    if (speculative && o.trace) record[@"rounds_trace"] = [spec.roundTrace copy];
+    if (isSelfSpec && sso.trace) record[@"rounds_trace"] = [selfSpecRunner.roundTrace copy];
+    else if (speculative && o.trace) record[@"rounds_trace"] = [spec.roundTrace copy];
     return record;
 }
 
@@ -522,6 +567,13 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
      * prefill finishes). Default ON only on >=16 GiB hosts when unbudgeted or split budget >= 8 GiB. */
     int densePrefillOpt = -1; /* -1 = auto, 0 = force off, 1 = force on */
     BOOL autoStateReserve = NO;
+    BOOL kSet = NO;
+    BOOL selfSpecFlag = NO;
+    Q4SelfSpecPolicy selfSpecPolicy = Q4SelfSpecPolicyAuto;
+    uint32_t selfSpecMinK = 0;
+    int32_t selfSpecAdaptive = -1;
+    int32_t selfSpecLookahead = -1;
+    BOOL selfSpecSub = NO;
     for (int i = 4; i < argc; ++i) {
         const char *a = argv[i]; BOOL more = i + 1 < argc;
         if (!strcmp(a, "--trace")) trace = YES;
@@ -580,15 +632,49 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--adaptive-k")) adaptiveK = YES;
         else if (!strcmp(a, "--arm") && more && !arm) {
             arm = @(argv[++i]);
-            if (!([arm isEqualToString:@"plain"] || [arm isEqualToString:@"spec"]))
-                return die(@"--arm requires plain or spec");
+            if (!([arm isEqualToString:@"plain"] || [arm isEqualToString:@"spec"] || [arm isEqualToString:@"self-spec"]))
+                return die(@"--arm requires plain, spec, or self-spec");
         }
         else if (!strcmp(a, "--ordered-turns") && more && !turnFile) turnFile = @(argv[++i]);
         else if (!strcmp(a, "--cold-first-turn") && more && !coldMode) {
             coldMode = @(argv[++i]);
-            if (!([coldMode isEqualToString:@"plain"] || [coldMode isEqualToString:@"spec"]))
-                return die(@"--cold-first-turn requires plain or spec");
+            if (!([coldMode isEqualToString:@"plain"] || [coldMode isEqualToString:@"spec"] || [coldMode isEqualToString:@"self-spec"]))
+                return die(@"--cold-first-turn requires plain, spec, or self-spec");
             profileTarget = YES;
+        }
+        else if (!strcmp(a, "--self-spec")) selfSpecFlag = YES;
+        else if (!strcmp(a, "--self-spec-policy") && more) {
+            const char *pol = argv[++i];
+            if (!strcmp(pol, "auto")) selfSpecPolicy = Q4SelfSpecPolicyAuto;
+            else if (!strcmp(pol, "plain")) selfSpecPolicy = Q4SelfSpecPolicyPlain;
+            else if (!strcmp(pol, "pure2")) selfSpecPolicy = Q4SelfSpecPolicyPure2;
+            else if (!strcmp(pol, "inmem")) selfSpecPolicy = Q4SelfSpecPolicyInMemory;
+            else return die(@"--self-spec-policy requires auto, plain, pure2, or inmem");
+            selfSpecSub = YES;
+        }
+        else if (!strcmp(a, "--self-spec-lookahead") && more) {
+            char *end = NULL; long la = strtol(argv[++i], &end, 10);
+            if (!end || *end || la < 0 || la > (long)Q4_DECODER_LAYERS)
+                return die(@"--self-spec-lookahead must be 0..40");
+            selfSpecLookahead = (int32_t)la; selfSpecSub = YES;
+        }
+        else if (!strcmp(a, "--self-spec-min-k") && more) {
+            char *end = NULL; long mk = strtol(argv[++i], &end, 10);
+            if (!end || *end || mk < 1 || mk > Q4_SPEC_MAX_DRAFT)
+                return die(@"--self-spec-min-k must be 1..7");
+            selfSpecMinK = (uint32_t)mk; selfSpecSub = YES;
+        }
+        else if (!strcmp(a, "--self-spec-no-adaptive")) { selfSpecAdaptive = 0; selfSpecSub = YES; }
+        else if (!strcmp(a, "--self-spec-draft-topk") && more) {
+            char *end = NULL; long tk = strtol(argv[++i], &end, 10);
+            if (!end || *end || tk < 1 || tk > Q4_ROUTER_K)
+                return die(@"--self-spec-draft-topk must be 1..8");
+            targetOptions.selfSpecDraftTopK = (uint32_t)tk; selfSpecSub = YES;
+        }
+        else if (!strcmp(a, "--self-spec-gain") && more) {
+            char *end = NULL; double g = strtod(argv[++i], &end);
+            if (!end || *end || !(g >= 0.0)) return die(@"--self-spec-gain must be >= 0");
+            targetOptions.selfSpecDraftMidpointGain = (float)g; selfSpecSub = YES;
         }
         else if (!strcmp(a, "--target-legacy-midpoint-gain")) targetOptions.legacyMidpointGain = YES;
         else if (!strcmp(a, "--target-deferred")) targetOptions.deferredEngram = YES;
@@ -674,7 +760,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         }
         else if (!strcmp(a, "--prompts") && more) promptsArg = [NSString stringWithUTF8String:argv[++i]];
         else if (!strcmp(a, "--prompt-file") && more) promptFile = [NSString stringWithUTF8String:argv[++i]];
-        else if (!strcmp(a, "--k") && more) kArg = [NSString stringWithUTF8String:argv[++i]];
+        else if (!strcmp(a, "--k") && more) { kArg = [NSString stringWithUTF8String:argv[++i]]; kSet = YES; }
         else if (!strcmp(a, "--eos") && more) eosArg = [NSString stringWithUTF8String:argv[++i]];
         else if (!strcmp(a, "--max-new") && more) { maxNew = strtol(argv[++i], NULL, 10); maxNewSet = YES; }
         else if (!strcmp(a, "--repeats") && more) repeats = strtol(argv[++i], NULL, 10);
@@ -747,8 +833,21 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     NSError *err = nil;
     NSString *dir = NSBundle.mainBundle.executableURL.URLByDeletingLastPathComponent.path;
     if (arm && ks.count != 1) return die(@"--arm requires one k");
+    const BOOL selfSpecMode = [arm isEqualToString:@"self-spec"] || [coldMode isEqualToString:@"self-spec"] || selfSpecFlag;
+    if (selfSpecFlag && (arm || coldMode))
+        return die(@"Use --arm self-spec or --cold-first-turn self-spec instead of combining --self-spec");
+    if (selfSpecSub && !selfSpecMode)
+        return die(@"--self-spec-* options require --arm self-spec, --cold-first-turn self-spec, or --self-spec");
+    if (selfSpecMode && (draftPacked || draftBatchHead || draftScalarHead || draftHeadAudit || targetOptions.commitOnlyLo2))
+        return die(@"Self-speculation cannot be combined with DFlash2 draft options or --target-commit-only-lo2");
+    const BOOL selfSpecNeedDraft = selfSpecMode && selfSpecPolicy != Q4SelfSpecPolicyPlain;
+    if (selfSpecNeedDraft && targetOptions.expertMode == Q4DecoderExpertSplitExact &&
+        !targetOptions.wholeExpertLRU && !targetOptions.noAppLRU) {
+        targetOptions.enableSelfSpecDraft = YES;
+        targetOptions.forceExactSplit = YES;
+    }
     const BOOL adaptivePlain = targetOptions.commitOnlyLo2 && adaptiveK;
-    const BOOL loadDraft = ![arm isEqualToString:@"plain"] && !(adaptivePlain && (arm || coldMode));
+    const BOOL loadDraft = !selfSpecMode && ![arm isEqualToString:@"plain"] && !(adaptivePlain && (arm || coldMode));
     if (turnFile && loadDraft && (ks.firstObject.unsignedIntValue < 1 || ks.firstObject.unsignedIntValue > Q4_SPEC_MAX_DRAFT))
         return die(@"--ordered-turns spec requires --k 1..7");
     NSDictionary *cfgRoot = json_file([dir stringByAppendingPathComponent:@"config.json"], &err), *cfg = cfgRoot[@"text_config"];
@@ -831,7 +930,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     uint64_t draftReserve = 0;
     /* Prefix checkpoints are written only by speculative verify tiles; without a draft the arena is never
      * allocated, so charging it to the split budget would only shrink the expert slab. */
-    if (!loadDraft) targetOptions.prefixCommit = NO;
+    if (!loadDraft && !selfSpecNeedDraft) targetOptions.prefixCommit = NO;
     if (splitDir && (loadDraft || targetOptions.commitOnlyLo2)) {
         NSString *payload = draftPacked ? [draftPacked stringByAppendingPathComponent:@"weights.bin"] :
                                           [dfDir stringByAppendingPathComponent:@"model.safetensors"];
@@ -912,7 +1011,21 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         runner.trellisDumpPath = dumpTrellis;
     }
     runner.combinedRoundAppend = !draftNoFusedRound;
-    Q4SpecRunner *plainRunner = ![arm isEqualToString:@"spec"] || adaptivePlain ? [[Q4SpecRunner alloc] initWithTarget:dec draft:nil
+    Q4SelfSpecRunner *selfSpecRunner = selfSpecMode ? [[Q4SelfSpecRunner alloc] initWithTarget:dec] : nil;
+    Q4SelfSpecOptions baseSelfSpecOpts = Q4SelfSpecOptionsDefault((uint32_t)maxNew);
+    baseSelfSpecOpts.policy = selfSpecPolicy;
+    baseSelfSpecOpts.eos = nEos ? eosIds : NULL;
+    baseSelfSpecOpts.n_eos = nEos;
+    baseSelfSpecOpts.k_override = kSet ? ks.firstObject.unsignedIntValue : 0;
+    baseSelfSpecOpts.min_k_override = selfSpecMinK;
+    baseSelfSpecOpts.adaptive_override = selfSpecAdaptive >= 0 ? selfSpecAdaptive : (adaptiveK ? 1 : -1);
+    baseSelfSpecOpts.lookahead_override = selfSpecLookahead;
+    baseSelfSpecOpts.trace = trace;
+    q4_self_spec_plan selfSpecInitPlan = {0};
+    uint32_t selfSpecInitSlots = 0;
+    if (selfSpecRunner && ![selfSpecRunner resolvePlanForOptions:baseSelfSpecOpts plan:&selfSpecInitPlan slots:&selfSpecInitSlots error:&err])
+        return die(err.localizedDescription ?: @"Self-spec plan resolution failed");
+    Q4SpecRunner *plainRunner = (![arm isEqualToString:@"spec"] && ![arm isEqualToString:@"self-spec"]) || adaptivePlain ? [[Q4SpecRunner alloc] initWithTarget:dec draft:nil
         targetIdentity:tid draftIdentity:did draftName:@"none (plain greedy)" artifactSHA256:df.weightPayloadSHA256 ?: @DFLASH2_SOURCE_SHA256] : nil;
 
     NSMutableDictionary *root = [@{
@@ -968,6 +1081,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     } mutableCopy];
     NSMutableArray *runs = [NSMutableArray array], *warm = [NSMutableArray array];
     root[@"runs"] = runs; root[@"warmup"] = warm;
+    if (selfSpecMode) root[@"self_spec_plan"] = self_spec_plan_dict(&selfSpecInitPlan, baseSelfSpecOpts.policy, selfSpecInitSlots);
     if (adaptiveK || targetOptions.commitOnlyLo2) {
         const BOOL requestedSpec = ![arm isEqualToString:@"plain"] && ![coldMode isEqualToString:@"plain"];
         const BOOL runsSpec = requestedSpec && !adaptivePlain;
@@ -990,7 +1104,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (arm) {
         root[@"arm"] = @{@"mode":arm, @"pid":@(getpid()), @"processes":@1, @"warmup_runs":@0,
             @"ordered_replay":@(turnFile != nil),
-            @"max_decode_batch":@(loadDraft && !targetOptions.commitOnlyLo2 ? 1 + ks.firstObject.unsignedIntValue : 1),
+            @"max_decode_batch":@(selfSpecMode ? (selfSpecInitPlan.regime == Q4SelfSpecRegimePlain ? 1 : 1 + selfSpecInitPlan.max_k)
+                                               : (loadDraft && !targetOptions.commitOnlyLo2 ? 1 + ks.firstObject.unsignedIntValue : 1)),
             @"sequence":@"fresh target sequence each request; DFlash2 resets context; no cross-request prompt prefix or KV reuse",
             @"cache":targetOptions.noAppLRU ? @"resident hi2; lo2 retained only in flight; OS file cache not purged" :
                      targetOptions.wholeExpertLRU ? @"one process across requests; whole hi2+lo2 expert LRU retained; OS file cache not purged" :
@@ -1012,7 +1127,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             const q4_xtrace_stats traceBefore = q4_xtrace_get_stats(xtrace);
             if (xtrace) q4_xtrace_turn(xtrace, (uint32_t)runs.count, (uint32_t)inputIDs.count);
             proof.checkpointTurn = runs.count;
-            NSDictionary *record = arm_turn(arm,name,inputIDs,o,profileTarget,proof == nil,dec,plainRunner,runner,&err);
+            NSDictionary *record = arm_turn(arm,name,inputIDs,o,baseSelfSpecOpts,profileTarget,proof == nil,dec,plainRunner,runner,selfSpecRunner,&err);
             if (!record) {
                 root[@"error"] = [NSString stringWithFormat:@"%@: %@", name, err.localizedDescription ?: @"generation failed"];
                 root[@"exit_code"] = @1;
@@ -1071,7 +1186,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         Q4SpecOptions o = {.k = ks.firstObject.unsignedIntValue, .max_new = (uint32_t)maxNew,
                           .eos = nEos ? eosIds : NULL, .n_eos = nEos, .trace = trace,
                           .adaptiveK=adaptiveK, .causalTarget=targetOptions.commitOnlyLo2};
-        NSDictionary *record = arm_turn(coldMode,name,ids,o,YES,NO,dec,plainRunner,runner,&err);
+        NSDictionary *record = arm_turn(coldMode,name,ids,o,baseSelfSpecOpts,YES,NO,dec,plainRunner,runner,selfSpecRunner,&err);
         [memory addObject:mem(device, @"after cold first turn")];
         if (record) [runs addObject:record];
         else root[@"error"] = err.localizedDescription ?: @"cold first turn failed";
@@ -1089,14 +1204,18 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     NSArray *wids = prompts[wname][@"input_ids"];
     uint32_t wp[4096]; if (wids.count > 4096) return die(@"warmup prompt too long");
     for (NSUInteger i = 0; i < wids.count; ++i) wp[i] = [wids[i] unsignedIntValue];
-    uint32_t wo[16]; Q4SpecStats ws; Q4DFlash2Stats wd;
+    uint32_t wo[16]; Q4SpecStats ws; Q4DFlash2Stats wd; Q4SelfSpecStats wss;
     Q4SpecOptions wopt = {.k = (uint32_t)[ks.lastObject unsignedIntValue], .max_new = 8,
         .adaptiveK=adaptiveK, .causalTarget=targetOptions.commitOnlyLo2};
+    Q4SelfSpecOptions wsopt = baseSelfSpecOpts; wsopt.max_new = 8; wsopt.eos = NULL; wsopt.n_eos = 0; wsopt.trace = NO;
     for (int pass = 0; pass < 2; ++pass) {
         BOOL ok = pass == 0 ? [plainRunner generatePlain:wp count:(uint32_t)wids.count options:wopt output:wo stats:&ws error:&err]
-                            : [runner generate:wp count:(uint32_t)wids.count options:wopt output:wo stats:&wd error:&err];
-        if (!ok) { root[@"error"] = [NSString stringWithFormat:@"warmup %s failed: %@", pass ? "spec" : "plain", err.localizedDescription]; write_json(root, outPath); return die(root[@"error"]); }
-        [warm addObject:@{@"mode": pass ? @"spec" : @"plain", @"prompt": wname, @"stats": pass ? stats_dict(&wd) : plain_stats_dict(&ws), @"memory": mem(device, @"warmup")}];
+                : selfSpecMode ? [selfSpecRunner generate:wp count:(uint32_t)wids.count options:wsopt output:wo stats:&wss error:&err]
+                               : [runner generate:wp count:(uint32_t)wids.count options:wopt output:wo stats:&wd error:&err];
+        if (!ok) { root[@"error"] = [NSString stringWithFormat:@"warmup %s failed: %@", pass ? (selfSpecMode ? "self-spec" : "spec") : "plain", err.localizedDescription]; write_json(root, outPath); return die(root[@"error"]); }
+        [warm addObject:@{@"mode": pass ? (selfSpecMode ? @"self-spec" : @"spec") : @"plain", @"prompt": wname,
+                          @"stats": pass ? (selfSpecMode ? self_spec_stats_dict(&wss, wsopt.policy) : stats_dict(&wd)) : plain_stats_dict(&ws),
+                          @"memory": mem(device, @"warmup")}];
     }
 
     int exitCode = 0;
@@ -1123,7 +1242,35 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                               @"decode_target_profile":target_decode_profile(dec,profileTarget),
                               @"stats": plain_stats_dict(&ps), @"tokens": u32_array(plain, ps.n_tokens), @"plain_repeatable": @(repeatable)}];
             fprintf(stderr, "[%s r%ld] plain  n=%llu decode_s=%.3f prefill_s=%.3f load=%.2f\n", name.UTF8String, r, ps.n_tokens, ps.decode_s, ps.prefill_s, load[0]);
-            for (NSNumber *kn in ks) {
+            if (selfSpecMode) {
+                Q4SelfSpecOptions sso = baseSelfSpecOpts;
+                Q4SelfSpecStats sss; getloadavg(load, 1);
+                if (profileTarget) [dec clearStepProfile];
+                if (![selfSpecRunner generate:p count:(uint32_t)count options:sso output:spec stats:&sss error:&err]) {
+                    root[@"error"] = [NSString stringWithFormat:@"%@ self-spec r%ld: %@", name, r, err.localizedDescription]; write_json(root, outPath);
+                    return die(root[@"error"]);
+                }
+                int64_t div = first_divergence(spec, sss.n_tokens, plain, ps.n_tokens);
+                NSMutableDictionary *rec = [@{@"prompt": name, @"prompt_tokens": @(count), @"repeat": @(r), @"mode": @"self-spec",
+                    @"k": @(sss.plan.max_k), @"loadavg1": @(load[0]),
+                    @"self_spec_plan": self_spec_plan_dict(&sss.plan, sso.policy, sss.split_low_slots),
+                    @"stats": self_spec_stats_dict(&sss, sso.policy), @"tokens": u32_array(spec, sss.n_tokens),
+                    @"identical_to_plain": @(div < 0), @"first_divergence": @(div)} mutableCopy];
+                if (profileTarget) {
+                    rec[@"target_profile"] = target_profile(dec,YES);
+                    rec[@"prefill_target_profile"] = target_prefill_profile(dec,YES);
+                    rec[@"decode_target_profile"] = target_decode_profile(dec,YES);
+                }
+                if (div >= 0) {
+                    exitCode = 3;
+                    rec[@"divergence"] = @{@"index": @(div), @"spec": div < (int64_t)sss.n_tokens ? @(spec[div]) : [NSNull null], @"plain": div < (int64_t)ps.n_tokens ? @(plain[div]) : [NSNull null]};
+                    fprintf(stderr, "[%s r%ld] self-spec SEQUENCE DIFFERS from plain greedy at token %lld (spec %llu tokens, plain %llu)\n", name.UTF8String, r, div, sss.n_tokens, ps.n_tokens);
+                }
+                if (trace) rec[@"rounds_trace"] = [selfSpecRunner.roundTrace copy];
+                [runs addObject:rec];
+                fprintf(stderr, "[%s r%ld] self-spec(%s) n=%llu rounds=%llu matched=%llu/%llu decode_s=%.3f identical=%s\n",
+                        name.UTF8String, r, q4_self_spec_regime_name(sss.plan.regime), sss.n_tokens, sss.rounds, sss.matched, sss.drafted, sss.decode_s, div < 0 ? "YES" : "NO");
+            } else for (NSNumber *kn in ks) {
                 o.k = kn.unsignedIntValue; Q4DFlash2Stats ss; getloadavg(load, 1);
                 const uint64_t headsBefore = df.batchedHeadDispatches, packedBefore = df.packedProjectionDispatches;
                 const uint64_t floatBefore = df.floatMMAHeadDispatches;
@@ -1178,7 +1325,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
 
     /* per-k totals over every selected prompt (repeat 0 counters; wall = sum over prompts of the per-prompt median across repeats) */
     NSMutableDictionary *summary = [NSMutableDictionary dictionary];
-    for (NSNumber *kn in ks) {
+    NSArray<NSNumber *> *summaryKs = selfSpecMode ? @[@(selfSpecInitPlan.max_k)] : ks;
+    for (NSNumber *kn in summaryKs) {
         uint64_t rounds = 0, drafted = 0, matched = 0, emitted = 0, replay = 0, tokens = 0, ident = 0, runsN = 0; uint64_t hist[Q4_SPEC_MAX_DRAFT + 1] = {0};
         double specWall = 0, plainWall = 0;
         for (NSString *name in names) {

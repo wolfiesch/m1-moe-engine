@@ -240,6 +240,8 @@ typedef struct {
                logits:(float *)logits error:(NSError **)error;
 - (BOOL)resolveKeeping:(uint32_t)keep error:(NSError **)error;
 /* Self-speculation support (SplitExact + enableSelfSpecDraft). */
+@property(nonatomic, readonly) BOOL selfSpecDraftEnabled;
+@property(nonatomic) BOOL selfSpecInMemoryDraft;
 - (BOOL)pinLayersExact:(uint32_t)firstLayer count:(uint32_t)count error:(NSError **)error;
 - (BOOL)selfSpecDraftBeginWithMaxK:(uint32_t)maxK error:(NSError **)error;
 - (BOOL)selfSpecDraftStep:(uint32_t)inputID greedy:(uint32_t *)outID

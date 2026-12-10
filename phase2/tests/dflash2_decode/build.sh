@@ -10,3 +10,5 @@ xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -fobjc-arc -O2 -Wall -Wextra
     src/runtime/dflash2_decode.m src/runtime/mtp_decode.m src/draft/spec_{verify,state,loop}.c phase2/tests/dflash2_decode/test_runner.m -o "$out/test_runner"
 xcrun -sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror \
     src/draft/spec_{verify,state,loop}.c phase2/tests/dflash2_decode/test_causal_cache.c -o "$out/test_causal_cache"
+xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework Metal \
+    src/runtime/self_spec_decode.m src/draft/spec_verify.c phase2/tests/dflash2_decode/test_self_spec.m -o "$out/test_self_spec"
