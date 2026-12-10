@@ -415,6 +415,16 @@ static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1
         if (!scratch[i]) return NO;
     }
     const BOOL grow_sparse = capacity > _sparseCapacity || tileLimit > _sparseTileLimit;
+    if (grow_sparse) {
+        /* Growth discards the old sequence's KV, so drop each layer's old cache before
+         * creating its replacement: holding both sets at once would add the whole old
+         * KV (10 layers x capacity) to the peak footprint. In-flight command buffers
+         * retain the MTLBuffers they use, so the release is safe while work drains.
+         * Clear the recorded limits first: if a create fails below, the next reset
+         * must rebuild every layer rather than trust a partly released set. */
+        _sparseCapacity = _sparseTileLimit = 0;
+        _capacity = _tileLimit = 0;
+    }
     Q4SparseAttentionCache *sparse[LayerCount] = {nil};
     id<MTLBuffer> delta[LayerCount] = {nil};
     for (unsigned layer = 0; layer < LayerCount; ++layer) {
@@ -423,6 +433,7 @@ static BOOL read_experts(packfmt *pack, unsigned layer, id<MTLDevice> device, M1
                 /* The current QSA cache owns layer-local KV, compressed keys,
                  * and private per-tile scratch. No KV zero is needed: first=0
                  * restarts and all consumed positions are rewritten. */
+                _sparseCache[layer] = nil;
                 sparse[layer] = q4_sparse_attn_cache_create(_sparse[layer], capacity, tileLimit, error);
                 if (!sparse[layer]) return NO;
             }
