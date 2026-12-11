@@ -36,6 +36,7 @@
 #include <time.h>
 #import "timing_receipt.h"
 #import "checkpoint_proof.h"
+#import "state_estimate.h"
 
 static int die(NSString *m) { fprintf(stderr, "dflash2_run: %s\n", m.UTF8String); return 1; }
 static double now_s(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
@@ -944,6 +945,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     const BOOL budgetDenseOK = !splitDir || targetOptions.splitMemoryBudgetBytes >= (8ull << 30);
     const BOOL densePrefill = densePrefillOpt >= 0 ? (densePrefillOpt != 0) : (hostDenseOK && budgetDenseOK);
     uint64_t estimatedStateBytes = 0; /* the reserve `auto` would pick for this run; 0 without a split budget */
+    NSDictionary *estimatedStateTerms = @{}; /* bytes per term of that estimate */
     if (splitDir) {
         uint64_t maxPrompt = 0;
         for (NSString *n in names) {
@@ -957,28 +959,18 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         const uint64_t chunkCap = runsUntapped ? 3072ull : 1536ull;
         const uint64_t streamM = (streamEligible && maxPrompt > targetOptions.tileLimit) ? MIN(maxPrompt, chunkCap) : 0;
         const BOOL denseActive = densePrefill && streamM >= 64;
-        const uint64_t effTile = MIN((uint64_t)targetOptions.tileLimit, cap);
-        const uint64_t extraTile = effTile > 8 ? effTile - 8 : 0;
-        /* Match Q4SparseAttentionCache / Q4SparseAttentionScratch (CompressRatio=4, IndexBudget=2048 -> sparse_start=2051):
-         * 10 sparse caches (~497 KB/tok q_gate+gated+raw, ~41 KB/tok index_q+selected, 40*blocks B/tok scores),
-         * bind shared scratch (~317 KB/tok), decoder residuals (~66 KB/tok), plus shared stream score excess >4K cap. */
-        const uint64_t blocks = cap / 4ull;
-        const uint64_t sparseRows = cap > 2051ull ? MIN(effTile, cap - 2051ull) : 0;
-        const uint64_t extraSparse = sparseRows > 8 ? sparseRows - 8 : 0;
-        const uint64_t streamSparse = (streamM && cap > 2051ull) ? MIN(streamM, cap - 2051ull) : 0;
-        const uint64_t streamScoreExcess = blocks > 1024ull ? streamSparse * (blocks - 1024ull) * 4ull : 0;
-        const uint64_t tileBytes = extraTile * 878708ull + extraSparse * 40960ull +
-                                   sparseRows * blocks * 40ull + streamScoreExcess;
-        const uint64_t tileMiB = (tileBytes + (1ull << 20) - 1ull) >> 20;
-        /* Measured on M5 (8efc6d13): steady + runtime ~192 MiB + 0.041*cap MiB (FP32 KV+pooled) + 0.046*M MiB
-         * (streaming macro buffers); dense prefill adds ~540 + 0.060*M MiB peak (GPU scratch + MPS + B=512 tile +
-         * the 48 MiB dense sparse-attention score scratch: 8 heads * 512 rows * 3072 keys * 4 B, + 84 MiB for the
-         * HC mix group workspace (34 MB), the layer's decoded HC mix weights (34 MB) and FP32 shared expert (12 MiB),
-         * + 68 MiB for the 512-row DeltaNet scratch and attention projections and the padded small expert pieces). */
-        uint64_t autoMiB = 192 + (41 * cap + 999) / 1000 + (46 * streamM + 999) / 1000 + tileMiB;
-        if (denseActive) autoMiB += 540 + (60 * streamM + 999) / 1000;
-        if (targetOptions.heavyExact) autoMiB += 64; /* 30 DeltaNet rollback snapshots */
-        estimatedStateBytes = autoMiB << 20;
+        state_model model;
+        if (!state_model_from_config(cfg, &model)) return die(@"config.json text_config lacks a dimension the state estimate needs");
+        const state_estimate estimate = state_estimate_compute(model, (state_run){
+            .cap = cap, .maxPrompt = maxPrompt, .streamM = streamM, .dense = denseActive,
+            .tileLimit = targetOptions.tileLimit, .heavyExact = targetOptions.heavyExact});
+        const uint64_t autoMiB = estimate.totalBytes >> 20;
+        estimatedStateBytes = estimate.totalBytes;
+        NSMutableDictionary *terms = [NSMutableDictionary new];
+        for (unsigned i = 0; i < estimate.count; ++i) terms[@(estimate.terms[i].name)] = @(estimate.terms[i].bytes);
+        terms[@"host_allowance"] = @(estimate.hostBytes);
+        terms[@"headroom"] = @(estimate.headroomBytes);
+        estimatedStateTerms = terms;
         if (autoStateReserve) {
             targetOptions.splitStateReserveBytes = estimatedStateBytes;
             if (targetOptions.splitStateReserveBytes >= targetOptions.splitMemoryBudgetBytes)
@@ -1142,6 +1134,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                             @"force_exact_split":@(targetOptions.forceExactSplit),
                             @"stream_prefill":@(!targetOptions.noStreamPrefill), @"dense_prefill":@(densePrefill),
                             @"auto_state_reserve":@(autoStateReserve), @"estimated_state_bytes":@(estimatedStateBytes),
+                            @"estimated_state_terms":estimatedStateTerms,
                             @"budget_bytes":@(targetOptions.splitMemoryBudgetBytes), @"base_state_bytes":@(baseReserve),
                             @"state_plus_draft_payload_bytes":@(targetOptions.splitStateReserveBytes)},
         @"load_s": @{@"trunk": @(decS), @"dflash2": @(dfS)}, @"memory": memory,
