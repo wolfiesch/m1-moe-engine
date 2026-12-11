@@ -409,6 +409,11 @@ BOOL hc_dense_mix_supported(Q4HCMetal *gpu, hc_tile tile, const hc_mix_weights *
         matrix_is(w->up,width,w->rank) && matrix_is(w->inject,Q4_HC_STREAMS,width);
 }
 
+BOOL hc_encode_decode_f32(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> weights, q4_affine_view view,
+                          id<MTLBuffer> output, NSUInteger offset) {
+    return gpu && gpu->decode && q4_affine_encode_decode_f32(enc, gpu->decode, weights, view, output, offset);
+}
+
 NSUInteger hc_dense_mix_workspace_bytes(hc_tile tile, q4_u32 rank) {
     if (!hc_mix_workspace_bytes(tile,rank)) return 0;
     const NSUInteger width = (NSUInteger)tile.hidden*Q4_HC_STREAMS;

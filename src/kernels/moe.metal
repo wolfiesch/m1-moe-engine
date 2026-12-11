@@ -1848,6 +1848,30 @@ kernel void moe_stream_shared_down(device const uchar *resident [[buffer(0)]],
     }
 }
 
+// Epilogue of the dense shared-expert gate/up GEMM. `projected` rows hold [shared gate (S), shared up (S)] ld floats
+// apart; one SIMD per token computes act = silu(gate) * up * sigmoid(shared router logit).
+kernel void moe_stream_dense_shared_act(device const float *projected [[buffer(0)]],
+                                        device const float *shared_gate [[buffer(1)]],
+                                        device float *shared_act [[buffer(2)]],
+                                        constant moe_shape &shape [[buffer(3)]],
+                                        constant uint &ld [[buffer(4)]],
+                                        constant uint &tokens [[buffer(5)]],
+                                        uint group [[threadgroup_position_in_grid]],
+                                        uint simd [[simdgroup_index_in_threadgroup]],
+                                        uint simds [[simdgroups_per_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    const uint token = group * simds + simd;
+    if (token >= tokens) return;
+    const float gate = shared_gate[token];
+    device const float *gate_rows = projected + ulong(token) * ld;
+    device const float *up_rows = gate_rows + shape.shared_intermediate;
+    device float *act = shared_act + ulong(token) * shape.shared_intermediate;
+    for (uint j = lane; j < shape.shared_intermediate; j += 32) {
+        const float vg = gate_rows[j];
+        act[j] = ((vg * sigmoid(vg)) * up_rows[j]) * gate;
+    }
+}
+
 kernel void moe_stream_split_gate_up(device const uchar *high [[buffer(0)]],
                                      device const uchar *low [[buffer(1)]],
                                      device const uint *ready [[buffer(2)]],

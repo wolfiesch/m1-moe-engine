@@ -7,8 +7,9 @@
 
 @interface Q4P1Gemm : NSObject
 - (instancetype)initWithDevice:(id<MTLDevice>)device;
-/* Block implementing the hc_gemm_block contract on `commandBuffer`. */
+/* Blocks implementing the hc_gemm_block / moe_gemm_block contracts on `commandBuffer`. */
 - (hc_gemm_block)blockForCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+- (moe_gemm_block)moeBlockForCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
 @end
 
 @implementation Q4P1Gemm {
@@ -28,37 +29,56 @@
     return self;
 }
 
-- (MPSMatrix *)matrix:(hc_slice)s rows:(NSUInteger)rows columns:(NSUInteger)cols rowFloats:(NSUInteger)rowFloats {
+- (MPSMatrix *)matrix:(id<MTLBuffer>)buffer offset:(NSUInteger)offset rows:(NSUInteger)rows columns:(NSUInteger)cols
+            rowFloats:(NSUInteger)rowFloats {
     MPSMatrixDescriptor *d = [_descriptor matrixDescriptorWithRows:rows columns:cols
                                                           rowBytes:rowFloats * sizeof(float)
                                                           dataType:MPSDataTypeFloat32];
-    return [[_matrix alloc] initWithBuffer:s.buffer offset:s.offset descriptor:d];
+    return [[_matrix alloc] initWithBuffer:buffer offset:offset descriptor:d];
+}
+
+/* y[t][r] = sum_c x[t][c] * w[r][c]; ends *enc and leaves a fresh encoder on cb. */
+- (BOOL)gemm:(id<MTLCommandBuffer>)cb enc:(id<MTLComputeCommandEncoder> __strong *)enc
+           x:(id<MTLBuffer>)xb xOffset:(NSUInteger)xo ldx:(NSUInteger)ldx
+           w:(id<MTLBuffer>)wb wOffset:(NSUInteger)wo
+           y:(id<MTLBuffer>)yb yOffset:(NSUInteger)yo ldy:(NSUInteger)ldy
+      tokens:(NSUInteger)tokens rows:(NSUInteger)rows cols:(NSUInteger)cols {
+    if (!enc || !*enc || !tokens || !rows || !cols || ldx < cols || ldy < rows ||
+        xo % sizeof(float) || wo % sizeof(float) || yo % sizeof(float) ||
+        xo + (tokens * ldx - (ldx - cols)) * sizeof(float) > xb.length ||
+        wo + rows * cols * sizeof(float) > wb.length ||
+        yo + (tokens * ldy - (ldy - rows)) * sizeof(float) > yb.length) return NO;
+    NSArray<NSNumber *> *key = @[@(tokens), @(rows), @(cols)];
+    MPSMatrixMultiplication *kernel = _kernels[key];
+    if (!kernel) {
+        kernel = [[_multiply alloc] initWithDevice:_device transposeLeft:NO transposeRight:YES
+                                        resultRows:tokens resultColumns:rows interiorColumns:cols
+                                             alpha:1 beta:0];
+        if (!kernel) return NO;
+        _kernels[key] = kernel;
+    }
+    [*enc endEncoding];
+    [kernel encodeToCommandBuffer:cb
+                       leftMatrix:[self matrix:xb offset:xo rows:tokens columns:cols rowFloats:ldx]
+                      rightMatrix:[self matrix:wb offset:wo rows:rows columns:cols rowFloats:cols]
+                     resultMatrix:[self matrix:yb offset:yo rows:tokens columns:rows rowFloats:ldy]];
+    *enc = [cb computeCommandEncoder];
+    return *enc != nil;
 }
 
 - (hc_gemm_block)blockForCommandBuffer:(id<MTLCommandBuffer>)cb {
     return ^BOOL(id<MTLComputeCommandEncoder> __strong *enc, hc_slice x, NSUInteger ldx, hc_slice w,
                  hc_slice y, NSUInteger ldy, NSUInteger tokens, NSUInteger rows, NSUInteger cols) {
-        if (!enc || !*enc || !tokens || !rows || !cols || ldx < cols || ldy < rows ||
-            x.offset % sizeof(float) || w.offset % sizeof(float) || y.offset % sizeof(float) ||
-            x.offset + (tokens * ldx - (ldx - cols)) * sizeof(float) > x.buffer.length ||
-            w.offset + rows * cols * sizeof(float) > w.buffer.length ||
-            y.offset + (tokens * ldy - (ldy - rows)) * sizeof(float) > y.buffer.length) return NO;
-        NSArray<NSNumber *> *key = @[@(tokens), @(rows), @(cols)];
-        MPSMatrixMultiplication *kernel = self->_kernels[key];
-        if (!kernel) {
-            kernel = [[self->_multiply alloc] initWithDevice:self->_device transposeLeft:NO transposeRight:YES
-                                                  resultRows:tokens resultColumns:rows interiorColumns:cols
-                                                       alpha:1 beta:0];
-            if (!kernel) return NO;
-            self->_kernels[key] = kernel;
-        }
-        [*enc endEncoding];
-        [kernel encodeToCommandBuffer:cb
-                           leftMatrix:[self matrix:x rows:tokens columns:cols rowFloats:ldx]
-                          rightMatrix:[self matrix:w rows:rows columns:cols rowFloats:cols]
-                         resultMatrix:[self matrix:y rows:tokens columns:rows rowFloats:ldy]];
-        *enc = [cb computeCommandEncoder];
-        return *enc != nil;
+        return [self gemm:cb enc:enc x:x.buffer xOffset:x.offset ldx:ldx w:w.buffer wOffset:w.offset
+                        y:y.buffer yOffset:y.offset ldy:ldy tokens:tokens rows:rows cols:cols];
+    };
+}
+
+- (moe_gemm_block)moeBlockForCommandBuffer:(id<MTLCommandBuffer>)cb {
+    return ^BOOL(id<MTLComputeCommandEncoder> __strong *enc, moe_slice x, NSUInteger ldx, moe_slice w,
+                 moe_slice y, NSUInteger ldy, NSUInteger tokens, NSUInteger rows, NSUInteger cols) {
+        return [self gemm:cb enc:enc x:x.buffer xOffset:x.offset ldx:ldx w:w.buffer wOffset:w.offset
+                        y:y.buffer yOffset:y.offset ldy:ldy tokens:tokens rows:rows cols:cols];
     };
 }
 @end

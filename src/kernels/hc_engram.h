@@ -133,6 +133,9 @@ NSUInteger hc_dense_mix_workspace_bytes(hc_tile tile, q4_u32 rank);
 BOOL hc_encode_mix_dense(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> __strong *enc, hc_tile tile,
                          const hc_mix_weights *weights, hc_slice hidden, hc_slice mixed, hc_slice injection,
                          hc_slice workspace, BOOL norm_ready, hc_gemm_block gemm);
+/* Dense FP32 [rows, cols] copy of a native affine matrix, for dense callers outside this file (NO without the decode kernel). */
+BOOL hc_encode_decode_f32(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> weights, q4_affine_view view,
+                          id<MTLBuffer> output, NSUInteger offset);
 
 /* Nil weights are an exact bypass returning `hidden` without consuming any
  * PLE inputs or encoding work. Otherwise returns io.hidden_out; nil buffer on

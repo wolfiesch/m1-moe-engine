@@ -2205,9 +2205,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                     G = (uint32_t)MIN((long)M, (want + B - 1) / B * B);
                 }
                 const hc_tile groupTile = {G, hidden, eps};
-                BOOL layerDense[Q4_DECODER_LAYERS] = {NO};
+                BOOL layerDense[Q4_DECODER_LAYERS] = {NO}, layerMoeDense[Q4_DECODER_LAYERS] = {NO};
                 BOOL anyDense = NO;
-                NSUInteger hcScratchBytes = 0;
+                NSUInteger hcScratchBytes = 0, moeDenseWeightBytes = 0;
                 NSUInteger moeScratchBytes = 0;
                 NSUInteger deltaScratchBytes = 0;
                 Q4SparseAttention *firstSparse = nil;
@@ -2218,14 +2218,20 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         hc_dense_mix_supported(ml->hc, groupTile, &ml->attn_mix) &&
                         hc_dense_mix_supported(ml->hc, groupTile, &ml->mlp_mix);
                     anyDense = anyDense || layerDense[l];
+                    layerMoeDense[l] = layerDense[l] && moe_dense_shared_supported(ml->moe);
                     const NSUInteger hcAttn = layerDense[l] ? hc_dense_mix_workspace_bytes(groupTile, ml->attn_mix.rank)
                                                             : hc_mix_workspace_bytes(maxSubTile, ml->attn_mix.rank);
                     const NSUInteger hcMlp = layerDense[l] ? hc_dense_mix_workspace_bytes(groupTile, ml->mlp_mix.rank)
                                                            : hc_mix_workspace_bytes(maxSubTile, ml->mlp_mix.rank);
                     if (hcAttn > hcScratchBytes) hcScratchBytes = hcAttn;
                     if (hcMlp > hcScratchBytes) hcScratchBytes = hcMlp;
-                    const NSUInteger ms = moe_stream_router_shared_workspace_bytes(ml->moe, B);
+                    const NSUInteger ms = layerMoeDense[l] ? moe_dense_shared_workspace_bytes(ml->moe, G)
+                                                           : moe_stream_router_shared_workspace_bytes(ml->moe, B);
                     if (ms > moeScratchBytes) moeScratchBytes = ms;
+                    if (layerMoeDense[l]) {
+                        const NSUInteger wb = moe_dense_shared_weight_bytes(ml->moe);
+                        if (wb > moeDenseWeightBytes) moeDenseWeightBytes = wb;
+                    }
                     if (ml->delta) {
                         const NSUInteger ds = [ml->delta workspaceBytesForTokens:B];
                         if (ds > deltaScratchBytes) deltaScratchBytes = ds;
@@ -2242,8 +2248,10 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 Q4SparseAttentionScratch *preSparseScratch = firstSparse
                     ? q4_sparse_attn_scratch_create(firstSparse, chunkCursor + M, B, &chunkError) : nil;
                 if (firstSparse && !preSparseScratch) { streamOK = NO; continue; }
+                id<MTLBuffer> preMoEWeights = moeDenseWeightBytes
+                    ? [_device newBufferWithLength:moeDenseWeightBytes options:MTLResourceStorageModePrivate] : nil;
                 if (!preMixed || !preBlock || !preInject || !preHCWork || !preMoEWork ||
-                    (deltaScratchBytes && !preDeltaWork)) {
+                    (moeDenseWeightBytes && !preMoEWeights) || (deltaScratchBytes && !preDeltaWork)) {
                     streamOK = reject(&chunkError, @"Could not allocate streaming prefill Phase 1 scratch");
                     continue;
                 }
@@ -2383,6 +2391,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             p1Stage[stage] += _profile.gpu_elapsed_ns - gpuBefore; p1Timing = [self beginEncodeTiming]; \
                             cb1 = [_queue commandBuffer]; enc1 = [cb1 computeCommandEncoder]; }
                         const BOOL denseMix = layerDense[layer];
+                        const BOOL moeDense = layerMoeDense[layer];
                         const uint32_t GG = denseMix ? G : B;
                         for (uint32_t g0 = 0; g0 < M; g0 += GG) {
                             const uint32_t g = MIN(GG, M - g0);
@@ -2500,14 +2509,37 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                 [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 MLP HC mix"); break;
                             }
                             P1_CUT(2)
-                            for (uint32_t s = g0; s < g0 + g; s += B) {
-                                const uint32_t b = MIN(B, g0 + g - s);
-                                if (!moe_encode_router_and_shared_prefill(model->moe, enc1, model->moe_resident,
-                                                                          mlpIn, (NSUInteger)s * hidden * sizeof(float),
-                                                                          preMoEWork, 0,
-                                                                          topkStream, (NSUInteger)s * sizeof(q4_router_topk),
-                                                                          moeOut, (NSUInteger)s * hidden * sizeof(float), b)) {
-                                    [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 router/shared MoE"); break;
+                            if (moeDense) {
+                                if (g0 == 0) {
+                                    Q4HCMetal *hcGPU = model->hc;
+                                    moe_decode_block decode = ^BOOL(id<MTLComputeCommandEncoder> e, id<MTLBuffer> w,
+                                                                    q4_affine_view v, id<MTLBuffer> out, NSUInteger off) {
+                                        return hc_encode_decode_f32(hcGPU, e, w, v, out, off);
+                                    };
+                                    if (!moe_encode_shared_decode(model->moe, enc1, model->moe_resident,
+                                                                         preMoEWeights, 0, decode)) {
+                                        [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 router weight decode"); break;
+                                    }
+                                    [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                }
+                                if (!moe_encode_router_and_shared_prefill_dense(model->moe, &enc1, model->moe_resident,
+                                                                                mlpIn, (NSUInteger)g0 * hidden * sizeof(float),
+                                                                                preMoEWeights, 0, preMoEWork, 0,
+                                                                                topkStream, (NSUInteger)g0 * sizeof(q4_router_topk),
+                                                                                moeOut, (NSUInteger)g0 * hidden * sizeof(float), g,
+                                                                                [_p1Gemm moeBlockForCommandBuffer:cb1])) {
+                                    [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 dense router/shared MoE"); break;
+                                }
+                            } else {
+                                for (uint32_t s = g0; s < g0 + g; s += B) {
+                                    const uint32_t b = MIN(B, g0 + g - s);
+                                    if (!moe_encode_router_and_shared_prefill(model->moe, enc1, model->moe_resident,
+                                                                              mlpIn, (NSUInteger)s * hidden * sizeof(float),
+                                                                              preMoEWork, 0,
+                                                                              topkStream, (NSUInteger)s * sizeof(q4_router_topk),
+                                                                              moeOut, (NSUInteger)s * hidden * sizeof(float), b)) {
+                                        [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 router/shared MoE"); break;
+                                    }
                                 }
                             }
                             if (!chunkOK) break;
