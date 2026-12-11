@@ -48,7 +48,10 @@ enum {
     StreamPrefillDenseMinTokens = 64, StreamPrefillDenseSubTile = 256,
     /* Dense routed experts: below this many routed tokens in a batch, an expert's FP32 expansion and GEMM
      * dispatches cost more than its grouped tiles. */
-    StreamPrefillDenseExpertMinTokens = 32
+    StreamPrefillDenseExpertMinTokens = 32,
+    /* Streaming prefill reads layer L+1's experts from SSD while layer L's last batches and layer L+1's
+     * attention run. A shorter chunk routes to too few experts for one layer's whole set to be worth reading. */
+    StreamPrefillReadAheadMinTokens = 512
 };
 _Static_assert(Q4_ROUTER_K == 8, "Heavy exact policy is defined on eight routes");
 
@@ -306,6 +309,7 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     SUB(exact_recovery_tiles); SUB(exact_recovery_layer_steps); SUB(exact_prefix_replay_tiles);
     SUB(stream_prefill_chunks); SUB(stream_prefill_tokens); SUB(stream_prefill_batches);
     SUB(stream_phase1_gpu_ns); SUB(stream_phase1_host_ns); SUB(stream_route_host_ns); SUB(stream_batch_host_ns);
+    SUB(stream_phase3_gpu_ns);
     for (unsigned i = 0; i < Q4_ROUTER_K; ++i) {
         SUB(split_rank_routes[i]); SUB(split_rank_misses[i]); SUB(split_rank_midpoints[i]);
     }
@@ -2101,6 +2105,28 @@ static int compare_stream_freq(const void *a, const void *b) {
 
 static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u; }
 
+/* Starts reading every expert of one layer into the cache, pinned, ahead of the layer's first batch. The reads
+ * queue behind everything already queued, so the layer being computed is never delayed. NULL when the cache
+ * cannot take the pins right now; the layer then loads through its batches as usual. */
+static q4_bitcache_command *stream_issue_ahead(q4_bitcache *cache, uint32_t cacheLayer) {
+    q4_bitcache_key keys[ExpertCount];
+    for (uint32_t e = 0; e < ExpertCount; ++e) keys[e] = (q4_bitcache_key){cacheLayer, e};
+    q4_bitcache_command *cmd = NULL;
+    if (q4_bitcache_begin(cache, &cmd) || !cmd) return NULL;
+    if (q4_bitcache_enqueue_ahead(cmd, keys, ExpertCount)) {
+        q4_bitcache_release(cmd);
+        return NULL;
+    }
+    return cmd;
+}
+
+static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, const bool *keep) {
+    if (!cmd) return;
+    q4_bitcache_key keys[ExpertCount];
+    for (uint32_t e = 0; e < ExpertCount; ++e) keys[e] = (q4_bitcache_key){cacheLayer, e};
+    q4_bitcache_release_ahead(cmd, keys, keep, ExpertCount);
+}
+
 - (BOOL)appendStreaming:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits
                  greedy:(uint32_t *)greedy error:(NSError **)error {
     _trace.verdicts = NULL; _trace.committed = NO;
@@ -2233,7 +2259,61 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                 unsigned tapSlot = 0;
                 BOOL chunkOK = YES;
                 if (_profileEnabled) ++_profile.exact_recovery_tiles;
+                /* Read-ahead: aheadCmd[l & 1] pins layer l's experts while their reads run behind the previous layer's. */
+                q4_bitcache_command *aheadCmd[2] = {NULL, NULL};
+                const size_t aheadPinned = (size_t)_pinLayerCount * ExpertCount;
+                const BOOL readAhead = wideExperts && _cache && !_pressure && M >= (uint32_t)StreamPrefillReadAheadMinTokens &&
+                                       _activeSlots >= aheadPinned + (size_t)4 * ExpertCount;
+                /* Waits for a submitted batch, releases its pins and books its GPU time.
+                 * Returns an error text, or nil when the batch completed. */
+                NSString *(^retireBatch)(id<MTLCommandBuffer>, q4_bitcache_command *) =
+                ^NSString *(id<MTLCommandBuffer> doneCB, q4_bitcache_command *doneCmd) {
+                    const uint64_t w0 = [self profileClock];
+                    [doneCB waitUntilCompleted];
+                    if (doneCmd) {
+                        q4_bitcache_wait_retired(doneCmd);
+                        q4_bitcache_release(doneCmd);
+                    }
+                    if (_profileEnabled) {
+                        ++_profile.command_buffers;
+                        ++_profile.exact_recovery_buffers;
+                        ++_profile.gpu_host_waits;
+                        _profile.gpu_host_wait_ns += [self profileClock] - w0;
+                        if (doneCB.status == MTLCommandBufferStatusCompleted) {
+                            const uint64_t g0 = _profile.gpu_elapsed_ns;
+                            [self collectGPU:doneCB ranges:0];
+                            _profile.stream_phase3_gpu_ns += _profile.gpu_elapsed_ns - g0;
+                        }
+                    }
+                    if (doneCB.status == MTLCommandBufferStatusCompleted) return nil;
+                    return doneCB.error.localizedDescription ?: @"Streaming MoE batch failed";
+                };
+                /* The last batch of a layer retires only once the next layer's Phase 1 is encoded, so that encode overlaps the
+                 * batch's GPU time. The tail holds the batch, the layer's read-ahead pin and the experts read-ahead keeps. */
+                __block id<MTLCommandBuffer> tailCB = nil;
+                __block q4_bitcache_command *tailCmd = NULL, *tailAhead = NULL;
+                __block uint32_t tailLayer = 0;
+                __block uint64_t tailHostNs = 0;
+                bool *tailKeep = malloc(ExpertCount * sizeof(bool));
+                NSString *(^drainTail)(void) = ^NSString *{
+                    if (!tailCB && !tailAhead) return nil;
+                    const uint64_t t0 = [self profileClock];
+                    NSString *err = tailCB ? retireBatch(tailCB, tailCmd) : nil;
+                    tailCB = nil;
+                    tailCmd = NULL;
+                    if (tailAhead) {
+                        stream_release_ahead(tailAhead, tailLayer, tailKeep);
+                        tailAhead = NULL;
+                    }
+                    if (t0) {
+                        const uint64_t spent = [self profileClock] - t0;
+                        tailHostNs += spent;
+                        _profile.stream_batch_host_ns += spent;
+                    }
+                    return err;
+                };
                 @try {
+                    if (readAhead) aheadCmd[0] = stream_issue_ahead(_cache, _cacheSlots[0]);
                     for (unsigned layer = 0; layer < _layerCount; ++layer) {
                         if (layer && _pressure && [_pressure poll]) _activeSlots = _pressure.activeSlots;
                         const q4_layer_model *model = [_layers modelAtLayer:layer];
@@ -2248,7 +2328,8 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                         if (captureTap) ++tapSlot;
 
                         /* ---------- Phase 1: Attention + HC Mix + Router + Shared Expert (sub-tiled at B) ---------- */
-                        const uint64_t p1Start = [self profileClock], p1GPU = _profile.gpu_elapsed_ns;
+                        const uint64_t p1Start = [self profileClock];
+                        uint64_t p1GPU = _profile.gpu_elapsed_ns;
                         step_encode_timing p1Timing = [self beginEncodeTiming];
                         id<MTLCommandBuffer> cb1 = [_queue commandBuffer];
                         if (!cb1) { chunkOK = reject(&chunkError, @"Could not create Phase 1 command buffer"); break; }
@@ -2267,6 +2348,11 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                          * each stage's GPU time is attributable. It adds command-buffer waits; never time TTFT with it. */
                         const BOOL p1Split = getenv("M1MOE_STREAM_P1_SPLIT") != NULL;
                         uint64_t p1Stage[4] = {0};
+                        if (p1Split) {
+                            NSString *tailErr = drainTail();
+                            if (tailErr) { [enc1 endEncoding]; chunkOK = reject(&chunkError, tailErr); break; }
+                            p1GPU = _profile.gpu_elapsed_ns;
+                        }
 #define P1_CUT(stage) if (p1Split) { \
                             [enc1 endEncoding]; const uint64_t g0 = _profile.gpu_elapsed_ns; \
                             if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:&chunkError]) { chunkOK = NO; break; } \
@@ -2376,6 +2462,11 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                         pleWork = nil;
                         if (!chunkOK) break;
                         [enc1 endEncoding];
+                        {
+                            NSString *tailErr = drainTail();
+                            if (tailErr) { chunkOK = reject(&chunkError, tailErr); break; }
+                            p1GPU = _profile.gpu_elapsed_ns;
+                        }
                         if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:&chunkError]) {
                             chunkOK = NO; break;
                         }
@@ -2383,7 +2474,8 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                         if (_profileEnabled) {
                             ++_profile.exact_recovery_layer_steps;
                             _profile.stream_phase1_gpu_ns += _profile.gpu_elapsed_ns - p1GPU;
-                            _profile.stream_phase1_host_ns += p2Start - p1Start;
+                            _profile.stream_phase1_host_ns += p2Start - p1Start - tailHostNs;
+                            tailHostNs = 0;
                             if (p1Split)
                                 fprintf(stderr, "P1STAGE layer=%u kind=%s mix_ns=%llu attn_ns=%llu combine_mlpmix_ns=%llu router_shared_ns=%llu\n",
                                         layer, model->delta ? "delta" : "sparse", (unsigned long long)p1Stage[0],
@@ -2481,8 +2573,9 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                         /* ---------- Phase 3: Double-Buffered Streaming MoE ---------- */
                         const uint64_t p3Start = [self profileClock];
                         _profile.stream_route_host_ns += p3Start - p2Start;
-                        q4_bitcache_command *curCmd = NULL, *nextCmd = NULL, *prevCmd = NULL;
-                        id<MTLCommandBuffer> prevCB = nil;
+                        q4_bitcache_command *curCmd = NULL, *prevCmd = NULL, *olderCmd = NULL;
+                        id<MTLCommandBuffer> prevCB = nil, olderCB = nil;
+                        const BOOL aheadNext = readAhead && layer + 1 < _layerCount;
                         @try {
                             int status = q4_bitcache_begin(_cache, &curCmd);
                             if (!status) status = q4_bitcache_enqueue_exact(curCmd, batches[0].keys, batches[0].promote,
@@ -2490,6 +2583,8 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                             if (status) {
                                 chunkOK = cache_error(&chunkError, @"Enqueuing streaming MoE batch 0", status);
                             }
+                            if (aheadNext && numBatches == 1 && chunkOK)
+                                aheadCmd[(layer + 1) & 1] = stream_issue_ahead(_cache, _cacheSlots[layer + 1]);
                             for (uint32_t bi = 0; chunkOK && bi < numBatches; ++bi) {
                                 const stream_batch_plan *bp = &batches[bi];
                                 const uint64_t joining = [self profileClock];
@@ -2507,42 +2602,6 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                                     chunkOK = cache_error(&chunkError, @"Sealing streaming MoE batch", status);
                                     break;
                                 }
-                                /* Retire previous batch before enqueuing bi+1 so its pins are released. */
-                                if (prevCB) {
-                                    const uint64_t w0 = [self profileClock];
-                                    [prevCB waitUntilCompleted];
-                                    if (prevCmd) {
-                                        q4_bitcache_wait_retired(prevCmd);
-                                        q4_bitcache_release(prevCmd);
-                                        prevCmd = NULL;
-                                    }
-                                    if (_profileEnabled) {
-                                        ++_profile.command_buffers;
-                                        ++_profile.exact_recovery_buffers;
-                                        ++_profile.gpu_host_waits;
-                                        _profile.gpu_host_wait_ns += [self profileClock] - w0;
-                                        if (prevCB.status == MTLCommandBufferStatusCompleted)
-                                            [self collectGPU:prevCB ranges:0];
-                                    }
-                                    if (prevCB.status != MTLCommandBufferStatusCompleted) {
-                                        chunkOK = reject(&chunkError, prevCB.error.localizedDescription ?: @"Streaming MoE batch failed");
-                                        prevCB = nil;
-                                        break;
-                                    }
-                                    prevCB = nil;
-                                }
-                                /* Overlap batch bi+1 SSD preads with batch bi GPU compute! */
-                                if (doubleBuffer && bi + 1 < numBatches) {
-                                    status = q4_bitcache_begin(_cache, &nextCmd);
-                                    if (!status) status = q4_bitcache_enqueue_exact(nextCmd, batches[bi + 1].keys,
-                                                                                    batches[bi + 1].promote,
-                                                                                    batches[bi + 1].expertCount);
-                                    if (status) {
-                                        chunkOK = cache_error(&chunkError, @"Enqueuing next streaming MoE batch", status);
-                                        break;
-                                    }
-                                }
-
                                 /* Populate batch bi metadata in ping-pong shared buffer. */
                                 const uint64_t encStart = [self profileClock];
                                 id<MTLBuffer> mb = metaBuf[bi & 1];
@@ -2640,31 +2699,28 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                                 status = q4_bitcache_submit(cb, curCmd, NULL);
                                 if (status) { chunkOK = cache_error(&chunkError, @"Submitting streaming MoE batch", status); break; }
                                 if (_profileEnabled) ++_profile.stream_prefill_batches;
+                                /* The batch just queued runs behind its predecessor on the GPU. Only now wait for the
+                                 * predecessor, so the GPU never idles while the CPU encodes the next batch. */
+                                olderCB = prevCB;
+                                olderCmd = prevCmd;
                                 prevCB = cb;
                                 prevCmd = curCmd;
-                                curCmd = nextCmd;
-                                nextCmd = NULL;
+                                curCmd = NULL;
+                                if (olderCB) {
+                                    NSString *err = retireBatch(olderCB, olderCmd);
+                                    olderCB = nil;
+                                    olderCmd = NULL;
+                                    if (err) { chunkOK = reject(&chunkError, err); break; }
+                                }
                                 if (!doubleBuffer && bi + 1 < numBatches) {
                                     /* Single-buffered fallback when activeSlots < 2: retire before next enqueue. */
-                                    const uint64_t w0 = [self profileClock];
-                                    [prevCB waitUntilCompleted];
-                                    q4_bitcache_wait_retired(prevCmd);
-                                    q4_bitcache_release(prevCmd);
-                                    prevCmd = NULL;
-                                    if (_profileEnabled) {
-                                        ++_profile.command_buffers;
-                                        ++_profile.exact_recovery_buffers;
-                                        ++_profile.gpu_host_waits;
-                                        _profile.gpu_host_wait_ns += [self profileClock] - w0;
-                                        if (prevCB.status == MTLCommandBufferStatusCompleted)
-                                            [self collectGPU:prevCB ranges:0];
-                                    }
-                                    if (prevCB.status != MTLCommandBufferStatusCompleted) {
-                                        chunkOK = reject(&chunkError, prevCB.error.localizedDescription ?: @"Streaming MoE batch failed");
-                                        prevCB = nil;
-                                        break;
-                                    }
+                                    NSString *err = retireBatch(prevCB, prevCmd);
                                     prevCB = nil;
+                                    prevCmd = NULL;
+                                    if (err) { chunkOK = reject(&chunkError, err); break; }
+                                }
+                                /* Overlap batch bi+1 SSD preads with batch bi GPU compute. */
+                                if (bi + 1 < numBatches) {
                                     status = q4_bitcache_begin(_cache, &curCmd);
                                     if (!status) status = q4_bitcache_enqueue_exact(curCmd, batches[bi + 1].keys,
                                                                                     batches[bi + 1].promote,
@@ -2673,38 +2729,37 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                                         chunkOK = cache_error(&chunkError, @"Enqueuing next streaming MoE batch", status);
                                         break;
                                     }
+                                    /* Every read of this layer is queued: the next layer's reads may follow them. */
+                                    if (aheadNext && bi + 2 == numBatches)
+                                        aheadCmd[(layer + 1) & 1] = stream_issue_ahead(_cache, _cacheSlots[layer + 1]);
                                 }
                             }
-                            /* Wait for final batch CB of this layer before advancing to layer + 1. */
+                            /* The tail retires this batch after the next layer's Phase 1 is encoded. */
                             if (prevCB) {
-                                const uint64_t w0 = [self profileClock];
-                                [prevCB waitUntilCompleted];
-                                if (prevCmd) {
-                                    q4_bitcache_wait_retired(prevCmd);
-                                    q4_bitcache_release(prevCmd);
-                                    prevCmd = NULL;
-                                }
-                                if (_profileEnabled) {
-                                    ++_profile.command_buffers;
-                                    ++_profile.exact_recovery_buffers;
-                                    ++_profile.gpu_host_waits;
-                                    _profile.gpu_host_wait_ns += [self profileClock] - w0;
-                                    if (prevCB.status == MTLCommandBufferStatusCompleted)
-                                        [self collectGPU:prevCB ranges:0];
-                                }
-                                if (chunkOK && prevCB.status != MTLCommandBufferStatusCompleted) {
-                                    chunkOK = reject(&chunkError, prevCB.error.localizedDescription ?: @"Streaming MoE final batch failed");
-                                }
+                                tailCB = prevCB;
+                                tailCmd = prevCmd;
                                 prevCB = nil;
+                                prevCmd = NULL;
                             }
                         } @finally {
+                            if (olderCB) [olderCB waitUntilCompleted];
+                            if (olderCmd) { q4_bitcache_wait_retired(olderCmd); q4_bitcache_release(olderCmd); }
                             if (prevCB) [prevCB waitUntilCompleted];
                             if (prevCmd) { q4_bitcache_wait_retired(prevCmd); q4_bitcache_release(prevCmd); }
                             q4_bitcache_release(curCmd);
-                            q4_bitcache_release(nextCmd);
+                        }
+                        if (aheadCmd[layer & 1]) {
+                            tailAhead = aheadCmd[layer & 1];
+                            tailLayer = _cacheSlots[layer];
+                            memcpy(tailKeep, keepExpert, ExpertCount * sizeof(bool));
+                            aheadCmd[layer & 1] = NULL;
                         }
                         _profile.stream_batch_host_ns += [self profileClock] - p3Start;
                         if (!chunkOK) break;
+                    }
+                    {
+                        NSString *tailErr = drainTail();
+                        if (tailErr && chunkOK) chunkOK = reject(&chunkError, tailErr);
                     }
 
                     if (chunkOK) {
@@ -2736,6 +2791,10 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                     }
                 } @finally {
                     free(csrTok); free(csrWt); free(batches); free(tokToU); free(tokDeg); free(tokWrite);
+                    q4_bitcache_release(aheadCmd[0]);
+                    q4_bitcache_release(aheadCmd[1]);
+                    drainTail();
+                    free(tailKeep);
                 }
                 if (!chunkOK) {
                     streamOK = NO;
