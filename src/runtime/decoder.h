@@ -174,6 +174,9 @@ typedef struct {
     uint64_t stream_phase1_gpu_ns, stream_phase1_host_ns; /* attention + router + shared expert, one buffer per layer */
     uint64_t stream_route_host_ns, stream_batch_host_ns;  /* CPU route grouping; routed expert batches incl. their reads */
     uint64_t stream_phase3_gpu_ns;                        /* GPU time of the routed expert batches (command buffer wall) */
+    uint64_t stream_cpu_shared_jobs, stream_cpu_shared_busy_ns; /* shared expert jobs on the CPU; their run time */
+    uint64_t stream_cpu_shared_start_ns;  /* host submit to job start, summed */
+    uint64_t stream_cpu_shared_slack_ns, stream_cpu_shared_critical; /* job end to the last batch's GPU end, summed; layers where it is under 1 ms */
     uint64_t split_rank_routes[Q4_ROUTER_K], split_rank_misses[Q4_ROUTER_K], split_rank_midpoints[Q4_ROUTER_K];
     uint64_t gpu_range_ticks[Q4_DECODE_RANGES], gpu_range_samples[Q4_DECODE_RANGES];
     BOOL gpu_ranges_available;

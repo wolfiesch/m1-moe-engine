@@ -336,6 +336,8 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     SUB(stream_prefill_chunks); SUB(stream_prefill_tokens); SUB(stream_prefill_batches);
     SUB(stream_phase1_gpu_ns); SUB(stream_phase1_host_ns); SUB(stream_route_host_ns); SUB(stream_batch_host_ns);
     SUB(stream_phase3_gpu_ns);
+    SUB(stream_cpu_shared_jobs); SUB(stream_cpu_shared_busy_ns); SUB(stream_cpu_shared_start_ns);
+    SUB(stream_cpu_shared_slack_ns); SUB(stream_cpu_shared_critical);
     for (unsigned i = 0; i < Q4_ROUTER_K; ++i) {
         SUB(split_rank_routes[i]); SUB(split_rank_misses[i]); SUB(split_rank_midpoints[i]);
     }
@@ -2374,6 +2376,18 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 const size_t maxBatches = (size_t)ExpertCount + totalRoutes / Amax + 2;
                 float *cpuScratch = anyCpuShared ? malloc(cpuScratchFloats * sizeof(float)) : NULL;
                 uint64_t cpuTicket = 0; /* the previous layer's shared-expert job: its inputs are overwritten by this layer */
+                /* Profiling: per layer, the job's run time, its start delay and its end, and the last batch of the layer. */
+                uint64_t cpuBusyNs[Q4_DECODER_LAYERS] = {0}, cpuStartNs[Q4_DECODER_LAYERS] = {0}, cpuEndNs[Q4_DECODER_LAYERS] = {0};
+                __strong id<MTLCommandBuffer> combineCB[Q4_DECODER_LAYERS] = {nil};
+                /* M1MOE_STREAM_CPU_SHARED_CHECK: compare each layer's CPU shared expert with the GPU's, on this data. */
+                id<MTLBuffer> checkOut = nil, checkTopk = nil;
+                if (anyCpuShared && getenv("M1MOE_STREAM_CPU_SHARED_CHECK")) {
+                    checkOut = [_device newBufferWithLength:(NSUInteger)M * hidden * sizeof(float) options:MTLResourceStorageModeShared];
+                    checkTopk = [_device newBufferWithLength:(NSUInteger)M * sizeof(q4_router_topk) options:MTLResourceStorageModeShared];
+                }
+                const BOOL cpuCheck = checkOut && checkTopk;
+                double checkMaxRel = 0, checkSumRel = 0;
+                unsigned checkLayers = 0;
                 uint32_t *csrTok = malloc(totalRoutes * sizeof(uint32_t));
                 float *csrWt = malloc(totalRoutes * sizeof(float));
                 stream_batch_plan *batches = malloc(maxBatches * sizeof(stream_batch_plan));
@@ -2688,7 +2702,45 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                 .gate = sharedGate.contents, .output = sharedOut.contents, .scratch = cpuScratch,
                                 .tokens = M, .hidden = hidden, .shared = moe_get_shape(model->moe).shared_intermediate,
                             };
-                            cpuTicket = [_cpuAssist submit:^{ moe_cpu_shared_expert(&job); }];
+                            const uint64_t submitNs = [self profileClock];
+                            uint64_t *busyNs = &cpuBusyNs[layer], *startNs = &cpuStartNs[layer], *endNs = &cpuEndNs[layer];
+                            cpuTicket = [_cpuAssist submit:^{
+                                const uint64_t t0 = submitNs ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+                                moe_cpu_shared_expert(&job);
+                                if (submitNs) {
+                                    const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                                    *startNs = t0 - submitNs; *busyNs = t1 - t0; *endNs = t1;
+                                }
+                            }];
+                            if (cpuCheck) {
+                                id<MTLCommandBuffer> refCB = [_queue commandBuffer];
+                                id<MTLComputeCommandEncoder> refEnc = [refCB computeCommandEncoder];
+                                BOOL refOK = refCB && refEnc;
+                                for (uint32_t g0 = 0; refOK && g0 < M; g0 += G) {
+                                    const uint32_t g = MIN(G, M - g0);
+                                    refOK = moe_encode_router_and_shared_prefill_dense(model->moe, &refEnc, model->moe_resident,
+                                                mlpIn, (NSUInteger)g0 * hidden * sizeof(float), preMoEWeights, 0, preMoEWork, 0,
+                                                checkTopk, (NSUInteger)g0 * sizeof(q4_router_topk),
+                                                checkOut, (NSUInteger)g0 * hidden * sizeof(float), g,
+                                                [_p1Gemm moeBlockForCommandBuffer:refCB]);
+                                }
+                                if (!refOK) { [refEnc endEncoding]; chunkOK = reject(&chunkError, @"CPU shared expert check encode"); break; }
+                                [refEnc endEncoding];
+                                [refCB commit];
+                                [refCB waitUntilCompleted];
+                                [_cpuAssist drain];
+                                const float *cpuOut = sharedOut.contents, *gpuOut = checkOut.contents;
+                                double maxDiff = 0, maxRef = 0, sumDiff = 0, sumRef = 0;
+                                for (size_t i = 0; i < (size_t)M * hidden; ++i) {
+                                    const double diff = (double)cpuOut[i] - gpuOut[i];
+                                    maxDiff = fmax(maxDiff, fabs(diff)); maxRef = fmax(maxRef, fabs((double)gpuOut[i]));
+                                    sumDiff += diff * diff; sumRef += (double)gpuOut[i] * gpuOut[i];
+                                }
+                                const double maxRel = maxRef > 0 ? maxDiff / maxRef : 0, rmsRel = sumRef > 0 ? sqrt(sumDiff / sumRef) : 0;
+                                fprintf(stderr, "cpu shared expert vs gpu, layer %u, %u rows: max_rel=%.3e rms_rel=%.3e\n",
+                                        (unsigned)layer, M, maxRel, rmsRel);
+                                checkMaxRel = fmax(checkMaxRel, maxRel); checkSumRel += rmsRel; ++checkLayers;
+                            }
                         }
                         const uint64_t p2Start = [self profileClock];
                         if (_profileEnabled) {
@@ -2926,6 +2978,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                     break;
                                 }
                                 if (bi + 1 == numBatches) {
+                                    if (cpuShared) combineCB[layer] = cb;
                                     if (cpuShared) {
                                         /* The combine adds the CPU's shared expert, so it waits for the job. */
                                         [enc endEncoding];
@@ -3049,6 +3102,21 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                     q4_bitcache_release(aheadCmd[0]);
                     q4_bitcache_release(aheadCmd[1]);
                     drainTail();
+                    if (_profileEnabled) {
+                        for (unsigned l = 0; l < Q4_DECODER_LAYERS; ++l) {
+                            if (!cpuEndNs[l]) continue;
+                            ++_profile.stream_cpu_shared_jobs;
+                            _profile.stream_cpu_shared_busy_ns += cpuBusyNs[l];
+                            _profile.stream_cpu_shared_start_ns += cpuStartNs[l];
+                            if (combineCB[l].status == MTLCommandBufferStatusCompleted) {
+                                const int64_t slack = (int64_t)(combineCB[l].GPUEndTime * 1e9) - (int64_t)cpuEndNs[l];
+                                if (slack > 0) _profile.stream_cpu_shared_slack_ns += (uint64_t)slack;
+                                if (slack < 1000000) ++_profile.stream_cpu_shared_critical;
+                            }
+                        }
+                    }
+                    if (checkLayers) fprintf(stderr, "cpu shared expert vs gpu, %u layers: worst max_rel=%.3e mean rms_rel=%.3e\n",
+                                             checkLayers, checkMaxRel, checkSumRel / checkLayers);
                 }
                 if (!chunkOK) {
                     streamOK = NO;
