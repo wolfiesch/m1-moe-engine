@@ -6,6 +6,8 @@
 #import "../kernels/affine.h"
 #import "../kernels/dense_affine.h"
 #import "../kernels/dense_experts.h"
+#import "../kernels/moe_cpu_shared.h"
+#import "cpu_assist.h"
 #include "p1_dense.inc"
 #include <errno.h>
 #include <stdatomic.h>
@@ -53,6 +55,9 @@ enum {
     /* Dense routed experts: below this many routed tokens in a batch, an expert's FP16 expansion and GEMM
      * dispatches cost more than its grouped tiles. */
     StreamPrefillDenseExpertMinTokens = 32,
+    /* The shared expert of a streaming prefill chunk runs on the CPU, beside the GPU's routed experts, from this many
+     * tokens: below it the GPU's two GEMMs are shorter than the hand-off between the two. */
+    StreamPrefillCpuSharedMinTokens = 64,
     /* Streaming prefill reads layer L+1's experts from SSD while layer L's last batches and layer L+1's
      * attention run. A shorter chunk routes to too few experts for one layer's whole set to be worth reading. */
     StreamPrefillReadAheadMinTokens = 512
@@ -517,6 +522,7 @@ typedef struct {
     Q4DenseAffine *_prefillDense; /* nil unless the host opted in */
     Q4DenseExperts *_prefillDenseExperts;
     Q4P1Gemm *_p1Gemm; /* FP32 GEMMs for the dense Phase 1 mixes; nil with _prefillDense */
+    M1CpuAssist *_cpuAssist; /* runs the streaming prefill's shared expert on the CPU beside the GPU's routed experts */
     q4_bitcache_key _causalKeys[RouteKeysPerToken];
     BOOL _causalValid;
     id<MTLBuffer> _verdictBuffer, _highPresent;
@@ -2222,6 +2228,12 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 const uint32_t *chunkIDs = ids + chunkStart;
                 Q4DenseAffine *wide = M >= (uint32_t)StreamPrefillDenseMinTokens ? _prefillDense : nil;
                 Q4DenseExperts *wideExperts = wide ? _prefillDenseExperts : nil;
+                /* The shared expert on the CPU (M1MOE_STREAM_CPU_SHARED=0 keeps it on the GPU): its input, decoded
+                 * weights and output are then host-visible. */
+                const char *cpuSharedEnv = getenv("M1MOE_STREAM_CPU_SHARED");
+                const BOOL cpuSharedWanted = wide && _p1Gemm && M >= (uint32_t)StreamPrefillCpuSharedMinTokens &&
+                                             !(cpuSharedEnv && !strcmp(cpuSharedEnv, "0"));
+                const MTLResourceOptions hostVisible = cpuSharedWanted ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
                 [wide invalidate]; /* nothing from an earlier chunk, committed or dropped, is assumed present */
                 const uint32_t B = MIN((uint32_t)(wide ? StreamPrefillDenseSubTile : StreamPrefillSubTile), M);
                 const q4_layer_model *m0 = [_layers modelAtLayer:0];
@@ -2236,7 +2248,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 /* Transient macro-chunk buffers (released immediately at end of autoreleasepool). */
                 const NSUInteger hRowBytes = (NSUInteger)Q4_HC_STREAMS * hidden * sizeof(float);
                 id<MTLBuffer> hStream = [_device newBufferWithLength:(NSUInteger)M * hRowBytes options:MTLResourceStorageModePrivate];
-                id<MTLBuffer> mlpIn = [_device newBufferWithLength:(NSUInteger)M * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> mlpIn = [_device newBufferWithLength:(NSUInteger)M * hidden * sizeof(float) options:hostVisible];
                 id<MTLBuffer> moeOut = [_device newBufferWithLength:(NSUInteger)M * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
                 id<MTLBuffer> mlpInject = [_device newBufferWithLength:(NSUInteger)M * Q4_HC_STREAMS * sizeof(float) options:MTLResourceStorageModePrivate];
                 id<MTLBuffer> topkStream = [_device newBufferWithLength:(NSUInteger)M * sizeof(q4_router_topk) options:MTLResourceStorageModeShared];
@@ -2271,6 +2283,8 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 NSUInteger hcScratchBytes = 0, hcWeightBytes = 0, moeDenseWeightBytes = 0;
                 NSUInteger moeScratchBytes = 0;
                 NSUInteger deltaScratchBytes = 0;
+                BOOL anyMoeDense = NO;
+                NSUInteger cpuScratchFloats = 0;
                 Q4SparseAttention *firstSparse = nil;
                 for (unsigned l = 0; l < _layerCount; ++l) {
                     const q4_layer_model *ml = [_layers modelAtLayer:l];
@@ -2280,6 +2294,11 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         hc_dense_mix_supported(ml->hc, groupTile, &ml->mlp_mix);
                     anyDense = anyDense || layerDense[l];
                     layerMoeDense[l] = layerDense[l] && moe_dense_shared_supported(ml->moe);
+                    if (layerMoeDense[l]) {
+                        anyMoeDense = YES;
+                        const size_t sf = moe_cpu_shared_scratch_floats(moe_get_shape(ml->moe).shared_intermediate);
+                        if (sf > cpuScratchFloats) cpuScratchFloats = sf;
+                    }
                     const NSUInteger hcAttn = layerDense[l] ? hc_dense_mix_workspace_bytes(groupTile, ml->attn_mix.rank)
                                                             : hc_mix_workspace_bytes(maxSubTile, ml->attn_mix.rank);
                     const NSUInteger hcMlp = layerDense[l] ? hc_dense_mix_workspace_bytes(groupTile, ml->mlp_mix.rank)
@@ -2305,6 +2324,8 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                     }
                     if (ml->sparse && !firstSparse) firstSparse = ml->sparse;
                 }
+                const BOOL anyCpuShared = cpuSharedWanted && anyMoeDense;
+                if (anyCpuShared && !_cpuAssist) _cpuAssist = [[M1CpuAssist alloc] initWithDevice:_device label:@"m1moe shared expert"];
                 const uint32_t pre = anyDense ? G : B;
                 id<MTLBuffer> preMixed = [_device newBufferWithLength:(NSUInteger)pre * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
                 id<MTLBuffer> preBlock = [_device newBufferWithLength:(NSUInteger)pre * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
@@ -2319,9 +2340,14 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                     ? q4_sparse_attn_scratch_create(firstSparse, chunkCursor + M, B, &chunkError) : nil;
                 if (firstSparse && !preSparseScratch) { streamOK = NO; continue; }
                 id<MTLBuffer> preMoEWeights = moeDenseWeightBytes
-                    ? [_device newBufferWithLength:moeDenseWeightBytes options:MTLResourceStorageModePrivate] : nil;
+                    ? [_device newBufferWithLength:moeDenseWeightBytes options:anyCpuShared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate] : nil;
+                id<MTLBuffer> sharedOut = anyCpuShared
+                    ? [_device newBufferWithLength:(NSUInteger)M * hidden * sizeof(float) options:MTLResourceStorageModeShared] : nil;
+                id<MTLBuffer> sharedGate = anyCpuShared
+                    ? [_device newBufferWithLength:(NSUInteger)M * sizeof(float) options:MTLResourceStorageModeShared] : nil;
                 if (!preMixed || !preBlock || !preInject || !preHCWork || !preMoEWork || (hcWeightBytes && !preHCWeights) ||
-                    (moeDenseWeightBytes && !preMoEWeights) || (deltaScratchBytes && !preDeltaWork)) {
+                    (moeDenseWeightBytes && !preMoEWeights) || (deltaScratchBytes && !preDeltaWork) ||
+                    (anyCpuShared && (!sharedOut || !sharedGate || !_cpuAssist))) {
                     streamOK = reject(&chunkError, @"Could not allocate streaming prefill Phase 1 scratch");
                     continue;
                 }
@@ -2345,14 +2371,16 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
 
                 const size_t totalRoutes = (size_t)M * Q4_ROUTER_K;
                 const size_t maxBatches = (size_t)ExpertCount + totalRoutes / Amax + 2;
+                float *cpuScratch = anyCpuShared ? malloc(cpuScratchFloats * sizeof(float)) : NULL;
+                uint64_t cpuTicket = 0; /* the previous layer's shared-expert job: its inputs are overwritten by this layer */
                 uint32_t *csrTok = malloc(totalRoutes * sizeof(uint32_t));
                 float *csrWt = malloc(totalRoutes * sizeof(float));
                 stream_batch_plan *batches = malloc(maxBatches * sizeof(stream_batch_plan));
                 int32_t *tokToU = malloc((size_t)M * sizeof(int32_t));
                 uint32_t *tokDeg = malloc((size_t)Amax * sizeof(uint32_t));
                 uint32_t *tokWrite = malloc((size_t)Amax * sizeof(uint32_t));
-                if (!csrTok || !csrWt || !batches || !tokToU || !tokDeg || !tokWrite) {
-                    free(csrTok); free(csrWt); free(batches); free(tokToU); free(tokDeg); free(tokWrite);
+                if (!csrTok || !csrWt || !batches || !tokToU || !tokDeg || !tokWrite || (anyCpuShared && !cpuScratch)) {
+                    free(csrTok); free(csrWt); free(batches); free(tokToU); free(tokDeg); free(tokWrite); free(cpuScratch);
                     streamOK = reject(&chunkError, @"Could not allocate streaming prefill CPU route buffers");
                     continue;
                 }
@@ -2448,8 +2476,17 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         const uint64_t p1Start = [self profileClock];
                         uint64_t p1GPU = _profile.gpu_elapsed_ns;
                         step_encode_timing p1Timing = [self beginEncodeTiming];
+                        const BOOL cpuShared = anyCpuShared && layerMoeDense[layer];
                         id<MTLCommandBuffer> cb1 = [_queue commandBuffer];
                         if (!cb1) { chunkOK = reject(&chunkError, @"Could not create Phase 1 command buffer"); break; }
+                        if (cpuTicket) [_cpuAssist encodeJoin:cpuTicket inCommandBuffer:cb1];
+                        if (cpuShared) {
+                            /* The routed experts accumulate onto moeOut; the CPU's shared expert is added at the combine. */
+                            id<MTLBlitCommandEncoder> zero = [cb1 blitCommandEncoder];
+                            if (!zero) { chunkOK = reject(&chunkError, @"Could not create Phase 1 blit encoder"); break; }
+                            [zero fillBuffer:moeOut range:NSMakeRange(0, (NSUInteger)M * hidden * sizeof(float)) value:0];
+                            [zero endEncoding];
+                        }
                         id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoder];
                         if (!enc1) { chunkOK = reject(&chunkError, @"Could not create Phase 1 compute encoder"); break; }
 
@@ -2597,7 +2634,15 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                     }
                                     [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                 }
-                                if (!moe_encode_router_and_shared_prefill_dense(model->moe, &enc1, model->moe_resident,
+                                if (cpuShared) {
+                                    if (!moe_encode_router_prefill_dense(model->moe, enc1, model->moe_resident,
+                                                                         mlpIn, (NSUInteger)g0 * hidden * sizeof(float),
+                                                                         preMoEWork, 0,
+                                                                         topkStream, (NSUInteger)g0 * sizeof(q4_router_topk),
+                                                                         sharedGate, (NSUInteger)g0 * sizeof(float), g)) {
+                                        [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 dense router MoE"); break;
+                                    }
+                                } else if (!moe_encode_router_and_shared_prefill_dense(model->moe, &enc1, model->moe_resident,
                                                                                 mlpIn, (NSUInteger)g0 * hidden * sizeof(float),
                                                                                 preMoEWeights, 0, preMoEWork, 0,
                                                                                 topkStream, (NSUInteger)g0 * sizeof(q4_router_topk),
@@ -2632,6 +2677,17 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         }
                         if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:&chunkError]) {
                             chunkOK = NO; break;
+                        }
+                        if (cpuShared) {
+                            /* Weights and input are final: the shared expert runs while the routed experts do. */
+                            const float *sharedWeights = preMoEWeights.contents;
+                            const moe_cpu_shared_job job = {
+                                .input = mlpIn.contents, .gate_up = sharedWeights,
+                                .down = sharedWeights + moe_dense_shared_down_offset(model->moe) / sizeof(float),
+                                .gate = sharedGate.contents, .output = sharedOut.contents, .scratch = cpuScratch,
+                                .tokens = M, .hidden = hidden, .shared = moe_get_shape(model->moe).shared_intermediate,
+                            };
+                            cpuTicket = [_cpuAssist submit:^{ moe_cpu_shared_expert(&job); }];
                         }
                         const uint64_t p2Start = [self profileClock];
                         if (_profileEnabled) {
@@ -2869,9 +2925,21 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                     break;
                                 }
                                 if (bi + 1 == numBatches) {
-                                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                                    if (!hc_encode_combine(model->hc, enc, (hc_tile){M, hidden, eps},
-                                                           whole(hStream), whole(moeOut), whole(mlpInject), whole(hStream))) {
+                                    if (cpuShared) {
+                                        /* The combine adds the CPU's shared expert, so it waits for the job. */
+                                        [enc endEncoding];
+                                        [_cpuAssist encodeJoin:cpuTicket inCommandBuffer:cb];
+                                        enc = [cb computeCommandEncoder];
+                                        if (!enc) { chunkOK = reject(&chunkError, @"Could not create streaming combine encoder"); break; }
+                                    } else {
+                                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                    }
+                                    const BOOL combined = cpuShared
+                                        ? hc_encode_combine_add(model->hc, enc, (hc_tile){M, hidden, eps}, whole(hStream),
+                                                                whole(moeOut), whole(sharedOut), whole(mlpInject), whole(hStream))
+                                        : hc_encode_combine(model->hc, enc, (hc_tile){M, hidden, eps},
+                                                            whole(hStream), whole(moeOut), whole(mlpInject), whole(hStream));
+                                    if (!combined) {
                                         [enc endEncoding];
                                         chunkOK = reject(&chunkError, @"Encoding streaming MoE final HC combine");
                                         break;
@@ -2974,6 +3042,8 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         }
                     }
                 } @finally {
+                    [_cpuAssist drain]; /* a job reads buffers released when this chunk's pool drains */
+                    free(cpuScratch);
                     free(csrTok); free(csrWt); free(batches); free(tokToU); free(tokDeg); free(tokWrite);
                     q4_bitcache_release(aheadCmd[0]);
                     q4_bitcache_release(aheadCmd[1]);

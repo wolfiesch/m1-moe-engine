@@ -273,6 +273,18 @@ BOOL moe_encode_router_and_shared_prefill_dense(M1MoE *moe, id<MTLComputeCommand
                                                 id<MTLBuffer> topk_out, NSUInteger topk_out_offset,
                                                 id<MTLBuffer> moe_out, NSUInteger moe_out_offset,
                                                 q4_u32 tokens, moe_gemm_block gemm);
+/* Byte offset of the shared down matrix [hidden, shared] in the decoded weights; the shared gate and up rows,
+ * [2 * shared, hidden], come first. */
+NSUInteger moe_dense_shared_down_offset(M1MoE *moe);
+/* The router half of the dense form, for a shared expert computed elsewhere (on the CPU): router logits and top-k as
+ * in moe_encode_router_and_shared_prefill_dense, and sigmoid of the shared router logit for each token written to
+ * shared_gate_out. The workspace is the same one the dense form takes. */
+BOOL moe_encode_router_prefill_dense(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                                     id<MTLBuffer> input, NSUInteger input_offset,
+                                     id<MTLBuffer> workspace, NSUInteger workspace_offset,
+                                     id<MTLBuffer> topk_out, NSUInteger topk_out_offset,
+                                     id<MTLBuffer> shared_gate_out, NSUInteger shared_gate_offset,
+                                     q4_u32 tokens);
 /* Streaming prefill Phase 3: compact split gate/up -> down -> race-free scatter-add into moe_out.
  * All experts referenced by batch->tiles must be pinned and READY in split->ready (verdicts unused).
  * Assignments no tile covers must already hold their rows in batch->down (tile_count may be 0). */

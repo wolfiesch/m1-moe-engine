@@ -159,6 +159,18 @@ kernel void hc_combine(device const float *x [[buffer(0)]], device const float *
     out[i] = x[i] + block[ulong(p.y)*hidden+p.x%hidden]*inject[stream];
 }
 
+/* hc_combine with a second block term: out = x + (block + extra) * inject. */
+kernel void hc_combine_add(device const float *x [[buffer(0)]], device const float *block [[buffer(1)]],
+                           device const float *extra [[buffer(2)]], device const float *inject [[buffer(3)]],
+                           device float *out [[buffer(4)]], constant uint &hidden [[buffer(5)]],
+                           uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= hidden * Q4_HC_STREAMS) return;
+    const ulong stream = ulong(p.y)*Q4_HC_STREAMS + p.x/hidden;
+    const ulong i = ulong(p.y)*Q4_HC_STREAMS*hidden+p.x;
+    const ulong j = ulong(p.y)*hidden+p.x%hidden;
+    out[i] = x[i] + (block[j] + extra[j])*inject[stream];
+}
+
 /* Match affine.metal's exact-order FP32 tile: one SIMD32 per output row,
  * the same ascending columns per lane, and the same SIMD reduction. */
 static void hc_verify_stage_input(device const float *x, threadgroup float *input,
