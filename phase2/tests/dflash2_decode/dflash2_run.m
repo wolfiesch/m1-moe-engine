@@ -943,7 +943,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     const BOOL hostDenseOK = NSProcessInfo.processInfo.physicalMemory >= 16ull << 30;
     const BOOL budgetDenseOK = !splitDir || targetOptions.splitMemoryBudgetBytes >= (8ull << 30);
     const BOOL densePrefill = densePrefillOpt >= 0 ? (densePrefillOpt != 0) : (hostDenseOK && budgetDenseOK);
-    if (splitDir && autoStateReserve) {
+    uint64_t estimatedStateBytes = 0; /* the reserve `auto` would pick for this run; 0 without a split budget */
+    if (splitDir) {
         uint64_t maxPrompt = 0;
         for (NSString *n in names) {
             const uint64_t len = (uint64_t)[prompts[n][@"input_ids"] count];
@@ -977,9 +978,20 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         uint64_t autoMiB = 192 + (41 * cap + 999) / 1000 + (46 * streamM + 999) / 1000 + tileMiB;
         if (denseActive) autoMiB += 540 + (60 * streamM + 999) / 1000;
         if (targetOptions.heavyExact) autoMiB += 64; /* 30 DeltaNet rollback snapshots */
-        targetOptions.splitStateReserveBytes = autoMiB << 20;
-        if (targetOptions.splitStateReserveBytes >= targetOptions.splitMemoryBudgetBytes)
-            return die(@"Auto state reserve exhausts split budget");
+        estimatedStateBytes = autoMiB << 20;
+        if (autoStateReserve) {
+            targetOptions.splitStateReserveBytes = estimatedStateBytes;
+            if (targetOptions.splitStateReserveBytes >= targetOptions.splitMemoryBudgetBytes)
+                return die(@"Auto state reserve exhausts split budget");
+        } else if (targetOptions.splitStateReserveBytes < estimatedStateBytes) {
+            /* A fixed reserve is the caller's number: the cache keeps BUDGET - STATE, so anything the run needs
+             * above STATE lands on top of the budget. Say so instead of exceeding the budget silently. */
+            const uint64_t haveMiB = targetOptions.splitStateReserveBytes >> 20;
+            fprintf(stderr, "dflash2_run: STATE_MIB %llu is below the %llu MiB this run is estimated to need "
+                            "(%llu prompt tokens, dense prefill %s); peak footprint can exceed BUDGET_MIB by about "
+                            "%llu MiB. Pass `auto` as STATE_MIB, or raise it to %llu.\n",
+                    haveMiB, autoMiB, maxPrompt, denseActive ? "on" : "off", autoMiB - haveMiB, autoMiB);
+        }
     }
     uint64_t baseReserve = targetOptions.splitStateReserveBytes;
     uint64_t draftReserve = 0;
@@ -1129,7 +1141,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                             @"pressure_script":targetOptions.pressureScript ? @(targetOptions.pressureScript) : (id)NSNull.null,
                             @"force_exact_split":@(targetOptions.forceExactSplit),
                             @"stream_prefill":@(!targetOptions.noStreamPrefill), @"dense_prefill":@(densePrefill),
-                            @"auto_state_reserve":@(autoStateReserve),
+                            @"auto_state_reserve":@(autoStateReserve), @"estimated_state_bytes":@(estimatedStateBytes),
                             @"budget_bytes":@(targetOptions.splitMemoryBudgetBytes), @"base_state_bytes":@(baseReserve),
                             @"state_plus_draft_payload_bytes":@(targetOptions.splitStateReserveBytes)},
         @"load_s": @{@"trunk": @(decS), @"dflash2": @(dfS)}, @"memory": memory,
