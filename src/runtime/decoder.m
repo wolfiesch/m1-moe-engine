@@ -50,7 +50,7 @@ enum {
     /* Dense Phase 1 HC mixes run over this many tokens at a time (a multiple of the sub-tile): each mix expands
      * its three weight matrices to FP32 once per group, so larger groups amortize that expansion. */
     StreamPrefillDenseMixGroup = 512,
-    /* Dense routed experts: below this many routed tokens in a batch, an expert's FP32 expansion and GEMM
+    /* Dense routed experts: below this many routed tokens in a batch, an expert's FP16 expansion and GEMM
      * dispatches cost more than its grouped tiles. */
     StreamPrefillDenseExpertMinTokens = 32,
     /* Streaming prefill reads layer L+1's experts from SSD while layer L's last batches and layer L+1's
@@ -2251,6 +2251,12 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                     streamOK = reject(&chunkError, @"Could not allocate streaming prefill macro buffers");
                     continue;
                 }
+                /* The dense experts' scratch is sized for the chunk's largest batch now. Growing it batch by batch keeps
+                 * every superseded buffer alive until this pool drains. */
+                if (wideExperts && ![wideExperts reserve:moeShape assignments:Astore]) {
+                    streamOK = reject(&chunkError, @"Could not allocate dense expert scratch");
+                    continue;
+                }
 
                 /* Sub-tile Phase 1 scratch (sized to B <= 32, shared across all layers). */
                 const hc_tile maxSubTile = {B, hidden, eps};
@@ -2381,8 +2387,16 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             _profile.stream_phase3_gpu_ns += _profile.gpu_elapsed_ns - g0;
                         }
                     }
-                    if (doneCB.status == MTLCommandBufferStatusCompleted) return nil;
-                    return doneCB.error.localizedDescription ?: @"Streaming MoE batch failed";
+                    if (doneCB.status != MTLCommandBufferStatusCompleted)
+                        return doneCB.error.localizedDescription ?: @"Streaming MoE batch failed";
+                    /* Safe to read now: the batch has completed, so its dense kernels have written the flag. Every batch
+                     * of a chunk is retired, the last through drainTail, before the head that produces its logits is
+                     * encoded, so no token comes out of a chunk that rounded a value outside the FP16 range. */
+                    uint32_t overflowLayer;
+                    if ([wideExperts overflowedAtLayer:&overflowLayer])
+                        return [NSString stringWithFormat:@"Dense expert value outside the FP16 range of 65,504 at layer %u",
+                                                          overflowLayer];
+                    return nil;
                 };
                 /* The last batch of a layer retires only once the next layer's Phase 1 is encoded, so that encode overlaps the
                  * batch's GPU time. The tail holds the batch, the layer's read-ahead pin and the experts read-ahead keeps. */
@@ -2843,7 +2857,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                 };
                                 if (denseCount &&
                                     ![wideExperts encodeRanges:denseEncode count:denseCount moe:model->moe split:&split
-                                                         input:mlpIn inputOffset:0 batch:&sb commandBuffer:cb]) {
+                                                         input:mlpIn inputOffset:0 batch:&sb layer:layer commandBuffer:cb]) {
                                     chunkOK = reject(&chunkError, @"Encoding streaming dense MoE experts");
                                     break;
                                 }

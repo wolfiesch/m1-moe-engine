@@ -19,6 +19,12 @@ typedef struct {
     q4_u32 dim, stride, heads, first;
 } qsa_norm_layout;
 
+/* Layout of the GEMM-attended rows of a wide tile for the stacked dense products: `rows` rows, split into runs of
+ * `sub_rows`; per KV group and run, the 8 query heads of the group stack as [head][row] matrices of 256-float rows. */
+typedef struct {
+    q4_u32 rows, sub_rows;
+} qsa_dense_pack;
+
 enum { QSA_GQA_HEADS = 8, QSA_GQA_TILE_TOKENS = QSA_GQA_HEADS, QSA_GQA_MAX_ROWS = 8 };
 
 #ifndef __METAL_VERSION__
@@ -61,6 +67,9 @@ Q4SparseAttentionCache *q4_sparse_attn_cache_create(Q4SparseAttention *attn, q4_
  * all sparse attention layers with matching config without growing per-layer caches. */
 Q4SparseAttentionScratch *q4_sparse_attn_scratch_create(Q4SparseAttention *attn, q4_u32 capacity,
                                                         q4_u32 max_batch, NSError **error);
+/* Floats of the score scratch that the wide tiles of a scratch of this capacity and batch allocate on first use: one
+ * stacked score matrix of the longest run, a row per query head and tile row and a column per key. */
+q4_u64 q4_sparse_attn_dense_score_words(q4_u32 capacity, q4_u32 max_batch);
 
 /* Encode a nonempty contiguous append; finite FP32 input/output are
  * [tokens, hidden] at byte offsets. first_token=0 restarts the sequence;

@@ -236,46 +236,31 @@ kernel void moe_router_project_tokens(device const uchar *resident [[buffer(0)]]
                 min(uint(MOE_ROUTER_TOKENS), tokens - first), lane);
 }
 
-// Dense prefill router: MOE_ROUTER_BLOCK_ROWS router rows x MOE_ROUTER_BLOCK_TOKENS tokens per SIMD. Each row's
-// codes are unpacked once and every token's activations are loaded once per block, so the projection is
-// bitwise moe_router_project's: per (row, token) the lane partial follows affine_partial's order exactly.
-// Grid x covers row blocks, grid y token blocks. Row `experts` (the shared router) and non-Q4 rows take the
-// per-row path.
-kernel void moe_router_project_block(device const uchar *resident [[buffer(0)]],
-                                     device const float *input [[buffer(1)]],
-                                     device float *logits [[buffer(2)]],
-                                     device float *shared_logit [[buffer(3)]],
-                                     constant moe_resident_views &views [[buffer(4)]],
-                                     device float *shared_gate [[buffer(5)]],
-                                     constant uint &tokens [[buffer(6)]],
-                                     uint3 group [[threadgroup_position_in_grid]],
-                                     uint3 threads [[threads_per_threadgroup]],
-                                     uint simd [[simdgroup_index_in_threadgroup]],
-                                     uint lane [[thread_index_in_simdgroup]]) {
+// The eight codes of one Q8 word pair as FP32, in activation order: a holds codes 0-3, b codes 4-7.
+static inline void router_unpack(device const uint2 *codes, uint word, thread float4 &a, thread float4 &b) {
+    const uint2 q = codes[word];
+    a = float4(q.x & 255u, (q.x >> 8) & 255u, (q.x >> 16) & 255u, q.x >> 24);
+    b = float4(q.y & 255u, (q.y >> 8) & 255u, (q.y >> 16) & 255u, q.y >> 24);
+}
+
+static inline void router_unpack(device const uint *codes, uint word, thread float4 &a, thread float4 &b) {
+    code_unpack_4_word(codes[word], a, b);
+}
+
+// MOE_ROUTER_BLOCK_ROWS consecutive full router rows x up to MOE_ROUTER_BLOCK_TOKENS tokens for one SIMD.
+// Word is uint for Q4 rows and uint2 for Q8 rows. The rows of a block are consecutive in the code, scale and
+// bias planes, so one base pointer per plane serves all of them. Each row's codes are unpacked once per group
+// and every token's activations are loaded once per block; per (row, token) the lane partial follows
+// affine_partial's order exactly.
+template <typename Word>
+static inline void router_block(device const uchar *resident, device const float *input, device float *logits,
+                                constant moe_resident_views &views, uint row0, uint first, uint n, uint lane) {
     constexpr uint R = MOE_ROUTER_BLOCK_ROWS, T = MOE_ROUTER_BLOCK_TOKENS;
     const uint experts = views.router.rows, cols = views.router.cols;
-    const uint row0 = output_row(group.x, simd, threads.x) * R, first = group.y * T;
-    if (row0 > experts) return;
-    const uint n = min(T, tokens - first);
-    if (row0 + R > experts || views.router.bits != 4) {
-        for (uint r = 0; r < R && row0 + r <= experts; ++r) {
-            for (uint t = 0; t < n; t += MOE_ROUTER_TOKENS) {
-                router_rows(resident, input, logits, shared_logit, views, shared_gate, row0 + r, first + t,
-                            min(uint(MOE_ROUTER_TOKENS), n - t), lane);
-            }
-        }
-        return;
-    }
-    const uint groups = cols / Q4_GROUP_SIZE;
-    device const uint *words[R];
-    device const half *scales[R], *biases[R];
-    #pragma unroll
-    for (uint r = 0; r < R; ++r) {
-        AffineRow a = affine_row(resident, views.router, row0 + r);
-        words[r] = reinterpret_cast<device const uint *>(a.codes);
-        scales[r] = a.scale;
-        biases[r] = a.bias;
-    }
+    const uint groups = cols / Q4_GROUP_SIZE, row_words = groups * 8;
+    const AffineRow rows0 = affine_row(resident, views.router, row0);
+    device const Word *words = reinterpret_cast<device const Word *>(rows0.codes);
+    device const half *scales = rows0.scale, *biases = rows0.bias;
     device const float4 *vectors[T];
     #pragma unroll
     for (uint t = 0; t < T; ++t) {
@@ -302,8 +287,8 @@ kernel void moe_router_project_block(device const uchar *resident [[buffer(0)]],
             #pragma unroll
             for (uint r = 0; r < R; ++r) {
                 float4 a, b;
-                code_unpack_4_word(words[r][word], a, b);
-                const float scale = float(scales[r][g]), bias = float(biases[r][g]);
+                router_unpack(words + r * row_words, word, a, b);
+                const float scale = float(scales[r * groups + g]), bias = float(biases[r * groups + g]);
                 #pragma unroll
                 for (uint t = 0; t < T; ++t) {
                     const float q = dot(a, x[t]) + dot(b, y[t]);
@@ -319,6 +304,39 @@ kernel void moe_router_project_block(device const uchar *resident [[buffer(0)]],
             const float out = simd_sum(sum[r][t]);
             if (lane == 0 && t < n) logits[ulong(first + t) * experts + row0 + r] = out;
         }
+    }
+}
+
+// Dense prefill router: MOE_ROUTER_BLOCK_ROWS router rows x MOE_ROUTER_BLOCK_TOKENS tokens per SIMD, bitwise
+// moe_router_project's. Grid x covers row blocks, grid y token blocks. The block holding row `experts` (the
+// shared router) takes the per-row path.
+kernel void moe_router_project_block(device const uchar *resident [[buffer(0)]],
+                                     device const float *input [[buffer(1)]],
+                                     device float *logits [[buffer(2)]],
+                                     device float *shared_logit [[buffer(3)]],
+                                     constant moe_resident_views &views [[buffer(4)]],
+                                     device float *shared_gate [[buffer(5)]],
+                                     constant uint &tokens [[buffer(6)]],
+                                     uint3 group [[threadgroup_position_in_grid]],
+                                     uint3 threads [[threads_per_threadgroup]],
+                                     uint simd [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint R = MOE_ROUTER_BLOCK_ROWS, T = MOE_ROUTER_BLOCK_TOKENS;
+    const uint experts = views.router.rows;
+    const uint row0 = output_row(group.x, simd, threads.x) * R, first = group.y * T;
+    if (row0 > experts) return;
+    const uint n = min(T, tokens - first);
+    if (row0 + R > experts) {
+        for (uint r = 0; r < R && row0 + r <= experts; ++r) {
+            for (uint t = 0; t < n; t += MOE_ROUTER_TOKENS) {
+                router_rows(resident, input, logits, shared_logit, views, shared_gate, row0 + r, first + t,
+                            min(uint(MOE_ROUTER_TOKENS), n - t), lane);
+            }
+        }
+    } else if (views.router.bits == 4) {
+        router_block<uint>(resident, input, logits, views, row0, first, n, lane);
+    } else {
+        router_block<uint2>(resident, input, logits, views, row0, first, n, lane);
     }
 }
 
@@ -2084,22 +2102,22 @@ kernel void moe_stream_scatter_add(device const float *down [[buffer(0)]],
     moe_out[out_idx] = sum;
 }
 
-// Dense FP32 copy of one routed expert's split matrix for GEMM prefill: out[row, col] = scale * code + bias
-// with the codes and group terms SplitExperts::block reads. One thread per row and 8-column word.
+// Dense FP16 copy of one routed expert's split matrix for GEMM prefill: out[row, col] = half(scale * code + bias)
+// with the codes and group terms SplitExperts::block reads, computed in FP32. One thread per row and 8-column word.
 template <typename Src>
-static inline void split_expand(Src src, uint row, uint word, uint cols, device float4 *out) {
+static inline void split_expand(Src src, uint row, uint word, uint cols, device half4 *out) {
     float4 c0, c1;
     src.decode(src.row(row), word, c0, c1);
     const float2 sb = src.meta(src.row(row), src.group(word));
-    device float4 *o = out + (ulong(row) * cols + 8 * word) / 4;
-    o[0] = fma(float4(sb.x), c0, float4(sb.y));
-    o[1] = fma(float4(sb.x), c1, float4(sb.y));
+    device half4 *o = out + (ulong(row) * cols + 8 * word) / 4;
+    o[0] = half4(fma(float4(sb.x), c0, float4(sb.y)));
+    o[1] = half4(fma(float4(sb.x), c1, float4(sb.y)));
 }
 
 kernel void moe_stream_split_expand(device const uchar *high [[buffer(0)]],
                                     device const uchar *low [[buffer(1)]],
                                     device const uint *ready [[buffer(2)]],
-                                    device float4 *out [[buffer(3)]],
+                                    device half4 *out [[buffer(3)]],
                                     constant q4bp_geometry &layout [[buffer(4)]],
                                     constant uint &whole_expert_lru [[buffer(5)]],
                                     constant moe_stream_expand_args &args [[buffer(6)]],
@@ -2117,24 +2135,43 @@ kernel void moe_stream_split_expand(device const uchar *high [[buffer(0)]],
     else split_expand(make_group_split<false, Exact>(hi, lo, m), pos.y, pos.x, m->cols, out);
 }
 
-// rows[i] = input[assign_tok[i]], in float4 units.
-kernel void moe_stream_gather(device const uint *assign_tok [[buffer(0)]],
-                              device const float4 *input [[buffer(1)]],
-                              device float4 *rows [[buffer(2)]],
-                              constant uint &quads [[buffer(3)]],
-                              uint2 pos [[thread_position_in_grid]]) {
-    if (pos.x >= quads) return;
-    rows[ulong(pos.y) * quads + pos.x] = input[ulong(assign_tok[pos.y]) * quads + pos.x];
+// True when v does not round to a finite half under the 65504 limit: |v| > 65504, infinity or NaN. Compares the bits
+// of |v|, which stay correct if the compiler assumes no NaN.
+inline bool outside_half_range(float v) { return (as_type<uint>(v) & 0x7fffffffu) > as_type<uint>(65504.0f); }
+
+// The dense expert path rounds runtime data to FP16 in the two kernels below and does not clamp. A value outside the
+// FP16 range records its layer in *overflow, which starts at 0xffffffff; the lowest layer wins.
+inline void record_half_overflow(device atomic_uint *overflow, uint layer) {
+    atomic_fetch_min_explicit(overflow, layer, memory_order_relaxed);
 }
 
-// activated[i, p] = silu(gate) * up from the interleaved (gate, up) pairs of a dense gate_up product.
+// rows[i] = half(input[assign_tok[i]]), in float4 units of the input.
+kernel void moe_stream_gather(device const uint *assign_tok [[buffer(0)]],
+                              device const float4 *input [[buffer(1)]],
+                              device half4 *rows [[buffer(2)]],
+                              constant uint &quads [[buffer(3)]],
+                              device atomic_uint *overflow [[buffer(4)]],
+                              constant uint &layer [[buffer(5)]],
+                              uint2 pos [[thread_position_in_grid]]) {
+    if (pos.x >= quads) return;
+    const float4 v = input[ulong(assign_tok[pos.y]) * quads + pos.x];
+    if (outside_half_range(v.x) || outside_half_range(v.y) || outside_half_range(v.z) || outside_half_range(v.w))
+        record_half_overflow(overflow, layer);
+    rows[ulong(pos.y) * quads + pos.x] = half4(v);
+}
+
+// activated[i, p] = half(silu(gate) * up) from the interleaved FP32 (gate, up) pairs of a dense gate_up product.
 kernel void moe_stream_activate(device const float2 *gate_up [[buffer(0)]],
-                                device float *activated [[buffer(1)]],
+                                device half *activated [[buffer(1)]],
                                 constant uint &intermediate [[buffer(2)]],
+                                device atomic_uint *overflow [[buffer(3)]],
+                                constant uint &layer [[buffer(4)]],
                                 uint2 pos [[thread_position_in_grid]]) {
     if (pos.x >= intermediate) return;
     const float2 v = gate_up[ulong(pos.y) * intermediate + pos.x];
-    activated[ulong(pos.y) * intermediate + pos.x] = (v.x * sigmoid(v.x)) * v.y;
+    const float a = (v.x * sigmoid(v.x)) * v.y;
+    if (outside_half_range(a)) record_half_overflow(overflow, layer);
+    activated[ulong(pos.y) * intermediate + pos.x] = half(a);
 }
 
 struct moe_spec_gate_params {

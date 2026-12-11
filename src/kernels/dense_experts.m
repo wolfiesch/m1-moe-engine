@@ -1,10 +1,11 @@
 #import "dense_experts.h"
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
-/* Element type of the expanded expert weights, which the products read as their right matrices. The expansion
- * kernel writes this type; the gathered inputs, activations and results stay FP32. */
-#define WEIGHT_TYPE MPSDataTypeFloat32
-enum { WeightBytes = (WEIGHT_TYPE & 0xffff) / 8, WeightSets = 2 };
+/* Both matrices of every product are FP16: the expanded expert weights (right) and the gathered input rows or the
+ * activations (left). The products' results and everything after them stay FP32. */
+#define OPERAND_TYPE MPSDataTypeFloat16
+enum { OperandBytes = Q4_DENSE_OPERAND_BYTES, WeightSets = Q4_DENSE_WEIGHT_SETS };
+static const uint32_t NoOverflow = 0xffffffffu;
 
 static BOOL contains(NSUInteger length, NSUInteger offset, NSUInteger bytes) {
     return offset <= length && bytes <= length - offset;
@@ -57,12 +58,13 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
 @implementation Q4DenseExperts {
     id<MTLDevice> _device;
     id<MTLComputePipelineState> _expand, _gather, _activate;
-    /* FP32 weights of Q4_DENSE_GROUP_MAX experts per set, one buffer for all gate/up planes ([2 * intermediate,
+    /* FP16 weights of Q4_DENSE_GROUP_MAX experts per set, one buffer for all gate/up planes ([2 * intermediate,
      * hidden] each) and one for the down planes ([hidden, intermediate]), so a group's slots are the matrices of
      * one batched product. Groups alternate sets and a set is a buffer of its own: the GPU may expand the next
      * group's weights while the current group's products run, since encoders overlap only when they share no buffer. */
     id<MTLBuffer> _gateUp[WeightSets], _down[WeightSets];
-    id<MTLBuffer> _rows, _products; /* [assignments, hidden] gathered inputs, [assignments, 2 * intermediate] */
+    id<MTLBuffer> _rows, _products; /* FP16 [assignments, hidden] gathered inputs, FP32 [assignments, 2 * intermediate] */
+    id<MTLBuffer> _overflow; /* shared uint: lowest layer that rounded a value outside the FP16 range, else NoOverflow */
     /* Product kernels by rows and matrices per product: @[gate_up, down]. MPS fixes the result shape per kernel object. */
     NSMutableDictionary<NSNumber *, NSArray<MPSMatrixMultiplication *> *> *_kernels;
     moe_shape _shape;
@@ -89,7 +91,7 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
 
 - (void)releaseBuffers {
     for (NSUInteger i = 0; i < WeightSets; ++i) _gateUp[i] = _down[i] = nil;
-    _rows = _products = nil;
+    _rows = _products = _overflow = nil;
 }
 
 - (BOOL)reserve:(moe_shape)s assignments:(NSUInteger)assignments {
@@ -98,18 +100,21 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
         [_kernels removeAllObjects];
         _shape = s;
     }
-    const NSUInteger gateUpBytes = Q4_DENSE_GROUP_MAX * 2 * (NSUInteger)s.hidden * s.intermediate * WeightBytes;
-    const NSUInteger downBytes = Q4_DENSE_GROUP_MAX * (NSUInteger)s.hidden * s.intermediate * WeightBytes;
+    const NSUInteger gateUpBytes = q4_dense_gate_up_set_bytes(s), downBytes = q4_dense_down_set_bytes(s);
     BOOL ok = YES;
     for (NSUInteger i = 0; i < WeightSets; ++i) {
         if (!_gateUp[i]) _gateUp[i] = [_device newBufferWithLength:gateUpBytes options:MTLResourceStorageModePrivate];
         if (!_down[i]) _down[i] = [_device newBufferWithLength:downBytes options:MTLResourceStorageModePrivate];
         ok = ok && _gateUp[i] && _down[i];
     }
-    const NSUInteger rows = assignments * s.hidden * sizeof(float), products = assignments * 2 * s.intermediate * sizeof(float);
+    const NSUInteger rows = q4_dense_rows_bytes(s, assignments), products = q4_dense_products_bytes(s, assignments);
     if (_rows.length < rows) { _rows = nil; _rows = [_device newBufferWithLength:rows options:MTLResourceStorageModePrivate]; }
     if (_products.length < products) { _products = nil; _products = [_device newBufferWithLength:products options:MTLResourceStorageModePrivate]; }
-    return ok && _rows && _products;
+    if (!_overflow) {
+        _overflow = [_device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        if (_overflow) *(uint32_t *)_overflow.contents = NoOverflow;
+    }
+    return ok && _rows && _products && _overflow;
 }
 
 /* Expands the packed weights of pieces [begin, end), one group, into the slots of weight set `set`. */
@@ -118,8 +123,8 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     if (!e) return NO;
     const q4_u32 whole = split->whole_expert_lru;
-    const NSUInteger gateUpSlot = 2 * (NSUInteger)s.hidden * s.intermediate * WeightBytes;
-    const NSUInteger downSlot = (NSUInteger)s.hidden * s.intermediate * WeightBytes;
+    const NSUInteger gateUpSlot = 2 * (NSUInteger)s.hidden * s.intermediate * OperandBytes;
+    const NSUInteger downSlot = (NSUInteger)s.hidden * s.intermediate * OperandBytes;
     [e setComputePipelineState:_expand];
     [e setBuffer:split->high offset:split->high_offset atIndex:0];
     [e setBuffer:split->low offset:0 atIndex:1];
@@ -146,7 +151,7 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
 - (BOOL)encodeRanges:(const q4_dense_piece *)pieces count:(NSUInteger)count
                  moe:(M1MoE *)moe split:(const moe_split_buffers *)split
                input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
-               batch:(const moe_stream_batch *)b commandBuffer:(id<MTLCommandBuffer>)cb {
+               batch:(const moe_stream_batch *)b layer:(q4_u32)layer commandBuffer:(id<MTLCommandBuffer>)cb {
     if (!pieces || !count || count > Q4_DENSE_BATCH_PIECES || !cb || !input || !b || !b->assignments ||
         !b->macro_tokens || !b->assign_tok || !b->activated || !b->down || !moe_stream_split_valid(moe, split))
         return NO;
@@ -183,12 +188,14 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
     [e setComputePipelineState:_gather];
     [e setBuffer:input offset:inputOffset atIndex:1];
     [e setBytes:&quads length:sizeof(quads) atIndex:3];
+    [e setBuffer:_overflow offset:0 atIndex:4];
+    [e setBytes:&layer length:sizeof(layer) atIndex:5];
     for (NSUInteger i = 0; i < count;) {
         NSUInteger j = i + 1, rows = pieces[i].rows;
         while (j < count && pieces[j].first == pieces[j - 1].first + pieces[j - 1].rows) rows += pieces[j++].rows;
         const NSUInteger first = pieces[i].first;
         [e setBuffer:b->assign_tok offset:b->assign_tok_offset + first * sizeof(q4_u32) atIndex:0];
-        [e setBuffer:_rows offset:first * hidden * F atIndex:2];
+        [e setBuffer:_rows offset:first * hidden * OperandBytes atIndex:2];
         [e dispatchThreads:MTLSizeMake(quads, rows, 1) threadsPerThreadgroup:MTLSizeMake(_gather.threadExecutionWidth, 1, 1)];
         i = j;
     }
@@ -196,7 +203,7 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
 
     /* Group g's products run while group g + 1 expands: they touch disjoint buffers, so the GPU overlaps them. */
     const q4_u32 intermediate = s.intermediate;
-    const NSUInteger gateUpSlot = 2 * hidden * inter * WeightBytes, downSlot = hidden * inter * WeightBytes;
+    const NSUInteger gateUpSlot = 2 * hidden * inter * OperandBytes, downSlot = hidden * inter * OperandBytes;
     for (NSUInteger g = 0, begin = 0; g < groups; begin = groupEnd[g++]) {
         const NSUInteger set = g % WeightSets, k = groupEnd[g] - begin;
         if (g + 1 < groups &&
@@ -215,22 +222,33 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
             _kernels[@(n * Q4_DENSE_GROUP_MAX + k)] = products;
         }
         [products[0] encodeToCommandBuffer:cb
-            leftMatrix:matrices(_rows, first * hidden * F, n, hidden, MPSDataTypeFloat32, k, n * hidden * F)
-            rightMatrix:matrices(_gateUp[set], 0, 2 * inter, hidden, WEIGHT_TYPE, k, gateUpSlot)
+            leftMatrix:matrices(_rows, first * hidden * OperandBytes, n, hidden, OPERAND_TYPE, k, n * hidden * OperandBytes)
+            rightMatrix:matrices(_gateUp[set], 0, 2 * inter, hidden, OPERAND_TYPE, k, gateUpSlot)
             resultMatrix:matrices(_products, first * 2 * inter * F, n, 2 * inter, MPSDataTypeFloat32, k, n * 2 * inter * F)];
+        /* The activation writes FP16 rows, packed from the group's FP32 row offset in batch->activated; they fit
+         * in the group's FP32 span, so no tile's rows are touched. */
         e = [cb computeCommandEncoder];
         if (!e) return NO;
         [e setComputePipelineState:_activate];
         [e setBytes:&intermediate length:sizeof(intermediate) atIndex:2];
+        [e setBuffer:_overflow offset:0 atIndex:3];
+        [e setBytes:&layer length:sizeof(layer) atIndex:4];
         [e setBuffer:_products offset:first * 2 * inter * F atIndex:0];
         [e setBuffer:b->activated offset:first * inter * F atIndex:1];
         [e dispatchThreads:MTLSizeMake(inter, k * n, 1) threadsPerThreadgroup:MTLSizeMake(_activate.threadExecutionWidth, 1, 1)];
         [e endEncoding];
         [products[1] encodeToCommandBuffer:cb
-            leftMatrix:matrices(b->activated, first * inter * F, n, inter, MPSDataTypeFloat32, k, n * inter * F)
-            rightMatrix:matrices(_down[set], 0, hidden, inter, WEIGHT_TYPE, k, downSlot)
+            leftMatrix:matrices(b->activated, first * inter * F, n, inter, OPERAND_TYPE, k, n * inter * OperandBytes)
+            rightMatrix:matrices(_down[set], 0, hidden, inter, OPERAND_TYPE, k, downSlot)
             resultMatrix:matrices(b->down, first * hidden * F, n, hidden, MPSDataTypeFloat32, k, n * hidden * F)];
     }
+    return YES;
+}
+
+- (BOOL)overflowedAtLayer:(q4_u32 *)layer {
+    const uint32_t lowest = _overflow ? *(const uint32_t *)_overflow.contents : NoOverflow;
+    if (lowest == NoOverflow) return NO;
+    *layer = lowest;
     return YES;
 }
 @end
