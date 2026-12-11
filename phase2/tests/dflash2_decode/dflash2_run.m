@@ -378,6 +378,7 @@ static NSDictionary *target_profile_dict(const q4_decoder_profile *p, const q4_d
              @"stream_phase1_gpu_ns":@(p->stream_phase1_gpu_ns), @"stream_phase1_host_ns":@(p->stream_phase1_host_ns),
              @"stream_route_host_ns":@(p->stream_route_host_ns), @"stream_batch_host_ns":@(p->stream_batch_host_ns),
              @"stream_phase3_gpu_ns":@(p->stream_phase3_gpu_ns),
+             @"stream_cpu_z_busy_ns":@(p->stream_cpu_z_busy_ns), @"stream_cpu_z_layers":@(p->stream_cpu_z_layers),
              @"split_layer_steps":@(p->split_layer_steps), @"split_token_layer_steps":@(p->split_token_layer_steps),
              @"heavy_candidate_tiles":@(p->heavy_candidate_tiles),
              @"heavy_layer_steps":@(p->heavy_layer_steps), @"heavy_token_layer_steps":@(p->heavy_token_layer_steps),
@@ -969,7 +970,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             const BOOL dense = densePrefill && streamM >= 64;
             const state_estimate e = state_estimate_compute(model, (state_run){
                 .cap = cap, .maxPrompt = maxPrompt, .streamM = streamM, .dense = dense,
-                .tileLimit = targetOptions.tileLimit, .heavyExact = targetOptions.heavyExact, .taps = tapped != 0});
+                .tileLimit = targetOptions.tileLimit, .heavyExact = targetOptions.heavyExact, .taps = tapped != 0,
+                .cpuZ = q4_decoder_stream_cpu_z_enabled()});
             if (e.totalBytes > estimate.totalBytes) { estimate = e; denseActive = dense; }
         }
         const uint64_t autoMiB = estimate.totalBytes >> 20;

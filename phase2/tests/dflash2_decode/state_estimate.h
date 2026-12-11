@@ -73,6 +73,7 @@ typedef struct {
     uint64_t tileLimit; /* --target-tile-limit */
     BOOL heavyExact;    /* the 30 DeltaNet rollback snapshots exist */
     BOOL taps;          /* the draft's target taps are captured during prefill */
+    BOOL cpuZ;          /* the DeltaNet z product of long chunks runs on the CPU (q4_decoder_stream_cpu_z_enabled) */
 } state_run;
 
 /* ---- Measured constants. Each is exact bytes (or MiB) read off the allocation trace of the long_ledger run
@@ -179,6 +180,10 @@ static inline state_estimate state_estimate_compute(state_model m, state_run r) 
             /* Decoded HC mix weights of one layer (attention and MLP): (2 * lowrank + hc) rows of hc * hidden. */
             state_add(&e, "dense_hc_mix_weights", 2 * (2 * m.hcLowrank + m.hcCount) * (m.hcCount * m.hidden) * f);
             state_add(&e, "dense_shared_expert_fp32", 3 * m.hidden * m.sharedIntermediate * f);
+            /* A chunk of Q4_DECODER_STREAM_CPU_Z_MIN_TOKENS or more tokens keeps the attention mixes, their injection
+             * rows and the z products of a DeltaNet layer in shared buffers for the CPU. */
+            if (r.cpuZ && M >= Q4_DECODER_STREAM_CPU_Z_MIN_TOKENS)
+                state_add(&e, "stream_cpu_z", M * (m.hidden + m.linearValueHeads * m.linearValueDim + m.hcCount) * f);
             /* Wide attention tiles: the stacked score matrix, whose rows reach the keys up to the end of the last
              * chunk, and the tile's packed queries and outputs. */
             state_add(&e, "dense_attention_scratch",

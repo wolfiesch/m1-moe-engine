@@ -15,6 +15,7 @@ static BOOL fits(id<MTLBuffer> b, NSUInteger offset, uint64_t floats) {
 @implementation Q4DenseAffine {
     id<MTLDevice> _device;
     id<MTLComputePipelineState> _decode;
+    BOOL _hostReadable;
     id<MTLBuffer> _buffer;
     dense_slot _slots[Q4_DENSE_AFFINE_SLOTS];
     NSMutableDictionary<NSArray<NSNumber *> *, MPSMatrixMultiplication *> *_kernels;
@@ -31,6 +32,24 @@ static BOOL fits(id<MTLBuffer> b, NSUInteger offset, uint64_t floats) {
     return self;
 }
 
+- (void)setHostReadable:(BOOL)hostReadable {
+    if (hostReadable == _hostReadable) return;
+    _hostReadable = hostReadable;
+    [self releaseBuffers];
+}
+
+- (BOOL)hostReadable { return _hostReadable; }
+
+- (BOOL)slot:(NSUInteger)slot buffer:(id<MTLBuffer> __strong *)buffer offset:(NSUInteger *)offset
+        rows:(uint32_t *)rows columns:(uint32_t *)columns {
+    if (!_hostReadable || slot >= Q4_DENSE_AFFINE_SLOTS || !_slots[slot].weights || !_buffer) return NO;
+    *buffer = _buffer;
+    *offset = (NSUInteger)(_slots[slot].offset * sizeof(float));
+    *rows = _slots[slot].rows;
+    *columns = _slots[slot].cols;
+    return YES;
+}
+
 - (void)invalidate { memset(_slots, 0, sizeof _slots); }
 
 - (void)releaseBuffers {
@@ -40,6 +59,11 @@ static BOOL fits(id<MTLBuffer> b, NSUInteger offset, uint64_t floats) {
 
 - (BOOL)encodeExpand:(id<MTLComputeCommandEncoder>)encoder
              sources:(const q4_dense_affine_source *)sources count:(NSUInteger)count {
+    return [self encodeExpand:encoder sources:sources count:count slotMask:~(NSUInteger)0];
+}
+
+- (BOOL)encodeExpand:(id<MTLComputeCommandEncoder>)encoder
+             sources:(const q4_dense_affine_source *)sources count:(NSUInteger)count slotMask:(NSUInteger)slotMask {
     if (!encoder || !sources || !count || count > Q4_DENSE_AFFINE_SLOTS) return NO;
     uint64_t total = 0;
     for (NSUInteger i = 0; i < count; ++i) {
@@ -50,7 +74,8 @@ static BOOL fits(id<MTLBuffer> b, NSUInteger offset, uint64_t floats) {
         _buffer = nil;
         [self invalidate];
         id<MTLBuffer> grown = total <= _device.maxBufferLength / sizeof(float) ?
-            [_device newBufferWithLength:(NSUInteger)(total * sizeof(float)) options:MTLResourceStorageModePrivate] : nil;
+            [_device newBufferWithLength:(NSUInteger)(total * sizeof(float))
+                                 options:_hostReadable ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate] : nil;
         if (!grown) return NO;
         _buffer = grown;
     }
@@ -59,8 +84,9 @@ static BOOL fits(id<MTLBuffer> b, NSUInteger offset, uint64_t floats) {
         const q4_affine_view v = sources[i].view;
         const dense_slot want = {(__bridge const void *)sources[i].weights, v.q.offset, offset, v.rows, v.cols};
         dense_slot *s = &_slots[i];
-        if (s->weights != want.weights || s->source != want.source || s->offset != want.offset ||
-            s->rows != want.rows || s->cols != want.cols) {
+        if ((slotMask >> i & 1) &&
+            (s->weights != want.weights || s->source != want.source || s->offset != want.offset ||
+             s->rows != want.rows || s->cols != want.cols)) {
             s->weights = NULL;
             if (!q4_affine_encode_decode_f32(encoder, _decode, sources[i].weights, v, _buffer,
                                              (NSUInteger)(offset * sizeof(float)))) return NO;

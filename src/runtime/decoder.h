@@ -116,6 +116,10 @@ typedef struct {
     uint32_t specIndirectChunkLayers; /* 0 = off, 1–40 = fixed layers/chunk, Q4_DECODER_SPEC_INDIRECT_AUTO = adaptive */
 } q4_decoder_options;
 enum { Q4_DECODER_SPEC_INDIRECT_AUTO = 0xffffffffu };
+/* The streaming prefill runs the DeltaNet z product of a chunk of at least this many tokens on the CPU beside the GPU
+ * (dense prefill only), unless M1MOE_STREAM_CPU_Z=0. */
+enum { Q4_DECODER_STREAM_CPU_Z_MIN_TOKENS = 512 };
+BOOL q4_decoder_stream_cpu_z_enabled(void);
 
 /* Prediction quality per lookahead distance d=1..depth (index d-1). pred_keys are
  * the unique experts a target layer's prediction asked the cache for; pred_hits
@@ -174,6 +178,7 @@ typedef struct {
     uint64_t stream_phase1_gpu_ns, stream_phase1_host_ns; /* attention + router + shared expert, one buffer per layer */
     uint64_t stream_route_host_ns, stream_batch_host_ns;  /* CPU route grouping; routed expert batches incl. their reads */
     uint64_t stream_phase3_gpu_ns;                        /* GPU time of the routed expert batches (command buffer wall) */
+    uint64_t stream_cpu_z_busy_ns, stream_cpu_z_layers;   /* CPU time spent in the DeltaNet z products; layers that ran them */
     uint64_t split_rank_routes[Q4_ROUTER_K], split_rank_misses[Q4_ROUTER_K], split_rank_midpoints[Q4_ROUTER_K];
     uint64_t gpu_range_ticks[Q4_DECODE_RANGES], gpu_range_samples[Q4_DECODE_RANGES];
     BOOL gpu_ranges_available;

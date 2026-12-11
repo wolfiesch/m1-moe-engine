@@ -25,8 +25,10 @@ for kernel in deltanet affine; do
 done
 xcrun metallib "$build/deltanet.air" "$build/affine.air" -o "$build/deltanet.metallib"
 xcrun clang -std=c11 -O2 -Wall -Wextra -Werror -fobjc-arc \
-    -framework Foundation -framework Metal -o "$build/test-deltanet" \
-    "$root/phase2/tests/deltanet/test.m" "$src/deltanet.m" "$src/affine.m" \
+    -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework Accelerate \
+    -o "$build/test-deltanet" \
+    "$root/phase2/tests/deltanet/test.m" "$src/deltanet.m" "$src/affine.m" "$src/dense_affine.m" \
+    "$root/src/runtime/cpu_assist.m" "$root/src/runtime/cpu_z.m" \
     "$root/phase2/diff/fixture.c" "$root/src/packfmt/internal.c"
 if [ "$build_only" -eq 1 ]; then exit 0; fi
 "$build/test-deltanet" "$build/deltanet.metallib" "$weights" "$oracle"

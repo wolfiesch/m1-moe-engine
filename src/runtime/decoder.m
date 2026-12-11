@@ -1,6 +1,8 @@
 #import "decoder.h"
 #import "bind.h"
 #import "txn.h"
+#import "cpu_assist.h"
+#import "cpu_z.h"
 #import "../cache/bitcache.h"
 #import "../cache/pressure.h"
 #import "../kernels/affine.h"
@@ -55,7 +57,9 @@ enum {
     StreamPrefillDenseExpertMinTokens = 32,
     /* Streaming prefill reads layer L+1's experts from SSD while layer L's last batches and layer L+1's
      * attention run. A shorter chunk routes to too few experts for one layer's whole set to be worth reading. */
-    StreamPrefillReadAheadMinTokens = 512
+    StreamPrefillReadAheadMinTokens = 512,
+    /* Most tiles one chunk can hold when its DeltaNet z products run on the CPU: each tile is one CPU job. */
+    StreamPrefillCpuZMaxTiles = 8
 };
 _Static_assert(Q4_ROUTER_K == 8, "Heavy exact policy is defined on eight routes");
 
@@ -329,6 +333,7 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     SUB(exact_recovery_tiles); SUB(exact_recovery_layer_steps); SUB(exact_prefix_replay_tiles);
     SUB(stream_prefill_chunks); SUB(stream_prefill_tokens); SUB(stream_prefill_batches);
     SUB(stream_phase1_gpu_ns); SUB(stream_phase1_host_ns); SUB(stream_route_host_ns); SUB(stream_batch_host_ns);
+    SUB(stream_cpu_z_busy_ns); SUB(stream_cpu_z_layers);
     SUB(stream_phase3_gpu_ns);
     for (unsigned i = 0; i < Q4_ROUTER_K; ++i) {
         SUB(split_rank_routes[i]); SUB(split_rank_misses[i]); SUB(split_rank_midpoints[i]);
@@ -517,6 +522,8 @@ typedef struct {
     Q4DenseAffine *_prefillDense; /* nil unless the host opted in */
     Q4DenseExperts *_prefillDenseExperts;
     Q4P1Gemm *_p1Gemm; /* FP32 GEMMs for the dense Phase 1 mixes; nil with _prefillDense */
+    M1CpuAssist *_cpuZ; /* CPU worker for the DeltaNet z product of the streaming prefill; nil when off */
+    _Atomic uint64_t _cpuZBusyNs;
     q4_bitcache_key _causalKeys[RouteKeysPerToken];
     BOOL _causalValid;
     id<MTLBuffer> _verdictBuffer, _highPresent;
@@ -2031,10 +2038,18 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
         (void)q4_bitcache_prefetch(_prediction,_causalKeys,RouteKeysPerToken); /* backpressure is not a wait */
 }
 - (void)setExpertTrace:(q4_xtrace *)trace { _xtrace = trace; }
+BOOL q4_decoder_stream_cpu_z_enabled(void) {
+    const char *v = getenv("M1MOE_STREAM_CPU_Z");
+    return !(v && !strcmp(v, "0"));
+}
 - (void)setPrefillDense:(Q4DenseAffine *)dense experts:(Q4DenseExperts *)experts {
     _prefillDense = dense;
     _prefillDenseExperts = dense ? experts : nil; /* experts run only on chunks that take the dense projections */
     _p1Gemm = dense ? [[Q4P1Gemm alloc] initWithDevice:_device] : nil;
+    /* The DeltaNet z product of long chunks runs on the CPU unless M1MOE_STREAM_CPU_Z=0. The CPU reads the expanded
+     * weights in place, so the dense scratch has to be shared storage. */
+    _cpuZ = dense && q4_decoder_stream_cpu_z_enabled() ? [[M1CpuAssist alloc] initWithDevice:_device label:@"stream-z"] : nil;
+    dense.hostReadable = _cpuZ != nil;
 }
 - (void)prefetchCommittedRoutes {
     if (!_cache || _options.forceExactSplit || !_trace.committed || !_trace.verdicts) return;
@@ -2271,6 +2286,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 NSUInteger hcScratchBytes = 0, hcWeightBytes = 0, moeDenseWeightBytes = 0;
                 NSUInteger moeScratchBytes = 0;
                 NSUInteger deltaScratchBytes = 0;
+                NSUInteger zWidth = 0; /* widest DeltaNet z projection that the CPU can compute for this chunk */
                 Q4SparseAttention *firstSparse = nil;
                 for (unsigned l = 0; l < _layerCount; ++l) {
                     const q4_layer_model *ml = [_layers modelAtLayer:l];
@@ -2302,6 +2318,8 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                     if (ml->delta) {
                         const NSUInteger ds = [ml->delta workspaceBytesForTokens:B];
                         if (ds > deltaScratchBytes) deltaScratchBytes = ds;
+                        if ([ml->delta wideProjectsZ] && ml->delta_weights->z.view.rows > zWidth)
+                            zWidth = ml->delta_weights->z.view.rows;
                     }
                     if (ml->sparse && !firstSparse) firstSparse = ml->sparse;
                 }
@@ -2320,8 +2338,20 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 if (firstSparse && !preSparseScratch) { streamOK = NO; continue; }
                 id<MTLBuffer> preMoEWeights = moeDenseWeightBytes
                     ? [_device newBufferWithLength:moeDenseWeightBytes options:MTLResourceStorageModePrivate] : nil;
+                /* DeltaNet z on the CPU (every wide DeltaNet layer of the chunk): a layer's attention mixes are written
+                 * for all token groups first, into shared storage the CPU reads, then the layer's z products run there
+                 * while the GPU goes on with the rest of the layer. The groups are single tiles, one CPU job each. */
+                const BOOL cpuZChunk = _cpuZ && wide && zWidth && M >= (uint32_t)Q4_DECODER_STREAM_CPU_Z_MIN_TOKENS &&
+                                       G == B && (M + B - 1) / B <= StreamPrefillCpuZMaxTiles;
+                id<MTLBuffer> attnAll = cpuZChunk ? [_device newBufferWithLength:(NSUInteger)M * hidden * sizeof(float)
+                                                                         options:MTLResourceStorageModeShared] : nil;
+                id<MTLBuffer> injAll = cpuZChunk ? [_device newBufferWithLength:(NSUInteger)M * Q4_HC_STREAMS * sizeof(float)
+                                                                        options:MTLResourceStorageModePrivate] : nil;
+                id<MTLBuffer> zAll = cpuZChunk ? [_device newBufferWithLength:(NSUInteger)M * zWidth * sizeof(float)
+                                                                      options:MTLResourceStorageModeShared] : nil;
                 if (!preMixed || !preBlock || !preInject || !preHCWork || !preMoEWork || (hcWeightBytes && !preHCWeights) ||
-                    (moeDenseWeightBytes && !preMoEWeights) || (deltaScratchBytes && !preDeltaWork)) {
+                    (moeDenseWeightBytes && !preMoEWeights) || (deltaScratchBytes && !preDeltaWork) ||
+                    (cpuZChunk && !(attnAll && injAll && zAll))) {
                     streamOK = reject(&chunkError, @"Could not allocate streaming prefill Phase 1 scratch");
                     continue;
                 }
@@ -2404,6 +2434,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 __block q4_bitcache_command *tailCmd = NULL, *tailAhead = NULL;
                 __block uint32_t tailLayer = 0;
                 __block uint64_t tailHostNs = 0;
+                /* Phase 1 command buffers of the current layer that were committed ahead of its last one. */
+                id<MTLCommandBuffer> zPending[StreamPrefillCpuZMaxTiles];
+                unsigned zPendingN = 0;
                 bool tailKeepStorage[ExpertCount];
                 bool *const tailKeep = tailKeepStorage;
                 NSString *(^drainTail)(void) = ^NSString *{
@@ -2464,11 +2497,21 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         const BOOL denseMix = layerDense[layer];
                         const BOOL moeDense = layerMoeDense[layer];
                         const uint32_t GG = denseMix ? G : B;
-                        for (uint32_t g0 = 0; g0 < M; g0 += GG) {
+                        /* A layer whose z product runs on the CPU walks the token groups twice. The first pass writes the
+                         * attention mixes (and expands the weights, in the first group) and starts one CPU job per group
+                         * as soon as that group's mix has run; the second pass does the rest of the layer, and each
+                         * group waits for its own job just before the first kernel that reads z. */
+                        const BOOL cpuZ = cpuZChunk && model->delta && [model->delta wideProjectsZ] && !captureTap && GG == B;
+                        const NSUInteger layerZ = cpuZ ? model->delta_weights->z.view.rows : 0;
+                        M1CpuAssist *const zAssist = _cpuZ;
+                        uint64_t zTickets[StreamPrefillCpuZMaxTiles] = {0};
+                        const uint32_t groups = (M + GG - 1) / GG;
+                        for (uint32_t step = 0; step < groups * (cpuZ ? 2u : 1u); ++step) {
+                            const uint32_t pass = step / groups, g0 = (step % groups) * GG;
                             const uint32_t g = MIN(GG, M - g0);
                             const hc_tile subGroup = {g, hidden, eps};
                             const hc_slice gSlice = {hStream, (NSUInteger)g0 * hRowBytes};
-                            if (model->ple) {
+                            if (model->ple && pass == 0) {
                                 for (uint32_t s = g0; s < g0 + g; s += B) {
                                     const uint32_t b = MIN(B, g0 + g - s);
                                     const hc_slice hSlice = {hStream, (NSUInteger)s * hRowBytes};
@@ -2497,22 +2540,63 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
 
                             const hc_slice attnGroup = captureTap
                                 ? (hc_slice){streamTaps, tapLayerOffset + (NSUInteger)g0 * hidden * sizeof(float)}
-                                : whole(preMixed);
+                                : cpuZ ? (hc_slice){attnAll, (NSUInteger)g0 * hidden * sizeof(float)} : whole(preMixed);
+                            const hc_slice injGroup = cpuZ ? (hc_slice){injAll, (NSUInteger)g0 * Q4_HC_STREAMS * sizeof(float)}
+                                                           : whole(preInject);
                             const hc_slice attnMixWeights = whole(preHCWeights);
                             const hc_slice mlpMixWeights = {preHCWeights, hcWeightBytes};
-                            if (denseMix && g0 == 0 &&
-                                !(hc_encode_mix_dense_decode(model->hc, enc1, subGroup, &model->attn_mix, attnMixWeights) &&
-                                  hc_encode_mix_dense_decode(model->hc, enc1, subGroup, &model->mlp_mix, mlpMixWeights))) {
-                                [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 HC mix weight decode"); break;
+                            if (pass == 0) {
+                                if (cpuZ && g0 == 0) {
+                                    /* The CPU reads the z weights, so they are expanded first and alone. */
+                                    [enc1 endEncoding];
+                                    if (![model->delta encodeWideExpand:cb1 dense:wide weights:model->delta_weights zOnly:YES]) {
+                                        chunkOK = reject(&chunkError, @"Streaming Phase 1 DeltaNet z weight expansion"); break;
+                                    }
+                                    enc1 = [cb1 computeCommandEncoder];
+                                    if (!enc1) { chunkOK = reject(&chunkError, @"Could not create Phase 1 compute encoder"); break; }
+                                }
+                                if (denseMix && g0 == 0 &&
+                                    !(hc_encode_mix_dense_decode(model->hc, enc1, subGroup, &model->attn_mix, attnMixWeights) &&
+                                      hc_encode_mix_dense_decode(model->hc, enc1, subGroup, &model->mlp_mix, mlpMixWeights))) {
+                                    [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 HC mix weight decode"); break;
+                                }
+                                const BOOL attnMixOK = denseMix
+                                    ? hc_encode_mix_dense(model->hc, &enc1, subGroup, &model->attn_mix, gSlice, attnGroup,
+                                                          injGroup, whole(preHCWork), attnMixWeights, NO,
+                                                          [_p1Gemm blockForCommandBuffer:cb1])
+                                    : hc_encode_mix(model->hc, enc1, subGroup, &model->attn_mix, gSlice, attnGroup,
+                                                    injGroup, whole(preHCWork));
+                                if (!attnMixOK) {
+                                    [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 attention HC mix"); break;
+                                }
                             }
-                            const BOOL attnMixOK = denseMix
-                                ? hc_encode_mix_dense(model->hc, &enc1, subGroup, &model->attn_mix, gSlice, attnGroup,
-                                                      whole(preInject), whole(preHCWork), attnMixWeights, NO,
-                                                      [_p1Gemm blockForCommandBuffer:cb1])
-                                : hc_encode_mix(model->hc, enc1, subGroup, &model->attn_mix, gSlice, attnGroup,
-                                                whole(preInject), whole(preHCWork));
-                            if (!attnMixOK) {
-                                [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 attention HC mix"); break;
+                            if (cpuZ && pass == 0) {
+                                [enc1 endEncoding];
+                                id<MTLBuffer> zWeights = nil;
+                                NSUInteger zWeightsOffset = 0;
+                                uint32_t zRows = 0, zCols = 0;
+                                if (![wide slot:model->delta.wideZSlot buffer:&zWeights offset:&zWeightsOffset
+                                           rows:&zRows columns:&zCols] || zRows != layerZ || zCols != hidden) {
+                                    chunkOK = reject(&chunkError, @"Streaming Phase 1 DeltaNet z weights are not readable by the CPU");
+                                    break;
+                                }
+                                zTickets[g0 / B] = m1_cpu_z_submit(zAssist, cb1, attnAll, (NSUInteger)g0 * hidden * sizeof(float),
+                                                                   zWeights, zWeightsOffset, zAll,
+                                                                   (NSUInteger)g0 * layerZ * sizeof(float), g, zRows, zCols,
+                                                                   &_cpuZBusyNs);
+                                /* The trigger is the last command of its buffer and the buffer is committed at once: a signal in
+                                 * the middle of a buffer reaches the CPU late, one at the end of a buffer does not. */
+                                [cb1 commit];
+                                zPending[zPendingN++] = cb1;
+                                cb1 = [_queue commandBuffer];
+                                if (!cb1) { chunkOK = reject(&chunkError, @"Could not create Phase 1 command buffer"); break; }
+                                /* The other weights expand after the last group's job is started, so the jobs do not wait for them. */
+                                if (g0 + GG >= M && ![model->delta encodeWideExpand:cb1 dense:wide weights:model->delta_weights zOnly:NO]) {
+                                    chunkOK = reject(&chunkError, @"Streaming Phase 1 DeltaNet weight expansion"); break;
+                                }
+                                enc1 = [cb1 computeCommandEncoder];
+                                if (!enc1) { chunkOK = reject(&chunkError, @"Could not create Phase 1 compute encoder"); break; }
+                                continue;
                             }
                             for (uint32_t s = g0; s < g0 + g; s += B) {
                                 const uint32_t b = MIN(B, g0 + g - s);
@@ -2522,10 +2606,22 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                     BOOL deltaOK;
                                     if (wide) {
                                         [enc1 endEncoding];
-                                        deltaOK = [model->delta encodeWide:cb1 dense:wide weights:model->delta_weights
-                                                                     input:attnRead.buffer inputOffset:attnRead.offset
-                                                                    output:preBlock outputOffset:rel
-                                                                     state:frame.delta_state workspace:preDeltaWork tokens:b];
+                                        if (cpuZ) {
+                                            const uint64_t ticket = zTickets[s / B];
+                                            deltaOK = [model->delta encodeWide:cb1 dense:wide weights:model->delta_weights
+                                                                         input:attnRead.buffer inputOffset:attnRead.offset
+                                                                        output:preBlock outputOffset:rel
+                                                                         state:frame.delta_state workspace:preDeltaWork tokens:b
+                                                                     externalZ:zAll zOffset:(NSUInteger)s * layerZ * sizeof(float)
+                                                                    beforeNorm:^(id<MTLCommandBuffer> c) {
+                                                                        [zAssist encodeJoin:ticket inCommandBuffer:c];
+                                                                    }];
+                                        } else {
+                                            deltaOK = [model->delta encodeWide:cb1 dense:wide weights:model->delta_weights
+                                                                         input:attnRead.buffer inputOffset:attnRead.offset
+                                                                        output:preBlock outputOffset:rel
+                                                                         state:frame.delta_state workspace:preDeltaWork tokens:b];
+                                        }
                                         enc1 = [cb1 computeCommandEncoder];
                                     } else {
                                         deltaOK = [model->delta encode:enc1 weights:model->delta_weights
@@ -2564,9 +2660,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             const hc_slice mlpInSlice = {mlpIn, (NSUInteger)g0 * hidden * sizeof(float)};
                             const hc_slice mlpInjSlice = {mlpInject, (NSUInteger)g0 * Q4_HC_STREAMS * sizeof(float)};
                             const BOOL normReady = hc_encode_combine_norm(model->hc, enc1, subGroup, gSlice, whole(preBlock),
-                                whole(preInject), gSlice, &model->mlp_mix, whole(preHCWork));
+                                injGroup, gSlice, &model->mlp_mix, whole(preHCWork));
                             if (!normReady && !hc_encode_combine(model->hc, enc1, subGroup, gSlice, whole(preBlock),
-                                                                 whole(preInject), gSlice)) {
+                                                                 injGroup, gSlice)) {
                                 [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 attention combine"); break;
                             }
                             BOOL mlpMixOK;
@@ -2627,11 +2723,34 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         [cb1 commit];
                         {
                             NSString *tailErr = drainTail();
-                            if (tailErr) { [cb1 waitUntilCompleted]; chunkOK = reject(&chunkError, tailErr); break; }
+                            if (tailErr) {
+                                [_cpuZ drain]; /* a job still waiting for a signal would keep this buffer waiting for its ticket */
+                                [cb1 waitUntilCompleted]; chunkOK = reject(&chunkError, tailErr); break;
+                            }
                             p1GPU = _profile.gpu_elapsed_ns;
                         }
                         if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:&chunkError]) {
                             chunkOK = NO; break;
+                        }
+                        /* The buffers ahead of the last one completed before it did. */
+                        for (unsigned zi = 0; zi < zPendingN && chunkOK; ++zi) {
+                            id<MTLCommandBuffer> zc = zPending[zi];
+                            zPending[zi] = nil;
+                            if (zc.status != MTLCommandBufferStatusCompleted) {
+                                chunkOK = reject(&chunkError, zc.error.localizedDescription ?: @"Streaming Phase 1 command buffer failed");
+                            } else if (_profileEnabled) {
+                                ++_profile.command_buffers;
+                                [self collectGPU:zc ranges:0];
+                            }
+                        }
+                        zPendingN = 0;
+                        if (!chunkOK) break;
+                        if (cpuZ) {
+                            const uint64_t busy = atomic_exchange_explicit(&_cpuZBusyNs, 0, memory_order_relaxed);
+                            if (_profileEnabled) {
+                                _profile.stream_cpu_z_busy_ns += busy;
+                                ++_profile.stream_cpu_z_layers;
+                            }
                         }
                         const uint64_t p2Start = [self profileClock];
                         if (_profileEnabled) {
@@ -2975,6 +3094,8 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                     }
                 } @finally {
                     free(csrTok); free(csrWt); free(batches); free(tokToU); free(tokDeg); free(tokWrite);
+                    [_cpuZ drain]; /* before anything a CPU job reads or writes is released */
+                    for (unsigned zi = 0; zi < zPendingN; ++zi) [zPending[zi] waitUntilCompleted];
                     q4_bitcache_release(aheadCmd[0]);
                     q4_bitcache_release(aheadCmd[1]);
                     drainTail();

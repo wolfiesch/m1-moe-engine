@@ -29,9 +29,9 @@ xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -c src/kernels/affine_m
 xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -c src/runtime/edges.metal -o edges.air
 xcrun -sdk macosx metallib "${air[@]}" affine_mma.air edges.air -o "$out/decoder.metallib"
 xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE= -fobjc-arc -O2 -Wall -Wextra -Werror \
-    "${host[@]}" src/runtime/{decoder,bind,edges,txn}.m src/layer.m src/engram.c \
+    "${host[@]}" src/runtime/{cpu_assist,cpu_z,decoder,bind,edges,txn}.m src/layer.m src/engram.c \
     src/cache/{bitcache,slab}.m src/cache/budget.c src/packfmt/{bitplanes,internal,packfmt}.c \
-    "$recipe/check.m" -framework Foundation -framework Metal -lz -o "$out/decode_step"
+    "$recipe/check.m" -framework Foundation -framework Metal -framework Accelerate -lz -o "$out/decode_step"
 cp -- config.json "$out/config.json"
 (cd -- "$out"; shasum -a 256 decode_step decoder.metallib source-files.sha256 config.json > artifact.sha256)
 jq -n --arg source "$(shasum -a 256 "$out/source-files.sha256" | cut -d ' ' -f1)" \
