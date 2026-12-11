@@ -153,6 +153,7 @@ Notes: `oQ3e-mtp` weights are shared by the `jundot/omlx` and `mlx-vlm` rows. Th
 | Pipelined streaming prefill (`a4cce38`) | 5.49 | 1.40x (against 7.68 s, same day) | 24.2x | 9216 |
 | Default path, `a4cce38`, plain decode (median of 3 repeats) | 5.3 | 2.13x (against 11.3 s, Move 1 plain at `9216`) | 25.1x | 9216 |
 | Prefill kernel tightening (`b2dc93e`), plain decode (median of 3 repeats) | 4.95 | 1.06x (against 5.23 s, `988466e`, same run) | 26.8x | 9216 |
+| FP16 routed experts (`de4d27b`), plain decode (median of 6 pairs) | 4.46 | 1.12x (against 5.01 s, `b2dc93e`, same run) | 29.8x | 9216 |
 
 Progression: `132.8 s -> 11.4 s -> 7.35 s -> 5.49 s`. For reference `oMLX oQ3e-mtp` measured `9.58 s` on the same prompt. The pipelined row's speedup over the previous stage is measured against `f6c17ee` on the same day (`7.68 s` to `5.49 s`), not against the `7.35 s` row, which came from a different day. The last row is a separate three-repeat run of `a4cce38` with plain decode at `9216` in the default path (dense stages off), against `11.3 s` for Move 1 plain at the same budget.
 
@@ -195,6 +196,18 @@ PR #20 kernel tightening A/B (`988466e` against `b2dc93e`, same machine, three r
 | tool_weather | 424 | 2.17 / 2.14 / 2.13 | 2.03 / 2.03 / 2.03 | 2.14 to 2.03 | 7.88 to 7.88 | 11.83 to 11.83 |
 
 On `long_ledger` the median of three repeats falls from `5.23 s` to `4.95 s` (`1.06x`, `0.29 s` less). The new build is faster in all three repeat pairs on `long_ledger`. On `long_registry` the two medians are `2.38 s` and `2.36 s`, which is inside the run-to-run spread. Generated tokens are identical on all 20 prompts in all six runs, and median mean decode over the 20 prompts is `24.02` against `24.52` tok/s. KL was not re-scored; identical tokens on 20 prompts is the evidence that output is unchanged. At `4.95 s` we are `1.36x` `Splash v1.8.0`'s `3.65 s` to the first token. Bytes read from disk over the whole `long_ledger` request are `19.58 GiB` before and `19.58 GiB` after, so the saving is compute in the prefill stages, not fewer reads.
+
+PR #23 FP16 routed experts A/B (`b2dc93e` against the PR branch, merged as `de4d27b`, same machine, six pairs run as base, new, base, new and so on, plain decode at `9216`; the new runs used `dd233de` in pairs 1 to 3 and `0541999` in pairs 4 to 6; receipt `phase2/results/prefill-ttft-m4-pr23.json`):
+
+| Prompt | Prompt tokens | TTFT `b2dc93e` (s), pairs 1 to 6 | TTFT new (s), pairs 1 to 6 | Median (s), before to after | Demand read in prefill (GiB), before to after | Disk read, whole request (GiB), before to after |
+|---|---:|---:|---:|---:|---:|---:|
+| long_ledger | 2,693 | 5.00 / 5.02 / 5.02 / 5.20 / 4.93 / 4.97 | 4.67 / 4.43 / 5.34 / 4.39 / 4.43 / 4.48 | 5.01 to 4.46 | 1.01 to 1.01 | 19.59 to 18.96 |
+| long_registry | 913 | 2.33 / 2.27 / 2.31 / 2.37 / 2.32 / 2.38 | 2.28 / 2.29 / 2.43 / 2.28 / 2.38 / 2.27 | 2.32 to 2.29 | 0.95 to 0.95 | 19.69 to 19.69 |
+| tool_event | 454 | 2.01 / 2.11 / 1.97 / 2.09 / 1.96 / 2.01 | 2.01 / 2.02 / 2.01 / 1.98 / 1.97 / 1.93 | 2.01 to 1.99 | 7.57 to 7.61 | 15.06 to 15.06 |
+| tool_roundtrip | 437 | 1.96 / 1.90 / 1.96 / 1.96 / 1.94 / 1.94 | 1.94 / 1.92 / 1.97 / 1.86 / 1.86 / 1.88 | 1.95 to 1.90 | 7.06 to 7.07 | 11.12 to 11.13 |
+| tool_weather | 424 | 2.42 / 2.14 / 2.03 / 2.11 / 2.13 / 2.04 | 2.04 / 2.06 / 2.01 / 2.00 / 1.99 / 1.99 | 2.12 to 2.00 | 7.88 to 7.87 | 11.83 to 12.02 |
+
+On `long_ledger` the median of six pairs falls from `5.01 s` to `4.46 s` (`1.12x`, `0.55 s` less). The new build is faster in five of the six pairs; in pair 3 it is slower, with `1.36 s` of expert read join against about `0.19 s` in the other new runs. On `long_registry` the two medians are `2.32 s` and `2.29 s`, which is inside the run-to-run spread. **Generated tokens are not identical to `b2dc93e`**: four of the 20 prompts produce different tokens (`long_ledger`, `long_registry`, `math_trains`, `tool_weather`), the same four in all six pairs. KL was not re-scored on the pack; the quality evidence is a teacher-forced logit comparison from the pull request, outside this receipt. Prompts of 34 to 102 tokens do not gain, and nine of those fifteen are slower at the paired median by 2.5 to 27 ms. Median mean decode over the 20 prompts is `23.94` against `24.08` tok/s. At `4.46 s` we are `1.22x` `Splash v1.8.0`'s `3.65 s` to the first token. Without the balloon, the median over 36 warm single-prompt runs of the PR #20 head is `4.79 s` and over 27 runs of the branch is `4.24 s`, a secondary check that was not a strict A/B. Bytes read from disk over the whole `long_ledger` request are `19.59 GiB` before and `18.96 GiB` after; demand reads in prefill are the same to within 0.01 GiB, so the saving is compute in the prefill stages.
 
 ## 5. Real 8 GB M1 and the M5 resident ceiling
 
