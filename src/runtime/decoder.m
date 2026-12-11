@@ -172,6 +172,12 @@ static const uint8_t calibrated_midpoint_pack_id[16] = {
 typedef struct {
     uint64_t start, prior_ple_ns, ranges;
 } step_encode_timing;
+/* Miss-layer hysteresis of the speculative indirect gate. B=1 and wide (B>1) verifies route up to B times as
+ * many experts per layer, so each width class keeps its own estimate and the B=1 policy is never perturbed. */
+typedef struct {
+    float ewma;
+    BOOL initialized, eventFallback;
+} spec_miss_state;
 /* Counter sample slots: range pairs, then each event-gated layer's
  * router-pass end and expert-pass start, then its stage pairs. */
 enum {
@@ -522,8 +528,13 @@ typedef struct {
     id<MTLBuffer> _exactReady;
     id<MTLComputePipelineState> _specGatePipeline;
     id<MTLBuffer> _specIndirectArgs, _specAbortState, _specRouteLog;
-    float _specMissLayersEWMA;
-    BOOL _specMissInitialized, _specEventFallback;
+    spec_miss_state _specMiss[2]; /* indexed by tile.tokens > 1 */
+    /* A committed-prefix restore submitted without a host wait: the next consumer of the transaction,
+     * the Engram chunk, profiling counters or the GPU drains it first (drainPendingRestore:). */
+    id<MTLCommandBuffer> _pendingRestoreCB;
+    Q4EdgeChunk *_pendingRestoreChunk;
+    uint32_t _pendingRestoreKeep;
+    NSError *_restoreFailure; /* sticky until reported by a drain that can return it */
     BOOL _calibratedMidpoint;
     q4_decoder_route_trace _trace;
     BOOL _profileEnabled, _hasPrefillProfile;
@@ -835,6 +846,7 @@ typedef struct {
     _draftPrefCount = 0;
 }
 - (void)dealloc {
+    (void)[self drainPendingRestore:NULL];
     [self releaseDraftPrefetchCommands];
     q4_bitcache_release(_draftSnapshot); _draftSnapshot = NULL;
     _pressure = nil; /* cancels the memory-pressure source before the cache it resizes goes away */
@@ -855,6 +867,7 @@ typedef struct {
     *buffer = _layers.residentBuffer; *view = v.affine; return YES;
 }
 - (BOOL)setDFlash2TapCaptureEnabled:(BOOL)enabled error:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
     if (_pending) return reject(error,@"Cannot change DFlash2 tap capture during verification");
     tap_enable(&_taps,enabled);
     return YES;
@@ -867,6 +880,7 @@ typedef struct {
     return tap_snapshot(&_taps,_tileLimit,_edges.hiddenSize,out);
 }
 - (void)setStepProfilingEnabled:(BOOL)enabled gpuRanges:(BOOL)ranges {
+    (void)[self drainPendingRestore:NULL];
     _profileEnabled = enabled;
     _gpuSamples = nil;
     if (enabled && ranges && [_device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
@@ -887,6 +901,7 @@ typedef struct {
     _gpuStages = enabled;
 }
 - (void)clearStepProfile {
+    (void)[self drainPendingRestore:NULL];
     _profile = (q4_decoder_profile){.gpu_ranges_available = _gpuSamples != nil};
     os_unfair_lock_lock(&_warmLock);
     _warmFloor = _warmSerial+1; _warmBuffers = _warmGPUNs = 0;
@@ -899,21 +914,25 @@ typedef struct {
     }
 }
 - (BOOL)getStepProfile:(q4_decoder_profile *)out {
+    (void)[self drainPendingRestore:NULL];
     if (!out) return NO;
     *out = _profile;
     return _profileEnabled;
 }
 - (void)markPrefillProfileEnd {
+    (void)[self drainPendingRestore:NULL];
     if (!_profileEnabled) return;
     _prefillProfile = _profile;
     _hasPrefillProfile = YES;
 }
 - (BOOL)getPrefillStepProfile:(q4_decoder_profile *)out {
+    (void)[self drainPendingRestore:NULL];
     if (!out || !_profileEnabled || !_hasPrefillProfile) return NO;
     *out = _prefillProfile;
     return YES;
 }
 - (BOOL)getDecodeStepProfile:(q4_decoder_profile *)out {
+    (void)[self drainPendingRestore:NULL];
     if (!out || !_profileEnabled || !_hasPrefillProfile) return NO;
     *out = profile_diff(&_profile, &_prefillProfile);
     return YES;
@@ -989,6 +1008,7 @@ typedef struct {
     return out->verdicts != NULL;
 }
 - (BOOL)copyCommittedLowLRU:(uint32_t *)keys capacity:(size_t)capacity count:(size_t *)count error:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
     if (!_options.commitOnlyLo2 || !_cache || !_capacity || _pending)
         return reject(error,@"Committed low LRU readback requires commit-only split decoding");
     const int status = q4_bitcache_copy_ready_lru(_cache,keys,capacity,count);
@@ -1131,6 +1151,38 @@ typedef struct {
     return cb.status == MTLCommandBufferStatusCompleted ||
         reject(error,cb.error.localizedDescription ?: @"Metal decoder did not complete");
 }
+/* Completes the restore that resolveTargetPrefix: submitted without waiting. Idempotent. A failure
+ * invalidates the transaction and the sequence (as a synchronous failure would have) and is returned by
+ * the first drain that has an error out-parameter. */
+- (BOOL)drainPendingRestore:(NSError **)error {
+    id<MTLCommandBuffer> cb = _pendingRestoreCB;
+    if (cb) {
+        Q4EdgeChunk *chunk = _pendingRestoreChunk;
+        const uint32_t keep = _pendingRestoreKeep;
+        _pendingRestoreCB = nil; _pendingRestoreChunk = nil;
+        const uint64_t waiting = [self profileClock];
+        [cb waitUntilCompleted];
+        if (_profileEnabled) {
+            ++_profile.command_buffers;
+            ++_profile.prefix_restore_buffers;
+            ++_profile.gpu_host_waits;
+            _profile.gpu_host_wait_ns += [self profileClock]-waiting;
+            if (cb.status == MTLCommandBufferStatusCompleted) [self collectGPU:cb ranges:0];
+        }
+        NSError *failure = nil;
+        BOOL ok = cb.status == MTLCommandBufferStatusCompleted ||
+            reject(&failure,cb.error.localizedDescription ?: @"Metal prefix restore did not complete");
+        if (ok) ok = [_edges finishChunk:chunk keepingPrefix:keep error:&failure];
+        if (!ok) {
+            [_edges finishChunk:chunk success:NO error:NULL];
+            [_txn invalidate]; _capacity = 0;
+            _restoreFailure = failure;
+        }
+    }
+    if (!_restoreFailure) return YES;
+    if (error) { *error = _restoreFailure; _restoreFailure = nil; }
+    return NO;
+}
 - (BOOL)waitForPLE:(Q4EdgeChunk *)chunk error:(NSError **)error {
     const uint64_t begin = [self profileClock];
     const BOOL ok = [_edges waitForPLE:chunk error:error];
@@ -1139,6 +1191,8 @@ typedef struct {
 }
 
 - (BOOL)resetWithCapacity:(uint32_t)capacity error:(NSError **)error {
+    (void)[self drainPendingRestore:NULL];
+    _restoreFailure = nil;
     _capacity = 0;
     _inSelfSpecDraft = NO;
     _draftBeginPending = NO;
@@ -1615,13 +1669,14 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
     const BOOL prefix = verify && _options.prefixCommit && chunk.tokenCount>1;
     const BOOL lookahead = recovery && _options.wholePrefetch && tile.tokens <= _options.wholePrefetchMaxRows;
     const BOOL specAuto = _options.specIndirectChunkLayers == Q4_DECODER_SPEC_INDIRECT_AUTO;
+    spec_miss_state *const miss = &_specMiss[tile.tokens > 1];
     const uint32_t widths = _options.exactRecoveryCBWidthMask ?: Q4_DECODER_EXACT_EVENT_WIDTH_MASK;
     const unsigned eventSegment = recovery && (verify || tile.tokens == 1) &&
         tile.tokens < Q4_DECODER_EXACT_EVENT_WIDTH_COUNT && (widths & (1u << tile.tokens)) ?
         _options.exactRecoveryCBLayers : 0;
-    const BOOL specEligible = recovery && _options.specIndirectChunkLayers && !prefix && !lookahead && !_xtrace &&
+    const BOOL specEligible = recovery && _options.specIndirectChunkLayers && !lookahead && !_xtrace &&
         !_gpuStages && (verify || tile.tokens == 1);
-    const BOOL specHighMissFallback = specAuto && eventSegment && _specEventFallback;
+    const BOOL specHighMissFallback = specAuto && eventSegment && miss->eventFallback;
     const BOOL specIndirect = specEligible && !specHighMissFallback;
     const unsigned segment = specIndirect ? 0 : eventSegment;
     id<MTLSharedEvent> routerEvent = nil, lowEvent = nil;
@@ -1670,10 +1725,10 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
             unsigned tokenAborts = 0;
             unsigned curChunk = _options.specIndirectChunkLayers;
             if (specAuto) {
-                if (!_specMissInitialized || _specMissLayersEWMA < 0.5f) {
+                if (!miss->initialized || miss->ewma < 0.5f) {
                     curChunk = _layerCount;
                 } else {
-                    const unsigned opt = (unsigned)lround(sqrt(160.0 / (double)_specMissLayersEWMA));
+                    const unsigned opt = (unsigned)lround(sqrt(160.0 / (double)miss->ewma));
                     curChunk = opt < 3u ? 3u : (opt > _layerCount ? _layerCount : opt);
                 }
             }
@@ -1728,6 +1783,7 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
                     q4_layer_frame frame = {0};
                     if (![self prepareLayer:L chunk:chunk command:(id<MTLCommandBuffer>)gcb model:&model frame:&frame
                                    residual:&cur plePending:&plePending timing:&timing error:error]) return NO;
+                    if (prefix) [_txn bindPrefixFrame:&frame layer:L];
                     models[L] = model;
                     frames[L] = frame;
                     curAfterPLE[L] = cur;
@@ -1816,7 +1872,12 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
                 q4_bitcache_release(snapshot);
                 snapshot = NULL;
                 if (aborted == 0xffffffffu) {
-                    if (chunkEnd == _layerCount) _profile.b1_affine_head_range_dispatches += headAffineDelta;
+                    if (chunkEnd == _layerCount) {
+                        _profile.b1_affine_head_range_dispatches += headAffineDelta;
+                        /* The last chunk's command (resumed after any aborts) is the transaction's terminal
+                         * command: every earlier command, including the first, has already completed. */
+                        if (prefix && ![_txn sealPrefixAfterCommand:cb error:error]) return NO;
+                    }
                     layer = chunkEnd;
                 } else {
                     if (aborted < specFirst || aborted >= chunkEnd)
@@ -1848,13 +1909,13 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
                 }
             }
             if (specAuto) {
-                if (tokenAborts == 0u) _specMissLayersEWMA = 0.0f;
-                else _specMissLayersEWMA = _specMissInitialized
-                    ? 0.5f * _specMissLayersEWMA + 0.5f * (float)tokenAborts
+                if (tokenAborts == 0u) miss->ewma = 0.0f;
+                else miss->ewma = miss->initialized
+                    ? 0.5f * miss->ewma + 0.5f * (float)tokenAborts
                     : (float)tokenAborts;
-                _specMissInitialized = YES;
-                if (_specMissLayersEWMA >= 7.0f) _specEventFallback = YES;
-                else if (_specMissLayersEWMA <= 4.0f) _specEventFallback = NO;
+                miss->initialized = YES;
+                if (miss->ewma >= 7.0f) miss->eventFallback = YES;
+                else if (miss->ewma <= 4.0f) miss->eventFallback = NO;
             }
             return !_cache || [self inspectSplit:NULL tokens:tile.tokens recovery:YES guarded:guarded error:error];
         } else if (segment) {
@@ -1982,13 +2043,13 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
                                     [self finishCommand:cb snapshot:snapshot deferred:_options.deferredEngram ? chunk : nil
                                                  timing:timing error:error];
         if (ok && segment && specAuto) {
-            if (eventMissLayers == 0u) _specMissLayersEWMA = 0.0f;
-            else _specMissLayersEWMA = _specMissInitialized
-                ? 0.5f * _specMissLayersEWMA + 0.5f * (float)eventMissLayers
+            if (eventMissLayers == 0u) miss->ewma = 0.0f;
+            else miss->ewma = miss->initialized
+                ? 0.5f * miss->ewma + 0.5f * (float)eventMissLayers
                 : (float)eventMissLayers;
-            _specMissInitialized = YES;
-            if (_specMissLayersEWMA >= 7.0f) _specEventFallback = YES;
-            else if (_specMissLayersEWMA <= 4.0f) _specEventFallback = NO;
+            miss->initialized = YES;
+            if (miss->ewma >= 7.0f) miss->eventFallback = YES;
+            else if (miss->ewma <= 4.0f) miss->eventFallback = NO;
         }
         if (ok && segment && _profileEnabled) ++_profile.exact_event_width_tiles[tile.tokens];
         if (ok && prefix && ![_txn sealPrefixAfterCommand:cb error:error]) return NO;
@@ -2021,6 +2082,7 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
     [self enqueueCausalPrediction];
 }
 - (BOOL)rollbackTile:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
     step_encode_timing timing = [self beginEncodeTiming];
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
     if (![_txn rollback:cb error:error]) return NO;
@@ -2031,6 +2093,7 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 }
 - (BOOL)tile:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits greedy:(uint32_t *)greedy
     verifying:(uint32_t *)targets forceExact:(BOOL)forceExact error:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
     _trace.verdicts = NULL; _trace.committed = NO;
     if (![self cacheHealthy:error]) return NO;
     /* Safe point for pressure adaptation: every command buffer of the previous tile has completed and its
@@ -2165,6 +2228,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
 
 - (BOOL)appendStreaming:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits
                  greedy:(uint32_t *)greedy error:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
     _trace.verdicts = NULL; _trace.committed = NO;
     if (![self cacheHealthy:error]) return NO;
     const uint32_t vocab = _edges.vocabSize;
@@ -2949,6 +3013,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
 
 - (BOOL)appendTiles:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits greedy:(uint32_t *)greedy
           forceExact:(BOOL)forceExact error:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
     if (_pending || !ids || !n || !_capacity || n > _capacity-_cursor) return reject(error,@"Invalid append, pending verification or insufficient sequence capacity");
     if ([self streamPrefillEligible] && !_inSelfSpecDraft && n > _tileLimit) {
         return [self appendStreaming:ids count:n logits:logits greedy:greedy error:error];
@@ -2985,6 +3050,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
 
 - (BOOL)verifyInputs:(const uint32_t *)ids count:(uint32_t)n argmax:(uint32_t *)rows
                logits:(float *)logits error:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
     if (_options.commitOnlyLo2)
         return reject(error,@"Commit-only low-plane cache requires canonical appends, not speculative verification");
     if (!_cursor || !_capacity || _pending || !rows || !ids || !n || n > Q4_SPARSE_ATTN_SPECULATION_MAX ||
@@ -2996,6 +3062,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
     return ok;
 }
 - (BOOL)resolveTargetPrefix:(uint32_t)keep error:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
     uint32_t n = _pending.tokenCount;
     if (!n || !_capacity || keep>n) return reject(error,@"No such pending target prefix");
     if (_xtrace) q4_xtrace_resolve(_xtrace,n,keep);
@@ -3017,18 +3084,19 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
         return YES;
     }
     if (_options.prefixCommit && keep) {
-        step_encode_timing timing = [self beginEncodeTiming];
+        /* Restore the DeltaNet, sparse-attention and Engram prefix state on the queue without a host wait:
+         * the drafter that runs next reads only taps and the verify tile's hidden rows, which are already
+         * complete, and queue order keeps its commands behind this restore. Whatever consumes the
+         * transaction or the Engram chunk next drains the restore first. */
         id<MTLCommandBuffer> cb = [_queue commandBuffer];
-        const uint64_t before = _profile.command_buffers;
-        BOOL ok = [_txn restorePrefix:keep command:cb error:error] &&
-            [_edges encodePrefixHistory:chunk keep:keep command:cb error:error] &&
-            [self finishCommand:cb snapshot:NULL deferred:nil timing:timing error:error];
-        _profile.prefix_restore_buffers += _profile.command_buffers-before;
-        if (ok) ok = [_edges finishChunk:chunk keepingPrefix:keep error:error];
+        const BOOL ok = [_txn restorePrefix:keep command:cb error:error] &&
+            [_edges encodePrefixHistory:chunk keep:keep command:cb error:error];
         if (!ok) {
             [_edges finishChunk:chunk success:NO error:NULL];
             [_txn invalidate]; _capacity = 0; return NO;
         }
+        [cb commit];
+        _pendingRestoreCB = cb; _pendingRestoreChunk = chunk; _pendingRestoreKeep = keep;
         _lastTileCount = keep;
         tap_resolve(&_taps,keep);
         _cursor += keep;
@@ -3061,6 +3129,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
 }
 
 - (BOOL)pinLayersExact:(uint32_t)firstLayer count:(uint32_t)count error:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
     if (!_cache || _pending || _inSelfSpecDraft || _pressure)
         return reject(error,@"Pinning layers requires split cache with no pending verify/draft");
     q4_bitcache_release(_pinCmd); _pinCmd = NULL;
@@ -3090,6 +3159,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
 }
 
 - (BOOL)selfSpecDraftBeginWithMaxK:(uint32_t)maxK error:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
     if (_options.expertMode != Q4DecoderExpertSplitExact || !_options.enableSelfSpecDraft ||
         !_cursor || !_capacity || _pending || _inSelfSpecDraft ||
         !maxK || maxK > Q4_SPARSE_ATTN_SPECULATION_MAX || maxK > _capacity - _cursor)
@@ -3256,6 +3326,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
 }
 
 - (BOOL)selfSpecDraftRollback:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
     if (!_inSelfSpecDraft) return reject(error,@"No active self-speculation draft to roll back");
     q4_bitcache_release(_draftSnapshot); _draftSnapshot = NULL;
     if (_draftBeginPending) {
@@ -3352,6 +3423,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
             draftKeysByLayer:(const q4_bitcache_key *)keys stride:(uint32_t)stride
                       counts:(const uint32_t *)counts lookahead:(uint32_t)lookahead
                        stats:(q4_selfspec_verify_stats *)vstats error:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
     if (vstats) *vstats = (q4_selfspec_verify_stats){0};
     const BOOL fusedFromDraft = _inSelfSpecDraft && !_draftBeginPending;
     if (_inSelfSpecDraft && _draftBeginPending) {

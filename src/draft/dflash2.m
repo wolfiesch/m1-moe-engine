@@ -105,7 +105,7 @@ static id<MTLComputePipelineState> df2_head_mma_pipeline(id<MTLDevice> device, i
 
 static BOOL df2_encode_head_mma(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p, id<MTLBuffer> weights,
                                 q4_affine_view v, id<MTLBuffer> in, NSUInteger inOff, id<MTLBuffer> out, uint32_t tokens) {
-    if (tokens < 4 || tokens > 8 || in.length < inOff + (NSUInteger)tokens * v.cols * sizeof(float) ||
+    if (tokens < 1 || tokens > 8 || in.length < inOff + (NSUInteger)tokens * v.cols * sizeof(float) ||
         out.length < (NSUInteger)tokens * v.rows * sizeof(float)) return NO;
     const uint64_t offsets[] = {inOff, 0};
     [e setComputePipelineState:p];
@@ -122,7 +122,7 @@ static BOOL df2_encode_head_mma(id<MTLComputeCommandEncoder> e, id<MTLComputePip
 }
 
 /* Which lm_head kernel a propose of n rows runs; the dispatch counters key off the same selection. */
-typedef enum { DF2_HEAD_SCALAR, DF2_HEAD_TILED, DF2_HEAD_FLOAT_MMA } df2_head_kind;
+typedef enum { DF2_HEAD_SCALAR, DF2_HEAD_TILED, DF2_HEAD_FLOAT_MMA, DF2_HEAD_FLOAT_MMA_SMALL } df2_head_kind;
 
 static id<MTLBuffer> df2_buffer(id<MTLDevice> device, NSUInteger bytes, NSString *label, NSError **error) {
     id<MTLBuffer> b = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -191,7 +191,7 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
     NSUInteger _wiredWeightBytes, _workingBufferBytes;
     q4_affine_view _embedView, _lmView;
 
-    id<MTLComputePipelineState> _affine, _affineBatch, _pGateUp, _pGemv, _pEmbed, _pRms, _pHead, _pRing, _pGather, _pConv,
+    id<MTLComputePipelineState> _affine, _affineBatch, _affineB1, _pGateUp, _pGemv, _pEmbed, _pRms, _pHead, _pRing, _pGather, _pConv,
         _pAttn, _pSilu, _pAdd, _pTopChunk, _pTopMerge;
     id<MTLComputePipelineState> _lmHeadMMAFloat;
 
@@ -247,7 +247,8 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
 - (void)setFusedGateUp:(BOOL)fused { _fuseRequested = fused; }
 - (df2_head_kind)headKindForRows:(uint32_t)n {
     if (_batchedHead && n >= 4) return DF2_HEAD_TILED;
-    if (_floatMMAHead && _lmHeadMMAFloat && n >= 4) return DF2_HEAD_FLOAT_MMA;
+    /* n < 4 shares one pass over the head with the same kernel: the scalar head re-reads all 270 MB of weights per row. */
+    if (_floatMMAHead && _lmHeadMMAFloat) return n >= 4 ? DF2_HEAD_FLOAT_MMA : DF2_HEAD_FLOAT_MMA_SMALL;
     return DF2_HEAD_SCALAR;
 }
 - (double)lastAppendGPUSeconds { return _appendSeconds; }
@@ -397,6 +398,7 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
         _affineBatch = q4_affine_batch_pipeline(device, library, error);
         if (!_affineBatch) return nil;
     }
+    if (bits) _affineB1 = q4_affine_b1_pipeline(device, library, NULL); /* nil: M == 1 stays on the baseline kernel */
     _floatMMAHead = YES; /* default FP32 MMA head where the pipeline exists: see dflash2.h */
     if (!batchedHead) _lmHeadMMAFloat = df2_head_mma_pipeline(device, library, lmHeadView); /* nil: scalar head */
     if (bits) {
@@ -582,13 +584,16 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
             return;
         }
         const BOOL tiled = M >= 4;
-        id<MTLComputePipelineState> pTile = _affineBatch, pBase = _affine;
+        id<MTLComputePipelineState> pTile = _affineBatch, pBase = _affine, pB1 = M == 1 ? _affineB1 : nil;
         ++_encodedPackedProjections;
         _encodedBatchedPackedProjections += tiled;
         [self op:acc n:2 emit:^(id<MTLComputeCommandEncoder> e) {
-            const BOOL encoded = tiled
-                ? q4_affine_encode_tile_f32(e, pTile, wbuf, v, x, xo, y, yo, M)
-                : q4_affine_encode(e, pBase, wbuf, v, x, xo, y, yo, M, Q4_DTYPE_F32, Q4_DTYPE_F32);
+            /* One row: the single-row kernel (same per-row FMA chain as the baseline). Two or three rows: the target's
+             * small-batch selection, which honors its batch override. Four or more: the explicit tile. */
+            BOOL encoded;
+            if (pB1) encoded = q4_affine_encode_b1_f32(e, pB1, wbuf, v, x, xo, y, yo);
+            else if (tiled) encoded = q4_affine_encode_tile_f32(e, pTile, wbuf, v, x, xo, y, yo, M);
+            else encoded = q4_affine_encode_batched(e, pBase, pTile, wbuf, v, x, xo, y, yo, M, Q4_DTYPE_F32, Q4_DTYPE_F32);
             if (!encoded) self->_fault = YES;
         }];
         return;
@@ -961,6 +966,7 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
             BOOL encoded;
             switch (kind) {
             case DF2_HEAD_FLOAT_MMA:
+            case DF2_HEAD_FLOAT_MMA_SMALL:
                 encoded = df2_encode_head_mma(e, pFloat, lmBuf, lmView, final, hiddenBytes, logits, n);
                 break;
             case DF2_HEAD_TILED:

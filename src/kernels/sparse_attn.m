@@ -384,7 +384,10 @@ BOOL q4_sparse_attn_speculation_commit(Q4SparseAttentionCache *s, NSError **erro
 }
 
 void q4_sparse_attn_rewind_unexecuted(Q4SparseAttentionCache *s, q4_u32 first_token) {
-    if (s) s->next_token = first_token;
+    if (!s) return;
+    s->next_token = first_token;
+    /* The abandoned write never ran; drop its command so the re-encode in a later chunk is the only writer. */
+    if (s->prefix_begin) s->prefix_write = nil;
 }
 
 static void simd_grid(id<MTLComputeCommandEncoder> e, NSUInteger x, NSUInteger y) {
