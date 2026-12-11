@@ -53,6 +53,10 @@ q4_bitcache_layer_lru q4_bitcache_get_layer_lru(q4_bitcache *cache);
 const q4bp_info *q4_bitcache_get_format(const q4_bitcache *cache);
 int q4_bitcache_layer_slot(const q4_bitcache *cache, uint32_t layer, bool mtp, uint32_t *out);
 bool q4_bitcache_has_expert(const q4_bitcache *cache, q4_bitcache_key key);
+const q4bp_geometry *q4_bitcache_layer_geometry(const q4_bitcache *cache, uint32_t slot);
+size_t q4_bitcache_active_slots_for_layer(const q4_bitcache *cache, uint32_t slot);
+uint32_t q4_bitcache_layer_pool(const q4_bitcache *cache, uint32_t slot);
+uint32_t q4_bitcache_pool_layers_for_layer(const q4_bitcache *cache, uint32_t slot);
 
 /* EAGAIN when every command record is held, executing, or has attributed IO
  * pending. Each command is single-producer, independent of other commands. */
@@ -204,9 +208,13 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
  * experts in sparse layers are holes, not usable weights. Returns nil for
  * a null cache, whole-expert mode, or an out-of-range slot. Do not write to this buffer. */
 id<MTLBuffer> q4_bitcache_hi_layer_buffer(q4_bitcache *cache, uint32_t slot);
-/* Whole-expert mode only: the slab's slot-indexed hi buffer (slot s at s * hi_stride). nil in split mode. */
+/* Whole-expert mode only: the slab's slot-indexed hi buffer (slot s at s * hi_stride). nil in split mode
+ * or when a multi-pool hybrid split requires per-layer buffer selection. */
 id<MTLBuffer> q4_bitcache_hi_buffer(q4_bitcache *cache);
 id<MTLBuffer> q4_bitcache_lo_buffer(q4_bitcache *cache);
+/* Per-layer slot-indexed buffers (work for both uniform splits and multi-pool wire v4 hybrid splits). */
+id<MTLBuffer> q4_bitcache_hi_buffer_for_layer(q4_bitcache *cache, uint32_t slot);
+id<MTLBuffer> q4_bitcache_lo_buffer_for_layer(q4_bitcache *cache, uint32_t slot);
 id<MTLBuffer> q4_bitcache_ready_buffer(q4_bitcache_command *command);
 
 /* The first function encodes the CPU readiness fence before any consumer.

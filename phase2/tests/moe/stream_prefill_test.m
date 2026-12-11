@@ -226,7 +226,9 @@ static q4_bitcache *open_tight_cache(NSString *packPath, NSString *splitPath, id
     q4bp *reader = NULL;
     check(q4bp_open(splitPath.fileSystemRepresentation, packPath.fileSystemRepresentation, &reader, NULL, 0) == Q4BP_OK, "q4bp_open");
     const q4bp_info *info = q4bp_get_info(reader);
-    const uint64_t loStride = info->geometry.lo_stride;
+    uint64_t totalLo = 0;
+    for (uint32_t l = 0; l < info->layer_count; ++l) totalLo += q4bp_layer_geometry(reader, l)->lo_stride;
+    const uint64_t loStride = (totalLo + info->layer_count - 1) / info->layer_count;
     const uint64_t hiStride = info->geometry.hi_stride;
     const uint64_t hiMapped = wholeLRU ? 0 : (uint64_t)info->layer_count * info->geometry.experts * hiStride;
     const uint64_t perSlot = loStride + (wholeLRU ? hiStride : 0);
@@ -253,6 +255,16 @@ static q4_bitcache *open_tight_cache(NSString *packPath, NSString *splitPath, id
         exit(1);
     }
     return cache;
+}
+
+static size_t synth_arm_slots(NSString *packPath, NSString *splitPath) {
+    q4bp *reader = NULL;
+    check(q4bp_open(splitPath.fileSystemRepresentation, packPath.fileSystemRepresentation, &reader, NULL, 0) == Q4BP_OK, "q4bp_open");
+    const q4bp_info *info = q4bp_get_info(reader);
+    const bool hybrid = info->fit_layers > 0 && info->fit_layers < info->layer_count;
+    q4bp_close(reader);
+    /* Hybrid v4 splits the budget into two equal-density pools; keep >= SynthExperts (32) slots/pool for lockstep tile=5 while remaining tight (50% of 64 experts/pool). */
+    return hybrid ? (size_t)SynthExperts * 2 : (size_t)SynthSlots;
 }
 
 static void test_bitcache_enqueue_and_demote(NSString *packPath, NSString *splitPath, id<MTLDevice> dev) {
@@ -308,8 +320,8 @@ static void test_bitcache_enqueue_and_demote(NSString *packPath, NSString *split
     }
     check(pos2 < pos4 && pos2 < pos5 && pos3 < pos4 && pos3 < pos5, "promoted keys ahead of demoted keys");
 
-    /* Now fill remaining slots + 2 more (layer 1 experts) to force eviction of the 2 tail entries! */
-    size_t fillN = slots - 2;
+    /* Now fill remaining slots in pool 0 + 2 more (layer 1 experts) to force eviction of the 2 tail entries! */
+    size_t fillN = q4_bitcache_active_slots_for_layer(cache, 0) - 2;
     q4_bitcache_key fillKeys[64];
     for (size_t i = 0; i < fillN; ++i) fillKeys[i] = (q4_bitcache_key){1, (uint32_t)i};
     check(q4_bitcache_begin(cache, &cmd) == 0, "begin fill");
@@ -338,10 +350,9 @@ static void test_bitcache_enqueue_and_demote(NSString *packPath, NSString *split
 
 static moe_split_buffers make_split(q4_bitcache *cache, unsigned layer, id<MTLBuffer> ready,
                                     id<MTLBuffer> verdicts, bool wholeLRU, uint32_t tileLimit) {
-    const q4_bitcache_sizes cs = q4_bitcache_get_sizes(cache);
     return (moe_split_buffers){
-        .high = wholeLRU ? q4_bitcache_hi_buffer(cache) : q4_bitcache_hi_layer_buffer(cache, layer),
-        .low = q4_bitcache_lo_buffer(cache),
+        .high = wholeLRU ? q4_bitcache_hi_buffer_for_layer(cache, layer) : q4_bitcache_hi_layer_buffer(cache, layer),
+        .low = q4_bitcache_lo_buffer_for_layer(cache, layer),
         .ready = ready,
         .verdicts = verdicts,
         .high_offset = 0,
@@ -349,8 +360,8 @@ static moe_split_buffers make_split(q4_bitcache *cache, unsigned layer, id<MTLBu
         .whole_expert_lru = wholeLRU,
         .verdicts_offset = (NSUInteger)layer * tileLimit * sizeof(moe_split_verdict),
         .layer = layer,
-        .low_slots = (q4_u32)cs.low.slots,
-        .geometry = &q4_bitcache_get_format(cache)->geometry,
+        .low_slots = (q4_u32)q4_bitcache_active_slots_for_layer(cache, layer),
+        .geometry = q4_bitcache_layer_geometry(cache, layer),
         .policy = MOE_SPLIT_BOUNDED_BOTTOM,
         .midpoint_gain = 1.0f,
         .active_k = Q4_ROUTER_K,
@@ -666,11 +677,13 @@ static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
                 expert_freq_t af[SynthExperts];
                 uint32_t ac = 0;
                 for (uint32_t e = 0; e < SynthExperts; ++e) if (freq[e]) af[ac++] = (expert_freq_t){e, freq[e]};
-                const size_t kKeep = activeSlots / SynthLayers;
+                const size_t poolSlots = q4_bitcache_active_slots_for_layer(cache, l);
+                const uint32_t poolLayers = q4_bitcache_pool_layers_for_layer(cache, l);
+                const size_t kKeep = poolLayers ? poolSlots / poolLayers : activeSlots / SynthLayers;
                 qsort(af, ac, sizeof(expert_freq_t), cmp_freq_desc);
                 for (size_t i = 0; i < MIN(kKeep, (size_t)ac); ++i) keepExpert[af[i].expert] = true;
 
-                const uint32_t maxG = (uint32_t)MIN((size_t)32, activeSlots / 2);
+                const uint32_t maxG = (uint32_t)MIN((size_t)32, poolSlots / 2);
                 uint32_t numBatches = 0;
                 synth_batch_t curB = {0};
                 for (uint32_t e = 0; e < SynthExperts; ++e) {
@@ -840,7 +853,7 @@ static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
 static void run_arm(synth_model_t *m, NSString *packPath, NSString *splitPath,
                     const uint32_t *prompt, bool wholeLRU, BOOL streaming, uint32_t macroMax,
                     run_result_t *out) {
-    q4_bitcache *cache = open_tight_cache(packPath, splitPath, m->device, SynthSlots, wholeLRU);
+    q4_bitcache *cache = open_tight_cache(packPath, splitPath, m->device, synth_arm_slots(packPath, splitPath), wholeLRU);
     id<MTLBuffer> deltaState[SynthLayers] = {nil};
     Q4SparseAttentionCache *sparseCache = nil;
     uint32_t sparseCap = 0;
@@ -940,8 +953,9 @@ static void test_multiturn_highwatermark(synth_model_t *m, NSString *packPath, N
     };
     const unsigned nTurns = (unsigned)(sizeof(turns) / sizeof(turns[0]));
 
-    q4_bitcache *streamCache = open_tight_cache(packPath, splitPath, m->device, SynthSlots, true);
-    q4_bitcache *legacyCache = open_tight_cache(packPath, splitPath, m->device, SynthSlots, true);
+    const size_t mtSlots = synth_arm_slots(packPath, splitPath);
+    q4_bitcache *streamCache = open_tight_cache(packPath, splitPath, m->device, mtSlots, true);
+    q4_bitcache *legacyCache = open_tight_cache(packPath, splitPath, m->device, mtSlots, true);
     id<MTLBuffer> streamDelta[SynthLayers] = {nil}, legacyDelta[SynthLayers] = {nil};
     Q4SparseAttentionCache *streamSparse = nil, *legacySparse = nil;
     uint32_t streamSparseCap = 0, legacySparseCap = 0;

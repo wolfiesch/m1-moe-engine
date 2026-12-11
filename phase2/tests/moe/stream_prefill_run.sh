@@ -32,5 +32,8 @@ xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE= -fobjc-arc -O2 -Wall -Wextr
     phase2/tests/moe/stream_prefill_test.m \
     -o "$tmp/stream_prefill_test"
 
-NSZombieEnabled=YES MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
-    "$tmp/stream_prefill_test" "$tmp/stream.metallib" "$tmp/synth/config.json" "$tmp/synth/pack" "$tmp/synth/split"
+# split: exact lo2 sidecar. split_v3: fitted 3-bit gate_up beside base-exact down. split_v4: hybrid head v3 / tail v1.
+for sidecar in split split_v3 split_v4; do
+    NSZombieEnabled=YES MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 \
+        "$tmp/stream_prefill_test" "$tmp/stream.metallib" "$tmp/synth/config.json" "$tmp/synth/pack" "$tmp/synth/$sidecar"
+done

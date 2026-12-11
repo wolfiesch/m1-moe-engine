@@ -829,11 +829,11 @@ struct SplitAffineRow {
     RowMeta meta;
 };
 
-template <bool Superscale>
+template <bool Superscale, bool Lo1>
 static inline SplitAffineRow split_affine_row(device const uchar *hi, device const uchar *lo,
                                                constant q4bp_matrix &m, uint row) {
     ulong codes = ulong(row) * (m.cols / 4);
-    return {hi + m.hi.offset + codes, lo ? lo + m.lo.offset + (Superscale ? codes / 2 : codes) : nullptr,
+    return {hi + m.hi.offset + codes, lo ? lo + m.lo.offset + (Lo1 ? codes / 2 : codes) : nullptr,
             split_meta<Superscale>(hi, m, row)};
 }
 
@@ -870,29 +870,35 @@ static inline float2 split_affine_dot(SplitAffineRow a, SplitAffineRow b, uint g
     return float2(first, simd_sum(sum.y));
 }
 
-template <bool Superscale>
+template <bool Superscale, bool Lo1>
 static inline float2 split_project_rows(device const uchar *hi, device const uchar *lo,
                                         constant q4bp_matrix &m, uint row, device const float *input, uint lane) {
-    SplitAffineRow a = split_affine_row<Superscale>(hi, lo, m, row);
-    SplitAffineRow b = split_affine_row<Superscale>(hi, lo, m, row + 1);
+    SplitAffineRow a = split_affine_row<Superscale, Lo1>(hi, lo, m, row);
+    SplitAffineRow b = split_affine_row<Superscale, Lo1>(hi, lo, m, row + 1);
     uint groups = m.cols / Q4BP_GROUP_SIZE;
-    return lo ? split_affine_dot<Superscale, Superscale ? Mid3 : Exact>(a, b, groups, input, lane)
+    return lo ? split_affine_dot<Superscale, Lo1 ? Mid3 : Exact>(a, b, groups, input, lane)
               : split_affine_dot<Superscale, Mid2>(a, b, groups, input, lane);
+}
+
+static inline bool split_lo1(constant q4bp_geometry &layout, bool down) {
+    return q4bp_matrix_lo_bits(layout.lo_bits, layout.down_lo_bits, down) == 1;
 }
 
 static inline float2 split_rows(device const uchar *high, device const uchar *low,
                                 device const uint *ready, device const moe_split_verdict &v, uint rank,
-                                constant q4bp_geometry &layout, constant q4bp_matrix &m, uint row,
+                                constant q4bp_geometry &layout, bool down, uint row,
                                 device const float *input, uint lane, uint whole_expert_lru) {
+    constant q4bp_matrix *m = down ? &layout.down : &layout.gate_up;
     uint id = v.ids[rank];
     bool midpoint = (v.midpoint_mask & (1u << rank)) != 0;
     uint slot = midpoint ? 0xffffffffu : ready[id];
     uint hi_index = whole_expert_lru ? slot : id;
     device const uchar *hi = high + ulong(hi_index) * layout.hi_stride;
     device const uchar *lo = midpoint ? nullptr : low + ulong(slot) * layout.lo_stride;
-    return layout.scale_format == Q4BP_SCALE_U8_SUPERSCALE
-        ? split_project_rows<true>(hi, lo, m, row, input, lane)
-        : split_project_rows<false>(hi, lo, m, row, input, lane);
+    if (layout.scale_format == Q4BP_SCALE_U8_SUPERSCALE)
+        return split_project_rows<true, true>(hi, lo, *m, row, input, lane);
+    return split_lo1(layout, down) ? split_project_rows<false, true>(hi, lo, *m, row, input, lane)
+                                   : split_project_rows<false, false>(hi, lo, *m, row, input, lane);
 }
 
 kernel void moe_split_gate_up(device const uchar *resident [[buffer(0)]],
@@ -925,7 +931,7 @@ kernel void moe_split_gate_up(device const uchar *resident [[buffer(0)]],
         gu = affine_dot<true>(gate, up, x, lane);
     } else {
         if (row >= shape.intermediate) return;
-        gu = split_rows(high, low, ready, v, rank, layout, layout.gate_up, 2 * row, x, lane, whole_expert_lru);
+        gu = split_rows(high, low, ready, v, rank, layout, false, 2 * row, x, lane, whole_expert_lru);
     }
     if (lane == 0) {
         ulong offset = activated_offset(shape, group.y, rank) + row;
@@ -967,7 +973,7 @@ kernel void moe_split_down(device const uchar *resident [[buffer(0)]],
             shared[y + 1] = result.y;
         }
     } else {
-        float2 result = split_rows(high, low, ready, v, rank, layout, layout.down, row, x, lane, whole_expert_lru);
+        float2 result = split_rows(high, low, ready, v, rank, layout, true, row, x, lane, whole_expert_lru);
         if (lane == 0) {
             ulong y = (ulong(group.y) * Q4_ROUTER_K + rank) * shape.hidden + row;
             down[y] = result.x;
@@ -1578,6 +1584,7 @@ struct SplitExperts {
         }
         device const uchar *lo = low + ulong(slot) * layout->lo_stride;
         if (superscale) group_block(make_group_split<true, Mid3>(hi, lo, m), count, first, last, lanes, lane, x, offset, acc);
+        else if (split_lo1(*layout, down)) group_block(make_group_split<false, Mid3>(hi, lo, m), count, first, last, lanes, lane, x, offset, acc);
         else group_block(make_group_split<false, Exact>(hi, lo, m), count, first, last, lanes, lane, x, offset, acc);
     }
 };
@@ -2103,9 +2110,11 @@ kernel void moe_stream_split_expand(device const uchar *high [[buffer(0)]],
     device const uchar *hi = high + ulong(whole_expert_lru ? slot : args.expert) * layout.hi_stride;
     if (slot == 0xffffffffu) {
         split_expand(make_group_split<false, Mid2>(hi, nullptr, m), pos.y, pos.x, m->cols, out);
-    } else {
-        split_expand(make_group_split<false, Exact>(hi, low + ulong(slot) * layout.lo_stride, m), pos.y, pos.x, m->cols, out);
+        return;
     }
+    device const uchar *lo = low + ulong(slot) * layout.lo_stride;
+    if (split_lo1(layout, args.down != 0)) split_expand(make_group_split<false, Mid3>(hi, lo, m), pos.y, pos.x, m->cols, out);
+    else split_expand(make_group_split<false, Exact>(hi, lo, m), pos.y, pos.x, m->cols, out);
 }
 
 // rows[i] = input[assign_tok[i]], in float4 units.
