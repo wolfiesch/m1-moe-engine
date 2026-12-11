@@ -6,11 +6,10 @@ enum { Q4_DENSE_AFFINE_SLOTS = 5 };
 
 typedef struct { __unsafe_unretained id<MTLBuffer> weights; q4_affine_view view; } q4_dense_affine_source;
 
-/* FP32 row-major matrices at `offset` into `buffer`: matrix i starts at offset + i * matrix_bytes, row r of a
- * matrix at + r * row_bytes. matrix_bytes 0 repeats the first matrix for every i. */
+/* An FP32 row-major matrix at `offset` into `buffer`: row r at + r * row_bytes. */
 typedef struct {
     __unsafe_unretained id<MTLBuffer> buffer;
-    NSUInteger offset, row_bytes, matrix_bytes;
+    NSUInteger offset, row_bytes;
 } q4_dense_operand;
 
 /* Dense FP32 copies of one layer's wide native affine matrices, applied to a prefill tile as one GEMM each.
@@ -42,13 +41,14 @@ typedef struct {
                  input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
                 output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset tokens:(NSUInteger)tokens;
 
-/* result[i] = left[i] . right[i] (right[i]^T when transposeRight) for i < matrices, FP32, one batched GEMM.
- * left is [rows, interior], right is [columns, interior] when transposed and [interior, columns] otherwise, result
- * is [rows, columns]. No encoder may be open on commandBuffer. */
-- (BOOL)encodeBatchedProduct:(id<MTLCommandBuffer>)commandBuffer
-                        left:(q4_dense_operand)left right:(q4_dense_operand)right result:(q4_dense_operand)result
-                        rows:(NSUInteger)rows columns:(NSUInteger)columns interior:(NSUInteger)interior
-                    matrices:(NSUInteger)matrices transposeRight:(BOOL)transposeRight;
+/* result = left . right (right^T when transposeRight), FP32, one GEMM. left is [rows, interior], right is
+ * [columns, interior] when transposed and [interior, columns] otherwise, result is [rows, columns]. Products that
+ * share a right operand are better stacked into one: MPS runs a batched descriptor (even of one matrix) at about half
+ * the rate of the plain one. No encoder may be open on commandBuffer. */
+- (BOOL)encodeProduct:(id<MTLCommandBuffer>)commandBuffer
+                 left:(q4_dense_operand)left right:(q4_dense_operand)right result:(q4_dense_operand)result
+                 rows:(NSUInteger)rows columns:(NSUInteger)columns interior:(NSUInteger)interior
+       transposeRight:(BOOL)transposeRight;
 
 - (void)invalidate;
 /* Drops the expanded FP32 scratch buffer and clears slots so idle decode does not hold prefill GPU memory. */

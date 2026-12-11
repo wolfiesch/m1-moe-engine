@@ -12,7 +12,41 @@ static inline float2 qsa_rope(float x, float y, uint position, float inv_freq) {
     return float2(x * c - y * s, y * c + x * s);
 }
 
-// HF RMSNorm (76–96) and partial rotary (1219–1265). Q head stride skips its gate.
+// Position of (head, row t) among the stacked rows of a dense-attention pack (see qsa_dense_pack).
+static inline uint qsa_pack_row(constant qsa_dense_pack &p, uint head, uint t) {
+    const uint s = t / p.sub_rows, r = t - s * p.sub_rows;
+    const uint rows_s = min(p.sub_rows, p.rows - s * p.sub_rows);
+    return (head / QSA_GQA_HEADS) * QSA_GQA_HEADS * p.rows + s * p.sub_rows * QSA_GQA_HEADS +
+           (head % QSA_GQA_HEADS) * rows_s + r;
+}
+
+// HF RMSNorm (76–96) and partial rotary (1219–1265). Q head stride skips its gate. `copy`, when set, receives the
+// finished head as well.
+static inline void qsa_norm_rope_head(device float *x, device float *copy, device const q4_bf16_bits *w,
+                                      device const float *freq, constant q4_sparse_attn_config &c, uint dim,
+                                      uint position, uint lane) {
+    float ss = 0.0f;
+    for (uint j = lane; j < dim; j += 32) ss = fma(x[j], x[j], ss);
+    const float inv = rsqrt(simd_sum(ss) / float(dim) + c.rms_epsilon);
+    const uint half_dims = c.rope_dims / 2;
+    for (uint j = lane; j < half_dims; j += 32) {
+        const uint other = j + half_dims;
+        const float2 r = qsa_rope(x[j] * inv * qsa_scale(w, j),
+                                  x[other] * inv * qsa_scale(w, other), position, freq[j]);
+        x[j] = r.x;
+        x[other] = r.y;
+        if (copy) {
+            copy[j] = r.x;
+            copy[other] = r.y;
+        }
+    }
+    for (uint j = c.rope_dims + lane; j < dim; j += 32) {
+        const float v = x[j] * inv * qsa_scale(w, j);
+        x[j] = v;
+        if (copy) copy[j] = v;
+    }
+}
+
 kernel void qsa_norm_rope(device float *data [[buffer(0)]],
                           device const q4_bf16_bits *w [[buffer(1)]],
                           device const float *freq [[buffer(2)]],
@@ -20,19 +54,24 @@ kernel void qsa_norm_rope(device float *data [[buffer(0)]],
                           constant qsa_norm_layout &l [[buffer(4)]],
                           uint2 cell [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]]) {
-    device float *x = data + (size_t(cell.y) * l.heads + cell.x) * l.stride;
-    float ss = 0.0f;
-    for (uint j = lane; j < l.dim; j += 32) ss = fma(x[j], x[j], ss);
-    const float inv = rsqrt(simd_sum(ss) / float(l.dim) + c.rms_epsilon);
-    const uint half_dims = c.rope_dims / 2;
-    for (uint j = lane; j < half_dims; j += 32) {
-        const uint other = j + half_dims;
-        const float2 r = qsa_rope(x[j] * inv * qsa_scale(w, j),
-                                  x[other] * inv * qsa_scale(w, other), l.first + cell.y, freq[j]);
-        x[j] = r.x;
-        x[other] = r.y;
-    }
-    for (uint j = c.rope_dims + lane; j < l.dim; j += 32) x[j] = x[j] * inv * qsa_scale(w, j);
+    qsa_norm_rope_head(data + (size_t(cell.y) * l.heads + cell.x) * l.stride, nullptr, w, freq, c, l.dim,
+                       l.first + cell.y, lane);
+}
+
+// qsa_norm_rope on the query heads of a wide tile that also stores each finished head, for rows below pack.rows, in
+// `packed` at its qsa_dense_pack position (dim == head_dim).
+kernel void qsa_norm_rope_pack(device float *data [[buffer(0)]],
+                               device const q4_bf16_bits *w [[buffer(1)]],
+                               device const float *freq [[buffer(2)]],
+                               constant q4_sparse_attn_config &c [[buffer(3)]],
+                               constant qsa_norm_layout &l [[buffer(4)]],
+                               device float *packed [[buffer(5)]],
+                               constant qsa_dense_pack &pack [[buffer(6)]],
+                               uint2 cell [[threadgroup_position_in_grid]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    device float *copy = cell.y < pack.rows ? packed + size_t(qsa_pack_row(pack, cell.x, cell.y)) * l.dim : nullptr;
+    qsa_norm_rope_head(data + (size_t(cell.y) * l.heads + cell.x) * l.stride, copy, w, freq, c, l.dim,
+                       l.first + cell.y, lane);
 }
 
 // Raw K -> block mean -> RMSNorm -> RoPE at the first token; only newly
@@ -414,15 +453,15 @@ kernel void qsa_attend_d256(device const float *q_gate [[buffer(0)]],
     gated[q_row + tid] = (num / den) * gate;
 }
 
-// Rows of wide prefill tiles attend through two batched GEMMs per KV head. S = Q K^T is written
-// to `scores` as [head][row][stride] over every key up to the tile end; this kernel turns each
-// row into the softmax of S / sqrt(head_dim) in place, one threadgroup per (row, head). A dense
-// row (t < b.dense_rows) sees every earlier key; a sparse row sees only the keys of its selected
+// Rows of wide prefill tiles attend through stacked GEMMs per KV head and run of rows. S = Q K^T is written to
+// `scores` as [head][row][stride] over every key up to the end of the run; this kernel turns each row into the
+// softmax of S / sqrt(head_dim) in place, one threadgroup per (row, head); geometry.z is the tile row of the run's
+// first row. A dense row (t < b.dense_rows) sees every earlier key; a sparse row sees only the keys of its selected
 // blocks plus the unfinished tail, and every other key gets probability zero. Needs
 // stride <= 3072, head_dim == 256 and compress_ratio == 4 (one float4 of keys per block).
 kernel void qsa_dense_softmax(device float *scores [[buffer(0)]],
                               constant qsa_batch &b [[buffer(1)]],
-                              constant uint2 &geometry [[buffer(2)]],
+                              constant uint3 &geometry [[buffer(2)]],
                               device const uint *selected [[buffer(3)]],
                               constant q4_sparse_attn_config &c [[buffer(4)]],
                               uint2 cell [[threadgroup_position_in_grid]],
@@ -432,8 +471,8 @@ kernel void qsa_dense_softmax(device float *scores [[buffer(0)]],
     constexpr uint kThreads = 256u, kSimds = 8u, kVec = 3u, kSetWords = 24u;
     threadgroup float red[kSimds];
     threadgroup atomic_uint chosen[kSetWords];
-    const uint t = cell.x, h = cell.y, stride = geometry.x, rows = geometry.y;
-    device float4 *row = reinterpret_cast<device float4 *>(scores + (size_t(h) * rows + t) * stride);
+    const uint h = cell.y, stride = geometry.x, rows = geometry.y, t = cell.x + geometry.z;
+    device float4 *row = reinterpret_cast<device float4 *>(scores + (size_t(h) * rows + cell.x) * stride);
     const uint visible = b.first + t + 1u, vec = stride / 4u, complete = visible / 4u;
     const bool sparse = t >= b.dense_rows;
     if (sparse) {
@@ -492,17 +531,20 @@ kernel void qsa_dense_softmax(device float *scores [[buffer(0)]],
     }
 }
 
-// gated[t][h][:] *= sigmoid(q_gate[t][h][head_dim:]) for the GEMM-attended rows.
+// gated[t][h][:] = packed[t][h][:] * sigmoid(q_gate[t][h][head_dim:]) for the GEMM-attended rows; `packed` holds the
+// products P V at their qsa_dense_pack positions.
 kernel void qsa_dense_gate(device float *gated [[buffer(0)]],
                            device const float *q_gate [[buffer(1)]],
                            constant q4_sparse_attn_config &c [[buffer(2)]],
+                           device const float *packed [[buffer(3)]],
+                           constant qsa_dense_pack &pack [[buffer(4)]],
                            uint3 gid [[thread_position_in_grid]]) {
     const uint e = gid.x * 4u, h = gid.y, t = gid.z;
     if (e >= c.head_dim) return;
     const size_t row = size_t(t) * c.query_heads + h;
     const float4 g = *reinterpret_cast<device const float4 *>(q_gate + row * 2u * c.head_dim + c.head_dim + e);
-    device float4 *o = reinterpret_cast<device float4 *>(gated + row * c.head_dim + e);
-    *o = *o * (1.0f / (1.0f + exp(-g)));
+    const float4 o = *reinterpret_cast<device const float4 *>(packed + size_t(qsa_pack_row(pack, h, t)) * c.head_dim + e);
+    *reinterpret_cast<device float4 *>(gated + row * c.head_dim + e) = o * (1.0f / (1.0f + exp(-g)));
 }
 
 kernel void qsa_indices(device const uint *selected [[buffer(0)]],

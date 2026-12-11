@@ -18,7 +18,7 @@ static BOOL fits(id<MTLBuffer> b, NSUInteger offset, uint64_t floats) {
     id<MTLBuffer> _buffer;
     dense_slot _slots[Q4_DENSE_AFFINE_SLOTS];
     NSMutableDictionary<NSArray<NSNumber *> *, MPSMatrixMultiplication *> *_kernels;
-    NSMutableDictionary<NSArray<NSNumber *> *, MPSMatrixMultiplication *> *_batched;
+    NSMutableDictionary<NSArray<NSNumber *> *, MPSMatrixMultiplication *> *_products;
 }
 
 - (instancetype)initWithDevice:(id<MTLDevice>)device library:(id<MTLLibrary>)library error:(NSError **)error {
@@ -27,7 +27,7 @@ static BOOL fits(id<MTLBuffer> b, NSUInteger offset, uint64_t floats) {
     _decode = q4_affine_decode_pipeline(device, library, error);
     if (!_decode) return nil;
     _kernels = [NSMutableDictionary new];
-    _batched = [NSMutableDictionary new];
+    _products = [NSMutableDictionary new];
     return self;
 }
 
@@ -111,33 +111,31 @@ static BOOL fits(id<MTLBuffer> b, NSUInteger offset, uint64_t floats) {
     return YES;
 }
 
-- (BOOL)encodeBatchedProduct:(id<MTLCommandBuffer>)commandBuffer
-                        left:(q4_dense_operand)left right:(q4_dense_operand)right result:(q4_dense_operand)result
-                        rows:(NSUInteger)rows columns:(NSUInteger)columns interior:(NSUInteger)interior
-                    matrices:(NSUInteger)matrices transposeRight:(BOOL)transposeRight {
-    if (!commandBuffer || !rows || !columns || !interior || !matrices) return NO;
+- (BOOL)encodeProduct:(id<MTLCommandBuffer>)commandBuffer
+                 left:(q4_dense_operand)left right:(q4_dense_operand)right result:(q4_dense_operand)result
+                 rows:(NSUInteger)rows columns:(NSUInteger)columns interior:(NSUInteger)interior
+       transposeRight:(BOOL)transposeRight {
+    if (!commandBuffer || !rows || !columns || !interior) return NO;
     const NSUInteger rightRows = transposeRight ? columns : interior, rightColumns = transposeRight ? interior : columns;
-    /* Extent in floats of the last row of the last matrix, relative to the operand offset. */
+    /* The last row must end inside the buffer. */
     BOOL (^operand)(q4_dense_operand, NSUInteger, NSUInteger) = ^BOOL(q4_dense_operand o, NSUInteger r, NSUInteger c) {
-        const uint64_t last = (uint64_t)(matrices - 1) * o.matrix_bytes + (uint64_t)(r - 1) * o.row_bytes + (uint64_t)c * sizeof(float);
-        return o.buffer && o.buffer.device == _device && !((o.offset | o.row_bytes | o.matrix_bytes) & 15) &&
+        const uint64_t last = (uint64_t)(r - 1) * o.row_bytes + (uint64_t)c * sizeof(float);
+        return o.buffer && o.buffer.device == _device && !((o.offset | o.row_bytes) & 15) &&
                o.row_bytes >= c * sizeof(float) && o.offset <= o.buffer.length && last <= o.buffer.length - o.offset;
     };
     if (!operand(left, rows, interior) || !operand(right, rightRows, rightColumns) || !operand(result, rows, columns)) return NO;
-    NSArray<NSNumber *> *key = @[@(rows), @(columns), @(interior), @(matrices), @(transposeRight)];
-    MPSMatrixMultiplication *kernel = _batched[key];
+    NSArray<NSNumber *> *key = @[@(rows), @(columns), @(interior), @(transposeRight)];
+    MPSMatrixMultiplication *kernel = _products[key];
     if (!kernel) {
         kernel = [[MPSMatrixMultiplication alloc] initWithDevice:_device transposeLeft:NO transposeRight:transposeRight
                                                       resultRows:rows resultColumns:columns interiorColumns:interior
                                                            alpha:1 beta:0];
-        kernel.batchStart = 0;
-        kernel.batchSize = matrices;
-        _batched[key] = kernel;
+        _products[key] = kernel;
     }
     MPSMatrix *(^matrix)(q4_dense_operand, NSUInteger, NSUInteger) = ^(q4_dense_operand o, NSUInteger r, NSUInteger c) {
         return [[MPSMatrix alloc] initWithBuffer:o.buffer offset:o.offset descriptor:
-            [MPSMatrixDescriptor matrixDescriptorWithRows:r columns:c matrices:matrices rowBytes:o.row_bytes
-                                              matrixBytes:o.matrix_bytes dataType:MPSDataTypeFloat32]];
+            [MPSMatrixDescriptor matrixDescriptorWithRows:r columns:c rowBytes:o.row_bytes
+                                                 dataType:MPSDataTypeFloat32]];
     };
     [kernel encodeToCommandBuffer:commandBuffer leftMatrix:matrix(left, rows, interior)
                       rightMatrix:matrix(right, rightRows, rightColumns) resultMatrix:matrix(result, rows, columns)];

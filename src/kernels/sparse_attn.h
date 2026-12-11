@@ -19,6 +19,12 @@ typedef struct {
     q4_u32 dim, stride, heads, first;
 } qsa_norm_layout;
 
+/* Layout of the GEMM-attended rows of a wide tile for the stacked dense products: `rows` rows, split into runs of
+ * `sub_rows`; per KV group and run, the 8 query heads of the group stack as [head][row] matrices of 256-float rows. */
+typedef struct {
+    q4_u32 rows, sub_rows;
+} qsa_dense_pack;
+
 enum { QSA_GQA_HEADS = 8, QSA_GQA_TILE_TOKENS = QSA_GQA_HEADS, QSA_GQA_MAX_ROWS = 8 };
 
 #ifndef __METAL_VERSION__
