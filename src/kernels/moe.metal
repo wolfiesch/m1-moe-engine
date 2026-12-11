@@ -236,46 +236,31 @@ kernel void moe_router_project_tokens(device const uchar *resident [[buffer(0)]]
                 min(uint(MOE_ROUTER_TOKENS), tokens - first), lane);
 }
 
-// Dense prefill router: MOE_ROUTER_BLOCK_ROWS router rows x MOE_ROUTER_BLOCK_TOKENS tokens per SIMD. Each row's
-// codes are unpacked once and every token's activations are loaded once per block, so the projection is
-// bitwise moe_router_project's: per (row, token) the lane partial follows affine_partial's order exactly.
-// Grid x covers row blocks, grid y token blocks. Row `experts` (the shared router) and non-Q4 rows take the
-// per-row path.
-kernel void moe_router_project_block(device const uchar *resident [[buffer(0)]],
-                                     device const float *input [[buffer(1)]],
-                                     device float *logits [[buffer(2)]],
-                                     device float *shared_logit [[buffer(3)]],
-                                     constant moe_resident_views &views [[buffer(4)]],
-                                     device float *shared_gate [[buffer(5)]],
-                                     constant uint &tokens [[buffer(6)]],
-                                     uint3 group [[threadgroup_position_in_grid]],
-                                     uint3 threads [[threads_per_threadgroup]],
-                                     uint simd [[simdgroup_index_in_threadgroup]],
-                                     uint lane [[thread_index_in_simdgroup]]) {
+// The eight codes of one Q8 word pair as FP32, in activation order: a holds codes 0-3, b codes 4-7.
+static inline void router_unpack(device const uint2 *codes, uint word, thread float4 &a, thread float4 &b) {
+    const uint2 q = codes[word];
+    a = float4(q.x & 255u, (q.x >> 8) & 255u, (q.x >> 16) & 255u, q.x >> 24);
+    b = float4(q.y & 255u, (q.y >> 8) & 255u, (q.y >> 16) & 255u, q.y >> 24);
+}
+
+static inline void router_unpack(device const uint *codes, uint word, thread float4 &a, thread float4 &b) {
+    code_unpack_4_word(codes[word], a, b);
+}
+
+// MOE_ROUTER_BLOCK_ROWS consecutive full router rows x up to MOE_ROUTER_BLOCK_TOKENS tokens for one SIMD.
+// Word is uint for Q4 rows and uint2 for Q8 rows. The rows of a block are consecutive in the code, scale and
+// bias planes, so one base pointer per plane serves all of them. Each row's codes are unpacked once per group
+// and every token's activations are loaded once per block; per (row, token) the lane partial follows
+// affine_partial's order exactly.
+template <typename Word>
+static inline void router_block(device const uchar *resident, device const float *input, device float *logits,
+                                constant moe_resident_views &views, uint row0, uint first, uint n, uint lane) {
     constexpr uint R = MOE_ROUTER_BLOCK_ROWS, T = MOE_ROUTER_BLOCK_TOKENS;
     const uint experts = views.router.rows, cols = views.router.cols;
-    const uint row0 = output_row(group.x, simd, threads.x) * R, first = group.y * T;
-    if (row0 > experts) return;
-    const uint n = min(T, tokens - first);
-    if (row0 + R > experts || views.router.bits != 4) {
-        for (uint r = 0; r < R && row0 + r <= experts; ++r) {
-            for (uint t = 0; t < n; t += MOE_ROUTER_TOKENS) {
-                router_rows(resident, input, logits, shared_logit, views, shared_gate, row0 + r, first + t,
-                            min(uint(MOE_ROUTER_TOKENS), n - t), lane);
-            }
-        }
-        return;
-    }
-    const uint groups = cols / Q4_GROUP_SIZE;
-    device const uint *words[R];
-    device const half *scales[R], *biases[R];
-    #pragma unroll
-    for (uint r = 0; r < R; ++r) {
-        AffineRow a = affine_row(resident, views.router, row0 + r);
-        words[r] = reinterpret_cast<device const uint *>(a.codes);
-        scales[r] = a.scale;
-        biases[r] = a.bias;
-    }
+    const uint groups = cols / Q4_GROUP_SIZE, row_words = groups * 8;
+    const AffineRow rows0 = affine_row(resident, views.router, row0);
+    device const Word *words = reinterpret_cast<device const Word *>(rows0.codes);
+    device const half *scales = rows0.scale, *biases = rows0.bias;
     device const float4 *vectors[T];
     #pragma unroll
     for (uint t = 0; t < T; ++t) {
@@ -302,8 +287,8 @@ kernel void moe_router_project_block(device const uchar *resident [[buffer(0)]],
             #pragma unroll
             for (uint r = 0; r < R; ++r) {
                 float4 a, b;
-                code_unpack_4_word(words[r][word], a, b);
-                const float scale = float(scales[r][g]), bias = float(biases[r][g]);
+                router_unpack(words + r * row_words, word, a, b);
+                const float scale = float(scales[r * groups + g]), bias = float(biases[r * groups + g]);
                 #pragma unroll
                 for (uint t = 0; t < T; ++t) {
                     const float q = dot(a, x[t]) + dot(b, y[t]);
@@ -319,6 +304,39 @@ kernel void moe_router_project_block(device const uchar *resident [[buffer(0)]],
             const float out = simd_sum(sum[r][t]);
             if (lane == 0 && t < n) logits[ulong(first + t) * experts + row0 + r] = out;
         }
+    }
+}
+
+// Dense prefill router: MOE_ROUTER_BLOCK_ROWS router rows x MOE_ROUTER_BLOCK_TOKENS tokens per SIMD, bitwise
+// moe_router_project's. Grid x covers row blocks, grid y token blocks. The block holding row `experts` (the
+// shared router) takes the per-row path.
+kernel void moe_router_project_block(device const uchar *resident [[buffer(0)]],
+                                     device const float *input [[buffer(1)]],
+                                     device float *logits [[buffer(2)]],
+                                     device float *shared_logit [[buffer(3)]],
+                                     constant moe_resident_views &views [[buffer(4)]],
+                                     device float *shared_gate [[buffer(5)]],
+                                     constant uint &tokens [[buffer(6)]],
+                                     uint3 group [[threadgroup_position_in_grid]],
+                                     uint3 threads [[threads_per_threadgroup]],
+                                     uint simd [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint R = MOE_ROUTER_BLOCK_ROWS, T = MOE_ROUTER_BLOCK_TOKENS;
+    const uint experts = views.router.rows;
+    const uint row0 = output_row(group.x, simd, threads.x) * R, first = group.y * T;
+    if (row0 > experts) return;
+    const uint n = min(T, tokens - first);
+    if (row0 + R > experts) {
+        for (uint r = 0; r < R && row0 + r <= experts; ++r) {
+            for (uint t = 0; t < n; t += MOE_ROUTER_TOKENS) {
+                router_rows(resident, input, logits, shared_logit, views, shared_gate, row0 + r, first + t,
+                            min(uint(MOE_ROUTER_TOKENS), n - t), lane);
+            }
+        }
+    } else if (views.router.bits == 4) {
+        router_block<uint>(resident, input, logits, views, row0, first, n, lane);
+    } else {
+        router_block<uint2>(resident, input, logits, views, row0, first, n, lane);
     }
 }
 
