@@ -2199,15 +2199,12 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 /* Dense Phase 1 mixes take G tokens at a time (every other stage stays sub-tiled at B). */
                 uint32_t G = B;
                 if (wide && _p1Gemm) {
-                    long want = StreamPrefillDenseMixGroup;
-                    const char *groupEnv = getenv("M1MOE_STREAM_P1_GROUP");
-                    if (groupEnv && atol(groupEnv) > 0) want = atol(groupEnv);
-                    G = (uint32_t)MIN((long)M, (want + B - 1) / B * B);
+                    G = (uint32_t)MIN((long)M, ((long)StreamPrefillDenseMixGroup + B - 1) / B * B);
                 }
                 const hc_tile groupTile = {G, hidden, eps};
                 BOOL layerDense[Q4_DECODER_LAYERS] = {NO}, layerMoeDense[Q4_DECODER_LAYERS] = {NO};
                 BOOL anyDense = NO;
-                NSUInteger hcScratchBytes = 0, moeDenseWeightBytes = 0;
+                NSUInteger hcScratchBytes = 0, hcWeightBytes = 0, moeDenseWeightBytes = 0;
                 NSUInteger moeScratchBytes = 0;
                 NSUInteger deltaScratchBytes = 0;
                 Q4SparseAttention *firstSparse = nil;
@@ -2225,6 +2222,12 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                                            : hc_mix_workspace_bytes(maxSubTile, ml->mlp_mix.rank);
                     if (hcAttn > hcScratchBytes) hcScratchBytes = hcAttn;
                     if (hcMlp > hcScratchBytes) hcScratchBytes = hcMlp;
+                    if (layerDense[l]) {
+                        const NSUInteger wa = hc_dense_mix_weight_bytes(hidden, ml->attn_mix.rank);
+                        const NSUInteger wm = hc_dense_mix_weight_bytes(hidden, ml->mlp_mix.rank);
+                        if (wa > hcWeightBytes) hcWeightBytes = wa;
+                        if (wm > hcWeightBytes) hcWeightBytes = wm;
+                    }
                     const NSUInteger ms = layerMoeDense[l] ? moe_dense_shared_workspace_bytes(ml->moe, G)
                                                            : moe_stream_router_shared_workspace_bytes(ml->moe, B);
                     if (ms > moeScratchBytes) moeScratchBytes = ms;
@@ -2243,6 +2246,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 id<MTLBuffer> preBlock = [_device newBufferWithLength:(NSUInteger)pre * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
                 id<MTLBuffer> preInject = [_device newBufferWithLength:(NSUInteger)pre * Q4_HC_STREAMS * sizeof(float) options:MTLResourceStorageModePrivate];
                 id<MTLBuffer> preHCWork = hcScratchBytes ? [_device newBufferWithLength:hcScratchBytes options:MTLResourceStorageModePrivate] : nil;
+                /* Decoded FP32 mix weights of one layer, attention mix then MLP mix, shared by every token group. */
+                id<MTLBuffer> preHCWeights = hcWeightBytes
+                    ? [_device newBufferWithLength:2 * hcWeightBytes options:MTLResourceStorageModePrivate] : nil;
                 id<MTLBuffer> preMoEWork = moeScratchBytes ? [_device newBufferWithLength:moeScratchBytes options:MTLResourceStorageModePrivate] : nil;
                 id<MTLBuffer> preDeltaWork = deltaScratchBytes ? [_device newBufferWithLength:deltaScratchBytes options:MTLResourceStorageModePrivate] : nil;
                 Q4SparseAttentionScratch *preSparseScratch = firstSparse
@@ -2250,7 +2256,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 if (firstSparse && !preSparseScratch) { streamOK = NO; continue; }
                 id<MTLBuffer> preMoEWeights = moeDenseWeightBytes
                     ? [_device newBufferWithLength:moeDenseWeightBytes options:MTLResourceStorageModePrivate] : nil;
-                if (!preMixed || !preBlock || !preInject || !preHCWork || !preMoEWork ||
+                if (!preMixed || !preBlock || !preInject || !preHCWork || !preMoEWork || (hcWeightBytes && !preHCWeights) ||
                     (moeDenseWeightBytes && !preMoEWeights) || (deltaScratchBytes && !preDeltaWork)) {
                     streamOK = reject(&chunkError, @"Could not allocate streaming prefill Phase 1 scratch");
                     continue;
@@ -2427,9 +2433,16 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             const hc_slice attnGroup = captureTap
                                 ? (hc_slice){streamTaps, tapLayerOffset + (NSUInteger)g0 * hidden * sizeof(float)}
                                 : whole(preMixed);
+                            const hc_slice attnMixWeights = whole(preHCWeights);
+                            const hc_slice mlpMixWeights = {preHCWeights, hcWeightBytes};
+                            if (denseMix && g0 == 0 &&
+                                !(hc_encode_mix_dense_decode(model->hc, enc1, subGroup, &model->attn_mix, attnMixWeights) &&
+                                  hc_encode_mix_dense_decode(model->hc, enc1, subGroup, &model->mlp_mix, mlpMixWeights))) {
+                                [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 HC mix weight decode"); break;
+                            }
                             const BOOL attnMixOK = denseMix
                                 ? hc_encode_mix_dense(model->hc, &enc1, subGroup, &model->attn_mix, gSlice, attnGroup,
-                                                      whole(preInject), whole(preHCWork), NO,
+                                                      whole(preInject), whole(preHCWork), attnMixWeights, NO,
                                                       [_p1Gemm blockForCommandBuffer:cb1])
                                 : hc_encode_mix(model->hc, enc1, subGroup, &model->attn_mix, gSlice, attnGroup,
                                                 whole(preInject), whole(preHCWork));
@@ -2496,7 +2509,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             BOOL mlpMixOK;
                             if (denseMix) {
                                 mlpMixOK = hc_encode_mix_dense(model->hc, &enc1, subGroup, &model->mlp_mix, gSlice,
-                                                               mlpInSlice, mlpInjSlice, whole(preHCWork), normReady,
+                                                               mlpInSlice, mlpInjSlice, whole(preHCWork), mlpMixWeights, normReady,
                                                                [_p1Gemm blockForCommandBuffer:cb1]);
                             } else if (normReady) {
                                 mlpMixOK = hc_encode_mix_from_norm(model->hc, enc1, subGroup, &model->mlp_mix, gSlice,

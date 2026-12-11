@@ -127,12 +127,17 @@ typedef BOOL (^hc_gemm_block)(id<MTLComputeCommandEncoder> __strong *enc, hc_sli
                               NSUInteger tokens, NSUInteger rows, NSUInteger cols);
 /* YES when `weights` (Q4/Q8 down, up and inject, hidden 2048) and the library support the dense mix. */
 BOOL hc_dense_mix_supported(Q4HCMetal *gpu, hc_tile tile, const hc_mix_weights *weights);
-/* Workspace layout: norm [T,4H], gate [T,4H], rank+4 projections [T,rank+4], decoded weights. The norm sits
- * first so hc_encode_combine_norm can feed norm_ready. */
+/* Workspace layout: norm [T,4H], gate [T,4H], rank+4 projections [T,rank+4]. The norm sits first so
+ * hc_encode_combine_norm can feed norm_ready. The decoded weights are shared by every token group of a layer:
+ * hc_encode_mix_dense_decode writes them once into `weights` (hc_dense_mix_weight_bytes), and each
+ * hc_encode_mix_dense reads them. */
 NSUInteger hc_dense_mix_workspace_bytes(hc_tile tile, q4_u32 rank);
+NSUInteger hc_dense_mix_weight_bytes(q4_u32 hidden, q4_u32 rank);
+BOOL hc_encode_mix_dense_decode(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                                const hc_mix_weights *weights, hc_slice decoded);
 BOOL hc_encode_mix_dense(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> __strong *enc, hc_tile tile,
                          const hc_mix_weights *weights, hc_slice hidden, hc_slice mixed, hc_slice injection,
-                         hc_slice workspace, BOOL norm_ready, hc_gemm_block gemm);
+                         hc_slice workspace, hc_slice decoded, BOOL norm_ready, hc_gemm_block gemm);
 /* Dense FP32 [rows, cols] copy of a native affine matrix, for dense callers outside this file (NO without the decode kernel). */
 BOOL hc_encode_decode_f32(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, id<MTLBuffer> weights, q4_affine_view view,
                           id<MTLBuffer> output, NSUInteger offset);

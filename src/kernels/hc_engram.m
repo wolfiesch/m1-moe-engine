@@ -418,31 +418,44 @@ NSUInteger hc_dense_mix_workspace_bytes(hc_tile tile, q4_u32 rank) {
     if (!hc_mix_workspace_bytes(tile,rank)) return 0;
     const NSUInteger width = (NSUInteger)tile.hidden*Q4_HC_STREAMS;
     return aligned(floats((NSUInteger)tile.tokens*width))*2 +
-        aligned(floats((NSUInteger)tile.tokens*(rank + Q4_HC_STREAMS))) +
-        aligned(floats((NSUInteger)(2*rank + Q4_HC_STREAMS)*width));
+        aligned(floats((NSUInteger)tile.tokens*(rank + Q4_HC_STREAMS)));
+}
+
+NSUInteger hc_dense_mix_weight_bytes(q4_u32 hidden, q4_u32 rank) {
+    if (!hidden || !rank) return 0;
+    return aligned(floats((NSUInteger)(2*rank + Q4_HC_STREAMS)*hidden*Q4_HC_STREAMS));
+}
+
+BOOL hc_encode_mix_dense_decode(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                                const hc_mix_weights *w, hc_slice weights) {
+    if (!enc || !hc_dense_mix_supported(gpu, tile, w)) return NO;
+    const q4_u32 rank = w->rank, width = tile.hidden*Q4_HC_STREAMS;
+    if (!fits(weights,hc_dense_mix_weight_bytes(tile.hidden,rank),16)) return NO;
+    /* [down; inject] as one [rank+4, 4H] matrix, then up as [4H, rank]. */
+    const hc_slice wInject = {weights.buffer, weights.offset + floats((NSUInteger)rank*width)};
+    const hc_slice wUp = {weights.buffer, weights.offset + floats((NSUInteger)(rank + Q4_HC_STREAMS)*width)};
+    return q4_affine_encode_decode_f32(enc, gpu->decode, w->down.buffer, w->down.layout.affine, weights.buffer, weights.offset) &&
+        q4_affine_encode_decode_f32(enc, gpu->decode, w->inject.buffer, w->inject.layout.affine, wInject.buffer, wInject.offset) &&
+        q4_affine_encode_decode_f32(enc, gpu->decode, w->up.buffer, w->up.layout.affine, wUp.buffer, wUp.offset);
 }
 
 BOOL hc_encode_mix_dense(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> __strong *encp, hc_tile tile,
                          const hc_mix_weights *w, hc_slice hidden, hc_slice mixed, hc_slice injection,
-                         hc_slice workspace, BOOL norm_ready, hc_gemm_block gemm) {
+                         hc_slice workspace, hc_slice weights, BOOL norm_ready, hc_gemm_block gemm) {
     if (!encp || !*encp || !gemm || !hc_dense_mix_supported(gpu, tile, w)) return NO;
     const NSUInteger scratch = hc_dense_mix_workspace_bytes(tile, w->rank);
     const q4_u32 rank = w->rank, width = tile.hidden*Q4_HC_STREAMS, projWidth = rank + Q4_HC_STREAMS;
     const NSUInteger wide_count = (NSUInteger)tile.tokens*width;
-    if (!scratch || !fits(workspace,scratch,16) || !fits(hidden,floats(wide_count),4) ||
+    if (!scratch || !fits(workspace,scratch,16) || !fits(weights,hc_dense_mix_weight_bytes(tile.hidden,rank),16) ||
+        !fits(hidden,floats(wide_count),4) ||
         !fits(mixed,floats((NSUInteger)tile.tokens*tile.hidden),4) ||
         !fits(injection,floats((NSUInteger)tile.tokens*Q4_HC_STREAMS),4)) return NO;
     const hc_slice norm = take(&workspace,wide_count), gate = take(&workspace,wide_count);
     const hc_slice proj = take(&workspace,(NSUInteger)tile.tokens*projWidth);
-    const hc_slice dense = take(&workspace,(NSUInteger)(2*rank + Q4_HC_STREAMS)*width);
-    /* Decoded weights, contiguous: [down; inject] as one [rank+4, 4H] matrix, then up as [4H, rank]. */
-    const hc_slice wDown = dense, wInject = {dense.buffer, dense.offset + floats((NSUInteger)rank*width)};
-    const hc_slice wUp = {dense.buffer, dense.offset + floats((NSUInteger)projWidth*width)};
+    const hc_slice wDown = weights;
+    const hc_slice wUp = {weights.buffer, weights.offset + floats((NSUInteger)projWidth*width)};
     id<MTLComputeCommandEncoder> enc = *encp;
     if (!norm_ready) encode_norm(gpu, enc, tile, w, hidden, norm);
-    if (!q4_affine_encode_decode_f32(enc, gpu->decode, w->down.buffer, w->down.layout.affine, wDown.buffer, wDown.offset) ||
-        !q4_affine_encode_decode_f32(enc, gpu->decode, w->inject.buffer, w->inject.layout.affine, wInject.buffer, wInject.offset) ||
-        !q4_affine_encode_decode_f32(enc, gpu->decode, w->up.buffer, w->up.layout.affine, wUp.buffer, wUp.offset)) return NO;
     if (!gemm(encp, norm, width, wDown, proj, projWidth, tile.tokens, projWidth, width)) return NO;
     enc = *encp;
     [enc setComputePipelineState:gpu->hc_rank_silu_inject];
