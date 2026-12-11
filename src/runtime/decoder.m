@@ -821,8 +821,30 @@ typedef struct {
             if (!prewarm_lo2(_cache,seedFile,_cacheSlots,&_lo2SeedStartup,error)) return nil;
             _lo2Seeded = YES;
         }
+        [self wireCacheBuffers];
     }
     return self;
+}
+/* Metal makes a buffer resident when the first command buffer that binds it is scheduled. For the multi-GiB cache
+ * slabs that takes about 0.2 s, which would stall the first routed-expert batch of the first prefill. One blit that
+ * reads a word of each buffer, committed without waiting on its own queue, takes that cost off the prefill. */
+- (void)wireCacheBuffers {
+    id<MTLCommandBuffer> cb = [[_device newCommandQueue] commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    id<MTLBuffer> sink = [_device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    NSMutableSet<id<MTLBuffer>> *seen = [NSMutableSet set];
+    NSUInteger n = 0;
+    for (uint32_t l = 0; l < _layerCount; ++l) {
+        id<MTLBuffer> bufs[2] = {q4_bitcache_hi_buffer_for_layer(_cache, _cacheSlots[l]),
+                                 q4_bitcache_lo_buffer_for_layer(_cache, _cacheSlots[l])};
+        for (int i = 0; i < 2; ++i) {
+            if (!bufs[i] || [seen containsObject:bufs[i]]) continue;
+            [seen addObject:bufs[i]];
+            [blit copyFromBuffer:bufs[i] sourceOffset:0 toBuffer:sink destinationOffset:(n++ % 1024) * 4 size:4];
+        }
+    }
+    [blit endEncoding];
+    [cb commit];
 }
 - (void)releaseDraftPrefetchCommands {
     for (uint32_t i = 0; i < Q4_SPARSE_ATTN_SPECULATION_MAX; ++i) {
