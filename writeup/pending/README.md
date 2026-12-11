@@ -1,6 +1,6 @@
 # Pending arm drop-ins
 
-Rival results still pending on M4 (the `Splash v1.8.0` `Q4_K_M` KL, and a scored `llama.cpp` `Q4_K_M` run using `--no-repack --load-mode mmap` without `--moe-cache-mib`). Their rows render as `[PENDING M4 RECEIPT]` until a file named after the arm id lands in this directory. Then one command refreshes every table and the ledger:
+Rival results measured on M4 after the main tables were sealed. Their rows render as `[PENDING M4 RECEIPT]` until a file named after the arm id lands in this directory. Then one command refreshes every table and the ledger:
 
     python3 build_tables.py
 
@@ -14,6 +14,8 @@ Arm ids:
 | `splash_v180_q4km_12gb.json` | `incoai/splash` v1.8.0 `Q4_K_M`, clean NVMe, `12 GB` cap (needs `kl`, `kl_ci95`, `top1`) |
 | `splash_v180_iq2_12gb.json` | `incoai/splash` v1.8.0 `IQ2`, clean NVMe, `12 GB` cap (needs `kl`, `kl_ci95`, `top1`) |
 | `llamacpp_q4km_moecache_12gb.json` | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`), `12 GB` cap |
+| `llamacpp_q4km_norepack_16gb.json` | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache), `16 GB` cap |
+| `llamacpp_q4km_norepack_12gb.json` | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache), `12 GB` cap |
 
 Copy `TEMPLATE.json`, fill every field from the sealed receipt, and set `receipt` to the receipt's repo-relative file name. A run that did not finish takes the short form:
 

@@ -1,0 +1,17 @@
+{
+  "receipt": "cap16g_gen20_norepack_r{1,2,3}_receipt.json (llama.cpp c09e86b)",
+  "repeats": 3,
+  "config": "`--no-repack --load-mode mmap`, no `--moe-cache-mib`, `--n-cpu-moe 40`; each speed column is the median of 3, memory columns worst of 3",
+  "decode_tok_s": 5.27,
+  "decode_tok_s_min": 4.94,
+  "decode_tok_s_max": 5.45,
+  "e2e_tok_s": 2.24,
+  "e2e_tok_s_min": 2.12,
+  "e2e_tok_s_max": 2.31,
+  "long_ledger_ttft_s": 197.25,
+  "long_ledger_ptps": 14,
+  "peak_wired_mib": 14855,
+  "min_avail_mib": 2410,
+  "swap_delta_mib": 0,
+  "p2_s": 105.6
+}

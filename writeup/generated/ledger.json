@@ -446,6 +446,34 @@
         "top1": 0.953,
         "kl_source": "docs/BENCHMARKS.md",
         "row_source": "cap16g_gen20_cache256_r{1,2,3}_receipt.json (llama.cpp c09e86b)"
+      },
+      {
+        "id": "llamacpp_q4km_norepack_16gb",
+        "cap": "16GB",
+        "engine": "llamacpp",
+        "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache)",
+        "decode_tok_s": {
+          "median": 5.27,
+          "min": 4.94,
+          "max": 5.45
+        },
+        "e2e_tok_s": {
+          "median": 2.24,
+          "min": 2.12,
+          "max": 2.31
+        },
+        "long_ledger_ttft_s": 197.25,
+        "long_ledger_prompt_tok_s": 14,
+        "peak_wired_mib": 14855,
+        "min_avail_mib": 2410,
+        "swap_delta_mib": 0,
+        "p2_s": 105.6,
+        "repeats": "3",
+        "kl": 0.03676,
+        "kl_ci95": null,
+        "top1": 0.953,
+        "kl_source": "docs/BENCHMARKS.md",
+        "row_source": "cap16g_gen20_norepack_r{1,2,3}_receipt.json (llama.cpp c09e86b)"
       }
     ],
     "failed": [
@@ -486,8 +514,8 @@
       {
         "id": "llamacpp_q4km_norepack_16gb",
         "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache)",
-        "state": "pending",
-        "tag": "[PENDING M4 RECEIPT]"
+        "state": "filled",
+        "tag": null
       }
     ],
     "frontier": {
@@ -554,6 +582,10 @@
         "llama_iq2xxs": [],
         "splash_v180_q4km_16gb": [],
         "llamacpp_q4km_moecache_16gb": [
+          "splash_v180_q4km_16gb",
+          "llamacpp_q4km_norepack_16gb"
+        ],
+        "llamacpp_q4km_norepack_16gb": [
           "splash_v180_q4km_16gb"
         ]
       },
@@ -618,6 +650,11 @@
         "llama_iq2xxs": [],
         "splash_v180_q4km_16gb": [],
         "llamacpp_q4km_moecache_16gb": [
+          "omlx_oq4e",
+          "splash_v180_q4km_16gb",
+          "llamacpp_q4km_norepack_16gb"
+        ],
+        "llamacpp_q4km_norepack_16gb": [
           "omlx_oq4e",
           "splash_v180_q4km_16gb"
         ]
@@ -848,8 +885,8 @@
       {
         "id": "llamacpp_q4km_norepack_12gb",
         "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache)",
-        "state": "pending",
-        "tag": "[PENDING M4 RECEIPT]"
+        "state": "failed",
+        "tag": null
       }
     ],
     "frontier": {
@@ -1551,6 +1588,10 @@
     "16gb_vs_llamacpp_q4km_moecache_16gb_e2e": 14.19,
     "16gb_llamacpp_q4km_moecache_16gb_ttft_over_ours": 17.34,
     "16gb_llamacpp_q4km_moecache_16gb_kl_gap_to_ours": 0.00027,
+    "16gb_vs_llamacpp_q4km_norepack_16gb_decode": 4.92,
+    "16gb_vs_llamacpp_q4km_norepack_16gb_e2e": 8.24,
+    "16gb_llamacpp_q4km_norepack_16gb_ttft_over_ours": 17.3,
+    "16gb_llamacpp_q4km_norepack_16gb_kl_gap_to_ours": 0.00027,
     "12gb_vs_llamacpp_q4km_moecache_12gb_decode": 7.52,
     "12gb_vs_llamacpp_q4km_moecache_12gb_e2e": 8.79,
     "12gb_llamacpp_q4km_moecache_12gb_ttft_over_ours": 17.32,
@@ -1582,8 +1623,8 @@
     {
       "id": "llamacpp_q4km_norepack_16gb",
       "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache)",
-      "state": "pending",
-      "tag": "[PENDING M4 RECEIPT]",
+      "state": "filled",
+      "tag": null,
       "drop_in": "pending/llamacpp_q4km_norepack_16gb.json"
     },
     {
@@ -1610,8 +1651,8 @@
     {
       "id": "llamacpp_q4km_norepack_12gb",
       "label": "`llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache)",
-      "state": "pending",
-      "tag": "[PENDING M4 RECEIPT]",
+      "state": "failed",
+      "tag": null,
       "drop_in": "pending/llamacpp_q4km_norepack_12gb.json"
     }
   ],
@@ -1645,7 +1686,7 @@
     }
   ],
   "validation": {
-    "checks_total": 216,
+    "checks_total": 218,
     "checks_failed": 0,
     "checks": [
       {
@@ -2104,6 +2145,11 @@
         "detail": "missing []"
       },
       {
+        "check": "pending drop-in llamacpp_q4km_norepack_16gb.json: required fields present",
+        "ok": true,
+        "detail": "missing []"
+      },
+      {
         "check": "pending drop-in splash_v180_q4km_12gb.json: failed arm has a receipt name",
         "ok": true,
         "detail": ""
@@ -2117,6 +2163,11 @@
         "check": "pending drop-in llamacpp_q4km_moecache_12gb.json: required fields present",
         "ok": true,
         "detail": "missing []"
+      },
+      {
+        "check": "pending drop-in llamacpp_q4km_norepack_12gb.json: failed arm has a receipt name",
+        "ok": true,
+        "detail": ""
       },
       {
         "check": "derived ratio 16gb_vs_oq4e_decode matches the documented ledger figure",
