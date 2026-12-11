@@ -376,6 +376,7 @@ static NSDictionary *target_profile_dict(const q4_decoder_profile *p, const q4_d
              @"stream_prefill_batches":@(p->stream_prefill_batches),
              @"stream_phase1_gpu_ns":@(p->stream_phase1_gpu_ns), @"stream_phase1_host_ns":@(p->stream_phase1_host_ns),
              @"stream_route_host_ns":@(p->stream_route_host_ns), @"stream_batch_host_ns":@(p->stream_batch_host_ns),
+             @"stream_phase3_gpu_ns":@(p->stream_phase3_gpu_ns),
              @"split_layer_steps":@(p->split_layer_steps), @"split_token_layer_steps":@(p->split_token_layer_steps),
              @"heavy_candidate_tiles":@(p->heavy_candidate_tiles),
              @"heavy_layer_steps":@(p->heavy_layer_steps), @"heavy_token_layer_steps":@(p->heavy_token_layer_steps),
