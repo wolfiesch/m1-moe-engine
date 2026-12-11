@@ -1409,14 +1409,16 @@ struct GroupSplit {
         const uint h = reinterpret_cast<device const ushort *>(hi_base)[idx];
         if (Mode == Exact) {
             const uint l = reinterpret_cast<device const ushort *>(lo_base)[idx];
-            const uint q0 = ((h & 0x0003u) << 2) | (l & 0x0003u) | ((h & 0x0300u) << 10) | ((l & 0x0300u) << 8);
-            const uint q1 =  (h & 0x000Cu)       | ((l & 0x000Cu) >> 2) | ((h & 0x0C00u) << 8) | ((l & 0x0C00u) << 6);
-            const uint q2 = ((h & 0x0030u) >> 2) | ((l & 0x0030u) >> 4) | ((h & 0x3000u) << 6) | ((l & 0x3000u) << 4);
-            const uint q3 = ((h & 0x00C0u) >> 4) | ((l & 0x00C0u) >> 6) | ((h & 0xC000u) << 4) | ((l & 0xC000u) << 2);
-            const half2 n04 = as_type<half2>(q0 | 0x64006400u) - half2(1024.0h);
-            const half2 n15 = as_type<half2>(q1 | 0x64006400u) - half2(1024.0h);
-            const half2 n26 = as_type<half2>(q2 | 0x64006400u) - half2(1024.0h);
-            const half2 n37 = as_type<half2>(q3 | 0x64006400u) - half2(1024.0h);
+            // Each half of the register holds four 2-bit fields. Merge
+            // alternating fields together before extracting their nibbles.
+            const uint hp = (h | (h << 8)) & 0x00ff00ffu;
+            const uint lp = (l | (l << 8)) & 0x00ff00ffu;
+            const uint even = ((hp & 0x00330033u) << 2) | (lp & 0x00330033u);
+            const uint odd = (hp & 0x00cc00ccu) | ((lp & 0x00cc00ccu) >> 2);
+            const half2 n04 = as_type<half2>((even & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+            const half2 n15 = as_type<half2>((odd & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
+            const half2 n26 = as_type<half2>((even & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
+            const half2 n37 = as_type<half2>((odd & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
             lo4 = float4(n04.x, n15.x, n26.x, n37.x);
             hi4 = float4(n04.y, n15.y, n26.y, n37.y);
         } else if (Mode == Mid3) {
@@ -1585,7 +1587,19 @@ struct SplitExperts {
         device const uchar *lo = low + ulong(slot) * layout->lo_stride;
         if (superscale) group_block(make_group_split<true, Mid3>(hi, lo, m), count, first, last, lanes, lane, x, offset, acc);
         else if (split_lo1(*layout, down)) group_block(make_group_split<false, Mid3>(hi, lo, m), count, first, last, lanes, lane, x, offset, acc);
-        else group_block(make_group_split<false, Exact>(hi, lo, m), count, first, last, lanes, lane, x, offset, acc);
+        else {
+            auto src = make_group_split<false, Exact>(hi, lo, m);
+            // Fixed word counts remove runtime strides and the partial-SIMD
+            // reduction from the native model's two inner projection loops.
+            const uint cols = down ? 512u : 2048u;
+            if (m->cols == cols) {
+                src.cols_u16 = cols / 8;
+                src.groups = cols / Q4BP_GROUP_SIZE;
+                group_block(src, count, first, last, 32u, lane, x, offset, acc);
+            } else {
+                group_block(src, count, first, last, lanes, lane, x, offset, acc);
+            }
+        }
     }
 };
 
@@ -1718,6 +1732,59 @@ kernel void moe_group_down(device const uchar *resident [[buffer(0)]],
                     tokens, output_row(group.x, simd, threads.x), lane);
 }
 
+// In a short whole-expert tile, the classifier removed all missing slots.
+// For the native shape a SIMD can load each token's inputs once for four
+// rows: two interleaved gate/up pairs, or four contiguous down outputs.
+template <bool Down, uint C>
+static inline void verify_split_rows(GroupSplit<false, Exact> src, device const uint *routes,
+                                     device const float *input, device float *out, uint row, uint lane) {
+    constexpr uint cols = Down ? 512u : 2048u;
+    constexpr uint rows = Down ? 2048u : 1024u;
+    uint offset[GROUP_CHUNK], dest[C];
+    #pragma unroll
+    for (uint t = 0; t < C; ++t) {
+        const uint route = routes[t], token = route / Q4_ROUTER_K;
+        // Activated scratch interleaves one shared slot after each token's routed slots.
+        const uint act = (route + token) * 512u;
+        offset[t] = (Down ? act : token * 2048u) / 4;
+        dest[t] = Down ? route * 2048u + row : act + row / 2;
+    }
+    src.cols_u16 = cols / 8;
+    src.groups = cols / Q4BP_GROUP_SIZE;
+    float acc[4][GROUP_CHUNK];
+    group_rows<C, 4>(src, row, rows - 1, 32u, lane, reinterpret_cast<device const float4 *>(input), offset, acc);
+    if (lane == 0) {
+        #pragma unroll
+        for (uint t = 0; t < C; ++t) {
+            if (Down) {
+                reinterpret_cast<device float4 *>(out + dest[t])[0] = float4(acc[0][t], acc[1][t], acc[2][t], acc[3][t]);
+            } else {
+                reinterpret_cast<device float2 *>(out + dest[t])[0] = float2(
+                    (acc[0][t] * sigmoid(acc[0][t])) * acc[1][t], (acc[2][t] * sigmoid(acc[2][t])) * acc[3][t]);
+            }
+        }
+    }
+}
+
+template <bool Down>
+static inline bool verify_split_tile(device const uchar *hi, device const uchar *lo, device const uint *ready,
+                                     device const uint *lists, device const float *input, device float *out,
+                                     constant q4bp_geometry &layout, constant moe_shape &s, moe_batch_tile tile,
+                                     uint tokens, uint whole, uint simd_row, uint lane) {
+    if (!whole || layout.scale_format == Q4BP_SCALE_U8_SUPERSCALE || s.hidden != 2048 ||
+        s.intermediate != 512 || s.shared_intermediate != 512 || tile.expert == s.experts || tokens > 8) return false;
+    const uint row = simd_row * 4;
+    if (row >= (Down ? 2048u : 1024u)) return true;
+    const uint slot = ready[tile.expert];
+    auto src = make_group_split<false, Exact>(hi + ulong(slot) * layout.hi_stride, lo + ulong(slot) * layout.lo_stride,
+                                             Down ? &layout.down : &layout.gate_up);
+    device const uint *routes = lists + tile.expert * tokens + tile.first;
+    uint t = 0;
+    for (; t + 1 < tile.count; t += 2) verify_split_rows<Down, 2>(src, routes + t, input, out, row, lane);
+    if (t < tile.count) verify_split_rows<Down, 1>(src, routes + t, input, out, row, lane);
+    return true;
+}
+
 // Split planes: moe_group_split_route plans routed tiles and the shared tiles.
 kernel void moe_group_split_gate_up(device const uchar *resident [[buffer(0)]],
                                     device const uchar *high [[buffer(1)]],
@@ -1736,6 +1803,8 @@ kernel void moe_group_split_gate_up(device const uchar *resident [[buffer(0)]],
                                     uint3 threads [[threads_per_threadgroup]],
                                     uint simd [[simdgroup_index_in_threadgroup]],
                                     uint lane [[thread_index_in_simdgroup]]) {
+    if (verify_split_tile<false>(high, low, ready, lists, input, activated, layout, shape, tiles[group.y], tokens,
+                                 whole_expert_lru, output_row(group.x, simd, threads.x), lane)) return;
     group_gate_up_tile(resident, SplitExperts{high, low, ready, &layout, whole_expert_lru}, lists, input, activated,
                        views, shape, tiles[group.y], tokens, output_row(group.x, simd, threads.x), lane);
 }
@@ -1758,6 +1827,8 @@ kernel void moe_group_split_down(device const uchar *resident [[buffer(0)]],
                                  uint3 threads [[threads_per_threadgroup]],
                                  uint simd [[simdgroup_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
+    if (verify_split_tile<true>(high, low, ready, lists, activated, down, layout, shape, tiles[group.y], tokens,
+                                whole_expert_lru, output_row(group.x, simd, threads.x), lane)) return;
     group_down_tile(resident, SplitExperts{high, low, ready, &layout, whole_expert_lru}, lists, activated, down,
                     shared_out, shape, shared_view, tiles[group.y], tokens, output_row(group.x, simd, threads.x), lane);
 }

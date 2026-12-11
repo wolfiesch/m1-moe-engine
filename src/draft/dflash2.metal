@@ -208,10 +208,11 @@ struct df2_conv_args {
 };
 
 /* out[t, ch] = (base[s][0][ch] + coef[t, s, 0, g]) x[t, ch] + (t > 0) (base[s][1][ch] + coef[t, s, 1, g]) x[t-1, ch],
- * g = ch / 16, coef row layout [side][tap][group(128)]. out and x must differ. */
+ * g = ch / 16, coef row layout [side][tap][group(128)]. The output side also adds the residual. */
 kernel void df2_conv_mix(device const float *x [[buffer(0)]], device const float *coef [[buffer(1)]],
                          device const uchar *w [[buffer(2)]], device float *out [[buffer(3)]],
-                         constant df2_conv_args &a [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
+                         constant df2_conv_args &a [[buffer(4)]], device const float *res [[buffer(5)]],
+                         uint gid [[thread_position_in_grid]]) {
     const uint t = gid / a.width, ch = gid % a.width;
     if (t >= a.rows) return;
     const uint g = ch / kConvGroup;
@@ -220,7 +221,7 @@ kernel void df2_conv_mix(device const float *x [[buffer(0)]], device const float
     device const float *c = coef + ulong(t) * a.coef_stride + a.side * 2 * kConvGroups;
     float y = (bf16f(w, b0, ch) + c[g]) * x[ulong(t) * a.x_stride + ch];
     if (t > 0) y += (bf16f(w, b1, ch) + c[kConvGroups + g]) * x[ulong(t - 1) * a.x_stride + ch];
-    out[ulong(t) * a.out_stride + ch] = y;
+    out[ulong(t) * a.out_stride + ch] = a.side ? res[gid] + y : y;
 }
 
 /* ---------------------------------------------------------------- attention */
@@ -304,14 +305,6 @@ kernel void df2_silu_mul(device const float *gate [[buffer(0)]], device const fl
     act[gid] = g / (1.0f + precise::exp(-g)) * up[gid];
 }
 
-/* out[i] = a[i] + b[i] */
-kernel void df2_add(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]],
-                    device float *out [[buffer(2)]], constant uint &count [[buffer(3)]],
-                    uint gid [[thread_position_in_grid]]) {
-    if (gid >= count) return;
-    out[gid] = a[gid] + b[gid];
-}
-
 /* ---------------------------------------------------------------- top-16 over the vocabulary */
 
 static inline bool better(float av, uint aid, float bv, uint bid) { return av > bv || (av == bv && aid < bid); }
@@ -320,27 +313,28 @@ static inline bool better(float av, uint aid, float bv, uint bid) { return av > 
  * (-INF, kNone). Thread 0 writes the winners in order (descending value, ties lower id). */
 static inline void topk16_rounds(thread float *v, thread uint *id, threadgroup float *sv, threadgroup uint *sid,
                                  device float *out_v, device uint *out_id, uint tid, uint sg, uint lane) {
+    float bv = -INFINITY;
+    uint bid = kNone, bk = kPerThread;
     for (uint round = 0; round < kTopK; ++round) {
-        float bv = -INFINITY;
-        uint bid = kNone, bk = kPerThread;
-        for (uint k = 0; k < kPerThread; ++k)
-            if (better(v[k], id[k], bv, bid)) {
-                bv = v[k]; bid = id[k]; bk = k;
+        /* Only the previous winner lost its local maximum. */
+        if (bk == kPerThread) {
+            bv = -INFINITY;
+            bid = kNone;
+            for (uint k = 0; k < kPerThread; ++k) {
+                if (better(v[k], id[k], bv, bid)) { bv = v[k]; bid = id[k]; bk = k; }
             }
-        const uint own = bid;
-        for (uint off = 16; off >= 1; off >>= 1) {
-            const float ov = simd_shuffle_xor(bv, off);
-            const uint oid = simd_shuffle_xor(bid, off);
-            if (better(ov, oid, bv, bid)) { bv = ov; bid = oid; }
         }
-        if (lane == 0) { sv[sg] = bv; sid[sg] = bid; }
+        const float peak = simd_max(bv);
+        const uint bestId = simd_min(bv == peak ? bid : kNone);
+        /* Publish the chosen lane's actual value (including its sign at a zero tie). */
+        if (bid == bestId && (bid != kNone || lane == 0)) { sv[sg] = bv; sid[sg] = bid; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float wv = sv[0];
         uint wid = sid[0];
         for (uint s = 1; s < kSimds; ++s)
             if (better(sv[s], sid[s], wv, wid)) { wv = sv[s]; wid = sid[s]; }
         if (tid == 0) { out_v[round] = wv; out_id[round] = wid; }
-        if (own == wid && bk < kPerThread) { v[bk] = -INFINITY; id[bk] = kNone; }
+        if (bid == wid && bk < kPerThread) { v[bk] = -INFINITY; id[bk] = kNone; bk = kPerThread; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
@@ -403,11 +397,14 @@ kernel void df2_topk_merge(device const float *part_v [[buffer(0)]], device cons
     topk16_rounds(v, id, sv, sid, cand_v + row * kTopK, cand_id + row * kTopK, tid, sg, lane);
 }
 
-/* Draft lm_head over 4...8 rows (Q4 group 64): simdgroup_float8x8 multiply-accumulate with FP32 activations, FP32
+/* Draft lm_head over 1...8 rows (Q4 group 64): simdgroup_float8x8 multiply-accumulate with FP32 activations, FP32
  * reconstructed weights fma(code, scale, bias) (the baseline kernel's decode) and FP32 accumulation. Each 128-thread group
  * covers 64 rows (four SIMD32 groups, two 8-row fragments each); fragment lanes follow the shared 8x8 layout probe.
  * Buffers and byte offsets match affine.h: out[t * rows + r] = sum(in[t * cols + c] * decoded[r, c]). */
 constant constexpr uint kHeadMMARows = 64;
+/* The host accepts only the native [248320,2048] draft head. Keep the inner loop and weight
+ * strides constant; every offset within a plane fits uint, even when its buffer offset does not. */
+constant constexpr uint kHeadMMACols = 2048;
 
 static inline uint df2_frag_row(uint lane) { return ((lane >> 2) & 4u) | ((lane >> 1) & 3u); }
 static inline uint df2_frag_col(uint lane) { return ((lane >> 1) & 4u) | ((lane & 1u) << 1); }
@@ -418,39 +415,34 @@ kernel void df2_head_mma_q4(device const uchar *w [[buffer(0)]], device const uc
                             uint group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                             uint lane [[thread_index_in_simdgroup]]) {
     const uint m = df2_frag_row(lane), t = df2_frag_col(lane);
-    const ulong firstRow = ulong(group) * kHeadMMARows + sg * 16;
-    const ulong groups = v.cols / Q4_GROUP_SIZE;
-    const ulong qstride = ulong(v.cols / 8) * 4;
+    const uint firstRow = group * kHeadMMARows + sg * 16;
+    constexpr uint groups = kHeadMMACols / Q4_GROUP_SIZE;
     device const float *in = reinterpret_cast<device const float *>(x + offsets.x);
     device float *out = reinterpret_cast<device float *>(y + offsets.y);
-    device const uchar *q[2];
-    device const half *s[2], *b[2];
+    device const uchar *q = w + v.q.offset;
+    device const half *s = reinterpret_cast<device const half *>(w + v.scale.offset);
+    device const half *b = reinterpret_cast<device const half *>(w + v.bias.offset);
     simdgroup_float8x8 totals[2];
     #pragma unroll
-    for (uint j = 0; j < 2; ++j) {
-        const ulong row = firstRow + m + j * 8;
-        q[j] = w + v.q.offset + row * qstride;
-        s[j] = reinterpret_cast<device const half *>(w + v.scale.offset) + row * groups;
-        b[j] = reinterpret_cast<device const half *>(w + v.bias.offset) + row * groups;
-        totals[j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
-    }
-    for (ulong g = 0; g < groups; ++g) {
+    for (uint j = 0; j < 2; ++j) totals[j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    for (uint g = 0; g < groups; ++g) {
         float scale[2], bias[2];
         #pragma unroll
         for (uint j = 0; j < 2; ++j) {
-            scale[j] = float(s[j][g]);
-            bias[j] = float(b[j][g]);
+            const uint at = (firstRow + m + j * 8) * groups + g;
+            scale[j] = float(s[at]);
+            bias[j] = float(b[at]);
         }
-        const ulong base = g * Q4_GROUP_SIZE;
+        const uint base = g * Q4_GROUP_SIZE;
         #pragma unroll
         for (uint kk = 0; kk < Q4_GROUP_SIZE; kk += 8) {
             simdgroup_float8x8 act;
-            act.thread_elements()[0] = t < tokens ? in[t * v.cols + base + kk + m] : 0.0f;
-            act.thread_elements()[1] = t + 1 < tokens ? in[(t + 1) * v.cols + base + kk + m] : 0.0f;
+            act.thread_elements()[0] = t < tokens ? in[t * kHeadMMACols + base + kk + m] : 0.0f;
+            act.thread_elements()[1] = t + 1 < tokens ? in[(t + 1) * kHeadMMACols + base + kk + m] : 0.0f;
             #pragma unroll
             for (uint j = 0; j < 2; ++j) {
-                const ulong k = base + kk + t;
-                const uint p = q[j][k >> 1];
+                const uint row = firstRow + m + j * 8;
+                const uint p = q[row * (kHeadMMACols / 2) + (base + kk + t) / 2];
                 simdgroup_float8x8 weights;
                 weights.thread_elements()[0] = fma(float(p & 15u), scale[j], bias[j]);
                 weights.thread_elements()[1] = fma(float(p >> 4), scale[j], bias[j]);
@@ -460,7 +452,7 @@ kernel void df2_head_mma_q4(device const uchar *w [[buffer(0)]], device const uc
     }
     #pragma unroll
     for (uint j = 0; j < 2; ++j) {
-        const ulong row = firstRow + m + j * 8;
+        const uint row = firstRow + m + j * 8;
         if (t < tokens) out[t * v.rows + row] = totals[j].thread_elements()[0];
         if (t + 1 < tokens) out[(t + 1) * v.rows + row] = totals[j].thread_elements()[1];
     }
