@@ -1391,7 +1391,8 @@
       ],
       "phase3_dense_experts": 7.35,
       "pipelined_streaming": 5.49,
-      "a4cce38_plain_9216_default_path_median": 5.3
+      "a4cce38_plain_9216_default_path_median": 5.3,
+      "pr20_kernel_tightening_median": 4.95
     },
     "ssd_read_gb": {
       "before": 198.7,
@@ -1581,12 +1582,148 @@
         }
       ]
     },
+    "pr20_ab": {
+      "commits": {
+        "main": "988466e",
+        "merged": "b2dc93e"
+      },
+      "convention": "median of three repeats",
+      "main_median_s": 5.23,
+      "merged_median_s": 4.95,
+      "speedup": 1.06,
+      "main_repeats_s": [
+        5.234,
+        5.215,
+        5.232
+      ],
+      "merged_repeats_s": [
+        4.938,
+        4.988,
+        4.945
+      ],
+      "vs_baseline": 26.82828282828283,
+      "splash_long_ledger_ttft_s": 3.65,
+      "merged_vs_splash": 1.36,
+      "per_prompt": [
+        {
+          "prompt": "long_ledger",
+          "tokens": 2693,
+          "ttft_main_s": [
+            5.234,
+            5.215,
+            5.232
+          ],
+          "ttft_merged_s": [
+            4.938,
+            4.988,
+            4.945
+          ],
+          "demand_read_prefill_gib": [
+            1.01,
+            1.01
+          ],
+          "request_disk_read_gib": [
+            19.58,
+            19.58
+          ]
+        },
+        {
+          "prompt": "long_registry",
+          "tokens": 913,
+          "ttft_main_s": [
+            2.452,
+            2.335,
+            2.376
+          ],
+          "ttft_merged_s": [
+            2.355,
+            2.424,
+            2.274
+          ],
+          "demand_read_prefill_gib": [
+            0.95,
+            0.95
+          ],
+          "request_disk_read_gib": [
+            19.69,
+            19.69
+          ]
+        },
+        {
+          "prompt": "tool_event",
+          "tokens": 454,
+          "ttft_main_s": [
+            2.136,
+            2.135,
+            2.105
+          ],
+          "ttft_merged_s": [
+            2.002,
+            2.001,
+            1.995
+          ],
+          "demand_read_prefill_gib": [
+            7.57,
+            7.57
+          ],
+          "request_disk_read_gib": [
+            15.0,
+            15.05
+          ]
+        },
+        {
+          "prompt": "tool_roundtrip",
+          "tokens": 437,
+          "ttft_main_s": [
+            3.832,
+            1.976,
+            3.517
+          ],
+          "ttft_merged_s": [
+            1.859,
+            1.974,
+            1.857
+          ],
+          "demand_read_prefill_gib": [
+            7.06,
+            7.06
+          ],
+          "request_disk_read_gib": [
+            11.11,
+            11.06
+          ]
+        },
+        {
+          "prompt": "tool_weather",
+          "tokens": 424,
+          "ttft_main_s": [
+            2.174,
+            2.14,
+            2.127
+          ],
+          "ttft_merged_s": [
+            2.034,
+            2.034,
+            2.034
+          ],
+          "demand_read_prefill_gib": [
+            7.88,
+            7.88
+          ],
+          "request_disk_read_gib": [
+            11.83,
+            11.83
+          ]
+        }
+      ]
+    },
     "provenance": [
       "m4_prefill_dense/summary_p3d.json",
       "m4_prefill_dense/summary.json",
       "m4_prefill_dense/README.md",
       "docs/BENCHMARKS.md",
-      "phase2/results/prefill-ttft-m4.json"
+      "phase2/results/prefill-ttft-m4.json",
+      "phase2/results/prefill-ttft-m4-pr20.json"
     ]
   },
   "m1_8gb": {
@@ -1980,7 +2117,7 @@
     }
   ],
   "validation": {
-    "checks_total": 268,
+    "checks_total": 288,
     "checks_failed": 0,
     "checks": [
       {
@@ -2905,6 +3042,106 @@
       },
       {
         "check": "Splash v1.8.0 Q4_K_M 16 GB row is filled (long_ledger TTFT comparison)",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR20 receipt: three repeats of each commit",
+        "ok": true,
+        "detail": "['base_r1', 'base_r2', 'base_r3', 'new_r1', 'new_r2', 'new_r3']"
+      },
+      {
+        "check": "PR20 receipt: commits are 988466e and b2dc93e",
+        "ok": true,
+        "detail": "{'base': '988466eacbe85f7004acc791e04d0ffd0bd7087e', 'new': 'b2dc93e13f4a2d93db17b0bbafe57253f761d8f7'}"
+      },
+      {
+        "check": "PR20 receipt: 20 prompts per run",
+        "ok": true,
+        "detail": "{'base_r1': 20, 'new_r1': 20, 'base_r2': 20, 'new_r2': 20, 'base_r3': 20, 'new_r3': 20}"
+      },
+      {
+        "check": "PR20 receipt: output tokens identical on 20/20 prompts in all six runs",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR20 receipt: base and new runs are interleaved in the stated order",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR20 receipt long_ledger: tokens in all six runs",
+        "ok": true,
+        "detail": "[2693, 2693, 2693, 2693, 2693, 2693]"
+      },
+      {
+        "check": "PR20 receipt long_ledger: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR20 receipt long_registry: tokens in all six runs",
+        "ok": true,
+        "detail": "[913, 913, 913, 913, 913, 913]"
+      },
+      {
+        "check": "PR20 receipt long_registry: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR20 receipt tool_event: tokens in all six runs",
+        "ok": true,
+        "detail": "[454, 454, 454, 454, 454, 454]"
+      },
+      {
+        "check": "PR20 receipt tool_event: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR20 receipt tool_roundtrip: tokens in all six runs",
+        "ok": true,
+        "detail": "[437, 437, 437, 437, 437, 437]"
+      },
+      {
+        "check": "PR20 receipt tool_roundtrip: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR20 receipt tool_weather: tokens in all six runs",
+        "ok": true,
+        "detail": "[424, 424, 424, 424, 424, 424]"
+      },
+      {
+        "check": "PR20 receipt tool_weather: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR20 receipt: headline medians match the per-run records",
+        "ok": true,
+        "detail": "5.232 4.945"
+      },
+      {
+        "check": "PR20: new long_ledger median rounds to 4.95 s",
+        "ok": true,
+        "detail": "4.945"
+      },
+      {
+        "check": "PR20: base long_ledger median rounds to 5.23 s",
+        "ok": true,
+        "detail": "5.232"
+      },
+      {
+        "check": "PR20: new build is faster in every long_ledger repeat pair",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR20: generated tokens per run match the receipt",
         "ok": true,
         "detail": ""
       },
