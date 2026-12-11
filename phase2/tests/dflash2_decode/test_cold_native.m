@@ -179,6 +179,7 @@ static id<MTLBuffer> buffer(NSUInteger length) {
 - (BOOL)encodePrefixHistory:(ColdChunk *)chunk keep:(uint32_t)keep command:(id)cb error:(NSError **)err {
     (void)cb; (void)err; CHECK(chunk == _active && keep && keep < chunk.tokenCount); return YES;
 }
+- (void)dropStagedTiles {} /* the decoder's teardown drops staged tiles; the mock stages none */
 @end
 
 @interface ColdMachine : NSObject

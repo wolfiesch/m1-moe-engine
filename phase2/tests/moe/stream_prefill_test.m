@@ -9,6 +9,10 @@
 #import "../../../src/layer.h"
 #import "../../../src/cache/bitcache.h"
 #import "../../../src/kernels/affine.h"
+#import "../../../src/kernels/moe_cpu_shared.h"
+#import "../../../src/runtime/cpu_assist.h"
+#include "../../../src/runtime/p1_dense.inc"
+#include <stdatomic.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -59,6 +63,17 @@ typedef struct {
     uint32_t assignStart[32], assignCount[32];
 } synth_batch_t;
 
+/* The shared expert of the streaming prefill as FP32 GEMMs over the whole chunk instead of the quantized per-sub-tile
+ * kernels: decoded once per layer, then applied on the GPU (assist nil) or on the CPU beside the routed experts. */
+typedef struct {
+    Q4P1Gemm *gemm;
+    M1CpuAssist *assist;
+    int failLayer;               /* >= 0: abandon this layer with its CPU job outstanding (CPU arm only) */
+    BOOL failAfterLastBatch;     /* YES: after the last batch, whose command buffer waits on the job; NO: before any batch */
+    dispatch_semaphore_t hold;   /* failing layer: a job ahead of the shared expert in the worker waits on this */
+    _Atomic uint32_t jobsDone;
+} shared_cfg_t;
+
 typedef struct {
     uint64_t pread_calls, pread_bytes, demand_fills, ready_hits, cbs;
     uint64_t decode_pread_bytes, decode_ready_hits, decode_demand_fills;
@@ -67,6 +82,9 @@ typedef struct {
     float final_logits[SynthVocab];
     float taps[2][SynthPromptLen * SynthHidden]; /* layers 1 and 3 */
     uint32_t unique_touched_total;
+    const char *error;           /* set when a failure was injected */
+    double drain_ms;
+    uint32_t jobs_done_at_error, jobs_done_after_drain;
 } run_result_t;
 
 typedef struct {
@@ -84,6 +102,7 @@ typedef struct {
     q4_deltanet_weights deltaWeights[SynthLayers];
     hc_ple_weights pleWeights;
     float eps;
+    shared_cfg_t *shared;        /* nil: the quantized shared expert */
 } synth_model_t;
 
 static BOOL load_res_tensor(packfmt *pack, id<MTLBuffer> buf, int fd, unsigned layer,
@@ -486,6 +505,33 @@ static void run_legacy_tile(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
     }
 }
 
+static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+/* A prefill that fails while the CPU job of its layer is still outstanding: the way decoder.m's error exit leaves.
+ * The helper is drained before anything the job touches is released, then the command buffer that joined on the job,
+ * which cannot finish earlier, is allowed to finish and its command record is released. */
+static void abandon_with_job_outstanding(shared_cfg_t *sc, run_result_t *out, id<MTLCommandBuffer> joined,
+                                         q4_bitcache_command *joinedCmd, q4_bitcache_command *unsubmittedCmd) {
+    out->error = "injected prefill failure";
+    out->jobs_done_at_error = atomic_load(&sc->jobsDone);
+    dispatch_semaphore_t hold = sc->hold;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        dispatch_semaphore_signal(hold);
+    });
+    const uint64_t t0 = now_ns();
+    [sc->assist drain];
+    out->drain_ms = (double)(now_ns() - t0) / 1e6;
+    out->jobs_done_after_drain = atomic_load(&sc->jobsDone);
+    if (joined) {
+        const uint64_t deadline = now_ns() + 10ull * NSEC_PER_SEC;
+        while (joined.status < MTLCommandBufferStatusCompleted && now_ns() < deadline) usleep(500);
+        check(joined.status == MTLCommandBufferStatusCompleted, "the command buffer waiting on the job finishes after the drain");
+        q4_bitcache_wait_retired(joinedCmd);
+        q4_bitcache_release(joinedCmd);
+    }
+    if (unsubmittedCmd) q4_bitcache_release(unsubmittedCmd);
+}
+
 static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
                      id<MTLBuffer> __strong deltaState[SynthLayers],
                      Q4SparseAttentionCache * __strong *sparseCachePtr, uint32_t *sparseCapPtr,
@@ -529,6 +575,8 @@ static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
     id<MTLBuffer> verdicts = [m->device newBufferWithLength:SynthLayers * SynthTileLimit * sizeof(moe_split_verdict) options:MTLResourceStorageModeShared];
 
     const BOOL prevBatch = q4_affine_set_batch_enabled(YES);
+    shared_cfg_t *sc = m->shared;
+    const BOOL denseShared = sc != NULL, cpuShared = sc && sc->assist != nil;
     uint8_t touched[SynthLayers][SynthExperts] = {{0}};
     uint32_t cursor = 0;
 
@@ -556,7 +604,7 @@ static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
             const uint32_t maxTiles = (Amax + MOE_GROUP_TILE_TOKENS - 1) / MOE_GROUP_TILE_TOKENS + 32 + 1;
 
             id<MTLBuffer> hStream = [m->device newBufferWithLength:(NSUInteger)M * hRowBytes options:MTLResourceStorageModePrivate];
-            id<MTLBuffer> mlpIn = [m->device newBufferWithLength:(NSUInteger)M * SynthHidden * sizeof(float) options:MTLResourceStorageModePrivate];
+            id<MTLBuffer> mlpIn = [m->device newBufferWithLength:(NSUInteger)M * SynthHidden * sizeof(float) options:cpuShared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
             id<MTLBuffer> moeOut = [m->device newBufferWithLength:(NSUInteger)M * SynthHidden * sizeof(float) options:MTLResourceStorageModePrivate];
             id<MTLBuffer> mlpInject = [m->device newBufferWithLength:(NSUInteger)M * 4 * sizeof(float) options:MTLResourceStorageModePrivate];
             id<MTLBuffer> topkStream = [m->device newBufferWithLength:(NSUInteger)M * sizeof(q4_router_topk) options:MTLResourceStorageModeShared];
@@ -573,6 +621,22 @@ static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
             id<MTLBuffer> preInject = [m->device newBufferWithLength:(NSUInteger)B * 4 * sizeof(float) options:MTLResourceStorageModePrivate];
             id<MTLBuffer> preHCWork = [m->device newBufferWithLength:hc_mix_workspace_bytes((hc_tile){B, SynthHidden, m->eps}, SynthRank) options:MTLResourceStorageModePrivate];
             id<MTLBuffer> preMoEWork = [m->device newBufferWithLength:moe_stream_router_shared_workspace_bytes(m->moe[0], B) options:MTLResourceStorageModePrivate];
+            id<MTLBuffer> sharedW = nil, denseWork = nil, sharedOut = nil, sharedGate = nil;
+            NSMutableData *cpuScratch = nil;
+            if (denseShared) {
+                check(moe_dense_shared_supported(m->moe[0]), "dense shared expert supported");
+                sharedW = [m->device newBufferWithLength:moe_dense_shared_weight_bytes(m->moe[0])
+                                                 options:cpuShared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate];
+                denseWork = [m->device newBufferWithLength:moe_dense_shared_workspace_bytes(m->moe[0], M) options:MTLResourceStorageModePrivate];
+                check(sharedW && denseWork, "dense shared buffers");
+            }
+            if (cpuShared) {
+                sharedOut = [m->device newBufferWithLength:(NSUInteger)M * SynthHidden * sizeof(float) options:MTLResourceStorageModeShared];
+                sharedGate = [m->device newBufferWithLength:(NSUInteger)M * sizeof(float) options:MTLResourceStorageModeShared];
+                cpuScratch = [NSMutableData dataWithLength:moe_cpu_shared_scratch_floats(moe_get_shape(m->moe[0]).shared_intermediate) * sizeof(float)];
+                check(sharedOut && sharedGate && cpuScratch, "cpu shared buffers");
+            }
+            uint64_t cpuTicket = 0;
             id<MTLBuffer> preDeltaWork = [m->device newBufferWithLength:[m->delta workspaceBytesForTokens:B] options:MTLResourceStorageModePrivate];
             /* Mirror decoder.m: size shared scratch to chunk end (cursor + M <= cap <= sparseCap). */
             Q4SparseAttentionScratch *preSparseScratch = q4_sparse_attn_scratch_create(m->sparse, cursor + M, B, &err);
@@ -601,7 +665,9 @@ static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
                 const q4_layer_model *lm = &m->models[l];
                 /* Phase 1 */
                 id<MTLCommandBuffer> cb1 = [m->queue commandBuffer];
+                if (cpuTicket) [sc->assist encodeJoin:cpuTicket inCommandBuffer:cb1];
                 id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoder];
+                if (cpuShared) check(moe_encode_zero_f32(lm->moe, enc1, moeOut, 0, (NSUInteger)M * SynthHidden), "stream output clear");
                 if (l == 0) {
                     check([m->edges encodeEmbeddings:enc1 tokenIDs:tokenIDsBuf count:M output:whole(hStream) error:&err], "stream embed");
                     [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -641,15 +707,51 @@ static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
                                                            hSlice, &lm->mlp_mix, whole(preHCWork));
                     if (!nr) check(hc_encode_combine(lm->hc, enc1, subTile, hSlice, whole(preBlock), whole(preInject), hSlice), "stream combine");
                     check((nr ? hc_encode_mix_from_norm : hc_encode_mix)(lm->hc, enc1, subTile, &lm->mlp_mix, hSlice, mlpInSlice, mlpInjSlice, whole(preHCWork)), "stream mlp mix");
-                    check(moe_encode_router_and_shared_prefill(lm->moe, enc1, lm->moe_resident, mlpIn, mlpInSlice.offset,
-                                                               preMoEWork, 0, topkStream, (NSUInteger)s * sizeof(q4_router_topk),
-                                                               moeOut, (NSUInteger)s * SynthHidden * sizeof(float), b), "stream router+shared");
+                    if (!denseShared)
+                        check(moe_encode_router_and_shared_prefill(lm->moe, enc1, lm->moe_resident, mlpIn, mlpInSlice.offset,
+                                                                   preMoEWork, 0, topkStream, (NSUInteger)s * sizeof(q4_router_topk),
+                                                                   moeOut, (NSUInteger)s * SynthHidden * sizeof(float), b), "stream router+shared");
+                }
+                if (denseShared) {
+                    Q4HCMetal *hcGPU = lm->hc;
+                    check(moe_encode_shared_decode(lm->moe, enc1, lm->moe_resident, sharedW, 0,
+                                                   ^BOOL(id<MTLComputeCommandEncoder> e, id<MTLBuffer> w, q4_affine_view v, id<MTLBuffer> o, NSUInteger off) {
+                                                       return hc_encode_decode_f32(hcGPU, e, w, v, o, off);
+                                                   }), "stream shared decode");
+                    [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    if (cpuShared)
+                        check(moe_encode_router_prefill_dense(lm->moe, enc1, lm->moe_resident, mlpIn, 0, denseWork, 0,
+                                                              topkStream, 0, sharedGate, 0, M), "stream dense router");
+                    else
+                        check(moe_encode_router_and_shared_prefill_dense(lm->moe, &enc1, lm->moe_resident, mlpIn, 0, sharedW, 0, denseWork, 0,
+                                                                         topkStream, 0, moeOut, 0, M, [sc->gemm moeBlockForCommandBuffer:cb1]),
+                              "stream dense router+shared");
                 }
                 [enc1 endEncoding];
                 [cb1 commit];
                 [cb1 waitUntilCompleted];
                 check(cb1.status == MTLCommandBufferStatusCompleted, "phase1 cb");
                 ++out->cbs;
+                if (cpuShared) {
+                    /* Weights and input are final: the shared expert runs while the routed experts do. */
+                    const float *w = sharedW.contents;
+                    const moe_cpu_shared_job job = {
+                        .input = mlpIn.contents, .gate_up = w, .down = w + moe_dense_shared_down_offset(lm->moe) / sizeof(float),
+                        .gate = sharedGate.contents, .output = sharedOut.contents, .scratch = cpuScratch.mutableBytes,
+                        .tokens = M, .hidden = SynthHidden, .shared = moe_get_shape(lm->moe).shared_intermediate,
+                    };
+                    if (sc->failLayer == (int)l) {
+                        dispatch_semaphore_t hold = sc->hold;
+                        [sc->assist submit:^{
+                            dispatch_semaphore_wait(hold, DISPATCH_TIME_FOREVER);
+                            atomic_fetch_add(&sc->jobsDone, 1);
+                        }];
+                    }
+                    cpuTicket = [sc->assist submit:^{
+                        moe_cpu_shared_expert(&job);
+                        atomic_fetch_add(&sc->jobsDone, 1);
+                    }];
+                }
 
                 /* Phase 2: CPU Route Grouping */
                 const q4_router_topk *routes = topkStream.contents;
@@ -713,6 +815,11 @@ static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
                 q4_bitcache_command *curCmd = NULL, *nextCmd = NULL, *prevCmd = NULL;
                 id<MTLCommandBuffer> prevCB = nil;
                 check(q4_bitcache_begin(cache, &curCmd) == 0, "p3 begin 0");
+                if (cpuShared && sc->failLayer == (int)l && !sc->failAfterLastBatch) {
+                    abandon_with_job_outstanding(sc, out, nil, NULL, curCmd);
+                    q4_affine_set_batch_enabled(prevBatch);
+                    return;
+                }
                 check(q4_bitcache_enqueue_exact(curCmd, batches[0].keys, batches[0].promote, batches[0].expertCount) == 0, "p3 enq 0");
                 for (uint32_t bi = 0; bi < numBatches; ++bi) {
                     const synth_batch_t *bp = &batches[bi];
@@ -779,13 +886,27 @@ static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
                     };
                     check(moe_encode_stream_split_batch(lm->moe, enc, &sp, mlpIn, 0, moeOut, 0, &sb), "p3 encode batch");
                     if (bi + 1 == numBatches) {
-                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                        check(hc_encode_combine(lm->hc, enc, (hc_tile){M, SynthHidden, m->eps},
-                                                whole(hStream), whole(moeOut), whole(mlpInject), whole(hStream)), "p3 combine");
+                        if (cpuShared) {
+                            /* The combine adds the CPU's shared expert, so it waits for the job. */
+                            [enc endEncoding];
+                            [sc->assist encodeJoin:cpuTicket inCommandBuffer:cb];
+                            enc = [cb computeCommandEncoder];
+                            check(hc_encode_combine_add(lm->hc, enc, (hc_tile){M, SynthHidden, m->eps},
+                                                        whole(hStream), whole(moeOut), whole(sharedOut), whole(mlpInject), whole(hStream)), "p3 combine+shared");
+                        } else {
+                            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            check(hc_encode_combine(lm->hc, enc, (hc_tile){M, SynthHidden, m->eps},
+                                                    whole(hStream), whole(moeOut), whole(mlpInject), whole(hStream)), "p3 combine");
+                        }
                     }
                     [enc endEncoding];
                     check(q4_bitcache_submit(cb, curCmd, NULL) == 0, "p3 submit");
                     prevCB = cb; prevCmd = curCmd; curCmd = nextCmd; nextCmd = NULL;
+                    if (cpuShared && sc->failLayer == (int)l && sc->failAfterLastBatch && bi + 1 == numBatches) {
+                        abandon_with_job_outstanding(sc, out, prevCB, prevCmd, NULL);
+                        q4_affine_set_batch_enabled(prevBatch);
+                        return;
+                    }
                 }
                 if (prevCB) {
                     [prevCB waitUntilCompleted];
@@ -796,6 +917,7 @@ static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
                 }
             }
 
+            if (cpuShared) [sc->assist drain];
             memcpy(out->taps[0] + (size_t)chunkStart * SynthHidden, tapBuf[0].contents, (size_t)M * SynthHidden * sizeof(float));
             memcpy(out->taps[1] + (size_t)chunkStart * SynthHidden, tapBuf[1].contents, (size_t)M * SynthHidden * sizeof(float));
 
@@ -861,6 +983,15 @@ static void run_arm(synth_model_t *m, NSString *packPath, NSString *splitPath,
              prompt, SynthPromptLen, SynthPromptLen + SynthDecodeSteps + 8,
              streaming, macroMax, out);
     check(q4_bitcache_destroy(cache) == 0, "destroy arm cache");
+}
+
+/* One streaming arm with the shared expert as FP32 GEMMs over the whole chunk (GPU, or CPU when cfg has an assist). */
+static void run_shared_arm(synth_model_t *m, NSString *packPath, NSString *splitPath,
+                           const uint32_t *prompt, bool wholeLRU, uint32_t macroMax,
+                           shared_cfg_t *cfg, run_result_t *out) {
+    m->shared = cfg;
+    run_arm(m, packPath, splitPath, prompt, wholeLRU, YES, macroMax, out);
+    m->shared = NULL;
 }
 
 static float max_abs_diff(const float *a, const float *b, size_t n) {
@@ -994,6 +1125,120 @@ static void test_multiturn_highwatermark(synth_model_t *m, NSString *packPath, N
     check(q4_bitcache_destroy(legacyCache) == 0, "destroy multiturn legacy cache");
 }
 
+static float result_diff(const run_result_t *a, const run_result_t *b) {
+    float d = max_abs_diff(a->final_residual, b->final_residual, 4 * SynthHidden);
+    d = fmaxf(d, max_abs_diff(a->final_logits, b->final_logits, SynthVocab));
+    d = fmaxf(d, max_abs_diff(a->taps[0], b->taps[0], SynthPromptLen * SynthHidden));
+    return fmaxf(d, max_abs_diff(a->taps[1], b->taps[1], SynthPromptLen * SynthHidden));
+}
+
+static BOOL same_greedy(const run_result_t *a, const run_result_t *b) {
+    for (unsigned i = 0; i < 1 + SynthDecodeSteps; ++i)
+        if (a->greedy_tokens[i] != b->greedy_tokens[i]) return NO;
+    return YES;
+}
+
+/* A hung drain or join must fail the test, not stall it. */
+static _Atomic int g_watchdogEpoch;
+static void watchdog_arm(unsigned seconds) {
+    const int epoch = atomic_fetch_add(&g_watchdogEpoch, 1) + 1;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)seconds * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (atomic_load(&g_watchdogEpoch) == epoch) {
+            fprintf(stderr, "stream prefill test: a prefill with a CPU job outstanding did not return\n");
+            _exit(3);
+        }
+    });
+}
+static void watchdog_disarm(void) { atomic_fetch_add(&g_watchdogEpoch, 1); }
+
+/* The CPU shared expert against the GPU's FP32 form on one layer's decoded weights: 300 rows, more than one block of
+ * rows. Errors are relative to the largest output (max) and to the output's rms; the FP64 reference covers three rows. */
+static void test_cpu_shared_numerics(synth_model_t *m, Q4P1Gemm *gemm, M1CpuAssist *assist) {
+    M1MoE *moe = m->moe[0];
+    const q4_layer_model *lm = &m->models[0];
+    check(moe_dense_shared_supported(moe), "dense shared expert supported");
+    enum { Rows = 300 };
+    const uint32_t H = SynthHidden, S = moe_get_shape(moe).shared_intermediate;
+    const MTLResourceOptions shared = MTLResourceStorageModeShared;
+    id<MTLBuffer> x = [m->device newBufferWithLength:(NSUInteger)Rows * H * sizeof(float) options:shared];
+    id<MTLBuffer> w = [m->device newBufferWithLength:moe_dense_shared_weight_bytes(moe) options:shared];
+    id<MTLBuffer> work = [m->device newBufferWithLength:moe_dense_shared_workspace_bytes(moe, Rows) options:shared];
+    id<MTLBuffer> topk = [m->device newBufferWithLength:(NSUInteger)Rows * sizeof(q4_router_topk) options:shared];
+    id<MTLBuffer> gate = [m->device newBufferWithLength:(NSUInteger)Rows * sizeof(float) options:shared];
+    id<MTLBuffer> gpuOut = [m->device newBufferWithLength:(NSUInteger)Rows * H * sizeof(float) options:shared];
+    id<MTLBuffer> cpuOut = [m->device newBufferWithLength:(NSUInteger)Rows * H * sizeof(float) options:shared];
+    check(x && w && work && topk && gate && gpuOut && cpuOut, "numerics buffers");
+    float *xp = x.contents;
+    uint32_t lcg = 12345u;
+    for (size_t i = 0; i < (size_t)Rows * H; ++i) {
+        lcg = lcg * 1664525u + 1013904223u;
+        xp[i] = (float)(lcg >> 8) / 8388608.0f - 1.0f;
+    }
+    Q4HCMetal *hcGPU = lm->hc;
+    id<MTLCommandBuffer> cb = [m->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    check(moe_encode_shared_decode(moe, enc, lm->moe_resident, w, 0,
+                                   ^BOOL(id<MTLComputeCommandEncoder> e, id<MTLBuffer> wb, q4_affine_view v, id<MTLBuffer> o, NSUInteger off) {
+                                       return hc_encode_decode_f32(hcGPU, e, wb, v, o, off);
+                                   }), "numerics decode");
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    check(moe_encode_router_prefill_dense(moe, enc, lm->moe_resident, x, 0, work, 0, topk, 0, gate, 0, Rows), "numerics router");
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    check(moe_encode_router_and_shared_prefill_dense(moe, &enc, lm->moe_resident, x, 0, w, 0, work, 0, topk, 0, gpuOut, 0, Rows,
+                                                     [gemm moeBlockForCommandBuffer:cb]), "numerics gpu shared");
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    check(cb.status == MTLCommandBufferStatusCompleted, "numerics command buffer");
+
+    const float *wp = w.contents, *dp = wp + moe_dense_shared_down_offset(moe) / sizeof(float);
+    NSMutableData *scratch = [NSMutableData dataWithLength:moe_cpu_shared_scratch_floats(S) * sizeof(float)];
+    const moe_cpu_shared_job job = {
+        .input = xp, .gate_up = wp, .down = dp, .gate = gate.contents, .output = cpuOut.contents,
+        .scratch = scratch.mutableBytes, .tokens = Rows, .hidden = H, .shared = S,
+    };
+    [assist submit:^{ moe_cpu_shared_expert(&job); }];
+    [assist drain];
+
+    const float *g = gpuOut.contents, *c = cpuOut.contents, *gp = gate.contents;
+    double maxAbs = 0, maxErr = 0, sumSq = 0, sumErrSq = 0;
+    for (size_t i = 0; i < (size_t)Rows * H; ++i) {
+        const double err = fabs((double)c[i] - g[i]);
+        maxAbs = fmax(maxAbs, fabs(g[i])); maxErr = fmax(maxErr, err);
+        sumSq += (double)g[i] * g[i]; sumErrSq += err * err;
+    }
+    double refMax = 0, refSq = 0, gMax = 0, gSq = 0, cMax = 0, cSq = 0;
+    const unsigned refRows[3] = {0, 151, Rows - 1};
+    double *act = malloc(S * sizeof(double));
+    check(act != NULL, "alloc reference");
+    for (unsigned k = 0; k < 3; ++k) {
+        const unsigned r = refRows[k];
+        for (uint32_t j = 0; j < S; ++j) {
+            double dg = 0, du = 0;
+            for (uint32_t h = 0; h < H; ++h) {
+                dg += (double)wp[(size_t)j * H + h] * xp[(size_t)r * H + h];
+                du += (double)wp[(size_t)(S + j) * H + h] * xp[(size_t)r * H + h];
+            }
+            act[j] = dg / (1.0 + exp(-dg)) * du * gp[r];
+        }
+        for (uint32_t h = 0; h < H; ++h) {
+            double ref = 0;
+            for (uint32_t j = 0; j < S; ++j) ref += (double)dp[(size_t)h * S + j] * act[j];
+            const double ge = fabs(g[(size_t)r * H + h] - ref), ce = fabs(c[(size_t)r * H + h] - ref);
+            refMax = fmax(refMax, fabs(ref)); refSq += ref * ref;
+            gMax = fmax(gMax, ge); gSq += ge * ge; cMax = fmax(cMax, ce); cSq += ce * ce;
+        }
+    }
+    free(act);
+    const double maxRel = maxErr / maxAbs, rmsRel = sqrt(sumErrSq / sumSq);
+    printf("cpu shared expert vs gpu (%d rows): max_rel=%.2e rms_rel=%.2e; vs fp64 (3 rows): gpu max_rel=%.2e rms_rel=%.2e, "
+           "cpu max_rel=%.2e rms_rel=%.2e\n", (int)Rows, maxRel, rmsRel, gMax / refMax, sqrt(gSq / refSq),
+           cMax / refMax, sqrt(cSq / refSq));
+    check(maxRel < 5e-5 && rmsRel < 5e-6, "cpu shared expert within 5e-5 (max) and 5e-6 (rms) of the gpu's");
+    check(cMax / refMax < 5e-5, "cpu shared expert within 5e-5 of fp64");
+}
+
 int main(int argc, const char *argv[]) { @autoreleasepool {
     if (argc != 5) die("usage: stream_prefill_test METALLIB CONFIG.json PACK_DIR SPLIT_DIR");
     NSString *metallibPath = @(argv[1]), *cfgPath = @(argv[2]), *packPath = @(argv[3]), *splitPath = @(argv[4]);
@@ -1013,6 +1258,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     /* Part 2: 4-layer synthetic multi-token prefill parity & I/O proof */
     synth_model_t model;
     init_model(&model, packPath, cfg, dev, lib);
+    Q4P1Gemm *gemm = [[Q4P1Gemm alloc] initWithDevice:dev];
+    check(gemm != nil, "MPS matrix multiplication");
+    M1CpuAssist *assist = [[M1CpuAssist alloc] initWithDevice:dev label:@"stream prefill test"];
+    check(assist != nil, "cpu assist");
+    test_cpu_shared_numerics(&model, gemm, assist);
 
     uint32_t prompt[SynthPromptLen];
     for (uint32_t i = 0; i < SynthPromptLen; ++i) prompt[i] = (i * 37u + 13u) % (SynthVocab - 1u);
@@ -1066,6 +1316,51 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         check(rPlain->demand_fills <= rPlain->unique_touched_total, "streaming demand_fills <= 1.0x unique touched experts");
         check(rLegacy->pread_bytes > rPlain->pread_bytes * 3, "streaming reduces pread_bytes by > 3x vs tile-major");
         check(rPlain->cbs < rLegacy->cbs, "streaming uses fewer command buffers than tile-major");
+
+        /* The shared expert as FP32 GEMMs over the whole chunk, on the GPU and on the CPU beside the routed experts. */
+        shared_cfg_t gpuCfg = {.gemm = gemm, .failLayer = -1};
+        shared_cfg_t cpuCfg = {.assist = assist, .failLayer = -1};
+        run_result_t *rGpu = calloc(1, sizeof *rGpu), *rCpu = calloc(1, sizeof *rCpu), *rCpuSpec = calloc(1, sizeof *rCpuSpec);
+        check(rGpu && rCpu && rCpuSpec, "alloc shared results");
+        run_shared_arm(&model, packPath, splitPath, prompt, wholeLRU, SynthPromptLen, &gpuCfg, rGpu);
+        run_shared_arm(&model, packPath, splitPath, prompt, wholeLRU, SynthPromptLen, &cpuCfg, rCpu);
+        run_shared_arm(&model, packPath, splitPath, prompt, wholeLRU, SynthPromptLen / 2, &cpuCfg, rCpuSpec);
+        const float gpuVsLegacy = result_diff(rLegacy, rGpu);
+        const float cpuVsGpu = result_diff(rGpu, rCpu), cpuSpecVsGpu = result_diff(rGpu, rCpuSpec);
+        const float cpuVsLegacy = result_diff(rLegacy, rCpu), cpuSpecVsLegacy = result_diff(rLegacy, rCpuSpec);
+        const uint32_t cpuJobs = atomic_load(&cpuCfg.jobsDone);
+        printf("  Shared expert dense on GPU (M=96) vs legacy: diff=%.2e greedy_5tok=%s\n", gpuVsLegacy,
+               same_greedy(rLegacy, rGpu) ? "5/5" : "MISMATCH");
+        printf("  Shared expert on CPU (M=96, M=48x2): vs GPU dense diff=(%.2e, %.2e) vs legacy diff=(%.2e, %.2e) "
+               "greedy_5tok=(%s, %s) cpu_jobs=%u\n", cpuVsGpu, cpuSpecVsGpu, cpuVsLegacy, cpuSpecVsLegacy,
+               same_greedy(rGpu, rCpu) ? "5/5" : "MISMATCH", same_greedy(rGpu, rCpuSpec) ? "5/5" : "MISMATCH", cpuJobs);
+        check(gpuVsLegacy < 1e-4f && cpuVsGpu < 1e-4f && cpuSpecVsGpu < 1e-4f &&
+              cpuVsLegacy < 1e-4f && cpuSpecVsLegacy < 1e-4f, "cpu shared expert prefill within 1e-4 of the gpu's");
+        check(same_greedy(rLegacy, rGpu) && same_greedy(rGpu, rCpu) && same_greedy(rGpu, rCpuSpec), "cpu shared greedy 5/5 token match");
+        check(cpuJobs == SynthLayers * 3, "one cpu job per layer and chunk");
+
+        /* A prefill that fails with the layer's CPU job outstanding: before any routed batch is encoded, and after the
+         * last one, whose command buffer then waits on the job. The error returns once the helper is drained, and
+         * the helper still serves the next prefill. */
+        for (int after = 0; after < 2 && !wholeLRU; ++after) {
+            shared_cfg_t failCfg = {.assist = assist, .failLayer = 2, .failAfterLastBatch = after, .hold = dispatch_semaphore_create(0)};
+            run_result_t *rFail = calloc(1, sizeof *rFail), *rAgain = calloc(1, sizeof *rAgain);
+            check(rFail && rAgain, "alloc failure results");
+            watchdog_arm(30);
+            run_shared_arm(&model, packPath, splitPath, prompt, wholeLRU, SynthPromptLen, &failCfg, rFail);
+            watchdog_disarm();
+            printf("  Injected failure %s: error=\"%s\" drain=%.0f ms, cpu jobs finished %u -> %u\n",
+                   after ? "after the last batch" : "before the first batch", rFail->error ? rFail->error : "(none)",
+                   rFail->drain_ms, rFail->jobs_done_at_error, rFail->jobs_done_after_drain);
+            check(rFail->error != NULL, "the injected failure returns its error");
+            check(rFail->jobs_done_after_drain - rFail->jobs_done_at_error == 2, "the drain waited for the held job and the shared expert job");
+            check(rFail->drain_ms >= 100.0, "the drain blocked until the held job finished");
+            shared_cfg_t againCfg = {.assist = assist, .failLayer = -1};
+            run_shared_arm(&model, packPath, splitPath, prompt, wholeLRU, SynthPromptLen, &againCfg, rAgain);
+            check(result_diff(rCpu, rAgain) < 1e-6f && same_greedy(rCpu, rAgain), "the helper serves the prefill after a failed one");
+            free(rFail); free(rAgain);
+        }
+        free(rGpu); free(rCpu); free(rCpuSpec);
         free(rLegacy); free(rPlain); free(rSpec);
     }
 

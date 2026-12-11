@@ -166,7 +166,40 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
              state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)scratch tokens:(q4_u32)tokens {
     return cb && dense && [self encode:nil wide:cb dense:dense weights:w input:input inputOffset:inputOffset
                                 output:output outputOffset:outputOffset state:state workspace:scratch
-                             prefixLog:nil prefixOffset:0 tokens:tokens];
+                             prefixLog:nil prefixOffset:0 externalZ:nil externalZOffset:0 beforeNorm:nil tokens:tokens];
+}
+
+- (BOOL)wideProjectsZ {
+    const q4_deltanet_shape s = _shape;
+    return s.key_dim == 128 && s.value_dim == 128 && s.conv_width - 1 <= Q4_DELTANET_CONV_TOKENS && s.value_heads % 2 == 0;
+}
+
+- (NSUInteger)wideZSlot { return 3; }
+
+- (BOOL)encodeWideExpand:(id<MTLCommandBuffer>)cb dense:(Q4DenseAffine *)dense weights:(const q4_deltanet_weights *)w
+                  zOnly:(BOOL)zOnly {
+    if (!cb || !dense || !w || ![self wideProjectsZ]) return NO;
+    const q4_dense_affine_source stacked[] = {{w->qkv.buffer, w->qkv.view}, {w->beta.buffer, w->beta.view},
+                                              {w->alpha.buffer, w->alpha.view}, {w->z.buffer, w->z.view},
+                                              {w->out.buffer, w->out.view}};
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    if (!e) return NO;
+    const NSUInteger zBit = (NSUInteger)1 << [self wideZSlot];
+    const BOOL ok = [dense encodeExpand:e sources:stacked count:5 slotMask:zOnly ? zBit : ~zBit];
+    [e endEncoding];
+    return ok;
+}
+
+- (BOOL)encodeWide:(id<MTLCommandBuffer>)cb dense:(Q4DenseAffine *)dense weights:(const q4_deltanet_weights *)w
+             input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
+            output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
+             state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)scratch tokens:(q4_u32)tokens
+         externalZ:(id<MTLBuffer>)z zOffset:(NSUInteger)zOffset
+        beforeNorm:(void (^)(id<MTLCommandBuffer>))beforeNorm {
+    return cb && dense && z && beforeNorm && [self wideProjectsZ] && !(zOffset & 15) &&
+           [self encode:nil wide:cb dense:dense weights:w input:input inputOffset:inputOffset
+                 output:output outputOffset:outputOffset state:state workspace:scratch
+              prefixLog:nil prefixOffset:0 externalZ:z externalZOffset:zOffset beforeNorm:beforeNorm tokens:tokens];
 }
 
 - (BOOL)encode:(id<MTLComputeCommandEncoder>)e weights:(const q4_deltanet_weights *)w
@@ -176,17 +209,22 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
      prefixLog:(id<MTLBuffer>)prefixLog prefixOffset:(NSUInteger)prefixOffset tokens:(q4_u32)tokens {
     return [self encode:e wide:nil dense:nil weights:w input:input inputOffset:inputOffset
                  output:output outputOffset:outputOffset state:state workspace:scratch
-              prefixLog:prefixLog prefixOffset:prefixOffset tokens:tokens];
+              prefixLog:prefixLog prefixOffset:prefixOffset externalZ:nil externalZOffset:0 beforeNorm:nil tokens:tokens];
 }
 
 /* wide: the caller has no encoder open (e is nil); qkv, z and out run as GEMMs through gemm between
- * encoders opened here, and no encoder is left open on return. */
+ * encoders opened here, and no encoder is left open on return. externalZ: the z product is not encoded; the
+ * caller computed it elsewhere (the CPU) into [tokens, value_heads * value_dim] FP32 at that buffer and offset
+ * after expanding the weights with -encodeWideExpand, and beforeNorm encodes whatever makes it visible (it runs
+ * between two encoders, just before the first kernel that reads z). */
 - (BOOL)encode:(id<MTLComputeCommandEncoder>)e wide:(id<MTLCommandBuffer>)wide dense:(Q4DenseAffine *)gemm
        weights:(const q4_deltanet_weights *)w
          input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
         output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
          state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)scratch
-     prefixLog:(id<MTLBuffer>)prefixLog prefixOffset:(NSUInteger)prefixOffset tokens:(q4_u32)tokens {
+     prefixLog:(id<MTLBuffer>)prefixLog prefixOffset:(NSUInteger)prefixOffset
+     externalZ:(id<MTLBuffer>)externalZ externalZOffset:(NSUInteger)externalZOffset
+    beforeNorm:(void (^)(id<MTLCommandBuffer>))beforeNorm tokens:(q4_u32)tokens {
     q4_range r[ScratchCount];
     const NSUInteger scratchBytes = [self layoutForTokens:tokens ranges:r];
     const q4_deltanet_shape s = _shape;
@@ -217,8 +255,8 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     // Wide prefill with 128-wide heads does the convolution, history advance, gates and Q/K normalization in one launch.
     // It takes beta and alpha from the end of each qkv row: the qkv, beta and alpha weight rows are stacked in that
     // order and multiplied together.
-    const BOOL fused = wide && s.key_dim == 128 && s.value_dim == 128 && s.conv_width - 1 <= Q4_DELTANET_CONV_TOKENS &&
-                       s.value_heads % 2 == 0;
+    const BOOL fused = wide && [self wideProjectsZ];
+    if (externalZ && !fused) return NO;
     const NSUInteger zSlot = fused ? 3 : 1, outSlot = fused ? 4 : 2;
     if (wide) {
         const q4_dense_affine_source stacked[] = {{w->qkv.buffer, w->qkv.view}, {w->beta.buffer, w->beta.view},
@@ -226,17 +264,20 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
                                                   {w->out.buffer, w->out.view}};
         const q4_dense_affine_source separate[] = {{w->qkv.buffer, w->qkv.view}, {w->z.buffer, w->z.view},
                                                    {w->out.buffer, w->out.view}};
-        e = [wide computeCommandEncoder];
-        if (!e) return NO;
-        const BOOL ok = fused ? [gemm encodeExpand:e sources:stacked count:5] :
-            ([gemm encodeExpand:e sources:separate count:3] &&
-             project(e, _projector, _batchProjector, NULL, w->beta, input, inputOffset, scratch, r[Q4DeltaNetBetaLogits].offset, tokens) &&
-             project(e, _projector, _batchProjector, NULL, w->alpha, input, inputOffset, scratch, r[Q4DeltaNetAlphaLogits].offset, tokens));
-        [e endEncoding];
+        BOOL ok = YES;
+        if (!externalZ) {
+            e = [wide computeCommandEncoder];
+            if (!e) return NO;
+            ok = fused ? [gemm encodeExpand:e sources:stacked count:5] :
+                ([gemm encodeExpand:e sources:separate count:3] &&
+                 project(e, _projector, _batchProjector, NULL, w->beta, input, inputOffset, scratch, r[Q4DeltaNetBetaLogits].offset, tokens) &&
+                 project(e, _projector, _batchProjector, NULL, w->alpha, input, inputOffset, scratch, r[Q4DeltaNetAlphaLogits].offset, tokens));
+            [e endEncoding];
+        }
         if (!ok || ![gemm encodeMultiply:wide slot:0 count:(fused ? 3 : 1) input:input inputOffset:inputOffset
                                   output:scratch outputOffset:r[Q4DeltaNetQKV].offset tokens:tokens] ||
-            ![gemm encodeMultiply:wide slot:zSlot input:input inputOffset:inputOffset
-                           output:scratch outputOffset:r[Q4DeltaNetZ].offset tokens:tokens]) return NO;
+            (!externalZ && ![gemm encodeMultiply:wide slot:zSlot input:input inputOffset:inputOffset
+                                          output:scratch outputOffset:r[Q4DeltaNetZ].offset tokens:tokens])) return NO;
         e = [wide computeCommandEncoder];
         if (!e) return NO;
     } else {
@@ -322,9 +363,15 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     }
     barrier(e);
 
+    if (externalZ) {
+        [e endEncoding];
+        beforeNorm(wide);
+        e = [wide computeCommandEncoder];
+        if (!e) return NO;
+    }
     [e setComputePipelineState:_kernels[NormKernel]];
     [e setBuffer:scratch offset:r[Q4DeltaNetBeforeNorm].offset atIndex:0];
-    [e setBuffer:scratch offset:r[Q4DeltaNetZ].offset atIndex:1];
+    [e setBuffer:externalZ ?: scratch offset:externalZ ? externalZOffset : r[Q4DeltaNetZ].offset atIndex:1];
     [e setBuffer:w->norm.buffer offset:w->norm.view.range.offset atIndex:2];
     [e setBuffer:scratch offset:r[Q4DeltaNetAfterNorm].offset atIndex:3];
     [e setBytes:&s length:sizeof(s) atIndex:4];

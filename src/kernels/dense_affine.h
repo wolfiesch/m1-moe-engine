@@ -29,6 +29,11 @@ typedef struct {
 - (BOOL)encodeExpand:(id<MTLComputeCommandEncoder>)encoder
              sources:(const q4_dense_affine_source *)sources count:(NSUInteger)count;
 
+/* As above, expanding only the slots whose bit is set in slotMask. Every source still fixes its slot's place, so
+ * a layer can be expanded in several encoders, in any order, with the same result as one call. */
+- (BOOL)encodeExpand:(id<MTLComputeCommandEncoder>)encoder
+             sources:(const q4_dense_affine_source *)sources count:(NSUInteger)count slotMask:(NSUInteger)slotMask;
+
 /* output[tokens, rows] = input[tokens, cols] . W^T for the matrix in slot, FP32 row-major. No encoder may be
  * open on commandBuffer. */
 - (BOOL)encodeMultiply:(id<MTLCommandBuffer>)commandBuffer slot:(NSUInteger)slot
@@ -49,6 +54,16 @@ typedef struct {
                  left:(q4_dense_operand)left right:(q4_dense_operand)right result:(q4_dense_operand)result
                  rows:(NSUInteger)rows columns:(NSUInteger)columns interior:(NSUInteger)interior
        transposeRight:(BOOL)transposeRight;
+
+/* Shared storage for the expanded matrices, so the CPU can read them. Off by default: the scratch buffer is private
+ * GPU memory. Changing the setting drops the buffer and the slots; set it before the first expansion of a run. */
+@property (nonatomic) BOOL hostReadable;
+
+/* Where the matrix in `slot` sits in the scratch buffer, for a CPU job that reads it in place: rows * cols floats
+ * at buffer.contents + offset, valid until the next expansion that replaces the slot. NO unless hostReadable is set
+ * and the slot holds a matrix. The job must retain `buffer`, which -releaseBuffers and a growing expansion replace. */
+- (BOOL)slot:(NSUInteger)slot buffer:(id<MTLBuffer> __strong *)buffer offset:(NSUInteger *)offset
+        rows:(uint32_t *)rows columns:(uint32_t *)columns;
 
 - (void)invalidate;
 /* Drops the expanded FP32 scratch buffer and clears slots so idle decode does not hold prefill GPU memory. */

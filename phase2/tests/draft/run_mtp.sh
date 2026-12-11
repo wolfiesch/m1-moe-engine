@@ -17,7 +17,7 @@ for k in "${kernels[@]}"; do
 done
 xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -c src/draft/mtp.metal -o "$d/mtp.air"
 xcrun -sdk macosx metallib "${air[@]}" "$d/mtp.air" -o "$d/mtp.metallib"
-sources=("${host[@]}" src/runtime/{decoder,bind,edges,txn}.m src/draft/mtp.m src/draft/mtp_weights.c src/draft/mtp_oracle.c
+sources=("${host[@]}" src/kernels/moe_cpu_shared.m src/runtime/{cpu_assist,cpu_z,decoder,bind,edges,txn}.m src/draft/mtp.m src/draft/mtp_weights.c src/draft/mtp_oracle.c
          src/layer.m src/engram.c src/packfmt/{internal,packfmt,bitplanes}.c src/cache/{slab.m,bitcache.m,budget.c})
 # decoder.m links the edges kernels, so the test library carries them too.
 xcrun -sdk macosx metal -std=metal3.2 -O3 -fno-fast-math -c src/runtime/edges.metal -o "$d/edges.air"
@@ -27,6 +27,6 @@ for src in "${sources[@]}"; do
     obj="$d/${src//\//_}.o"; objects+=("$obj")
     xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE= -fobjc-arc -O2 -Wall -Wextra -Werror -c "$src" -o "$obj"
 done
-xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework Metal -lz -lm -lpthread \
+xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework Metal -framework Accelerate -lz -lm -lpthread \
     "${objects[@]}" phase2/tests/draft/test_mtp_gpu.m -o "$d/test_mtp_gpu"
 "$d/test_mtp_gpu" "$d/mtp.metallib" phase2/fixtures/common/config.json "$pack" "$mtp" phase2/fixtures/L03

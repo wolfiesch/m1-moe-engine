@@ -6,7 +6,7 @@
 #endif
 
 #define HC_PIPELINES(X)  \
-    X(hc_other_projection) X(hc_norm) X(hc_rank_silu) X(hc_rank_silu_inject) X(hc_mix_out) X(hc_combine) \
+    X(hc_other_projection) X(hc_norm) X(hc_rank_silu) X(hc_rank_silu_inject) X(hc_mix_out) X(hc_combine) X(hc_combine_add) \
     X(hc_ple_gather) X(hc_ple_gate) X(hc_ple_norm_value) X(hc_ple_fuse) X(hc_ple_state)
 
 @implementation Q4HCMetal {
@@ -486,6 +486,20 @@ BOOL hc_encode_combine(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile
     [enc setComputePipelineState:gpu->hc_combine];
     bind(enc,hidden,0); bind(enc,block,1); bind(enc,injection,2); bind(enc,output,3); ARG(tile.hidden,4);
     threads(enc,gpu->hc_combine,tile.hidden*Q4_HC_STREAMS,tile.tokens);
+    return YES;
+}
+
+BOOL hc_encode_combine_add(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                           hc_slice hidden, hc_slice block, hc_slice extra, hc_slice injection, hc_slice output) {
+    if (!gpu || !enc || !valid_tile(tile)) return NO;
+    const NSUInteger mixed = (NSUInteger)tile.tokens*tile.hidden;
+    if (!fits(hidden,floats(mixed*Q4_HC_STREAMS),4) || !fits(output,floats(mixed*Q4_HC_STREAMS),4) ||
+        !fits(block,floats(mixed),4) || !fits(extra,floats(mixed),4) ||
+        !fits(injection,floats((NSUInteger)tile.tokens*Q4_HC_STREAMS),4)) return NO;
+    [enc setComputePipelineState:gpu->hc_combine_add];
+    bind(enc,hidden,0); bind(enc,block,1); bind(enc,extra,2); bind(enc,injection,3); bind(enc,output,4);
+    ARG(tile.hidden,5);
+    threads(enc,gpu->hc_combine_add,tile.hidden*Q4_HC_STREAMS,tile.tokens);
     return YES;
 }
 

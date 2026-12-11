@@ -106,6 +106,9 @@ BOOL hc_encode_final_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_ti
                          id<MTLComputePipelineState> upMMA, BOOL *usedMMA);
 BOOL hc_encode_combine(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
                        hc_slice hidden, hc_slice block, hc_slice injection, hc_slice output);
+/* hc_encode_combine with a second block term: output = hidden + (block + extra) * injection. */
+BOOL hc_encode_combine_add(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile tile,
+                           hc_slice hidden, hc_slice block, hc_slice extra, hc_slice injection, hc_slice output);
 /* On YES, writes both residual output and the next normalizer's result at
  * the start of its HC workspace. On NO, the encoder is untouched. Consume
  * the precomputed norm immediately with hc_encode_mix_from_norm. */

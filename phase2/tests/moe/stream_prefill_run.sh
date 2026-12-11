@@ -24,9 +24,9 @@ fi
 
 xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE= -fobjc-arc -O2 -Wall -Wextra -Werror \
     ${asan_flags[@]+"${asan_flags[@]}"} \
-    -framework Foundation -framework Metal -lz -lm \
-    src/kernels/{affine,deltanet,sparse_attn,hc_engram,moe}.m \
-    src/runtime/edges.m src/layer.m src/engram.c \
+    -framework Foundation -framework Accelerate -framework Metal -framework MetalPerformanceShaders -lz -lm \
+    src/kernels/{affine,deltanet,sparse_attn,hc_engram,moe,moe_cpu_shared}.m \
+    src/runtime/edges.m src/runtime/cpu_assist.m src/layer.m src/engram.c \
     src/packfmt/{internal,packfmt,bitplanes}.c \
     src/cache/{slab.m,bitcache.m,budget.c} \
     phase2/tests/moe/stream_prefill_test.m \

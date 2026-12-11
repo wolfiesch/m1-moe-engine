@@ -1,3 +1,6 @@
+#import "../../../src/kernels/dense_affine.h"
+#import "../../../src/runtime/cpu_assist.h"
+#import "../../../src/runtime/cpu_z.h"
 #import "../../../src/kernels/deltanet.h"
 #include "../../diff/fixture.h"
 #include <math.h>
@@ -259,6 +262,344 @@ static void checkpoint_cases(Q4DeltaNet *layer, id<MTLCommandQueue> queue, const
     puts("DeltaNet prefix-log replay: T=1..8, every nonfinal keep, outputs and complete states bitwise, guards intact");
 }
 
+/* ---- wide prefill with the z product on the CPU ------------------------------------------------------------------
+ * The streaming prefill multiplies the layer input by the z weights with the CPU (Accelerate) while the GPU runs the
+ * rest of the layer. The GPU reference runs the whole wide layer on the GPU in tiles; the CPU-assisted run expands
+ * the z weights, has each tile's z product started by a signal from the GPU, and makes the first kernel that reads z
+ * wait for it. Nothing in the recurrence reads z, so the state must match bit for bit; z and the layer output differ
+ * only by the order of the K = 2048 sums. */
+enum { WideHidden = 2048, WideZWidth = 4096, WideWatchdogSeconds = 60 };
+
+static dispatch_block_t arm_watchdog(const char *what) {
+    dispatch_block_t timeout = dispatch_block_create(0, ^{
+        fprintf(stderr, "%s: still blocked after %d s\n", what, WideWatchdogSeconds);
+        _exit(1);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)WideWatchdogSeconds * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), timeout);
+    return timeout;
+}
+
+static void disarm_watchdog(dispatch_block_t timeout) { dispatch_block_cancel(timeout); }
+
+typedef struct {
+    id<MTLDevice> device;
+    id<MTLCommandQueue> queue;
+    id<MTLLibrary> library;
+    Q4DeltaNet *layer;
+    const q4_deltanet_weights *weights;
+} wide_env;
+
+static id<MTLCommandBuffer> new_command_buffer(const wide_env *env) {
+    id<MTLCommandBuffer> cb = [env->queue commandBuffer];
+    require(cb != nil, "could not create a command buffer");
+    return cb;
+}
+
+static void require_completed(id<MTLCommandBuffer> cb, const char *what) {
+    [cb waitUntilCompleted];
+    require(cb.status == MTLCommandBufferStatusCompleted, "%s: command buffer failed: %s", what,
+            cb.error.localizedDescription.UTF8String);
+}
+
+static Q4DenseAffine *new_dense(const wide_env *env, BOOL hostReadable) {
+    NSError *error = nil;
+    Q4DenseAffine *dense = [[Q4DenseAffine alloc] initWithDevice:env->device library:env->library error:&error];
+    require(dense != nil, "creating the dense GEMM helper: %s", error.localizedDescription.UTF8String);
+    dense.hostReadable = hostReadable;
+    return dense;
+}
+
+static size_t total_tokens(const uint32_t *tiles, size_t count) {
+    size_t total = 0;
+    for (size_t i = 0; i < count; ++i) total += tiles[i];
+    return total;
+}
+
+static uint32_t widest_tile(const uint32_t *tiles, size_t count) {
+    uint32_t widest = 0;
+    for (size_t i = 0; i < count; ++i) widest = MAX(widest, tiles[i]);
+    return widest;
+}
+
+/* The whole layer on the GPU, one command buffer per tile. Copies each tile's z product out of the workspace. */
+static void wide_gpu_layer(const wide_env *env, Q4DenseAffine *dense, id<MTLBuffer> input, const uint32_t *tiles,
+                           size_t count, id<MTLBuffer> output, id<MTLBuffer> state, id<MTLBuffer> zOut) {
+    id<MTLBuffer> scratch = buffer(env->device, [env->layer workspaceBytesForTokens:widest_tile(tiles, count)]);
+    size_t first = 0;
+    for (size_t i = 0; i < count; ++i) {
+        id<MTLCommandBuffer> cb = new_command_buffer(env);
+        require([env->layer encodeWide:cb dense:dense weights:env->weights input:input
+                           inputOffset:first * WideHidden * sizeof(float) output:output
+                          outputOffset:first * WideHidden * sizeof(float) state:state workspace:scratch tokens:tiles[i]],
+                "could not encode GPU wide tile %zu", i);
+        [cb commit];
+        require_completed(cb, "GPU wide tile");
+        const q4_range z = [env->layer workspaceRangeForStage:Q4DeltaNetZ tokens:tiles[i]];
+        memcpy((char *)zOut.contents + first * WideZWidth * sizeof(float), (const char *)scratch.contents + z.offset,
+               (size_t)tiles[i] * WideZWidth * sizeof(float));
+        first += tiles[i];
+    }
+}
+
+/* What the streaming prefill encodes for one DeltaNet layer with the CPU z product, without a host wait between its
+ * command buffers: one for the z weights that also starts tile 0's job, one per further tile that starts its job, one
+ * for the other weights, and one per tile that joins on its job before the first kernel that reads z. */
+typedef struct {
+    id<MTLCommandBuffer> cbs[16];
+    size_t count;
+    uint64_t tickets[8];
+    id<MTLBuffer> scratch;
+} wide_cpu_plan;
+
+static void wide_cpu_submit(const wide_env *env, M1CpuAssist *assist, Q4DenseAffine *dense, id<MTLBuffer> input,
+                            const uint32_t *tiles, size_t count, id<MTLBuffer> zOut, _Atomic uint64_t *busyNs,
+                            wide_cpu_plan *plan) {
+    require(count <= 8, "too many tiles");
+    id<MTLCommandBuffer> cb = new_command_buffer(env);
+    require([env->layer encodeWideExpand:cb dense:dense weights:env->weights zOnly:YES], "could not expand the z weights");
+    id<MTLBuffer> zWeights = nil;
+    NSUInteger zWeightsOffset = 0;
+    uint32_t zRows = 0, zCols = 0;
+    require([dense slot:env->layer.wideZSlot buffer:&zWeights offset:&zWeightsOffset rows:&zRows columns:&zCols] &&
+            zRows == WideZWidth && zCols == WideHidden, "the CPU cannot read the z weights");
+    size_t first = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (i) cb = new_command_buffer(env);
+        plan->tickets[i] = m1_cpu_z_submit(assist, cb, input, first * WideHidden * sizeof(float), zWeights,
+                                           zWeightsOffset, zOut, first * WideZWidth * sizeof(float), tiles[i], zRows,
+                                           zCols, busyNs);
+        plan->cbs[plan->count++] = cb;
+        [cb commit];
+        first += tiles[i];
+    }
+    plan->scratch = buffer(env->device, [env->layer workspaceBytesForTokens:widest_tile(tiles, count)]);
+    cb = new_command_buffer(env);
+    require([env->layer encodeWideExpand:cb dense:dense weights:env->weights zOnly:NO], "could not expand the weights");
+    plan->cbs[plan->count++] = cb;
+    [cb commit];
+}
+
+/* Encodes tile `index` of the layer, joined on its job. Returns NO when the layer cannot be encoded; the buffer is
+ * committed only on success. `outputSkew` misaligns the output offset, which makes the layer refuse the tile. */
+static BOOL wide_cpu_tile(const wide_env *env, M1CpuAssist *assist, Q4DenseAffine *dense, wide_cpu_plan *plan,
+                          id<MTLBuffer> input, const uint32_t *tiles, size_t index, id<MTLBuffer> output,
+                          id<MTLBuffer> state, id<MTLBuffer> zOut, NSUInteger outputSkew) {
+    size_t first = 0;
+    for (size_t i = 0; i < index; ++i) first += tiles[i];
+    id<MTLCommandBuffer> cb = new_command_buffer(env);
+    const uint64_t ticket = plan->tickets[index];
+    const BOOL ok = [env->layer encodeWide:cb dense:dense weights:env->weights input:input
+                               inputOffset:first * WideHidden * sizeof(float) output:output
+                              outputOffset:first * WideHidden * sizeof(float) + outputSkew state:state
+                                 workspace:plan->scratch tokens:tiles[index]
+                                 externalZ:zOut zOffset:first * WideZWidth * sizeof(float)
+                                beforeNorm:^(id<MTLCommandBuffer> c) { [assist encodeJoin:ticket inCommandBuffer:c]; }];
+    if (!ok) return NO;
+    plan->cbs[plan->count++] = cb;
+    [cb commit];
+    return YES;
+}
+
+static void wide_cpu_wait(wide_cpu_plan *plan, const char *what) {
+    for (size_t i = 0; i < plan->count; ++i) require_completed(plan->cbs[i], what);
+}
+
+/* z: largest error against the largest reference value, and root mean square error against the reference's rms. */
+static void compare_wide(const char *name, const float *actual, const float *expect, size_t count, double max_limit,
+                         double rms_limit) {
+    double peak = 0, maxabs = 0, dsq = 0, refsq = 0;
+    size_t differing = 0;
+    for (size_t i = 0; i < count; ++i) {
+        require(isfinite(actual[i]) && isfinite(expect[i]), "%s: non-finite element %zu", name, i);
+        const double d = (double)actual[i] - expect[i];
+        differing += actual[i] != expect[i];
+        peak = fmax(peak, fabs((double)expect[i]));
+        maxabs = fmax(maxabs, fabs(d));
+        dsq += d * d;
+        refsq += (double)expect[i] * expect[i];
+    }
+    const double max_rel = peak ? maxabs / peak : (maxabs ? INFINITY : 0.0);
+    const double rms_rel = refsq ? sqrt(dsq / refsq) : (dsq ? INFINITY : 0.0);
+    printf("%-34s max |d|/max|ref|=%9.3g rms rel=%9.3g (%zu of %zu differ; [0]=%.7g vs %.7g)\n", name, max_rel, rms_rel,
+           differing, count, actual[0], expect[0]);
+    require(max_rel <= max_limit && rms_rel <= rms_limit, "%s: exceeds %.3g (max) / %.3g (rms)", name, max_limit, rms_limit);
+}
+
+static void fill_unwritten(id<MTLBuffer> b) { memset(b.contents, 0xff, b.length); } /* 0xffffffff is a NaN */
+
+static void fill_input(id<MTLBuffer> b, size_t count) {
+    float *x = b.contents;
+    uint64_t s = 0x9e3779b97f4a7c15ull;
+    for (size_t i = 0; i < count; ++i) {
+        float sum = 0;
+        for (int k = 0; k < 4; ++k) {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            sum += (float)(s >> 40) / (float)(1 << 24) - 0.5f;
+        }
+        x[i] = sum * 1.7f; /* about unit variance */
+    }
+}
+
+static void wide_cpu_z_cases(const wide_env *env) {
+    const uint32_t tilesA[] = {512, 512, 76}, tilesB[] = {37};
+    const struct { const uint32_t *tiles; size_t count; const char *label; } configs[] = {
+        {tilesA, 3, "tiles 512+512+76"}, {tilesB, 1, "one 37-token tile"}};
+    const size_t stateElements = 32 * 128 * 128 + 3 * (2 * 16 * 128 + 32 * 128);
+    for (size_t c = 0; c < sizeof(configs) / sizeof(configs[0]); ++c) {
+        const uint32_t *tiles = configs[c].tiles;
+        const size_t count = configs[c].count, tokens = total_tokens(tiles, count);
+        const NSUInteger ioBytes = tokens * WideHidden * sizeof(float), zBytes = tokens * WideZWidth * sizeof(float);
+        printf("CPU z product, %s (%zu tokens) vs GPU:\n", configs[c].label, tokens);
+        id<MTLBuffer> input = buffer(env->device, ioBytes);
+        fill_input(input, tokens * WideHidden);
+        id<MTLBuffer> gpuOut = buffer(env->device, ioBytes), cpuOut = buffer(env->device, ioBytes);
+        id<MTLBuffer> gpuZ = buffer(env->device, zBytes), cpuZ = buffer(env->device, zBytes);
+        id<MTLBuffer> gpuState = buffer(env->device, env->layer.stateBytes);
+        id<MTLBuffer> cpuState = buffer(env->device, env->layer.stateBytes);
+        require(env->layer.stateBytes >= stateElements * sizeof(float), "unexpected state size");
+        memset(gpuState.contents, 0, env->layer.stateBytes);
+        memset(cpuState.contents, 0, env->layer.stateBytes);
+        fill_unwritten(cpuZ);
+
+        wide_gpu_layer(env, new_dense(env, NO), input, tiles, count, gpuOut, gpuState, gpuZ);
+
+        M1CpuAssist *assist = [[M1CpuAssist alloc] initWithDevice:env->device label:@"test-z"];
+        require(assist != nil, "could not create the CPU helper");
+        Q4DenseAffine *dense = new_dense(env, YES);
+        _Atomic uint64_t busyNs = 0;
+        wide_cpu_plan plan = {0};
+        dispatch_block_t watchdog = arm_watchdog("CPU-assisted layer");
+        wide_cpu_submit(env, assist, dense, input, tiles, count, cpuZ, &busyNs, &plan);
+        for (size_t i = 0; i < count; ++i)
+            require(wide_cpu_tile(env, assist, dense, &plan, input, tiles, i, cpuOut, cpuState, cpuZ, 0),
+                    "could not encode CPU-assisted tile %zu", i);
+        wide_cpu_wait(&plan, "CPU-assisted layer");
+        [assist drain];
+        disarm_watchdog(watchdog);
+        require(atomic_load(&busyNs) > 0, "the CPU did not run the z products");
+
+        compare_wide("z", cpuZ.contents, gpuZ.contents, tokens * WideZWidth, 1e-5, 2e-6);
+        {   /* A sample of z in double precision, from the expanded weights the CPU read, bounds each path's own error. */
+            id<MTLBuffer> zw = nil;
+            NSUInteger zwOffset = 0;
+            uint32_t zRows = 0, zCols = 0;
+            require([dense slot:env->layer.wideZSlot buffer:&zw offset:&zwOffset rows:&zRows columns:&zCols], "z weights unreadable");
+            const float *wz = (const float *)((const char *)zw.contents + zwOffset), *x = input.contents;
+            double peak = 0, cpuMax = 0, gpuMax = 0;
+            for (size_t t = 0; t < tokens; t += tokens / 5 + 1) {
+                for (size_t n = 0; n < WideZWidth; n += 61) {
+                    double exact = 0;
+                    for (size_t k = 0; k < WideHidden; ++k) exact += (double)x[t * WideHidden + k] * wz[n * WideHidden + k];
+                    peak = fmax(peak, fabs(exact));
+                    cpuMax = fmax(cpuMax, fabs(((const float *)cpuZ.contents)[t * WideZWidth + n] - exact));
+                    gpuMax = fmax(gpuMax, fabs(((const float *)gpuZ.contents)[t * WideZWidth + n] - exact));
+                }
+            }
+            printf("%-34s CPU max |d|/max|exact|=%9.3g, GPU %9.3g (sampled, double precision)\n", "z vs exact", cpuMax / peak, gpuMax / peak);
+            require(cpuMax / peak < 1e-5 && gpuMax / peak < 1e-5, "z differs from the double precision product");
+        }
+        compare_wide("layer output", cpuOut.contents, gpuOut.contents, tokens * WideHidden, 1e-4, 2e-5);
+        require(memcmp(cpuState.contents, gpuState.contents, env->layer.stateBytes) == 0,
+                "the recurrent state and conv history differ from the GPU path");
+        puts("recurrent state and conv history: identical");
+    }
+}
+
+/* A prefill that fails while CPU jobs are outstanding must return its error without hanging: the error path drains
+ * the helper and waits for the command buffers it committed. Three ways to be outstanding. Each case refuses a tile
+ * of the layer (as a failed encode does) and then takes that path under a watchdog. */
+static void wide_cpu_failure_cases(const wide_env *env) {
+    const uint32_t tiles[] = {64, 64};
+    const size_t tokens = 128;
+    const NSUInteger ioBytes = tokens * WideHidden * sizeof(float), zBytes = tokens * WideZWidth * sizeof(float);
+    id<MTLBuffer> input = buffer(env->device, ioBytes);
+    fill_input(input, tokens * WideHidden);
+    puts("Failure with CPU jobs outstanding:");
+
+    /* 1: the layer is refused after the jobs were submitted and before the trigger buffer was committed. */
+    {
+        M1CpuAssist *assist = [[M1CpuAssist alloc] initWithDevice:env->device label:@"test-z-fail"];
+        id<MTLBuffer> out = buffer(env->device, ioBytes), z = buffer(env->device, zBytes), st = buffer(env->device, env->layer.stateBytes);
+        fill_unwritten(z);
+        memset(st.contents, 0, env->layer.stateBytes);
+        _Atomic uint64_t busyNs = 0;
+        wide_cpu_plan plan = {0};
+        Q4DenseAffine *dense = new_dense(env, YES);
+        id<MTLCommandBuffer> trigger = new_command_buffer(env);
+        require([env->layer encodeWideExpand:trigger dense:dense weights:env->weights zOnly:YES], "could not expand z");
+        id<MTLBuffer> zw = nil;
+        NSUInteger zwOffset = 0;
+        uint32_t zRows = 0, zCols = 0;
+        require([dense slot:env->layer.wideZSlot buffer:&zw offset:&zwOffset rows:&zRows columns:&zCols], "z weights unreadable");
+        plan.tickets[0] = m1_cpu_z_submit(assist, trigger, input, 0, zw, zwOffset, z, 0, tiles[0], zRows, zCols, &busyNs);
+        plan.scratch = buffer(env->device, [env->layer workspaceBytesForTokens:tiles[0]]);
+        require(!wide_cpu_tile(env, assist, dense, &plan, input, tiles, 0, out, st, z, 2), "the skewed tile was accepted");
+        dispatch_block_t watchdog = arm_watchdog("failure with the trigger buffer uncommitted");
+        [assist drain];
+        disarm_watchdog(watchdog);
+        require(atomic_load(&busyNs) == 0, "a job whose trigger buffer was never committed ran on unwritten input");
+        const float *zf = z.contents;
+        for (size_t i = 0; i < (size_t)tiles[0] * WideZWidth; ++i) require(isnan(zf[i]), "the skipped job wrote output");
+        puts("  trigger buffer never committed: error returned, drain skipped the job, no hang");
+    }
+
+    /* 2: the trigger buffer and a joining buffer were committed, then a later tile is refused. The job's output must be
+     * complete and right once the committed buffers have been waited for. */
+    {
+        M1CpuAssist *assist = [[M1CpuAssist alloc] initWithDevice:env->device label:@"test-z-fail"];
+        id<MTLBuffer> out = buffer(env->device, ioBytes), z = buffer(env->device, zBytes), st = buffer(env->device, env->layer.stateBytes);
+        fill_unwritten(z);
+        memset(st.contents, 0, env->layer.stateBytes);
+        _Atomic uint64_t busyNs = 0;
+        wide_cpu_plan plan = {0};
+        Q4DenseAffine *dense = new_dense(env, YES);
+        wide_cpu_submit(env, assist, dense, input, tiles, 2, z, &busyNs, &plan);
+        require(wide_cpu_tile(env, assist, dense, &plan, input, tiles, 0, out, st, z, 0), "could not encode tile 0");
+        require(!wide_cpu_tile(env, assist, dense, &plan, input, tiles, 1, out, st, z, 2), "the skewed tile was accepted");
+        dispatch_block_t watchdog = arm_watchdog("failure with committed buffers");
+        [assist drain];
+        wide_cpu_wait(&plan, "committed buffers after a failure");
+        disarm_watchdog(watchdog);
+        /* drain skips a job whose signal has not arrived and lets the others finish: each tile's product is whole or
+         * untouched, never partly written. */
+        const float *zf = z.contents;
+        for (size_t t = 0, row = 0; t < 2; row += tiles[t++]) {
+            size_t written = 0;
+            const size_t n = (size_t)tiles[t] * WideZWidth;
+            for (size_t i = 0; i < n; ++i) written += !isnan(zf[row * WideZWidth + i]);
+            require(written == 0 || written == n, "tile %zu's z product is partly written", t);
+        }
+        puts("  committed buffers, later tile refused: error returned, buffers completed, no hang");
+    }
+
+    /* 3: a buffer that joins on a job was committed while the buffer that triggers the job never will be. The GPU is
+     * blocked on the join until drain gives up on the job. */
+    {
+        M1CpuAssist *assist = [[M1CpuAssist alloc] initWithDevice:env->device label:@"test-z-fail"];
+        id<MTLBuffer> z = buffer(env->device, zBytes);
+        fill_unwritten(z);
+        _Atomic uint64_t busyNs = 0;
+        Q4DenseAffine *dense = new_dense(env, YES);
+        id<MTLCommandBuffer> trigger = new_command_buffer(env);
+        require([env->layer encodeWideExpand:trigger dense:dense weights:env->weights zOnly:YES], "could not expand z");
+        id<MTLBuffer> zw = nil;
+        NSUInteger zwOffset = 0;
+        uint32_t zRows = 0, zCols = 0;
+        require([dense slot:env->layer.wideZSlot buffer:&zw offset:&zwOffset rows:&zRows columns:&zCols], "z weights unreadable");
+        const uint64_t ticket = m1_cpu_z_submit(assist, trigger, input, 0, zw, zwOffset, z, 0, tiles[0], zRows, zCols, &busyNs);
+        id<MTLCommandBuffer> joiner = new_command_buffer(env);
+        [assist encodeJoin:ticket inCommandBuffer:joiner];
+        [joiner commit];
+        dispatch_block_t watchdog = arm_watchdog("join on a job whose trigger never ran");
+        [assist drain];
+        require_completed(joiner, "joining buffer");
+        disarm_watchdog(watchdog);
+        require(atomic_load(&busyNs) == 0, "a job whose trigger buffer was never committed ran on unwritten input");
+        puts("  join committed, trigger buffer never committed: drain skipped the job, the joining buffer completed");
+    }
+}
+
 int main(int argc, const char *argv[]) {
     if (argc != 4) {
         fprintf(stderr, "usage: %s metallib L00-fixture-dir L00-packed-oracle-dir\n", argv[0]);
@@ -366,6 +707,9 @@ int main(int argc, const char *argv[]) {
         check_close("2+3+3 in-place output", chunked.contents, whole.contents, T * H, 2e-6, 2e-6);
         check_close("2+3+3 final state", chunk_state.contents, full_state.contents, state_elements + history_elements, 2e-6, 2e-6);
         checkpoint_cases(layer, queue, &w, input, scratch, row_bytes);
+        wide_env wide = {device, queue, library, layer, &w};
+        wide_cpu_z_cases(&wide);
+        wide_cpu_failure_cases(&wide);
         fixture_close(oracle);
         puts("DeltaNet L00 checks passed");
     }

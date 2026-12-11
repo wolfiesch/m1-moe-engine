@@ -110,6 +110,30 @@ typedef NS_ENUM(NSUInteger, Q4DeltaNetStage) {
             output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
              state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)workspace
             tokens:(q4_u32)tokens;
+
+/* encodeWide with the z product left to the caller. Needs the stacked 128-wide-head layout (-wideProjectsZ); the
+ * caller first expands the layer's weights with -encodeWideExpand (z, then the other four; once per layer, before
+ * any tile) and has the CPU or another unit write z = input . z_weights^T into `z` at zOffset:
+ * [tokens, value_heads * value_dim] FP32, rows adjacent. `beforeNorm` is called with no encoder open, just before
+ * the first command that reads z; make the GPU wait for the producer there. The dense scratch slot that holds the
+ * z weights must keep them until the producer is done. */
+- (BOOL)encodeWide:(id<MTLCommandBuffer>)commandBuffer dense:(Q4DenseAffine *)dense
+           weights:(const q4_deltanet_weights *)weights
+             input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
+            output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset
+             state:(id<MTLBuffer>)state workspace:(id<MTLBuffer>)workspace
+            tokens:(q4_u32)tokens
+         externalZ:(id<MTLBuffer>)z zOffset:(NSUInteger)zOffset
+        beforeNorm:(void (^)(id<MTLCommandBuffer>))beforeNorm;
+
+/* Whether wide calls stack the weights (128-wide heads): slot -wideZSlot of the dense scratch then holds z. */
+- (BOOL)wideProjectsZ;
+@property (nonatomic, readonly) NSUInteger wideZSlot;
+
+/* Expands the z weights (zOnly) or the other four (qkv, beta, alpha, out) into the dense scratch, stacked order, in an
+ * encoder of its own. Call it twice per layer, z first, so the CPU can start on z while the rest expands. */
+- (BOOL)encodeWideExpand:(id<MTLCommandBuffer>)commandBuffer dense:(Q4DenseAffine *)dense
+                 weights:(const q4_deltanet_weights *)weights zOnly:(BOOL)zOnly;
 @end
 
 NS_ASSUME_NONNULL_END
