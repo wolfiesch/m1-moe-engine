@@ -56,7 +56,8 @@ static q4bp_range plane_range(NSUInteger *off, NSUInteger bytes, NSUInteger alig
     return (q4bp_range){r.offset, r.bytes};
 }
 
-static q4bp_matrix split_matrix(unsigned rows, unsigned cols, bool air, NSUInteger *hi, NSUInteger *lo) {
+static q4bp_matrix split_matrix(unsigned rows, unsigned cols, bool air, unsigned lo_bits,
+                                NSUInteger *hi, NSUInteger *lo) {
     NSUInteger n = rows * cols, group_bytes = n / Q4BP_GROUP_SIZE * (air ? 1 : 2);
     q4bp_matrix m = {.rows=rows, .cols=cols};
     m.hi = plane_range(hi, n / 4, 256);
@@ -66,17 +67,20 @@ static q4bp_matrix split_matrix(unsigned rows, unsigned cols, bool air, NSUInteg
         m.scale_max = plane_range(hi, rows * 2, 256);
         m.bias_max = plane_range(hi, rows * 2, 256);
     }
-    m.lo = plane_range(lo, n / (air ? 8 : 4), 1);
+    m.lo = plane_range(lo, n * lo_bits / 8, 1);
     return m;
 }
 
-static q4bp_geometry geometry(bool air, unsigned experts) {
+// wire: q4_bitplanes version. 1 = FP16 lo2, 2 = superscale lo1, 3 = FP16 with fitted lo1 gate_up and lo2 down.
+static q4bp_geometry geometry(unsigned wire, unsigned experts) {
+    const bool air = wire == 2;
     NSUInteger hi = 0, lo = 0;
     q4bp_geometry g = {.experts=experts, .hidden=H, .inter=I, .group=Q4BP_GROUP_SIZE,
         .plane_bits=Q4BP_PLANE_BITS, .hi_first=Q4BP_PAGE_BYTES, .lo_first=Q4BP_PAGE_BYTES,
-        .lo_bits=air ? 1 : 2, .scale_format=air ? Q4BP_SCALE_U8_SUPERSCALE : Q4BP_SCALE_F16};
-    g.gate_up = split_matrix(2 * I, H, air, &hi, &lo);
-    g.down = split_matrix(H, I, air, &hi, &lo);
+        .lo_bits=wire == 1 ? 2 : 1, .down_lo_bits=wire == 3 ? 2 : 0,
+        .scale_format=air ? Q4BP_SCALE_U8_SUPERSCALE : Q4BP_SCALE_F16};
+    g.gate_up = split_matrix(2 * I, H, air, g.lo_bits, &hi, &lo);
+    g.down = split_matrix(H, I, air, q4bp_matrix_lo_bits(g.lo_bits, g.down_lo_bits, 1), &hi, &lo);
     reserve(&hi, 0, 256);
     g.hi_record_bytes = hi;
     g.lo_blob_bytes = lo;
@@ -231,6 +235,34 @@ static void check_geometry_rejections(Run c, M1MoE *m, moe_split_buffers split) 
     [e endEncoding];
 }
 
+static void check_v3_rejections(Run c, M1MoE *m, moe_split_buffers split) {
+    id<MTLCommandBuffer> cmd = [c.queue commandBuffer];
+    id<MTLComputeCommandEncoder> e = [cmd computeCommandEncoder];
+    q4bp_geometry original = *split.geometry, g = original;
+    split.geometry = &g;
+    g.lo_bits = 2;
+    rejected(c, m, e, split, "v3 down width on a lo2 gate_up");
+    g = original;
+    g.down_lo_bits = 1;
+    rejected(c, m, e, split, "v3 with lo1 down");
+    g = original;
+    g.down_lo_bits = 0;
+    rejected(c, m, e, split, "FP16 lo1 without a down width");
+    g = original;
+    g.gate_up.lo.bytes *= 2;
+    rejected(c, m, e, split, "lo2-sized v3 gate_up plane");
+    g = original;
+    g.down.lo.bytes /= 2;
+    rejected(c, m, e, split, "lo1-sized v3 down plane");
+    g = original;
+    g.scale_format = Q4BP_SCALE_U8_SUPERSCALE;
+    rejected(c, m, e, split, "superscale with a down width");
+    g = original;
+    g.expert_align = 256;
+    rejected(c, m, e, split, "v3 with compact alignment");
+    [e endEncoding];
+}
+
 static void configure_ready(q4_u32 *ready, unsigned mask, unsigned experts) {
     for (unsigned i = 0; i < experts; ++i) ready[i] = UINT32_MAX;
     for (unsigned r = 0; r < K; ++r)
@@ -295,7 +327,7 @@ static void check_projections(id<MTLDevice> device, id<MTLCommandQueue> queue, i
             check_projection(c, grouped, @"native grouped", exact, tokens, moe_encode_batched, NULL, 0);
             check_projection(c, hybrid, @"native hybrid", exact, tokens, moe_encode_hybrid, NULL, 0);
         }
-        q4bp_geometry v1 = geometry(false, experts), legacy = v1;
+        q4bp_geometry v1 = geometry(1, experts), legacy = v1;
         legacy.lo_bits = legacy.scale_format = legacy.expert_align = 0;
         __attribute__((objc_precise_lifetime)) id<MTLBuffer>
             hi = fixture_buffer(device, dir, @"v1hi", v1.hi_first + experts * v1.hi_stride, 0),
@@ -313,8 +345,34 @@ static void check_projections(id<MTLDevice> device, id<MTLCommandQueue> queue, i
             check_projection(c, m, @"v1 legacy mixed", mixed, tokens, NULL, &split, MIXED);
             split.geometry = &v1;
         }
+        // v3: fitted 3-bit gate_up (lo1) beside base-exact down (lo2). A low hit is the
+        // format's full decode, so the bounded policy accepts it.
+        q4bp_geometry v3 = geometry(3, experts);
+        __attribute__((objc_precise_lifetime)) id<MTLBuffer>
+            hi3 = fixture_buffer(device, dir, @"v3hi", v3.hi_first + experts * v3.hi_stride, 0),
+            lo3 = fixture_buffer(device, dir, @"v3lo", K * v3.lo_stride, 0);
+        split.high = hi3;
+        split.low = lo3;
+        split.geometry = &v3;
+        configure_ready(ready, 0, experts);
+        check_v3_rejections(c, m, split);
+        NSData *v3hit = fixture_data(dir, @"v3-hit-gold", gold_bytes);
+        split.policy = MOE_SPLIT_BOUNDED_BOTTOM;
+        check_projection(c, m, @"v3 bounded hit", v3hit, 1, NULL, &split, 0);
+        check_projection(c, m, @"v3 bounded hit", v3hit, B, NULL, &split, 0);
+        split.policy = MOE_SPLIT_RESEARCH_ACTUAL_MISSES;
+        const unsigned v3masks[] = {0, MIXED, ALL};
+        NSString *v3golds[] = {@"v3-hit-gold", @"v3-mixed-gold", @"v3-miss-gold"};
+        for (unsigned i = 0; i < sizeof v3masks / sizeof *v3masks; ++i) {
+            configure_ready(ready, v3masks[i], experts);
+            if (v3masks[i] == ALL) { split.low = nil; split.low_slots = 0; }
+            NSData *gold = fixture_data(dir, v3golds[i], gold_bytes);
+            NSString *label = [NSString stringWithFormat:@"v3 midpoint_mask=%#x", v3masks[i]];
+            check_projection(c, m, label, gold, 1, NULL, &split, v3masks[i]);
+            check_projection(c, m, label, gold, B, NULL, &split, v3masks[i]);
+        }
     }
-    q4bp_geometry v2 = geometry(true, experts);
+    q4bp_geometry v2 = geometry(2, experts);
     NSString *name = [NSString stringWithFormat:@"v2 align=%u", v2.expert_align];
     require(v2.expert_align == (experts == K ? Q4BP_PAGE_BYTES : 256), "fixture failed to exercise both alignments");
     NSUInteger high_offset = experts == K ? Q4BP_PAGE_BYTES : 0;

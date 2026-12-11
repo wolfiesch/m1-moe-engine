@@ -343,7 +343,7 @@ static BOOL split_plane(q4bp_range r, q4_u64 bytes, q4_u64 alignment, q4_u64 *en
     return r.offset >= *end && plane((q4_range){r.offset, r.bytes}, bytes, alignment, end);
 }
 
-static BOOL split_matrix(q4bp_matrix m, q4_u32 rows, q4_u32 cols, BOOL superscale,
+static BOOL split_matrix(q4bp_matrix m, q4_u32 rows, q4_u32 cols, BOOL superscale, q4_u32 lo_bits,
                          q4_u64 *hi_end, q4_u64 *lo_end) {
     if (m.rows != rows || m.cols != cols) return NO;
     q4_u64 elements = (q4_u64)rows * cols;
@@ -352,12 +352,25 @@ static BOOL split_matrix(q4bp_matrix m, q4_u32 rows, q4_u32 cols, BOOL superscal
     if (!split_plane(m.hi, elements / 4, align, hi_end) ||
         !split_plane(m.scale, superscale ? meta : meta * sizeof(q4_f16_bits), align, hi_end) ||
         !split_plane(m.bias, superscale ? meta : meta * sizeof(q4_f16_bits), align, hi_end) ||
-        !split_plane(m.lo, elements / (superscale ? 8 : 4), superscale ? 1 : sizeof(uint16_t), lo_end))
+        !split_plane(m.lo, elements * lo_bits / 8, lo_bits == 1 ? 1 : sizeof(uint16_t), lo_end))
         return NO;
     if (superscale)
         return split_plane(m.scale_max, (q4_u64)rows * sizeof(q4_f16_bits), align, hi_end) &&
                split_plane(m.bias_max, (q4_u64)rows * sizeof(q4_f16_bits), align, hi_end);
     return !(m.scale_max.offset || m.scale_max.bytes || m.bias_max.offset || m.bias_max.bytes);
+}
+
+// F16 layouts: v1 (lo2 on both matrices, or the all-zero legacy initializer)
+// and v3 (lo1 on gate_up, lo2 on down).
+static BOOL split_f16_layout(const q4bp_geometry *g) {
+    if (!g->scale_format && !g->lo_bits && !g->expert_align) return !g->down_lo_bits;
+    if (g->scale_format != Q4BP_SCALE_F16 || g->expert_align != Q4BP_PAGE_BYTES) return NO;
+    return g->lo_bits == Q4BP_PLANE_BITS ? !g->down_lo_bits
+                                         : g->lo_bits == 1 && g->down_lo_bits == Q4BP_PLANE_BITS;
+}
+
+static q4_u32 split_lo_bits(const q4bp_geometry *g, BOOL down) {
+    return q4bp_matrix_lo_bits(g->lo_bits, g->down_lo_bits, down);
 }
 
 static BOOL check_split_buffers(M1MoE *moe, const moe_split_buffers *split, q4_u32 tokens) {
@@ -382,12 +395,10 @@ static BOOL check_split_buffers(M1MoE *moe, const moe_split_buffers *split, q4_u
         if (g->hi_record_bytes % 256) return NO;
         if ((g->hi_record_bytes % Q4BP_PAGE_BYTES) * s.experts % Q4BP_PAGE_BYTES == 0)
             expert_align = 256;
-        if (g->lo_bits != 1 || g->expert_align != expert_align ||
+        if (g->lo_bits != 1 || g->down_lo_bits || g->expert_align != expert_align ||
             g->hi_stride < g->hi_record_bytes || g->hi_stride - g->hi_record_bytes >= expert_align)
             return NO;
-    } else if (!(g->scale_format == Q4BP_SCALE_F16 && g->lo_bits == Q4BP_PLANE_BITS &&
-                 g->expert_align == Q4BP_PAGE_BYTES) &&
-               (g->scale_format || g->lo_bits || g->expert_align)) {
+    } else if (!split_f16_layout(g)) {
         return NO;
     }
     q4_u64 hi_end = 0, lo_end = 0;
@@ -395,8 +406,8 @@ static BOOL check_split_buffers(M1MoE *moe, const moe_split_buffers *split, q4_u
         g->group != Q4BP_GROUP_SIZE || g->plane_bits != Q4BP_PLANE_BITS ||
         !g->hi_stride || g->hi_stride % expert_align ||
         !g->lo_stride || g->lo_stride % Q4BP_PAGE_BYTES ||
-        !split_matrix(g->gate_up, 2 * s.intermediate, s.hidden, superscale, &hi_end, &lo_end) ||
-        !split_matrix(g->down, s.hidden, s.intermediate, superscale, &hi_end, &lo_end) ||
+        !split_matrix(g->gate_up, 2 * s.intermediate, s.hidden, superscale, split_lo_bits(g, NO), &hi_end, &lo_end) ||
+        !split_matrix(g->down, s.hidden, s.intermediate, superscale, split_lo_bits(g, YES), &hi_end, &lo_end) ||
         hi_end > g->hi_record_bytes || g->hi_record_bytes > g->hi_stride ||
         lo_end > g->lo_blob_bytes || g->lo_blob_bytes > g->lo_stride ||
         (split->whole_expert_lru && split->high_offset != 0) ||
@@ -1107,19 +1118,15 @@ BOOL moe_stream_split_valid(M1MoE *moe, const moe_split_buffers *split) {
         return NO;
     const moe_shape s = moe->shape;
     const q4bp_geometry *g = split->geometry;
-    if (g->scale_format == Q4BP_SCALE_U8_SUPERSCALE ||
-        !((g->scale_format == Q4BP_SCALE_F16 && g->lo_bits == Q4BP_PLANE_BITS &&
-           g->expert_align == Q4BP_PAGE_BYTES) ||
-          (!g->scale_format && !g->lo_bits && !g->expert_align)))
-        return NO;
+    if (!split_f16_layout(g)) return NO;
     q4_u64 hi_end = 0, lo_end = 0;
     const q4_u32 high_slots = split->whole_expert_lru ? split->low_slots : s.experts;
     if (g->experts != s.experts || g->hidden != s.hidden || g->inter != s.intermediate ||
         g->group != Q4BP_GROUP_SIZE || g->plane_bits != Q4BP_PLANE_BITS ||
         !g->hi_stride || g->hi_stride % Q4BP_PAGE_BYTES ||
         !g->lo_stride || g->lo_stride % Q4BP_PAGE_BYTES ||
-        !split_matrix(g->gate_up, 2 * s.intermediate, s.hidden, NO, &hi_end, &lo_end) ||
-        !split_matrix(g->down, s.hidden, s.intermediate, NO, &hi_end, &lo_end) ||
+        !split_matrix(g->gate_up, 2 * s.intermediate, s.hidden, NO, split_lo_bits(g, NO), &hi_end, &lo_end) ||
+        !split_matrix(g->down, s.hidden, s.intermediate, NO, split_lo_bits(g, YES), &hi_end, &lo_end) ||
         hi_end > g->hi_record_bytes || g->hi_record_bytes > g->hi_stride ||
         lo_end > g->lo_blob_bytes || g->lo_blob_bytes > g->lo_stride ||
         (split->whole_expert_lru && split->high_offset != 0) ||

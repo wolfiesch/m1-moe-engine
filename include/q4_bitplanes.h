@@ -9,13 +9,23 @@
  * with Q4 codes and F16 scale and bias per 64-group. The sidecar never rewrites the base pack.
  * Each layer has a hi file (hi2 planes plus affine parameters) and a lo file (one lo read per expert).
  *
- * For base code c (even element = low nibble), both versions store hi2 = c >> 2. v1 stores lo2 = c & 3
+ * For base code c (even element = low nibble), v1 and v2 store hi2 = c >> 2. v1 stores lo2 = c & 3
  * and byte-identical F16 scale/bias. v2 stores lo1 = (c >> 1) & 1, U8 scales, I8 biases, and F16 row
  * superscales. Planes are LSB-first in element order: hi2/lo2 pack four codes per byte, lo1 packs eight.
  *
- * The v1 hit code is exact (4*hi2 + lo2). The v2 hit uses a lossy midpoint (4*hi2 + 2*lo1 + 0.5)
- * with scale_u8 * (scale_max / 255) and bias_i8 * (bias_max / 127). A miss in either version uses
- * the midpoint 4*hi2 + 1.5 with that version's affine parameters.
+ * v3 keeps v1's hi record layout and F16 metadata, and its down planes are v1's. Its gate_up planes hold
+ * a 3-bit code c3 fitted from the full-precision weights (decode c3 * s + b) in place of the base code:
+ * hi2 = c3 >> 1, lo1 = c3 & 1 packed as in v2, scale = s / 2 and bias = b - s / 4 rounded to F16.
+ *
+ * v4 mixes two record kinds by main layer: layers below q4bp_info.fit_layers hold v3 records, every later
+ * layer holds v1 records. The hi record layout is the same in both. The lo blob and its stride differ, so
+ * each layer has its own geometry (q4bp_layer_geometry) and the rules below apply per layer.
+ *
+ * The v1 hit code is exact (4*hi2 + lo2), as is the v3 down hit. The v2 hit uses a lossy midpoint
+ * (4*hi2 + 2*lo1 + 0.5) with scale_u8 * (scale_max / 255) and bias_i8 * (bias_max / 127). The v3 gate_up
+ * hit uses the same code (4*hi2 + 2*lo1 + 0.5) with its F16 scale and bias, which is the fitted weight.
+ * A miss in every version uses the midpoint 4*hi2 + 1.5 with that version's affine parameters; in v3
+ * gate_up that is the mean of the two weights the missing lo1 bit selects between.
  *
  * Ranges use byte units. Geometry offsets are relative to one expert's hi record or lo blob; in an
  * expert view they are absolute within the appropriate file. Expert e begins at first + e * stride.
@@ -36,8 +46,8 @@ typedef uint64_t q4bp_u64;
 #endif
 
 enum {
-    Q4BP_VERSION = 2,                  /* latest supported wire version */
-    Q4BP_PLANE_BITS = 2,               /* hi plane width in both versions */
+    Q4BP_VERSION = 4,                  /* latest supported wire version */
+    Q4BP_PLANE_BITS = 2,               /* hi plane width in every version */
     Q4BP_SCALE_F16 = 1,
     Q4BP_SCALE_U8_SUPERSCALE = 2,
     Q4BP_GROUP_SIZE = 64,
@@ -54,21 +64,23 @@ typedef struct { q4bp_u64 offset, bytes; } q4bp_range;   /* ABI-identical to q4_
 typedef struct {
     q4bp_u32 rows, cols;               /* logical q4 matrix [rows, cols] */
     q4bp_range hi;                     /* hi2 plane  [rows, cols/4] bytes */
-    q4bp_range scale, bias;            /* [rows, cols/64]: F16 in v1; U8 scale and I8 bias in v2 */
+    q4bp_range scale, bias;            /* [rows, cols/64]: F16 in v1 and v3; U8 scale and I8 bias in v2 */
     q4bp_range lo;                     /* packed lo plane in the lo blob / lo file */
-    q4bp_range scale_max, bias_max;    /* v2: F16 [rows] in the hi record; v1: both ranges zero */
+    q4bp_range scale_max, bias_max;    /* v2: F16 [rows] in the hi record; v1 and v3: both ranges zero */
 } q4bp_matrix;
 
-/* Identical for every expert of every layer. Layer-independent, relative offsets. */
+/* Identical for every expert of a layer, and for every layer except in v4 (q4bp_layer_geometry).
+ * Relative offsets. */
 typedef struct {
     q4bp_u32 experts, hidden, inter, group;
-    q4bp_u32 plane_bits, reserved0;                       /* plane_bits == 2 */
+    q4bp_u32 plane_bits, down_lo_bits;                    /* plane_bits == 2; down_lo_bits: v3 2, else 0 = lo_bits */
     q4bp_u64 hi_first, hi_stride, hi_record_bytes;        /* hi file: 16384, 983040, 983040 (real model) */
-    q4bp_u64 lo_first, lo_stride, lo_blob_bytes;          /* lo file: 16384, 786432, 786432 */
+    q4bp_u64 lo_first, lo_stride, lo_blob_bytes;          /* lo file: 16384, 786432, 786432 (v3: 524288) */
     q4bp_matrix gate_up, down;                            /* relative offsets; gu.lo = 0, down.lo = gu lo bytes */
     q4bp_u64 base_stride, base_blob_bytes;                /* base pack expert blob geometry (rebuild / verify) */
     q4bp_range base_q[2], base_scale[2], base_bias[2];    /* [0] = gate_up, [1] = down; relative to the base blob */
-    q4bp_u32 lo_bits, scale_format, expert_align;        /* v1: 2, F16, 16384; v2: 1, U8_SUPERSCALE, 256 or 16384 */
+    q4bp_u32 lo_bits, scale_format, expert_align;        /* v1: 2, F16, 16384; v2: 1, U8_SUPERSCALE, 256 or 16384; */
+                                                       /* v3: 1 (gate_up), F16, 16384 */
                                                        /* legacy static v1 initializers can leave these zero */
 } q4bp_geometry;
 
@@ -105,9 +117,14 @@ static inline q4bp_u32 q4bp_spread1(q4bp_u32 x) {
     return (x & 1u) | ((x & 2u) << 3) | ((x & 4u) << 6) | ((x & 8u) << 9);
 }
 
-/* Place four v2 hit code floors in the base nibble positions. The decoder adds 0.5 to each code. */
+/* Place four lo1 hit code floors in the base nibble positions. The decoder adds 0.5 to each code. */
 static inline q4bp_u32 q4bp_merge3(q4bp_u8 hi_byte, q4bp_u8 lo1_nibble) {
     return (q4bp_spread2(hi_byte) << 2) | (q4bp_spread1(lo1_nibble) << 1);
+}
+
+/* Lo plane width (2 or 1) of gate_up (down == 0) or down, from q4bp_geometry.lo_bits and .down_lo_bits. */
+static inline q4bp_u32 q4bp_matrix_lo_bits(q4bp_u32 lo_bits, q4bp_u32 down_lo_bits, q4bp_u32 down) {
+    return down && down_lo_bits ? down_lo_bits : lo_bits ? lo_bits : Q4BP_PLANE_BITS;
 }
 
 #undef Q4BP_ABI_ASSERT
@@ -143,7 +160,7 @@ typedef struct q4bp q4bp;
 enum {                                  /* values below 6 match PACKFMT_* */
     Q4BP_OK = 0, Q4BP_NOT_FOUND = 1, Q4BP_INVALID = 2, Q4BP_IO = 3, Q4BP_CHECKSUM = 4, Q4BP_NOMEM = 5,
     Q4BP_BASE_MISMATCH = 6,            /* sidecar is not derived from this exact base pack */
-    Q4BP_LOSSY = 7                     /* exact base rebuild is unavailable for v2 */
+    Q4BP_LOSSY = 7                     /* exact base rebuild is unavailable for v2 and v3 records */
 };
 
 typedef struct {
@@ -154,9 +171,9 @@ typedef struct {
     q4bp_u32 base_main_layers;          /* main layers the base pack holds (40 for the real model) */
     q4bp_u32 has_mtp;
     q4bp_u32 base_verified;             /* 1: q4bp_open was given the base pack and matched it */
-    q4bp_u32 reserved;
+    q4bp_u32 fit_layers;                /* v4: main layers below this hold v3 records, later ones v1; else 0 */
     q4bp_u64 key_count;                 /* layer_count * geometry.experts */
-    q4bp_geometry geometry;
+    q4bp_geometry geometry;             /* every layer; in v4 the layers below fit_layers */
 } q4bp_info;
 
 typedef struct {
@@ -186,6 +203,10 @@ typedef struct {
 int q4bp_open(const char *split_dir, const char *base_dir, q4bp **out, char *error, size_t error_size);
 void q4bp_close(q4bp *sc);
 const q4bp_info *q4bp_get_info(const q4bp *sc);                 /* valid until q4bp_close */
+/* Geometry of the layer at `slot`: &info.geometry, except for v4 layers at or past info.fit_layers, whose
+ * v1 records have v1's lo blob, lo stride and lo ranges. Both geometries share experts, hidden, inter, the
+ * whole hi layout and the base layout. NULL if slot is out of range; valid until q4bp_close. */
+const q4bp_geometry *q4bp_layer_geometry(const q4bp *sc, uint32_t slot);
 
 int q4bp_layer_slot(const q4bp *sc, uint32_t layer, bool mtp, uint32_t *slot);   /* NOT_FOUND if absent */
 int q4bp_layer(const q4bp *sc, uint32_t slot, q4bp_layer_view *out);
@@ -196,10 +217,11 @@ int q4bp_expert_by_key(const q4bp *sc, uint64_t key, q4bp_expert_view *out);
 int q4bp_key(const q4bp *sc, uint32_t layer, bool mtp, uint32_t expert, uint64_t *key);
 
 /* Bounded, pread-only checks; scratch <= 1 MiB. q4bp_verify_expert streams the hi record and lo blob and
- * checks hi_crc32 / lo_crc32 for either version. On v1, q4bp_rebuild_base_expert writes the exact base
- * blob (info.geometry.base_stride bytes, padding zero) into dst; q4bp_verify_roundtrip rebuilds it and
- * checks base_blob_crc32. On v2, both exact-rebuild APIs return Q4BP_LOSSY without reading payload or
- * modifying dst. */
+ * checks hi_crc32 / lo_crc32 for any version. Given a v1 geometry (every v1 layer, and through
+ * q4bp_layer_geometry the v4 layers at or past fit_layers), q4bp_rebuild_base_expert writes the exact base
+ * blob (geometry->base_stride bytes, padding zero) into dst; q4bp_verify_roundtrip rebuilds it and checks
+ * base_blob_crc32. Given a v2 or v3 geometry, both return Q4BP_LOSSY without reading payload or modifying
+ * dst. */
 int q4bp_verify_expert(const q4bp_expert_view *view);
 int q4bp_rebuild_base_expert(const q4bp_expert_view *view, const q4bp_geometry *geometry, void *dst, size_t dst_bytes);
 int q4bp_verify_roundtrip(const q4bp_expert_view *view, const q4bp_geometry *geometry);

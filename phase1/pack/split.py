@@ -3,14 +3,16 @@
 
     split.py convert --pack <base pack dir> --out <new dir> [--layers all|0,1,..] [--with-mtp]
                      [--experts 3,7,..] [--jobs N] [--min-free-gib G]
-                     [--scale-format f16|u8_superscale] [--lo-bits 2|1]
+                     [--scale-format f16|u8_superscale] [--lo-bits 2|1] [--gate-up-fit DIR [--fit-layers K]]
     split.py verify  --pack <base pack dir> --split <split dir> [--experts-per-layer N|all]
-                     [--seed S] [--base-sha256] [--report report.json]
+                     [--seed S] [--base-sha256] [--gate-up-fit DIR] [--report report.json]
 
 The base pack is only ever read (bounded `pread`s of one expert blob at a time); a split is a
 separate directory holding one hi2 + affine metadata file and one refinement file per layer.
 The default v1 stores exact lo2 and F16 metadata. Opt-in v2 stores lossy lo1 and row-scaled
-8-bit metadata. Both formats are deterministic and bound to the source base pack.
+8-bit metadata. Opt-in v3 replaces gate_up with a fitted 3-bit code and keeps v1 down. Opt-in v4
+holds v3 records in the main layers below --fit-layers and v1 records in the others.
+All versions are deterministic and bound to the source base pack.
 """
 from __future__ import annotations
 
@@ -37,9 +39,12 @@ import packfmt as fmt
 from packfmt import PackError, canonical, round_up
 
 FORMAT = 'm1moe-bitplanes'
-DEFAULT_VERSION, VERSION = 1, 2
+DEFAULT_VERSION, V2, VERSION, HYBRID = 1, 2, 3, 4
 F16, U8_SUPERSCALE = 'f16', 'u8_superscale'
-PROFILES = {DEFAULT_VERSION: (F16, 2), VERSION: (U8_SUPERSCALE, 1)}
+PROFILES = {DEFAULT_VERSION: (F16, 2), V2: (U8_SUPERSCALE, 1), VERSION: (F16, 1)}
+WIRE_VERSIONS = (*PROFILES, HYBRID)   # v4 has no profile of its own: each layer holds v3 or v1 records
+FIT_FORMAT, FIT_KIND, FIT_BITS = 'm1-subq4-store-v1', 'affine', 3
+FIT_PLANES = ('q', 's', 'b')
 MAGIC = b'M1MOEBP\0'
 KIND_HI, KIND_LO = 4, 5
 KIND_NAMES = {KIND_HI: 'hi', KIND_LO: 'lo'}
@@ -64,6 +69,19 @@ V2_DECODE_RULES = {
     'refined': 'w = (4 * hi2 + 2 * lo1 + 0.5) * scale + bias   (fp32; midpoint of the 2-code bin)',
     'hi_only': DECODE_RULES['hi_only'],
 }
+V3_BIT_ORDER = ('gate_up fitted code c3: hi2 = c3 >> 1, lo1 = c3 & 1; down uses base q4: hi2 = c >> 2, '
+                'lo2 = c & 3; planes packed LSB first in element order (four 2-bit or eight 1-bit elements per byte)')
+V3_DECODE_RULES = {
+    'refined': 'gate_up: w = (4 * hi2 + 2 * lo1 + 0.5) * scale + bias   (fp32)',
+    'exact': 'down: ' + DECODE_RULES['exact'],
+    'hi_only': DECODE_RULES['hi_only'],
+}
+V4_BIT_ORDER = f'main layers below fit_layers: {V3_BIT_ORDER}; other layers: {BIT_ORDER}'
+V4_DECODE_RULES = {
+    'refined': 'gate_up of main layers below fit_layers: w = (4 * hi2 + 2 * lo1 + 0.5) * scale + bias   (fp32)',
+    'exact': 'down, and gate_up of the other layers: ' + DECODE_RULES['exact'],
+    'hi_only': DECODE_RULES['hi_only'],
+}
 
 
 def _profile(version: int) -> tuple[str, int]:
@@ -73,8 +91,23 @@ def _profile(version: int) -> tuple[str, int]:
 
 
 def _planes(version: int) -> dict:
-    bit_order, decode = (BIT_ORDER, DECODE_RULES) if version == DEFAULT_VERSION else (V2_BIT_ORDER, V2_DECODE_RULES)
+    bit_order, decode = {
+        DEFAULT_VERSION: (BIT_ORDER, DECODE_RULES),
+        V2: (V2_BIT_ORDER, V2_DECODE_RULES),
+        VERSION: (V3_BIT_ORDER, V3_DECODE_RULES),
+        HYBRID: (V4_BIT_ORDER, V4_DECODE_RULES),
+    }[version]
     return {'bits': 2, 'bit_order': bit_order, 'decode': decode}
+
+
+def _head_version(version):
+    """The uniform wire version of a split's only record kind, or of the fitted layers of a v4 split."""
+    return VERSION if type(version) is int and version == HYBRID else version
+
+
+def layer_geometry(layer: int, geom: dict, tail: dict | None, fit_layers: int | None) -> dict:
+    """Geometry of one main layer's records: v4 keeps v1 records (`tail`) at and past `fit_layers`."""
+    return tail if fit_layers and layer >= fit_layers else geom
 
 # ---------------------------------------------------------------- bit-plane codec
 
@@ -113,12 +146,12 @@ def split_geometry(hidden: int, inter: int, experts: int, *, version: int = DEFA
             hi_off = round_up(hi_off, PLANE_ALIGN)
             entry[key] = [hi_off, nbytes]
             hi_off += nbytes
-        lo_bytes = rows * cols * lo_bits // 8
+        lo_bytes = rows * cols * (2 if version == VERSION and name == 'down' else lo_bits) // 8
         entry['lo'] = [lo_off, lo_bytes]
         lo_off += lo_bytes
         tensors[name] = entry
     hi_record, lo_blob = round_up(hi_off, PLANE_ALIGN), lo_off
-    expert_align = (PLANE_ALIGN if version == VERSION and experts * hi_record % PAGE == 0 else PAGE)
+    expert_align = PLANE_ALIGN if version == V2 and experts * hi_record % PAGE == 0 else PAGE
     hi_stride, lo_stride = round_up(hi_record, expert_align), round_up(lo_blob, PAGE)
     geom = {
         'plane_bits': 2, 'group': GROUP, 'hidden': hidden, 'inter': inter, 'experts': experts,
@@ -128,8 +161,10 @@ def split_geometry(hidden: int, inter: int, experts: int, *, version: int = DEFA
         'base': {'stride': base['stride'], 'blob_bytes': base['blob_bytes'],
                  'tensors': {n: {p: v for p, v in t['planes'].items()} for n, t in base['tensors'].items()}},
     }
-    if version == VERSION:
+    if version != DEFAULT_VERSION:
         geom.update(hi_bits=2, lo_bits=lo_bits, scale_format=scale_format, expert_align=expert_align)
+    if version == VERSION:
+        geom['down_lo_bits'] = 2
     return geom
 
 
@@ -151,15 +186,50 @@ def _compact_affine(source, rows: int, signed: bool, label: str) -> tuple[np.nda
     return codes.astype(np.int8 if signed else np.uint8).ravel().view(np.uint8), maxima.astype('<f2', copy=False).view(np.uint8)
 
 
-def split_blob(blob, geom: dict) -> tuple[bytes, bytes]:
-    """One base expert blob -> (hi record, lo refinement blob) in the supplied geometry."""
+def _write_fit_gate_up(hi, lo, t, fit) -> None:
+    q, s, b = fit
+    if np.any(q & 0x88):
+        raise PackError('gate_up fit contains a code above 7')
+    if not np.isfinite(s).all() or not np.isfinite(b).all():
+        raise PackError('gate_up fit contains non-finite F16 metadata')
+
+    def write_interleaved(buf, plane, values):
+        off, size = t[plane]
+        rows = buf[off:off + size].view(values.dtype).reshape(values.shape)
+        half = len(rows) // 2
+        rows[0::2], rows[1::2] = values[:half], values[half:]
+
+    # Doubling each nibble maps the fitted code to the inputs of the existing hi2 and lo1 tables.
+    words = np.ascontiguousarray(q).view('<u2') << 1
+    write_interleaved(hi, 'hi', HI_LUT[words])
+    nibbles = LO1_LUT[words]
+    write_interleaved(lo, 'lo', nibbles[:, ::2] | (nibbles[:, 1::2] << 4))
+
+    # Binary64 represents both operations on binary16 inputs exactly before the single F16 cast.
+    scale = s.astype(np.float64) * 0.5
+    with np.errstate(over='ignore'):
+        bias16 = (b - scale * 0.5).astype('<f2')
+    if not np.isfinite(bias16).all():
+        raise PackError('gate_up fit produces non-finite F16 bias')
+    write_interleaved(hi, 'scale', scale.astype('<f2'))
+    write_interleaved(hi, 'bias', bias16)
+
+
+def split_blob(blob, geom: dict, *, gate_up_fit=None) -> tuple[bytes, bytes]:
+    """One base expert blob and optional fitted gate_up planes -> (hi record, lo refinement blob)."""
     buf = np.frombuffer(blob, dtype=np.uint8)
     compact = geom.get('scale_format', F16) == U8_SUPERSCALE
+    fitted = geom.get('down_lo_bits') == 2
+    if fitted != (gate_up_fit is not None):
+        raise PackError('a fitted gate_up payload is required for v3 and not allowed for v1 or v2')
     if buf.size < geom['base']['blob_bytes']:
         raise PackError(f'expert blob is {buf.size} bytes, expected at least {geom["base"]["blob_bytes"]}')
     hi = np.zeros(geom['hi']['record_bytes'], dtype=np.uint8)
     lo = np.zeros(geom['lo']['blob_bytes'], dtype=np.uint8)
     for name, t in geom['tensors'].items():
+        if fitted and name == 'gate_up':
+            _write_fit_gate_up(hi, lo, t, gate_up_fit)
+            continue
         qoff, qn = geom['base']['tensors'][name]['q']
         words = buf[qoff:qoff + qn].view('<u2')
         ho, hn = t['hi']
@@ -187,7 +257,8 @@ def split_blob(blob, geom: dict) -> tuple[bytes, bytes]:
 def merge_blob(hi_record, lo_blob, geom: dict) -> bytes:
     """Rebuild the exact base blob (padding zero); only supported by lossless v1."""
     if geom.get('lo_bits', 2) != 2:
-        raise PackError('cannot rebuild an exact base blob from the lossy v2 split')
+        version = VERSION if geom.get('down_lo_bits') else V2
+        raise PackError(f'cannot rebuild an exact base blob from the lossy v{version} split')
     hi = np.frombuffer(hi_record, dtype=np.uint8)
     lo = np.frombuffer(lo_blob, dtype=np.uint8)
     if hi.size < geom['hi']['record_bytes'] or lo.size < geom['lo']['blob_bytes']:
@@ -209,7 +280,8 @@ def merge_blob(hi_record, lo_blob, geom: dict) -> bytes:
 # ---------------------------------------------------------------- file headers
 
 def make_header(kind: int, split_id: str, file_size: int, meta: dict, *, version: int = DEFAULT_VERSION) -> bytes:
-    _profile(version)
+    if type(version) is not int or version not in WIRE_VERSIONS:
+        raise PackError(f'unsupported split format version: {version!r}')
     blob = canonical(meta)
     if fmt.PREFIX.size + len(blob) > PAGE - 4:
         raise PackError('header metadata does not fit in the header page')
@@ -322,14 +394,18 @@ def parse_ints(text: str | None) -> list[int] | None:
 
 # ---------------------------------------------------------------- plan
 
-def plan_split(base: Base, layers=None, experts=None, mtp=None, *, version: int = DEFAULT_VERSION) -> dict:
-    """Which files and experts a split will hold, its honest scope and identity. Reads nothing."""
+def plan_split(base: Base, layers=None, experts=None, mtp=None, *, version: int = DEFAULT_VERSION,
+               gate_up_fit=None, fit_layers=None) -> dict:
+    """Which files and experts a split will hold, its honest scope and identity."""
+    fitted = version in (VERSION, HYBRID)
     if layers is None:
         main = list(range(base.main_layers))
         mtp = base.with_mtp if mtp is None else mtp
     else:
         main = sorted(set(layers))
         mtp = bool(mtp)
+    if fitted and mtp:
+        raise PackError('--gate-up-fit does not support MTP coverage; select main layers explicitly')
     if main and (main[0] < 0 or main[-1] >= base.main_layers):
         raise PackError(f'layers {main} are outside the base pack layers 0..{base.main_layers - 1}')
     if mtp and not base.with_mtp:
@@ -346,9 +422,24 @@ def plan_split(base: Base, layers=None, experts=None, mtp=None, *, version: int 
                  expert_ids=ids)
     scope, inventory = _scope_inventory(base, entries)
     geom = base.geom if type(version) is int and version == DEFAULT_VERSION else split_geometry(
-        base.hidden, base.inter, base.experts, version=version)
-    return {'entries': entries, 'scope': scope, 'geometry': geom, 'version': version,
-            'split_id': _split_id(base, version, scope, entries, geom), 'inventory': inventory}
+        base.hidden, base.inter, base.experts, version=_head_version(version))
+    plan = {'entries': entries, 'scope': scope, 'geometry': geom, 'version': version, 'inventory': inventory}
+    fit_binding = tail = None
+    if version == HYBRID:
+        if type(fit_layers) is not int or not 0 < fit_layers < base.main_layers:
+            raise PackError(f'--fit-layers must lie in 1..{base.main_layers - 1}; omit it to fit every layer (v3)')
+        tail = base.geom
+        plan.update(fit_layers=fit_layers, tail_geometry=tail)
+    elif fit_layers is not None:
+        raise PackError('--fit-layers requires --gate-up-fit')
+    if fitted:
+        if gate_up_fit is None:
+            raise PackError('v3 and v4 require --gate-up-fit')
+        store = FitStore(gate_up_fit, geom, [layer for layer in main if not tail or layer < fit_layers])
+        fit_binding, plan['fit_files'] = store.binding()
+        plan['gate_up_fit'] = fit_binding
+    plan['split_id'] = _split_id(base, version, scope, entries, geom, fit_binding, fit_layers, tail)
+    return plan
 
 
 def _scope_inventory(base: Base, entries: list[dict]) -> tuple[str, dict]:
@@ -363,18 +454,28 @@ def _scope_inventory(base: Base, entries: list[dict]) -> tuple[str, dict]:
         'experts_per_base_file': base.experts, 'complete_inventory': scope == 'all_layers'}
 
 
-def _split_id(base: Base, version: int, scope: str, entries: list[dict], geom: dict) -> str:
+def _split_id(base: Base, version: int, scope: str, entries: list[dict], geom: dict, fit_binding=None,
+              fit_layers=None, tail=None) -> str:
     identity = {'format': FORMAT, 'version': version, 'base_pack_id': base.pack_id,
                 'base_manifest_sha256': base.manifest_sha256, 'scope': scope, 'bit_order': _planes(version)['bit_order'],
                 'layers': [[e['layer'], e['mtp'], e['expert_ids']] for e in entries], 'geometry': geom}
+    if version in (VERSION, HYBRID):
+        identity['gate_up_fit'] = fit_binding
+    if version == HYBRID:
+        identity.update(fit_layers=fit_layers, tail_geometry=tail)
     return hashlib.sha256(canonical(identity)).hexdigest()[:32]
+
+
+def _plan_geometries(plan: dict) -> list[dict]:
+    """The record geometry of each planned entry, in entry order."""
+    return [layer_geometry(e['layer'], plan['geometry'], plan.get('tail_geometry'), plan.get('fit_layers'))
+            for e in plan['entries']]
 
 
 def planned_bytes(plan: dict) -> int:
     """Conservative disk guard: header pages plus present slot strides, without sparse holes."""
-    g, entries = plan['geometry'], plan['entries']
-    present = sum(len(e['expert_ids']) for e in entries)
-    return len(entries) * 2 * PAGE + present * (g['hi']['stride'] + g['lo']['stride'])
+    return sum(2 * PAGE + len(e['expert_ids']) * (g['hi']['stride'] + g['lo']['stride'])
+               for e, g in zip(plan['entries'], _plan_geometries(plan)))
 
 
 # ---------------------------------------------------------------- conversion (one layer per work unit)
@@ -385,6 +486,78 @@ def _file_sha256(path: str) -> str:
         while chunk := fh.read(HASH_CHUNK):
             h.update(chunk)
     return h.hexdigest()
+
+
+class FitStore:
+    """The phase2 store's on-disk contract, without a phase2 or torch dependency."""
+
+    def __init__(self, root, geom: dict, layers: list[int]):
+        self.root, self.layers = Path(root), layers
+        try:
+            meta = _load_json((self.root / 'meta.json').read_bytes())
+        except (PackError, OSError, ValueError) as exc:
+            raise PackError(f'--gate-up-fit {root}: cannot read meta.json: {exc}') from exc
+        if not isinstance(meta, dict) or meta.get('format') != FIT_FORMAT:
+            raise PackError(f'--gate-up-fit {root}: expected {FIT_FORMAT}')
+        if meta.get('kind') != FIT_KIND or type(meta.get('bits')) is not int or meta['bits'] != FIT_BITS:
+            raise PackError(f'--gate-up-fit {root}: expected kind affine and bits 3')
+        tensors = meta.get('tensors')
+        t = tensors.get('gate_up') if isinstance(tensors, dict) else None
+        gate_up = geom['tensors']['gate_up']
+        if (not isinstance(t, dict) or type(meta.get('experts')) is not int or meta['experts'] != geom['experts']
+                or type(t.get('rows')) is not int or t['rows'] != gate_up['rows']
+                or type(t.get('k')) is not int or t['k'] != gate_up['cols']):
+            raise PackError(f'--gate-up-fit {root}: gate_up shape or expert count differs from the base pack')
+        complete = meta.get('layers')
+        if not isinstance(complete, list) or any(type(layer) is not int for layer in complete):
+            raise PackError(f'--gate-up-fit {root}: meta.json layers must list completed layer indices')
+        missing = sorted(set(layers) - set(complete))
+        if missing:
+            raise PackError(f'--gate-up-fit {root}: missing completed layers {missing}')
+
+    def binding(self) -> tuple[dict, dict]:
+        """Bind the complete .npy files. Keep identities to ensure workers map those same files."""
+        binding = {'format': FIT_FORMAT, 'kind': FIT_KIND, 'bits': FIT_BITS, 'layers': {}}
+        layers = {}
+        for layer in self.layers:
+            paths = [self.root / f'layer_{layer:02d}.gate_up.{key}.npy' for key in FIT_PLANES]
+            try:
+                files = [(path, _fit_snapshot(path)) for path in paths]
+                binding['layers'][str(layer)] = {key: _file_sha256(path) for key, path in zip(FIT_PLANES, paths)}
+                _check_fit_files(files)
+            except OSError as exc:
+                raise PackError(f'--gate-up-fit layer {layer}: {exc}') from exc
+            layers[layer] = files
+        return binding, layers
+
+
+def _fit_snapshot(path: Path) -> tuple:
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _check_fit_files(files) -> None:
+    for path, snapshot in files:
+        if _fit_snapshot(path) != snapshot:
+            raise PackError(f'--gate-up-fit {path}: changed while in use')
+
+
+def _load_fit_planes(files, geom: dict) -> tuple:
+    _check_fit_files(files)
+    t = geom['tensors']['gate_up']
+    prefix = (geom['experts'], t['rows'])
+    planes = []
+    for (path, _), width, dtype in zip(files, (t['cols'] // 2, t['cols'] // GROUP, t['cols'] // GROUP),
+                                      (np.dtype('u1'), np.dtype('<f2'), np.dtype('<f2'))):
+        try:
+            plane = np.load(path, mmap_mode='r', allow_pickle=False)
+        except (OSError, ValueError, EOFError) as exc:
+            raise PackError(f'--gate-up-fit {path}: cannot map plane: {exc}') from exc
+        if not isinstance(plane, np.memmap) or plane.shape != (*prefix, width) or plane.dtype != dtype:
+            raise PackError(f'--gate-up-fit {path}: expected shape {(*prefix, width)} and dtype {dtype}')
+        planes.append(plane)
+    _check_fit_files(files)
+    return tuple(planes)
 
 
 def _layer_meta(task: dict, kind: int) -> dict:
@@ -399,7 +572,7 @@ def _layer_meta(task: dict, kind: int) -> dict:
                 hi_keys if kind == KIND_HI else ('lo',))} for n, t in g['tensors'].items()}}
     nbytes_key = 'record_bytes' if kind == KIND_HI else 'blob_bytes'
     meta[nbytes_key] = side[nbytes_key]
-    meta.update({k: g[k] for k in ('hi_bits', 'lo_bits', 'scale_format', 'expert_align') if k in g})
+    meta.update({k: g[k] for k in ('hi_bits', 'lo_bits', 'down_lo_bits', 'scale_format', 'expert_align') if k in g})
     return meta
 
 
@@ -416,6 +589,8 @@ def _convert_layer(task: dict) -> dict:
     fds = {}
     base_fd = -1
     try:
+        fit_files = task.get('fit_files')
+        fit = _load_fit_planes(fit_files, g) if fit_files is not None else None
         base_fd = os.open(task['base_path'], os.O_RDONLY)
         for key in ('hi', 'lo'):
             fds[key] = os.open(task[f'{key}_partial'], os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
@@ -430,10 +605,10 @@ def _convert_layer(task: dict) -> dict:
                 if zlib.crc32(blob) != crc_base[e]:
                     raise PackError(f'{task["base_file"]}: expert {e} blob does not match the base manifest checksum')
                 try:
-                    hi, lo = split_blob(blob, g)
+                    hi, lo = split_blob(blob, g, gate_up_fit=None if fit is None else tuple(p[e] for p in fit))
                 except PackError as exc:
                     raise PackError(f'{task["base_file"]}: expert {e}: {exc}') from exc
-                if version == DEFAULT_VERSION and zlib.crc32(merge_blob(hi, lo, g)) != crc_base[e]:
+                if g.get('lo_bits', 2) == 2 and zlib.crc32(merge_blob(hi, lo, g)) != crc_base[e]:
                     raise PackError(f'{task["base_file"]}: expert {e} does not round-trip byte-exactly')
                 _write_exact(fds['hi'], hi, g['hi']['first'] + e * g['hi']['stride'])
                 _write_exact(fds['lo'], lo, g['lo']['first'] + e * g['lo']['stride'])
@@ -441,6 +616,8 @@ def _convert_layer(task: dict) -> dict:
                 lo_crc.append(zlib.crc32(lo))
         os.close(base_fd)
         base_fd = -1
+        if fit_files is not None:
+            _check_fit_files(fit_files)
         for kind, key in ((KIND_HI, 'hi'), (KIND_LO, 'lo')):
             header = make_header(kind, task['split_id'], g[key]['file_bytes'], _layer_meta(task, kind), version=version)
             _write_exact(fds[key], header, 0)
@@ -472,18 +649,23 @@ def _fsync_dir(path: Path) -> None:
 
 
 def build_split(pack_dir, out_dir, layers=None, experts=None, mtp=None, jobs=1, min_free_gib=50.0,
-                log=lambda *_: None, *, scale_format=F16, lo_bits=2) -> dict:
+                log=lambda *_: None, *, scale_format=F16, lo_bits=2, gate_up_fit=None, fit_layers=None) -> dict:
     """Write a split sidecar of `pack_dir` into the new directory `out_dir`; returns its manifest."""
     if sys.byteorder != 'little':
         raise PackError('bit-plane split requires a little-endian host')
-    version = next((v for v, profile in PROFILES.items() if profile == (scale_format, lo_bits)), None)
-    if version is None or type(lo_bits) is not int:
-        raise PackError('supported split profiles are --scale-format f16 --lo-bits 2 (v1) or '
-                        '--scale-format u8_superscale --lo-bits 1 (v2)')
+    if gate_up_fit is not None:
+        if (scale_format, lo_bits) != (F16, 2) or type(lo_bits) is not int:
+            raise PackError('--gate-up-fit requires the default --scale-format f16 --lo-bits 2')
+        version = VERSION if fit_layers is None else HYBRID
+    else:
+        version = next((v for v in (DEFAULT_VERSION, V2) if PROFILES[v] == (scale_format, lo_bits)), None)
+        if version is None or type(lo_bits) is not int:
+            raise PackError('supported split profiles are --scale-format f16 --lo-bits 2 (v1) or '
+                            '--scale-format u8_superscale --lo-bits 1 (v2)')
     if type(jobs) is not int or jobs < 1 or not math.isfinite(min_free_gib) or min_free_gib < 0:
         raise PackError('jobs must be positive and min-free-gib must be finite and nonnegative')
     base = Base(pack_dir)
-    plan = plan_split(base, layers, experts, mtp, version=version)
+    plan = plan_split(base, layers, experts, mtp, version=version, gate_up_fit=gate_up_fit, fit_layers=fit_layers)
     out = Path(out_dir)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise PackError(f'{out} exists and is not empty; a split is written once into a fresh directory')
@@ -494,13 +676,15 @@ def build_split(pack_dir, out_dir, layers=None, experts=None, mtp=None, jobs=1, 
     for sub in ('hi', 'lo'):
         (out / sub).mkdir()
     t0 = time.time()
-    tasks = []
-    for e in plan['entries']:
+    tasks, geoms = [], _plan_geometries(plan)
+    for e, g in zip(plan['entries'], geoms):
         tasks.append({
-            **e, 'geometry': plan['geometry'], 'version': version, 'split_id': plan['split_id'], 'base_pack_id': base.pack_id,
+            **e, 'geometry': g, 'version': version, 'split_id': plan['split_id'], 'base_pack_id': base.pack_id,
             'base_path': str(base.path(e['mtp'], e['layer'])), 'base_crc32': base.files[(e['mtp'], e['layer'])]['blob_crc32'],
             **{f'{k}_final': str(out / e[f'{k}_file']) for k in ('hi', 'lo')},
             **{f'{k}_partial': str(out / (e[f'{k}_file'] + '.partial')) for k in ('hi', 'lo')}})
+        if g.get('down_lo_bits'):
+            tasks[-1]['fit_files'] = plan['fit_files'][e['layer']]
     if jobs > 1 and len(tasks) > 1:
         with ProcessPoolExecutor(max_workers=jobs) as pool:
             results = list(pool.map(_convert_layer, tasks))
@@ -508,9 +692,8 @@ def build_split(pack_dir, out_dir, layers=None, experts=None, mtp=None, jobs=1, 
         results = [_convert_layer(t) for t in tasks]
     for r in results:
         log(f'layer {"mtp" if r["mtp"] else ""}{r["layer"]} done')
-    g = plan['geometry']
     layers_doc, files_doc = [], {}
-    for e, r in zip(plan['entries'], results):
+    for e, g, r in zip(plan['entries'], geoms, results):
         bf = base.files[(e['mtp'], e['layer'])]
         layers_doc.append({
             'layer': e['layer'], 'mtp': e['mtp'], 'slot': e['slot'], 'hi_file': e['hi_file'], 'lo_file': e['lo_file'],
@@ -529,10 +712,11 @@ def build_split(pack_dir, out_dir, layers=None, experts=None, mtp=None, jobs=1, 
         'model': {'hidden': base.hidden, 'moe_intermediate': base.inter, 'experts': base.experts},
         'alignment': {'page': PAGE, 'plane': PLANE_ALIGN},
         'planes': _planes(version),
-        'geometry': g, 'files': files_doc, 'layers': layers_doc,
+        'geometry': plan['geometry'], 'files': files_doc, 'layers': layers_doc,
         'build': {'created': datetime.now(UTC).isoformat(timespec='seconds'), 'jobs': jobs,
                   'python': sys.version.split()[0], 'numpy': np.__version__, 'seconds': round(time.time() - t0, 2)},
     }
+    manifest.update({k: plan[k] for k in ('gate_up_fit', 'fit_layers', 'tail_geometry') if k in plan})
     tmp = out / (MANIFEST + '.partial')
     with open(tmp, 'wb') as fh:
         fh.write(canonical(manifest))
@@ -595,6 +779,75 @@ def _ref_v2_payload(hi: bytes, lo: bytes, base_blob: bytes, geom: dict) -> None:
                 raise PackError(f'{name}.{plane} codes differ from base metadata')
 
 
+def _ref_v3_down(hi: bytes, lo: bytes, base_blob: bytes, geom: dict) -> None:
+    t, base = geom['tensors']['down'], geom['base']['tensors']['down']
+    ho, hn = t['hi']
+    lo_o, ln = t['lo']
+    off, size = base['q']
+    if _ref_merge(hi[ho:ho + hn], lo[lo_o:lo_o + ln], t['rows'], t['cols']) != base_blob[off:off + size]:
+        raise PackError('down.q differs from base codes')
+    for name in ('scale', 'bias'):
+        off, size = base[name]
+        start, length = t[name]
+        if hi[start:start + length] != base_blob[off:off + size]:
+            raise PackError(f'down.{name} differs from base metadata')
+
+
+def _ref_v3_gate_up(hi: bytes, lo: bytes, geom: dict, fit) -> None:
+    q, s, b = fit
+    t = geom['tensors']['gate_up']
+    rows, cols = t['rows'], t['cols']
+    if np.any(q & 0x88):
+        raise PackError('gate_up fit contains a code above 7')
+    if not np.isfinite(s).all() or not np.isfinite(b).all():
+        raise PackError('gate_up fit contains non-finite F16 metadata')
+    # Map each checkpoint row back to the wire row with the inverse of the writer's interleave.
+    source_rows = np.arange(rows)
+    wire_rows = source_rows * 2 % rows + (source_rows >= rows // 2)
+    ho, hn = t['hi']
+    lo_o, ln = t['lo']
+    high = np.frombuffer(hi, dtype='u1', count=hn, offset=ho).reshape(rows, cols // 4)[wire_rows]
+    low = np.frombuffer(lo, dtype='u1', count=ln, offset=lo_o).reshape(rows, cols // 8)[wire_rows]
+    for j in range(8):
+        code = (q[:, j // 2::4] >> (4 * (j % 2))) & 7
+        if not np.array_equal((high[:, j // 4::2] >> (2 * (j % 4))) & 3, code >> 1):
+            raise PackError('gate_up.hi2 differs from fitted codes')
+        if not np.array_equal((low >> j) & 1, code & 1):
+            raise PackError('gate_up.lo1 differs from fitted codes')
+
+    # Inputs are integer multiples of 2^-24. Use 2^-26 units for the exact transformed values.
+    su, bu = ((a.astype(np.float64) * (1 << 24)).astype(np.int64) for a in (s, b))
+    for name, units, neg_zero in (('scale', 2 * su, np.signbit(s)),
+                                  ('bias', 4 * bu - su, np.signbit(b) & ~np.signbit(s))):
+        mag = np.abs(units)
+        # frexp gives the binade exactly; integer quotient/remainder rounds to its F16 spacing,
+        # floored at the subnormal spacing (4 of our units).
+        step = 1 << np.maximum(2, np.frexp(mag)[1] - 11).astype(np.int64)
+        whole, rest = np.divmod(mag, step)
+        whole += (2 * rest > step) | ((2 * rest == step) & ((whole & 1) != 0))
+        rounded = whole * step
+        if np.any(rounded > 65504 * (1 << 26)):
+            raise PackError(f'gate_up fit produces non-finite F16 {name}')
+        off, size = t[name]
+        got = np.frombuffer(hi, dtype='<f2', count=size // 2, offset=off).reshape(rows, -1)[wire_rows]
+        if (not np.array_equal(np.abs(got.astype(np.float64)) * (1 << 26), rounded)
+                or not np.array_equal(np.signbit(got), (units < 0) | ((units == 0) & neg_zero))):
+            raise PackError(f'gate_up.{name} differs from fitted metadata')
+
+
+def _fit_binding_matches(binding, entries: list[dict]) -> bool:
+    if (not isinstance(binding, dict) or set(binding) != {'format', 'kind', 'bits', 'layers'}
+            or binding['format'] != FIT_FORMAT or binding['kind'] != FIT_KIND
+            or type(binding['bits']) is not int or binding['bits'] != FIT_BITS):
+        return False
+    layers = binding['layers']
+    if not isinstance(layers, dict) or set(layers) != {str(e['layer']) for e in entries}:
+        return False
+    return all(isinstance(digests, dict) and set(digests) == set(FIT_PLANES)
+               and all(isinstance(digest, str) and len(digest) == 64
+                       and all(c in '0123456789abcdef' for c in digest) for digest in digests.values())
+               for digests in layers.values())
+
 def _hi_padding(geom: dict) -> list[slice]:
     ranges = sorted(v for t in geom['tensors'].values() for k, v in t.items() if k not in ('rows', 'cols', 'lo'))
     start, gaps = 0, []
@@ -626,7 +879,7 @@ def _read_exact(fd: int, n: int, off: int) -> bytes:
     return data
 
 
-def verify_split(pack_dir, split_dir, experts_per_layer='all', seed=0, base_sha256=False) -> Report:
+def verify_split(pack_dir, split_dir, experts_per_layer='all', seed=0, base_sha256=False, *, gate_up_fit=None) -> Report:
     try:
         sample = None if experts_per_layer == 'all' else int(experts_per_layer)
         if sample is not None and sample < 1:
@@ -650,15 +903,24 @@ def verify_split(pack_dir, split_dir, experts_per_layer='all', seed=0, base_sha2
         return rep
     problems = []
     version = m.get('format_version')
-    if m.get('format') != FORMAT or type(version) is not int or version not in PROFILES or m.get('complete') is not True:
+    if m.get('format') != FORMAT or type(version) is not int or version not in WIRE_VERSIONS or m.get('complete') is not True:
         problems.append('format/version/complete')
     if m.get('scope') not in SCOPES:
         problems.append(f'scope {m.get("scope")!r}')
+    fit_layers = m.get('fit_layers') if version == HYBRID else None
+    if version == HYBRID and (type(fit_layers) is not int or not 0 < fit_layers < base.main_layers):
+        problems.append(f'fit_layers {fit_layers!r}')
     if not rep.add('manifest', not problems, ', '.join(problems)):
         return rep
-    geom = base.geom if version == DEFAULT_VERSION else split_geometry(base.hidden, base.inter, base.experts, version=version)
+    fitted = version in (VERSION, HYBRID)
+    if gate_up_fit is not None and not fitted:
+        raise PackError('--gate-up-fit is only valid when verifying a v3 or v4 split')
+    geom = base.geom if version == DEFAULT_VERSION else split_geometry(
+        base.hidden, base.inter, base.experts, version=_head_version(version))
+    tail = base.geom if version == HYBRID else None
     model = {'hidden': base.hidden, 'moe_intermediate': base.inter, 'experts': base.experts}
     rep.add('geometry', canonical(m.get('geometry')) == canonical(geom) and canonical(m.get('model')) == canonical(model)
+            and canonical(m.get('tail_geometry')) == canonical(tail)
             and canonical(m.get('alignment')) == canonical({'page': PAGE, 'plane': PLANE_ALIGN})
             and canonical(m.get('planes')) == canonical(_planes(version)),
             'geometry, model, alignment and decode profile derived from the version and base pack')
@@ -672,6 +934,9 @@ def verify_split(pack_dir, split_dir, experts_per_layer='all', seed=0, base_sha2
             rep.add('manifest layers', False, f'invalid layer or mtp at slot {slot}')
             return rep
         key = (e['mtp'], e['layer'])
+        if fitted and e['mtp']:
+            rep.add('manifest layers', False, 'a fitted gate_up does not support MTP coverage')
+            return rep
         ids = e.get('expert_ids')
         stem = f'{"mtp" if key[0] else "layer"}_{key[1]:02d}.bin'
         if (key not in base.files or (keys and key <= keys[-1])
@@ -690,8 +955,28 @@ def verify_split(pack_dir, split_dir, experts_per_layer='all', seed=0, base_sha2
          'manifest_bytes': base.manifest_bytes, 'with_mtp': base.with_mtp, 'main_layers': base.main_layers,
          'experts_per_file': base.experts}
     rep.add('base binding', canonical(m.get('base')) == canonical(b), 'pack_id and base manifest sha256/crc32/size')
-    ident = _split_id(base, version, m['scope'], entries, geom)
-    rep.add('split_id', ident == m.get('split_id'), 'split_id re-derived from base identity, scope, expert ids, geometry')
+    fit_binding = m.get('gate_up_fit')
+    fit_files = {}
+    head = [e for e in entries if not tail or e['layer'] < fit_layers]
+    if fitted:
+        if not rep.add('fitted store binding', _fit_binding_matches(fit_binding, head),
+                       'manifest must bind each covered fitted layer to the three gate_up plane SHA-256 digests'):
+            return rep
+        if gate_up_fit is not None:
+            try:
+                store = FitStore(gate_up_fit, geom, [e['layer'] for e in head])
+                actual_binding, source_files = store.binding()
+                for layer, planes in actual_binding['layers'].items():
+                    for plane, digest in planes.items():
+                        if digest != fit_binding['layers'][layer][plane]:
+                            raise PackError(f'layer {layer} gate_up.{plane} SHA-256 differs from the manifest binding')
+                fit_files = source_files
+                rep.add('fitted store files', True, 'all covered gate_up plane files match the bound SHA-256 digests')
+            except (PackError, OSError) as exc:
+                rep.add('fitted store files', False, str(exc))
+    ident = _split_id(base, version, m['scope'], entries, geom, fit_binding, fit_layers, tail)
+    rep.add('split_id', ident == m.get('split_id'), 'split_id re-derived from base identity, scope, expert ids, geometry'
+            + (' and fitted store binding' if fitted else ''))
     expected_files = {f for e in entries for f in (e['hi_file'], e['lo_file'])}
     on_disk = {p.relative_to(split).as_posix() for p in split.rglob('*') if p.is_file()} - {MANIFEST}
     files = m.get('files')
@@ -701,13 +986,16 @@ def verify_split(pack_dir, split_dir, experts_per_layer='all', seed=0, base_sha2
         return rep
 
     rng = random.Random(seed)
-    bind_ok = hdr_ok = crc_ok = zero_ok = rt_ok = True
-    detail = {'bind': [], 'hdr': [], 'crc': [], 'zero': [], 'rt': []}
-    hi_gaps = _hi_padding(geom)
-    checked = 0
+    bind_ok = hdr_ok = crc_ok = zero_ok = rt_ok = src_ok = True
+    fit_problems = []
+    checked = exact_checked = fit_checked = 0
+    detail = {'bind': [], 'hdr': [], 'crc': [], 'zero': [], 'rt': [], 'src': []}
     for e in entries:
         key = (e['mtp'], e['layer'])
         name = f'{"mtp" if e["mtp"] else "layer"} {e["layer"]}'
+        g = layer_geometry(e['layer'], geom, tail, fit_layers)
+        exact = g.get('lo_bits', 2) == 2
+        hi_gaps = _hi_padding(g)
         try:
             bf = base.check_file(*key)
         except (PackError, OSError) as exc:
@@ -728,13 +1016,13 @@ def verify_split(pack_dir, split_dir, experts_per_layer='all', seed=0, base_sha2
                 rel = e[f'{k}_file']
                 fd = fds[k] = os.open(split / rel, os.O_RDONLY)
                 size_on_disk = os.fstat(fd).st_size
-                if size_on_disk != geom[k]['file_bytes'] or files[rel]['bytes'] != geom[k]['file_bytes']:
-                    raise PackError(f'{rel}: size {size_on_disk} != {geom[k]["file_bytes"]}')
+                if size_on_disk != g[k]['file_bytes'] or files[rel]['bytes'] != g[k]['file_bytes']:
+                    raise PackError(f'{rel}: size {size_on_disk} != {g[k]["file_bytes"]}')
                 if files[rel].get('kind') != k:
                     raise PackError(f'{rel}: wrong kind in the manifest')
                 meta, sid, size = parse_header(_read_exact(fd, PAGE, 0), MAGIC, kind, version=version)
-                task = {**e, 'geometry': geom, 'base_pack_id': base.pack_id, 'base_file': bf['file']}
-                if sid != ident or size != geom[k]['file_bytes'] or canonical(meta) != canonical(_layer_meta(task, kind)):
+                task = {**e, 'geometry': g, 'base_pack_id': base.pack_id, 'base_file': bf['file']}
+                if sid != ident or size != g[k]['file_bytes'] or canonical(meta) != canonical(_layer_meta(task, kind)):
                     raise PackError(f'{rel}: header does not match the manifest')
         except (PackError, OSError, KeyError, TypeError, ValueError) as exc:
             hdr_ok = False
@@ -742,6 +1030,13 @@ def verify_split(pack_dir, split_dir, experts_per_layer='all', seed=0, base_sha2
             for fd in fds.values():
                 os.close(fd)
             continue
+        layer_fit_files = fit_files.get(e['layer'])
+        fit = None
+        if layer_fit_files is not None:
+            try:
+                fit = _load_fit_planes(layer_fit_files, g)
+            except (PackError, OSError) as exc:
+                fit_problems.append(f'{name}: {exc}')
         try:
             present = e['expert_ids']
             if type(e.get('experts_present')) is not int or e['experts_present'] != len(present):
@@ -756,37 +1051,47 @@ def verify_split(pack_dir, split_dir, experts_per_layer='all', seed=0, base_sha2
                 rng.sample(range(len(present)), sample))
             for idx in pick:
                 x = present[idx]
-                hi = _read_exact(fds['hi'], geom['hi']['record_bytes'], PAGE + x * geom['hi']['stride'])
-                lo = _read_exact(fds['lo'], geom['lo']['blob_bytes'], PAGE + x * geom['lo']['stride'])
+                hi = _read_exact(fds['hi'], g['hi']['record_bytes'], PAGE + x * g['hi']['stride'])
+                lo = _read_exact(fds['lo'], g['lo']['blob_bytes'], PAGE + x * g['lo']['stride'])
                 checked += 1
                 if zlib.crc32(hi) != e['hi_crc32'][idx] or zlib.crc32(lo) != e['lo_crc32'][idx]:
                     crc_ok = False
                     detail['crc'].append(f'{name} expert {x}')
-                pads = (_read_exact(fds['hi'], geom['hi']['stride'] - geom['hi']['record_bytes'],
-                                    PAGE + x * geom['hi']['stride'] + geom['hi']['record_bytes']),
-                        _read_exact(fds['lo'], geom['lo']['stride'] - geom['lo']['blob_bytes'],
-                                    PAGE + x * geom['lo']['stride'] + geom['lo']['blob_bytes']))
-                if any(any(p) for p in pads) or any(any(hi[g]) for g in hi_gaps):
+                pads = (_read_exact(fds['hi'], g['hi']['stride'] - g['hi']['record_bytes'],
+                                    PAGE + x * g['hi']['stride'] + g['hi']['record_bytes']),
+                        _read_exact(fds['lo'], g['lo']['stride'] - g['lo']['blob_bytes'],
+                                    PAGE + x * g['lo']['stride'] + g['lo']['blob_bytes']))
+                if any(any(p) for p in pads) or any(any(hi[gap]) for gap in hi_gaps):
                     zero_ok = False
                     detail['zero'].append(f'{name} expert {x}: nonzero padding')
                 base_blob = _read_exact(fds['base'], base.base_stride, PAGE + x * base.base_stride)
-                if version == VERSION:
+                if not exact:
                     try:
                         if zlib.crc32(base_blob) != want_crc[idx]:
                             raise PackError('base blob does not match its manifest CRC32')
-                        _ref_v2_payload(hi, lo, base_blob, geom)
+                        if g['scale_format'] == U8_SUPERSCALE:
+                            _ref_v2_payload(hi, lo, base_blob, g)
+                        else:
+                            _ref_v3_down(hi, lo, base_blob, g)
                     except PackError as exc:
-                        rt_ok = False
-                        detail['rt'].append(f'{name} expert {x}: {exc}')
+                        src_ok = False
+                        detail['src'].append(f'{name} expert {x}: {exc}')
+                    if fit is not None:
+                        try:
+                            _ref_v3_gate_up(hi, lo, g, tuple(p[x] for p in fit))
+                            fit_checked += 1
+                        except PackError as exc:
+                            fit_problems.append(f'{name} expert {x}: {exc}')
                     continue
+                exact_checked += 1
                 rebuilt = bytearray(base.base_stride)
-                for tname, t in geom['tensors'].items():
-                    qoff, qn = geom['base']['tensors'][tname]['q']
+                for tname, t in g['tensors'].items():
+                    qoff, qn = g['base']['tensors'][tname]['q']
                     ho, hn = t['hi']
                     lo_o, ln = t['lo']
                     rebuilt[qoff:qoff + qn] = _ref_merge(hi[ho:ho + hn], lo[lo_o:lo_o + ln], t['rows'], t['cols'])
                     for plane in ('scale', 'bias'):
-                        so, sn = geom['base']['tensors'][tname][plane]
+                        so, sn = g['base']['tensors'][tname][plane]
                         rebuilt[so:so + sn] = hi[t[plane][0]:t[plane][0] + sn]
                 if rebuilt != base_blob or zlib.crc32(rebuilt) != want_crc[idx]:
                     rt_ok = False
@@ -795,7 +1100,7 @@ def verify_split(pack_dir, split_dir, experts_per_layer='all', seed=0, base_sha2
                 present_set = set(present)
                 holes = [x for x in range(base.experts) if x not in present_set]
                 for x in (holes if sample is None else rng.sample(holes, min(len(holes), 4))):
-                    for k, size in (('hi', geom['hi']['stride']), ('lo', geom['lo']['stride'])):
+                    for k, size in (('hi', g['hi']['stride']), ('lo', g['lo']['stride'])):
                         if any(_read_exact(fds[k], size, PAGE + x * size)):
                             zero_ok = False
                             detail['zero'].append(f'{name} absent expert {x}: nonzero {k} hole')
@@ -805,16 +1110,33 @@ def verify_split(pack_dir, split_dir, experts_per_layer='all', seed=0, base_sha2
         finally:
             for fd in fds.values():
                 os.close(fd)
+        if fit is not None:
+            try:
+                _check_fit_files(layer_fit_files)
+            except (PackError, OSError) as exc:
+                fit_problems.append(f'{name}: {exc}')
+    lossy_checked = checked - exact_checked
     rep.add('base files', bind_ok, '; '.join(detail['bind'][:5]) or 'size, header, pack_id and checksums of every covered base file')
     rep.add('split headers', hdr_ok, '; '.join(detail['hdr'][:5]) or 'size, header CRC, kind, split_id, geometry of every hi/lo file')
     rep.add('hi/lo checksums', crc_ok, '; '.join(detail['crc'][:5]) or f'{checked} expert hi records and lo blobs')
     rep.add('padding and holes zero', zero_ok, '; '.join(detail['zero'][:5]) or 'record gaps, slot padding and holes read as zero')
-    if version == DEFAULT_VERSION:
+    if version in (DEFAULT_VERSION, HYBRID):
         rep.add('byte-exact roundtrip', rt_ok, '; '.join(detail['rt'][:5]) or
-                f'{checked} experts rebuilt with an independent unpacker equal the base blob bytes and manifest crc32')
-    else:
-        rep.add('source-correct v2 payload', rt_ok, '; '.join(detail['rt'][:5]) or
+                f'{exact_checked} experts rebuilt with an independent unpacker equal the base blob bytes and manifest crc32')
+    if version == V2:
+        rep.add('source-correct v2 payload', src_ok, '; '.join(detail['src'][:5]) or
                 f'{checked} experts: hi2/lo1 bits, row maxima and quantized metadata verified against the base')
+    elif fitted:
+        rep.add('source-correct v3 down payload', src_ok, '; '.join(detail['src'][:5]) or
+                f'{lossy_checked} experts: down q, scale and bias bytes rebuilt and verified against the base')
+        if gate_up_fit is None:
+            rep.add('v3 gate_up source not checked', False,
+                    'gate_up payload was checked against its CRC32 only, not against its source; use --gate-up-fit',
+                    warn=True)
+        elif fit_files:
+            rep.add('source-correct v3 gate_up payload', not fit_problems and fit_checked == lossy_checked,
+                    '; '.join(fit_problems[:5]) or
+                    f'{fit_checked} of {lossy_checked} experts: gate_up planes verified against the fitted store')
     return rep
 
 
@@ -835,12 +1157,16 @@ def main(argv=None) -> int:
                    help='F16 v1 (default), or u8_superscale with --lo-bits 1 for lossy v2')
     c.add_argument('--lo-bits', type=int, choices=(2, 1), default=2,
                    help='2 for exact v1 (default), 1 for lossy v2')
+    c.add_argument('--gate-up-fit', metavar='DIR', help='use the affine 3-bit fitted store for v3 gate_up (no MTP)')
+    c.add_argument('--fit-layers', type=int, metavar='K',
+                   help='with --gate-up-fit: fit gate_up only on main layers below K and keep the others exact (v4)')
     v = sub.add_parser('verify', help='verify a split against its base pack')
     v.add_argument('--pack', required=True)
     v.add_argument('--split', required=True)
     v.add_argument('--experts-per-layer', default='all')
     v.add_argument('--seed', type=int, default=0)
     v.add_argument('--base-sha256', action='store_true', help='also re-hash every covered base file (reads it whole)')
+    v.add_argument('--gate-up-fit', metavar='DIR', help='check fitted gate_up payload (v3, v4) against its bound store')
     v.add_argument('--report')
     args = ap.parse_args(argv)
     try:
@@ -848,11 +1174,13 @@ def main(argv=None) -> int:
             layers = parse_ints(args.layers)
             m = build_split(args.pack, args.out, layers=layers, experts=parse_ints(args.experts),
                             mtp=True if args.with_mtp else None, jobs=args.jobs, min_free_gib=args.min_free_gib,
-                            log=lambda *a: print(*a, file=sys.stderr), scale_format=args.scale_format, lo_bits=args.lo_bits)
+                            log=lambda *a: print(*a, file=sys.stderr), scale_format=args.scale_format,
+                            lo_bits=args.lo_bits, gate_up_fit=args.gate_up_fit, fit_layers=args.fit_layers)
             print(f'split {m["split_id"]} scope={m["scope"]} files={len(m["files"])} '
                   f'bytes={sum(f["bytes"] for f in m["files"].values())}')
             return 0
-        rep = verify_split(args.pack, args.split, args.experts_per_layer, args.seed, args.base_sha256)
+        rep = verify_split(args.pack, args.split, args.experts_per_layer, args.seed, args.base_sha256,
+                           gate_up_fit=args.gate_up_fit)
         for chk in rep.checks:
             print(f'[{chk["status"]:4}] {chk["name"]}: {chk["detail"]}')
         if args.report:

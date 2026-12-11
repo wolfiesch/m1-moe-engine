@@ -83,14 +83,14 @@ static id<MTLBuffer> encode_compare(id<MTLCommandBuffer> cb, q4_bitcache_command
     assert(expected && bad);
     assert(pread(view.fd, expected.contents, expected.length, view.gate_up.q.offset) == (ssize_t)expected.length);
     *(uint32_t *)bad.contents = 0;
-    const q4bp_geometry *g = &q4_bitcache_get_format(cache)->geometry;
+    const q4bp_geometry *g = q4_bitcache_layer_geometry(cache, key.layer);
     uint64_t hi = key.expert * g->hi_stride + g->gate_up.hi.offset;
     assert(g->gate_up.lo.offset == 0 && g->gate_up.lo.bytes * 2 == expected.length);
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     assert(e);
     [e setComputePipelineState:pipe];
     [e setBuffer:q4_bitcache_ready_buffer(cmd) offset:key.layer * g->experts * sizeof(uint32_t) atIndex:0];
-    [e setBuffer:q4_bitcache_lo_buffer(cache) offset:0 atIndex:1];
+    [e setBuffer:q4_bitcache_lo_buffer_for_layer(cache, key.layer) offset:0 atIndex:1];
     [e setBuffer:q4_bitcache_hi_layer_buffer(cache, key.layer) offset:hi atIndex:2];
     [e setBuffer:expected offset:0 atIndex:3];
     [e setBuffer:bad offset:0 atIndex:4];
@@ -373,8 +373,120 @@ static void layer_lru_test(const char *base, const char *split, id<MTLDevice> de
     assert(!q4_bitcache_destroy(cache));
 }
 
+static void v4_hybrid_test(const char *base_dir, const char *v4_dir, packfmt *base, id<MTLDevice> dev) {
+    const uint64_t v3_lo = 524288, v1_lo = 786432;
+    /* 1. Split mode: two distinct lo pools (L0=v3 524288 B, L1=v1 786432 B). */
+    {
+        q4_bitcache_options o = {.slab = {
+            .mem_budget_bytes = 2 * 256 * high_stride + 2 * v3_lo + 2 * v1_lo + 2 * 1024 * 1024,
+            .resident_bytes = 65536, .state_bytes = 32768, .scratch_bytes = 16384,
+            .io_workers = 2, .gpu_pins = 4}, .commands = 2};
+        q4_bitcache *cache = NULL;
+        assert(!q4_bitcache_open(base_dir, v4_dir, dev, &o, &cache));
+        assert(q4_bitcache_get_format(cache)->fit_layers == 1);
+        assert(q4_bitcache_layer_geometry(cache, 0)->lo_blob_bytes == v3_lo);
+        assert(q4_bitcache_layer_geometry(cache, 1)->lo_blob_bytes == v1_lo);
+        assert(q4_bitcache_layer_pool(cache, 0) != q4_bitcache_layer_pool(cache, 1));
+        assert(q4_bitcache_pool_layers_for_layer(cache, 0) == 1);
+        assert(q4_bitcache_pool_layers_for_layer(cache, 1) == 1);
+        /* Single-buffer getters must refuse multi-pool caches. */
+        assert(q4_bitcache_hi_buffer(cache) == nil && q4_bitcache_lo_buffer(cache) == nil);
+        id<MTLBuffer> lo0 = q4_bitcache_lo_buffer_for_layer(cache, 0);
+        id<MTLBuffer> lo1 = q4_bitcache_lo_buffer_for_layer(cache, 1);
+        assert(lo0 != nil && lo1 != nil && lo0 != lo1);
+        const q4_bitcache_sizes s = q4_bitcache_get_sizes(cache);
+        assert(s.low.slots >= 4);
+        assert(s.low.reserved_bytes + s.low.metadata_bytes + s.low.slab_bytes <= o.slab.mem_budget_bytes);
+
+        q4_bitcache_command *cmd = NULL;
+        assert(!q4_bitcache_begin(cache, &cmd));
+        const q4_bitcache_key pair[] = {a, b}; /* a={0,21} v3, b={1,21} v1 */
+        assert(!q4_bitcache_freeze_exact(cmd, pair, 2));
+        const q4_bitcache_stats st = q4_bitcache_get_stats(cmd);
+        assert(st.queued == 2 && st.reads_completed == 2 && !st.read_failures);
+        assert(st.pread_bytes == v3_lo + v1_lo);
+        const uint32_t s0 = slot_for(cmd, a), s1 = slot_for(cmd, b);
+        assert(s0 < q4_bitcache_active_slots_for_layer(cache, 0));
+        assert(s1 < q4_bitcache_active_slots_for_layer(cache, 1));
+
+        /* Verify v3 head lo blob CRC directly from pool 0's buffer. */
+        q4bp *sc = NULL;
+        assert(q4bp_open(v4_dir, base_dir, &sc, NULL, 0) == Q4BP_OK);
+        q4bp_expert_view v0;
+        assert(q4bp_expert(sc, 0, 21, &v0) == Q4BP_OK);
+        assert(v0.lo_blob.bytes == v3_lo);
+        assert(crc32_z(0, (const unsigned char *)lo0.contents + (size_t)s0 * v3_lo, v3_lo) == v0.lo_crc32);
+        q4bp_close(sc);
+
+        /* Verify v1 tail GPU parity against base pack using pool 1's buffer. */
+        id<MTLCommandQueue> queue = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        assert(!q4_bitcache_encode_wait(cb, cmd));
+        id<MTLBuffer> bad = encode_compare(cb, cmd, cache, base, b);
+        assert(!q4_bitcache_submit(cb, cmd, NULL));
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && *(const uint32_t *)bad.contents == 0);
+        q4_bitcache_wait_retired(cmd);
+        q4_bitcache_release(cmd);
+        assert(!q4_bitcache_destroy(cache));
+    }
+
+    /* 2. Whole-expert LRU + pressure_adapt resize + reclaim + per-pool E2BIG. */
+    {
+        q4_bitcache_options o = {.slab = {
+            .mem_budget_bytes = 2 * (v3_lo + high_stride) + 2 * (v1_lo + high_stride) + 2 * 1024 * 1024,
+            .io_workers = 2, .gpu_pins = 4, .pressure_adapt = true},
+            .commands = 2, .whole_expert_lru = true};
+        q4_bitcache *cache = NULL;
+        assert(!q4_bitcache_open(base_dir, v4_dir, dev, &o, &cache));
+        assert(q4_bitcache_hi_buffer(cache) == nil && q4_bitcache_lo_buffer(cache) == nil);
+        id<MTLBuffer> hi0 = q4_bitcache_hi_buffer_for_layer(cache, 0);
+        id<MTLBuffer> hi1 = q4_bitcache_hi_buffer_for_layer(cache, 1);
+        assert(hi0 != nil && hi1 != nil && hi0 != hi1);
+        const q4_bitcache_sizes s = q4_bitcache_get_sizes(cache);
+        assert(s.low.slots >= 4);
+        assert(s.low.reserved_bytes + s.low.metadata_bytes + s.low.slab_bytes <= o.slab.mem_budget_bytes);
+
+        q4_bitcache_command *cmd = NULL;
+        assert(!q4_bitcache_begin(cache, &cmd));
+        const q4_bitcache_key four[] = {a, c, b, d};
+        assert(!q4_bitcache_freeze_exact(cmd, four, 4));
+        const q4_bitcache_stats st = q4_bitcache_get_stats(cmd);
+        assert(st.pread_bytes == 2 * (v3_lo + high_stride) + 2 * (v1_lo + high_stride));
+        q4_bitcache_release(cmd);
+
+        /* Shrink to 2 slots (1 per pool), check per-pool E2BIG, reclaim, then regrow. */
+        q4_slab_resize_report rep = {0};
+        assert(!q4_bitcache_resize(cache, 2, &rep));
+        assert(rep.to_slots == 2);
+        assert(q4_bitcache_active_slots_for_layer(cache, 0) == 1);
+        assert(q4_bitcache_active_slots_for_layer(cache, 1) == 1);
+        q4_slab_capacity_stats cs = {0};
+        q4_bitcache_capacity_stats(cache, &cs);
+        assert(cs.active_slots == 2 && cs.capacity_slots == s.low.slots);
+
+        assert(!q4_bitcache_begin(cache, &cmd));
+        const q4_bitcache_key two_head[] = {a, c};
+        assert(q4_bitcache_freeze_exact(cmd, two_head, 2) == E2BIG);
+        const q4_bitcache_key one_each[] = {a, b};
+        assert(!q4_bitcache_freeze_exact(cmd, one_each, 2));
+        q4_bitcache_release(cmd);
+        /* Out-of-range layer keys must fail cleanly with ENOENT before touching the v4 pool map. */
+        assert(!q4_bitcache_begin(cache, &cmd));
+        const q4_bitcache_key oob = {99, 0};
+        assert(q4_bitcache_prefetch(cmd, &oob, 1) == ENOENT);
+        q4_bitcache_release(cmd);
+        assert(q4_bitcache_prefetch_whole(cache, &oob, 1, &oob, 1) == ENOENT);
+
+        (void)q4_bitcache_reclaim(cache, false, NULL);
+        assert(!q4_bitcache_resize(cache, s.low.slots, &rep));
+        assert(rep.to_slots == s.low.slots);
+        assert(!q4_bitcache_destroy(cache));
+    }
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    assert(argc == 3 || argc == 4);
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         assert(dev);
@@ -385,8 +497,9 @@ int main(int argc, char **argv) {
         layer_lru_test(argv[1], argv[2], dev);   /* before the tests that damage the staged planes */
         deferred_high_crc_test(argv[1], argv[2], dev);
         failure_test(argv[1], argv[2], dev);
+        if (argc == 4) v4_hybrid_test(argv[1], argv[3], base, dev);
         packfmt_close(base);
-        printf("bitcache: budget, exact split GPU parity, multi-layer snapshots, per-layer LRU, and payload integrity checks passed on %s\n",
+        printf("bitcache: budget, exact split GPU parity, multi-layer snapshots, per-layer LRU, payload integrity, and v4 hybrid two-pool checks passed on %s\n",
                dev.name.UTF8String);
     }
     return 0;
