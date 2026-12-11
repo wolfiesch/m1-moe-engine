@@ -543,12 +543,12 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
     id<MTLBuffer> b_scores = sc ? sc->scores : s->scores;
     id<MTLBuffer> b_selected = sc ? sc->selected : s->selected;
     id<MTLBuffer> b_gated = sc ? sc->gated : s->gated;
-    const q4_dense_affine_source wide[] = {{a->weights, w.q_gate}, {a->weights, w.o}};
+    const q4_dense_affine_source wide[] = {{a->weights, w.q_gate}, {a->weights, w.o}, {a->weights, w.k}, {a->weights, w.v}};
     // Query indexing is dispatched only for the sparse suffix of this tile.
-    if ((gemm ? ![gemm encodeExpand:e sources:wide count:2]
+    if ((gemm ? ![gemm encodeExpand:e sources:wide count:4]
               : !encode_project(e, a, dense, w.q_gate, input, input_offset, b_q_gate, 0, tokens)) ||
-        !encode_project(e, a, dense, w.k, input, input_offset, s->k, kv_offset, tokens) ||
-        !encode_project(e, a, dense, w.v, input, input_offset, s->v, kv_offset, tokens) ||
+        (!gemm && (!encode_project(e, a, dense, w.k, input, input_offset, s->k, kv_offset, tokens) ||
+                   !encode_project(e, a, dense, w.v, input, input_offset, s->v, kv_offset, tokens))) ||
         !encode_project(e, a, dense, a->index_k, input, input_offset, b_raw, 0, tokens) ||
         (sparse_rows && !encode_project(e, a, sparse_rows >= 4 ? dense : NULL, a->index_q, input,
                                       input_offset + (NSUInteger)dense_rows * c.hidden * sizeof(float),
@@ -558,8 +558,13 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
     }
     if (gemm) {
         [owned endEncoding];
-        const BOOL multiplied = [gemm encodeMultiply:command slot:0 input:input inputOffset:input_offset
-                                              output:b_q_gate outputOffset:0 tokens:tokens];
+        const BOOL multiplied =
+            [gemm encodeMultiply:command slot:0 input:input inputOffset:input_offset
+                          output:b_q_gate outputOffset:0 tokens:tokens] &&
+            [gemm encodeMultiply:command slot:2 input:input inputOffset:input_offset
+                          output:s->k outputOffset:kv_offset tokens:tokens] &&
+            [gemm encodeMultiply:command slot:3 input:input inputOffset:input_offset
+                          output:s->v outputOffset:kv_offset tokens:tokens];
         e = owned = multiplied ? [command computeCommandEncoder] : nil;
         if (!e) return qsa_error(error, @"Could not encode sparse-attention dense query projection");
     }
