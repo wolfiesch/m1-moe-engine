@@ -414,22 +414,39 @@ kernel void qsa_attend_d256(device const float *q_gate [[buffer(0)]],
     gated[q_row + tid] = (num / den) * gate;
 }
 
-// Dense rows of wide prefill tiles attend through two batched GEMMs per KV head. S = Q K^T is
-// written to `scores` as [head][row][stride]; this kernel turns each row into the causal softmax
-// of S / sqrt(head_dim) in place (zero for keys the row cannot see), one threadgroup per
-// (row, head). Needs stride <= 3072 and head_dim == 256.
+// Rows of wide prefill tiles attend through two batched GEMMs per KV head. S = Q K^T is written
+// to `scores` as [head][row][stride] over every key up to the tile end; this kernel turns each
+// row into the softmax of S / sqrt(head_dim) in place, one threadgroup per (row, head). A dense
+// row (t < b.dense_rows) sees every earlier key; a sparse row sees only the keys of its selected
+// blocks plus the unfinished tail, and every other key gets probability zero. Needs
+// stride <= 3072, head_dim == 256 and compress_ratio == 4 (one float4 of keys per block).
 kernel void qsa_dense_softmax(device float *scores [[buffer(0)]],
                               constant qsa_batch &b [[buffer(1)]],
-                              constant uint &stride [[buffer(2)]],
+                              constant uint2 &geometry [[buffer(2)]],
+                              device const uint *selected [[buffer(3)]],
+                              constant q4_sparse_attn_config &c [[buffer(4)]],
                               uint2 cell [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]],
                               uint sg [[simdgroup_index_in_threadgroup]],
                               uint lane [[thread_index_in_simdgroup]]) {
-    constexpr uint kThreads = 256u, kSimds = 8u, kVec = 3u;
+    constexpr uint kThreads = 256u, kSimds = 8u, kVec = 3u, kSetWords = 24u;
     threadgroup float red[kSimds];
-    const uint t = cell.x, h = cell.y;
-    device float4 *row = reinterpret_cast<device float4 *>(scores + (size_t(h) * b.dense_rows + t) * stride);
-    const uint visible = b.first + t + 1u, vec = stride / 4u;
+    threadgroup atomic_uint chosen[kSetWords];
+    const uint t = cell.x, h = cell.y, stride = geometry.x, rows = geometry.y;
+    device float4 *row = reinterpret_cast<device float4 *>(scores + (size_t(h) * rows + t) * stride);
+    const uint visible = b.first + t + 1u, vec = stride / 4u, complete = visible / 4u;
+    const bool sparse = t >= b.dense_rows;
+    if (sparse) {
+        const uint budget = c.token_budget / c.compress_ratio;
+        device const uint *blocks = selected + size_t(t - b.dense_rows) * budget;
+        if (tid < kSetWords) atomic_store_explicit(&chosen[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < budget; i += kThreads) {
+            const uint block = blocks[i];
+            atomic_fetch_or_explicit(&chosen[block >> 5], 1u << (block & 31u), memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     float4 x[kVec];
     float peak = -INFINITY;
     #pragma unroll
@@ -439,8 +456,11 @@ kernel void qsa_dense_softmax(device float *scores [[buffer(0)]],
         if (idx < vec) {
             const float4 raw = row[idx];
             const uint key = idx * 4u;
-            s = float4(key + 0u < visible ? raw.x * 0.0625f : -INFINITY, key + 1u < visible ? raw.y * 0.0625f : -INFINITY,
-                       key + 2u < visible ? raw.z * 0.0625f : -INFINITY, key + 3u < visible ? raw.w * 0.0625f : -INFINITY);
+            const bool skip = sparse && idx < complete &&
+                              !((atomic_load_explicit(&chosen[idx >> 5], memory_order_relaxed) >> (idx & 31u)) & 1u);
+            if (!skip)
+                s = float4(key + 0u < visible ? raw.x * 0.0625f : -INFINITY, key + 1u < visible ? raw.y * 0.0625f : -INFINITY,
+                           key + 2u < visible ? raw.z * 0.0625f : -INFINITY, key + 3u < visible ? raw.w * 0.0625f : -INFINITY);
         }
         x[i] = s;
         peak = max(peak, max(max(s.x, s.y), max(s.z, s.w)));
