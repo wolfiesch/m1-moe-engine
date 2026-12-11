@@ -55,6 +55,12 @@ enum { Q4_NATIVE_TRANSACTION_MAX = Q4_SPARSE_ATTN_SPECULATION_MAX };
  * rollback encodes state restoration on the original queue; replay can be
  * encoded after it in the same command buffer. Commit encodes no GPU work. */
 - (BOOL)rollback:(id<MTLCommandBuffer>)command error:(NSError * _Nullable * _Nullable)error;
+/* Restore live DeltaNet + sparse-attention state from the active rollback
+ * snapshot and immediately start a new speculative branch on the same command
+ * buffer, reusing the already-captured DeltaNet snapshot without re-copying it. */
+- (BOOL)restartFromSnapshotOnCommand:(id<MTLCommandBuffer>)command tokens:(uint32_t)width
+                            capacity:(uint32_t)capacity prefixSnapshots:(BOOL)prefixSnapshots
+                               error:(NSError * _Nullable * _Nullable)error;
 - (BOOL)commit:(NSError * _Nullable * _Nullable)error;
 
 /* On failed/discarded append or before reset with a transaction still in

@@ -347,6 +347,48 @@ static BOOL encodable(id<MTLCommandBuffer> command, id<MTLDevice> device) {
     return [self restoreOn:command keep:0 error:error];
 }
 
+- (BOOL)restartFromSnapshotOnCommand:(id<MTLCommandBuffer>)command tokens:(uint32_t)width
+                            capacity:(uint32_t)capacity prefixSnapshots:(BOOL)prefixSnapshots
+                               error:(NSError **)error {
+    if (_phase != Active) return reject(error, @"No active native speculative branch to restart");
+    if (!width || width > Q4_NATIVE_TRANSACTION_MAX || width > capacity ||
+        !encodable(command, _device) || command.commandQueue != _command.commandQueue)
+        return reject(error, @"Invalid transaction width, capacity, or command buffer for fused restart");
+    if (![self completedCommand:error]) return NO;
+    for (unsigned layer = 0; layer < LayerCount; ++layer) {
+        q4_layer_frame f = {0};
+        if (![_layers prepareFrame:&f layer:layer tokens:width capacity:capacity error:error]) return NO;
+    }
+    const BOOL capturePrefix = prefixSnapshots && width > 1;
+    if (capturePrefix && ![self allocatePrefix:_prefixRowBytes width:width error:error]) return NO;
+    if (![self copyDeltaOn:command restoring:YES error:error]) {
+        [self invalidate];
+        return NO;
+    }
+    for (unsigned i = 0; i < SparseCount; ++i) {
+        if (!q4_sparse_attn_speculation_rollback(_sparse[i], command, error)) {
+            [self invalidate];
+            return NO;
+        }
+        _reservations &= ~(1u << i);
+        const BOOL ok = capturePrefix ? q4_sparse_attn_speculation_begin_prefix(_sparse[i], command, width, error)
+                                      : q4_sparse_attn_speculation_begin(_sparse[i], command, width, error);
+        if (!ok) {
+            [self invalidate];
+            return NO;
+        }
+        _reservations |= 1u << i;
+    }
+    _prefixSeal = nil;
+    _capturePrefix = capturePrefix;
+    _width = width;
+    _prefixBound = 0;
+    _badPrefixBinding = NO;
+    _command = command;
+    _phase = Active;
+    return YES;
+}
+
 - (BOOL)restorePrefix:(uint32_t)keep command:(id<MTLCommandBuffer>)command error:(NSError **)error {
     if (_phase != Active || !_capturePrefix || !_prefixSeal || _badPrefixBinding || !keep || keep >= _width)
         return reject(error, @"Partial restore requires a sealed native branch and 0 < keep < width");

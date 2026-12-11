@@ -19,6 +19,11 @@ HOOKS = {
         ('        out[v->emitted++] = next;\n', '        dflash2_timing_ready(prog->generated + v->emitted);\n'),
         ('        prog.generated += v.emitted;\n', '        if (!causal) dflash2_timing_ready(prog.generated);\n'),
     ),
+    'src/runtime/self_spec_decode.m': (
+        ('    stats->prefill_s = now_s() - t0;\n', '    dflash2_timing_ready(1);\n'),
+        ('            out[n++] = tok;\n', '            dflash2_timing_ready(n);\n'),
+        ('            n += v.emitted;\n', '            dflash2_timing_ready((uint64_t)n);\n'),
+    ),
 }
 
 

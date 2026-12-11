@@ -372,9 +372,10 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     q4_bitcache_command *_pinCmd;
     q4_bitcache_command *_draftPrefCmds[Q4_SPARSE_ATTN_SPECULATION_MAX];
     uint32_t _pinFirstLayer, _pinLayerCount, _draftPrefCount;
-    BOOL _inSelfSpecDraft;
+    BOOL _inSelfSpecDraft, _draftBeginPending;
     uint32_t _draftSavedCursor, _draftMaxK, _draftStepsUsed, _draftSavedLastTileCount;
     id<MTLBuffer> _draftSavedLastRow;
+    q4_bitcache_command *_draftSnapshot;
     /* Whole-expert prefetch (opt-in via options.wholePrefetch). */
     q4_decoder_whole_prefetch _wp;
     q4_layer_lookahead _lookahead[Q4_WHOLE_PREFETCH_MAX_DEPTH];
@@ -471,8 +472,8 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     }
     if ((seedFile && (!split || !seedFile[0])) ||
         (options.heavyExact && options.expertMode != Q4DecoderExpertSplitResearchMidpoint) ||
-        (options.enableSelfSpecDraft && !exact)) {
-        reject(error,@"Low-plane seed requires split mode; heavy exact requires research; self-spec draft requires split-exact"); return nil;
+        (options.enableSelfSpecDraft && (!exact || options.finalTailMMA))) {
+        reject(error,@"Low-plane seed requires split mode; heavy exact requires research; self-spec draft requires split-exact without final-tail MMA"); return nil;
     }
     if (split && !validate_sidecar(path,splitPath,exact || options.heavyExact,error)) return nil;
     char why[512] = {0};
@@ -577,7 +578,8 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
             if (!_pressure) return nil;
         }
         if (!exact || options.enableSelfSpecDraft) {
-            _calibratedMidpoint = !exact && !options.legacyMidpointGain && f->geometry.scale_format == Q4BP_SCALE_F16 &&
+            _calibratedMidpoint = (!exact || options.enableSelfSpecDraft) && !options.legacyMidpointGain &&
+                f->geometry.scale_format == Q4BP_SCALE_F16 &&
                 !memcmp(f->base_pack_id,calibrated_midpoint_pack_id,sizeof calibrated_midpoint_pack_id);
             _highPresent = [device newBufferWithLength:_cacheSize.layers*ExpertCount*sizeof(uint32_t)
                                                options:MTLResourceStorageModeShared];
@@ -616,6 +618,7 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
 }
 - (void)dealloc {
     [self releaseDraftPrefetchCommands];
+    q4_bitcache_release(_draftSnapshot); _draftSnapshot = NULL;
     _pressure = nil; /* cancels the memory-pressure source before the cache it resizes goes away */
     q4_bitcache_release(_pinCmd); _pinCmd = NULL;
     q4_bitcache_release(_prediction); _prediction = NULL;
@@ -742,7 +745,14 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
 - (void)flushPressure { [_pressure flush]; }
 - (NSDictionary *)pressureReport { return [_pressure report]; }
 - (BOOL)usesCalibratedMidpointGain { return _calibratedMidpoint; }
-- (uint32_t)prefillTileLimit { return _tileLimit; }
+- (BOOL)selfSpecDraftEnabled {
+    return _options.expertMode == Q4DecoderExpertSplitExact && _options.enableSelfSpecDraft;
+}
+- (BOOL)selfSpecInMemoryDraft { return _options.selfSpecInMemoryDraft; }
+- (void)setSelfSpecInMemoryDraft:(BOOL)enabled {
+    if (!_inSelfSpecDraft) _options.selfSpecInMemoryDraft = enabled;
+}
+- (uint32_t)prefillTileLimit { return _tileLimit ?: _configuredTileLimit; }
 - (BOOL)streamPrefillEligible {
     return _options.expertMode == Q4DecoderExpertSplitExact && _options.forceExactSplit &&
            !_options.noStreamPrefill && !_xtrace;
@@ -913,7 +923,9 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
 - (BOOL)resetWithCapacity:(uint32_t)capacity error:(NSError **)error {
     _capacity = 0;
     _inSelfSpecDraft = NO;
+    _draftBeginPending = NO;
     _draftStepsUsed = 0;
+    q4_bitcache_release(_draftSnapshot); _draftSnapshot = NULL;
     [self releaseDraftPrefetchCommands];
     q4_bitcache_release(_prediction); _prediction = NULL;
     _trace = (q4_decoder_route_trace){0};
@@ -1033,7 +1045,8 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     const BOOL research = draftMode || (_options.expertMode != Q4DecoderExpertSplitExact);
     const uint32_t slot = _cacheSlots[layer];
     const NSUInteger offset = (NSUInteger)slot*_cacheSize.experts_per_layer*sizeof(uint32_t);
-    const float draftGain = _options.selfSpecDraftMidpointGain > 0.0f ? _options.selfSpecDraftMidpointGain : 1.0f;
+    const float draftGain = _options.selfSpecDraftMidpointGain > 0.0f ? _options.selfSpecDraftMidpointGain
+        : (_calibratedMidpoint ? q4bp_qwen4_hi2_miss_gain(layer) : 1.0f);
     /* Whole-expert mode addresses one slab-wide high buffer by slot; split mode maps one buffer per layer. */
     return (moe_split_buffers){
         .high = _options.wholeExpertLRU ? q4_bitcache_hi_buffer(_cache) : q4_bitcache_hi_layer_buffer(_cache, slot),
@@ -2495,6 +2508,7 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
         !maxK || maxK > Q4_SPARSE_ATTN_SPECULATION_MAX || maxK > _capacity - _cursor)
         return reject(error,@"Cannot begin self-speculation draft");
     [self releaseDraftPrefetchCommands];
+    q4_bitcache_release(_draftSnapshot); _draftSnapshot = NULL;
     q4_bitcache_release(_prediction); _prediction = NULL;
     if (!_txn) _txn = [[Q4NativeTransaction alloc] initWithLayers:_layers device:_device];
     if (!_txn) return reject(error,@"Could not allocate target transaction");
@@ -2502,20 +2516,8 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
     if (!_draftSavedLastRow) _draftSavedLastRow = [_device newBufferWithLength:rowBytes options:MTLResourceStorageModePrivate];
     if (!_draftSavedLastRow || !_lastBuffer || !_lastTileCount)
         return reject(error,@"Could not checkpoint last hidden row for draft");
-    id<MTLCommandBuffer> cb = [_queue commandBuffer];
-    if (!cb) return reject(error,@"Could not create self-spec draft begin command buffer");
-    if (![_txn begin:cb tokens:maxK capacity:_capacity prefixSnapshots:NO error:error]) return NO;
-    if (![_edges beginDraftSpeculationOnCommand:cb error:error]) { [_txn invalidate]; return NO; }
-    id<MTLBlitCommandEncoder> blit = cb.blitCommandEncoder;
-    if (!blit) { [_txn invalidate]; return reject(error,@"Could not save last hidden row for draft"); }
-    [blit copyFromBuffer:_lastBuffer sourceOffset:(NSUInteger)(_lastTileCount - 1) * rowBytes
-                toBuffer:_draftSavedLastRow destinationOffset:0 size:rowBytes];
-    [blit endEncoding];
-    step_encode_timing timing = [self beginEncodeTiming];
-    if (![self finishCommand:cb snapshot:NULL deferred:nil timing:timing error:error]) {
-        [_txn invalidate]; _capacity = 0; return NO;
-    }
     _inSelfSpecDraft = YES;
+    _draftBeginPending = YES;
     _draftSavedCursor = _cursor;
     _draftMaxK = maxK;
     _draftStepsUsed = 0;
@@ -2528,25 +2530,66 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
     if (!_inSelfSpecDraft || _draftStepsUsed >= _draftMaxK || !outID || !_capacity || _cursor >= _capacity)
         return reject(error,@"Invalid self-speculation draft step state");
     if (![self cacheHealthy:error]) return NO;
-    Q4EdgeChunk *chunk = [_edges beginChunkWithTokenIDs:&inputID count:1 validMask:NULL
-                                           deferredRows:_options.deferredEngram error:error];
-    if (!chunk) return NO;
     const BOOL previousBatch = q4_affine_set_batch_enabled(_options.batchedAffine);
     const q4_affine_b1_scope b1 = {_b1Affine, _profileEnabled ? &_profile.b1_affine_dispatches : NULL};
     const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope(_b1Affine ? &b1 : NULL);
-    q4_bitcache_command *snapshot = NULL;
+    const hc_b1_fusion_scope fusion = {
+        .pipeline={_b1HC[HC_B1_DOWN_INJECT_RANK],_b1HC[HC_B1_UP_MIX],_b1HC[HC_B1_COMBINE_NORM]},
+        .dispatches=_profileEnabled ? _profile.b1_hc_fusion_dispatches : NULL};
+    const hc_b1_fusion_scope *previousHC = hc_set_b1_fusion_scope(_options.b1HCFusions ? &fusion : NULL);
+    Q4EdgeChunk *chunk = nil;
+    const BOOL reuseSnapshot = (_options.selfSpecDraftPrefetchLayers == 0);
+    q4_bitcache_command *stepSnapshot = NULL;
     @try {
-        int status = q4_bitcache_begin(_cache, &snapshot);
-        if (!status) {
-            if (_options.selfSpecInMemoryDraft) status = q4_bitcache_freeze(snapshot, 0, _layerCount);
-            else status = q4_bitcache_freeze(snapshot, _pinFirstLayer, _pinLayerCount);
+        q4_bitcache_command *activeSnapshot = NULL;
+        BOOL needEncodeWait = YES;
+        if (reuseSnapshot) {
+            if (!_draftSnapshot) {
+                int status = q4_bitcache_begin(_cache, &_draftSnapshot);
+                if (!status) {
+                    if (_options.selfSpecInMemoryDraft) status = q4_bitcache_freeze(_draftSnapshot, 0, _layerCount);
+                    else status = q4_bitcache_freeze(_draftSnapshot, _pinFirstLayer, _pinLayerCount);
+                }
+                if (status) {
+                    q4_bitcache_release(_draftSnapshot); _draftSnapshot = NULL;
+                    return cache_error(error,@"Freezing draft pinned/in-memory layers",status);
+                }
+            } else {
+                needEncodeWait = NO; /* Step 0 waited for ready_value and completed synchronously on the serial queue. */
+            }
+            activeSnapshot = _draftSnapshot;
+        } else {
+            int status = q4_bitcache_begin(_cache, &stepSnapshot);
+            if (!status) {
+                if (_options.selfSpecInMemoryDraft) status = q4_bitcache_freeze(stepSnapshot, 0, _layerCount);
+                else status = q4_bitcache_freeze(stepSnapshot, _pinFirstLayer, _pinLayerCount);
+            }
+            if (status) return cache_error(error,@"Freezing draft pinned/in-memory layers",status);
+            activeSnapshot = stepSnapshot;
         }
-        if (status) return cache_error(error,@"Freezing draft pinned/in-memory layers",status);
         step_encode_timing timing = [self beginEncodeTiming];
         id<MTLCommandBuffer> cb = [_queue commandBuffer];
         if (!cb) return reject(error,@"Could not create draft step command buffer");
-        status = q4_bitcache_encode_wait(cb, snapshot);
-        if (status) return cache_error(error,@"Binding draft readiness",status);
+        if (_draftBeginPending) {
+            const NSUInteger rowBytes = (NSUInteger)_edges.hiddenSize * 4 * sizeof(float);
+            if (![_txn begin:cb tokens:_draftMaxK capacity:_capacity prefixSnapshots:NO error:error]) return NO;
+            if (![_edges beginDraftSpeculationOnCommand:cb error:error]) { [_txn invalidate]; _capacity = 0; return NO; }
+            id<MTLBlitCommandEncoder> blit = cb.blitCommandEncoder;
+            if (!blit) { [_txn invalidate]; _capacity = 0; return reject(error,@"Could not save last hidden row for draft"); }
+            [blit copyFromBuffer:_lastBuffer sourceOffset:(NSUInteger)(_draftSavedLastTileCount - 1) * rowBytes
+                        toBuffer:_draftSavedLastRow destinationOffset:0 size:rowBytes];
+            [blit endEncoding];
+        }
+        chunk = [_edges beginChunkWithTokenIDs:&inputID count:1 validMask:NULL
+                                  deferredRows:_options.deferredEngram error:error];
+        if (!chunk) {
+            if (_draftBeginPending) { [_txn invalidate]; _capacity = 0; _inSelfSpecDraft = NO; _draftBeginPending = NO; }
+            return NO;
+        }
+        if (needEncodeWait) {
+            const int status = q4_bitcache_encode_wait(cb, activeSnapshot);
+            if (status) return cache_error(error,@"Binding draft readiness",status);
+        }
         if (![self beginTile:chunk command:cb transaction:NO checkpoint:NO
                     deferred:_options.deferredEngram prefix:NO timing:&timing error:error]) return NO;
         const hc_tile tile = {1, _edges.hiddenSize, _edges.rmsEpsilon};
@@ -2557,7 +2600,7 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
             if (![self prepareLayer:layer chunk:chunk command:cb model:&model frame:&frame residual:&cur
                          plePending:NULL timing:&timing error:error]) return NO;
             q4_layer_gpu_range range = [self range:Q4_DECODE_RANGE_LAYER0 + layer timing:&timing];
-            moe_split_buffers split = [self splitAtLayer:layer ready:q4_bitcache_ready_buffer(snapshot) draftMode:YES];
+            moe_split_buffers split = [self splitAtLayer:layer ready:q4_bitcache_ready_buffer(activeSnapshot) draftMode:YES];
             if (!q4_layer_encode_mode(cb, &model, &frame, tile, _cursor, whole(_residual[cur]), whole(_residual[cur ^ 1]),
                                       (hc_slice){0}, &split, NO, range, error))
                 return NO;
@@ -2565,14 +2608,21 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
         }
         tile_result result = {.residual = cur};
         if (![self encodeHead:cb tokens:1 logits:NO greedy:YES verify:NO result:&result timing:&timing error:error]) return NO;
-        if (![self finishCommand:cb snapshot:snapshot deferred:_options.deferredEngram ? chunk : nil
-                          timing:timing error:error]) return NO;
+        if (![self finishCommand:cb snapshot:reuseSnapshot ? NULL : stepSnapshot
+                        deferred:_options.deferredEngram ? chunk : nil
+                          timing:timing error:error]) {
+            if (_draftBeginPending) { [_txn invalidate]; _capacity = 0; _inSelfSpecDraft = NO; _draftBeginPending = NO; }
+            return NO;
+        }
+        _draftBeginPending = NO;
         BOOL guarded = NO;
-        if (![self inspectSplit:snapshot tokens:1 recovery:NO draftMode:YES guarded:&guarded error:error] || guarded)
+        if (![self inspectSplit:activeSnapshot tokens:1 recovery:NO draftMode:YES guarded:&guarded error:error] || guarded)
             return reject(error,@"Draft forward triggered unexpected guard");
-        q4_bitcache_wait_retired(snapshot);
-        q4_bitcache_release(snapshot);
-        snapshot = NULL;
+        if (stepSnapshot) {
+            q4_bitcache_wait_retired(stepSnapshot);
+            q4_bitcache_release(stepSnapshot);
+            stepSnapshot = NULL;
+        }
         if (![_edges finishChunk:chunk success:YES error:error]) return NO;
         chunk = nil;
         *outID = *(const uint32_t *)result.output.greedy.contents;
@@ -2605,15 +2655,28 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
         }
         return YES;
     } @finally {
-        if (snapshot) { q4_bitcache_wait_retired(snapshot); q4_bitcache_release(snapshot); }
+        if (stepSnapshot) { q4_bitcache_wait_retired(stepSnapshot); q4_bitcache_release(stepSnapshot); }
+        hc_set_b1_fusion_scope(previousHC);
         q4_affine_set_batch_enabled(previousBatch);
         q4_affine_set_b1_scope(previousB1);
-        if (chunk) [_edges finishChunk:chunk success:NO error:NULL];
+        if (chunk) {
+            [_edges finishChunk:chunk success:NO error:NULL];
+            if (_draftBeginPending) {
+                [_txn invalidate]; _capacity = 0; _inSelfSpecDraft = NO; _draftBeginPending = NO;
+            }
+        }
     }
 }
 
 - (BOOL)selfSpecDraftRollback:(NSError **)error {
     if (!_inSelfSpecDraft) return reject(error,@"No active self-speculation draft to roll back");
+    q4_bitcache_release(_draftSnapshot); _draftSnapshot = NULL;
+    if (_draftBeginPending) {
+        _inSelfSpecDraft = NO;
+        _draftBeginPending = NO;
+        _draftStepsUsed = 0;
+        return YES;
+    }
     step_encode_timing timing = [self beginEncodeTiming];
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
     if (!cb) return reject(error,@"Could not create self-spec rollback command buffer");
@@ -2631,22 +2694,102 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
     return YES;
 }
 
+- (BOOL)finishSelfSpecEventRecovery:(id<MTLCommandBuffer>)cb routerEvent:(id<MTLSharedEvent>)routerEvent
+                           lowEvent:(id<MTLSharedEvent>)lowEvent first:(unsigned)first end:(unsigned)end
+                               work:(id<MTLBuffer> const *)work tokens:(uint32_t)n
+                          lookahead:(uint32_t)lookahead enqueue:(void (^)(unsigned))enqueueLayer
+                              stats:(q4_selfspec_verify_stats *)vstats
+                             timing:(step_encode_timing)timing error:(NSError **)error {
+    if (timing.start) _profile.cpu_encode_ns += [self profileClock]-timing.start-(_profile.ple_join_ns-timing.prior_ple_ns);
+    const NSUInteger rowBytes = _cacheSize.experts_per_layer * sizeof(uint32_t);
+    q4_bitcache_command *pins = NULL;
+    BOOL staged = YES;
+    [cb commit];
+    @try {
+        for (unsigned layer = first; layer < end; ++layer) {
+            const uint64_t begin = [self profileClock], value = layer + 1;
+            BOOL arrived = NO;
+            for (unsigned attempt = 0; attempt < 80 && cb.status < MTLCommandBufferStatusCompleted; ++attempt)
+                if ((arrived = [routerEvent waitUntilSignaledValue:value timeoutMS:25])) break;
+            const uint64_t publishedFrom = [self profileClock];
+            if (begin) {
+                ++_profile.exact_route_waits;
+                _profile.exact_route_wait_ns += publishedFrom - begin;
+            }
+            if (!arrived) {
+                staged = reject(error, cb.error.localizedDescription ?: @"Timed out waiting for the exact router event");
+                break;
+            }
+            if (enqueueLayer && lookahead && layer + lookahead < _layerCount) enqueueLayer(layer + lookahead);
+            q4_bitcache_release(pins); pins = NULL;
+            const uint64_t syncT0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (![self sealRecoveryLayer:layer work:work[layer] tokens:n snapshot:&pins error:error]) {
+                staged = NO;
+                break;
+            }
+            const uint64_t syncT1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (vstats) {
+                vstats->sync_miss_wait_ns += syncT1 - syncT0;
+                const q4_bitcache_stats st = q4_bitcache_get_stats(pins);
+                vstats->sync_miss_pread_calls += st.pread_calls;
+                vstats->sync_miss_pread_bytes += st.pread_bytes;
+                vstats->sync_miss_promoted += st.promoted;
+            }
+            const NSUInteger offset = _cacheSlots[layer] * rowBytes;
+            id<MTLBuffer> frozen = q4_bitcache_ready_buffer(pins);
+            memcpy((uint8_t *)_exactReady.contents + offset, (const uint8_t *)frozen.contents + offset, rowBytes);
+            lowEvent.signaledValue = value;
+            if (publishedFrom) {
+                ++_profile.exact_recovery_layer_steps;
+                _profile.exact_low_publication_ns += [self profileClock] - publishedFrom;
+            }
+        }
+    } @finally {
+        if (lowEvent.signaledValue < end) lowEvent.signaledValue = end;
+        const uint64_t waiting = [self profileClock];
+        [cb waitUntilCompleted];
+        q4_bitcache_release(pins);
+        if (waiting) {
+            ++_profile.exact_recovery_buffers;
+            ++_profile.command_buffers;
+            ++_profile.gpu_host_waits;
+            _profile.gpu_host_wait_ns += [self profileClock] - waiting;
+            if (cb.status == MTLCommandBufferStatusCompleted) [self collectGPU:cb ranges:timing.ranges];
+        }
+    }
+    return staged && (cb.status == MTLCommandBufferStatusCompleted ||
+        reject(error, cb.error.localizedDescription ?: @"Metal event-gated self-spec verify did not complete"));
+}
+
 - (BOOL)selfSpecVerifyInputs:(const uint32_t *)ids count:(uint32_t)n argmax:(uint32_t *)rows
             draftKeysByLayer:(const q4_bitcache_key *)keys stride:(uint32_t)stride
                       counts:(const uint32_t *)counts lookahead:(uint32_t)lookahead
                        stats:(q4_selfspec_verify_stats *)vstats error:(NSError **)error {
     if (vstats) *vstats = (q4_selfspec_verify_stats){0};
-    if (!_cursor || !_capacity || _pending || _inSelfSpecDraft || !rows || !ids ||
-        !n || n > Q4_SPARSE_ATTN_SPECULATION_MAX || n > _tileLimit || n > _capacity - _cursor)
+    const BOOL fusedFromDraft = _inSelfSpecDraft && !_draftBeginPending;
+    if (_inSelfSpecDraft && _draftBeginPending) {
+        q4_bitcache_release(_draftSnapshot); _draftSnapshot = NULL;
+        _inSelfSpecDraft = NO;
+        _draftBeginPending = NO;
+        _draftStepsUsed = 0;
+    }
+    const uint32_t effectiveCursor = fusedFromDraft ? _draftSavedCursor : _cursor;
+    if (!effectiveCursor || !_capacity || _pending || !rows || !ids ||
+        !n || n > Q4_SPARSE_ATTN_SPECULATION_MAX || n > _tileLimit || n > _capacity - effectiveCursor)
         return reject(error,@"Verify requires a committed prefix and room for 1-8 inputs");
     if (![self cacheHealthy:error]) return NO;
+    q4_bitcache_release(_draftSnapshot); _draftSnapshot = NULL;
     q4_bitcache_release(_prediction); _prediction = NULL;
     _trace.verdicts = NULL; _trace.committed = NO;
-    Q4EdgeChunk *chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL deferredRows:NO error:error];
-    if (!chunk) return NO;
+
     const BOOL previousBatch = q4_affine_set_batch_enabled(_options.batchedAffine);
     const q4_affine_b1_scope b1 = {_b1Affine, _profileEnabled ? &_profile.b1_affine_dispatches : NULL};
     const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope(n == 1 && _b1Affine ? &b1 : NULL);
+    const hc_b1_fusion_scope fusion = {
+        .pipeline={_b1HC[HC_B1_DOWN_INJECT_RANK],_b1HC[HC_B1_UP_MIX],_b1HC[HC_B1_COMBINE_NORM]},
+        .dispatches=_profileEnabled ? _profile.b1_hc_fusion_dispatches : NULL};
+    const hc_b1_fusion_scope *previousHC = hc_set_b1_fusion_scope(n == 1 && _options.b1HCFusions ? &fusion : NULL);
+    Q4EdgeChunk *chunk = nil;
     q4_bitcache_command *snapshot = NULL;
     q4_bitcache_command *prefCmd[Q4_DECODER_LAYERS] = {0};
     q4_bitcache_command **prefPtr = prefCmd;
@@ -2662,21 +2805,118 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
             if (vstats) vstats->draft_routes_submitted += cnt;
         }
     };
+    const uint32_t widths = _options.exactRecoveryCBWidthMask ?: Q4_DECODER_EXACT_EVENT_WIDTH_MASK;
+    const unsigned segment = n < Q4_DECODER_EXACT_EVENT_WIDTH_COUNT && (widths & (1u << n)) ?
+        _options.exactRecoveryCBLayers : 0;
+    id<MTLSharedEvent> routerEvent = nil, lowEvent = nil;
+    id<MTLBuffer> routeWork[Q4_DECODER_LAYERS];
+    unsigned segmentFirst = 0;
     @try {
+        if (segment) {
+            routerEvent = [_device newSharedEvent];
+            lowEvent = [_device newSharedEvent];
+            if (!routerEvent || !lowEvent) return reject(error,@"Could not create exact recovery events");
+            memset(_exactReady.contents, 0xff, _exactReady.length);
+        }
         const uint32_t initLa = doPrefetch ? MIN(lookahead, _layerCount) : 0;
         for (unsigned l = 0; l < initLa; ++l) enqueueLayer(l);
         step_encode_timing timing = [self beginEncodeTiming];
         id<MTLCommandBuffer> cb = [_queue commandBuffer];
         if (!cb) return reject(error,@"Could not create self-spec verify command buffer");
         const BOOL prefix = _options.prefixCommit && n > 1;
-        if (![self beginTile:chunk command:cb transaction:YES checkpoint:YES
-                    deferred:NO prefix:prefix timing:&timing error:error]) return NO;
+        const BOOL deferred = _options.deferredEngram;
+        if (fusedFromDraft) {
+            if (![_edges rollbackDraftSpeculationOnCommand:cb error:error]) {
+                [_txn invalidate]; _capacity = 0; _inSelfSpecDraft = NO; _draftStepsUsed = 0;
+                return NO;
+            }
+            _cursor = _draftSavedCursor;
+            _lastBuffer = _draftSavedLastRow;
+            _lastTileCount = 1;
+            _inSelfSpecDraft = NO;
+            _draftStepsUsed = 0;
+        }
+        chunk = [_edges beginChunkWithTokenIDs:ids count:n validMask:NULL deferredRows:deferred error:error];
+        if (!chunk) {
+            if (fusedFromDraft) { [_txn invalidate]; _capacity = 0; }
+            return NO;
+        }
+        if (fusedFromDraft) {
+            if (![_txn restartFromSnapshotOnCommand:cb tokens:n capacity:_capacity prefixSnapshots:prefix error:error]) {
+                [_txn invalidate]; _capacity = 0;
+                return NO;
+            }
+        }
+        if (![self beginTile:chunk command:cb transaction:!fusedFromDraft checkpoint:YES
+                    deferred:deferred prefix:prefix timing:&timing error:error]) return NO;
+        if (_profileEnabled) ++_profile.exact_recovery_tiles;
+        BOOL plePending = deferred;
         const hc_tile tile = {n, _edges.hiddenSize, _edges.rmsEpsilon};
         unsigned cur = 0;
+        if (segment) {
+            for (unsigned layer = 0; layer < _layerCount; ++layer) {
+                q4_layer_model model;
+                q4_layer_frame frame = {0};
+                if (![self prepareLayer:layer chunk:chunk command:cb model:&model frame:&frame residual:&cur
+                             plePending:&plePending timing:&timing error:error]) return NO;
+                if (prefix) [_txn bindPrefixFrame:&frame layer:layer];
+                const unsigned rangeID = Q4_DECODE_RANGE_LAYER0 + layer;
+                q4_layer_gpu_range range = [self range:rangeID timing:&timing];
+                q4_layer_gpu_range routerRange = range;
+                routerRange.end = MTLCounterDontSample;
+                if (!q4_layer_encode_router(cb, &model, &frame, tile, _cursor, whole(_residual[cur]),
+                                            (hc_slice){0}, routerRange, error)) return NO;
+                routeWork[layer] = frame.moe_work;
+                [cb encodeSignalEvent:routerEvent value:layer + 1];
+                [cb encodeWaitForEvent:lowEvent value:layer + 1];
+                moe_split_buffers split = [self splitAtLayer:layer ready:_exactReady draftMode:NO];
+                split.policy = MOE_SPLIT_BOUNDED_BOTTOM;
+                split.high_present = nil;
+                split.high_present_offset = 0;
+                range.start = MTLCounterDontSample;
+                if (!q4_layer_encode_routed(cb, &model, &frame, tile, whole(_residual[cur ^ 1]),
+                                            &split, _options.batchedMoE, range, error)) return NO;
+                if (layer + 1 != _layerCount && layer + 1 - segmentFirst == segment) {
+                    if (![self finishSelfSpecEventRecovery:cb routerEvent:routerEvent lowEvent:lowEvent
+                                                     first:segmentFirst end:layer + 1 work:routeWork tokens:n
+                                                 lookahead:doPrefetch ? lookahead : 0
+                                                   enqueue:doPrefetch ? enqueueLayer : nil
+                                                     stats:vstats timing:timing error:error]) return NO;
+                    segmentFirst = layer + 1;
+                    timing = [self beginEncodeTiming];
+                    cb = [_queue commandBuffer];
+                    if (!cb) return reject(error,@"Could not create next event-gated self-spec command buffer");
+                }
+                cur ^= 1;
+            }
+            tile_result result = {.residual = cur};
+            if (plePending && ![self waitForPLE:chunk error:error]) return NO;
+            if (![self encodeHead:cb tokens:n logits:NO greedy:NO verify:YES result:&result timing:&timing error:error]) return NO;
+            if (![self finishSelfSpecEventRecovery:cb routerEvent:routerEvent lowEvent:lowEvent
+                                             first:segmentFirst end:_layerCount work:routeWork tokens:n
+                                         lookahead:doPrefetch ? lookahead : 0
+                                           enqueue:doPrefetch ? enqueueLayer : nil
+                                             stats:vstats timing:timing error:error]) return NO;
+            if (_profileEnabled) ++_profile.exact_event_width_tiles[n];
+            if (prefix && ![_txn sealPrefixAfterCommand:cb error:error]) return NO;
+            BOOL guarded = NO;
+            if (![self inspectSplit:NULL tokens:n recovery:YES draftMode:NO guarded:&guarded error:error] || guarded)
+                return reject(error,@"Exact self-spec verify triggered unexpected guard");
+            memcpy(rows, result.decisions.contents, n * sizeof(*rows));
+            if (!_options.prefixCommit) memcpy(_ids, ids, n * sizeof(*ids));
+            _pendingHeavyReplay = NO;
+            _pending = chunk;
+            chunk = nil;
+            _lastBuffer = _residual[result.residual];
+            _lastTileCount = n;
+            _trace.firstToken = _cursor; _trace.tokenCount = n; ++_trace.ordinal;
+            _trace.verdicts = _verdictBuffer.contents; _trace.committed = NO;
+            return YES;
+        }
         q4_layer_model model;
         q4_layer_frame frame = {0};
         if (![self prepareLayer:0 chunk:chunk command:cb model:&model frame:&frame residual:&cur
-                      plePending:NULL timing:&timing error:error]) return NO;
+                      plePending:&plePending timing:&timing error:error]) return NO;
         if (prefix) [_txn bindPrefixFrame:&frame layer:0];
         q4_layer_gpu_range range0 = [self range:Q4_DECODE_RANGE_LAYER0 timing:&timing];
         if (!q4_layer_encode_router(cb, &model, &frame, tile, _cursor, whole(_residual[cur]), (hc_slice){0}, range0, error) ||
@@ -2706,7 +2946,7 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                 q4_layer_model nextModel;
                 q4_layer_frame nextFrame = {0};
                 if (![self prepareLayer:layer + 1 chunk:chunk command:cb model:&nextModel frame:&nextFrame residual:&cur
-                              plePending:NULL timing:&timing error:error]) return NO;
+                              plePending:&plePending timing:&timing error:error]) return NO;
                 if (prefix) [_txn bindPrefixFrame:&nextFrame layer:layer + 1];
                 q4_layer_gpu_range nextRange = [self range:Q4_DECODE_RANGE_LAYER0 + layer + 1 timing:&timing];
                 if (!q4_layer_encode_router(cb, &nextModel, &nextFrame, tile, _cursor, whole(_residual[cur]),
@@ -2720,6 +2960,7 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
             }
         }
         tile_result result = {.residual = cur};
+        if (plePending && ![self waitForPLE:chunk error:error]) return NO;
         if (![self encodeHead:cb tokens:n logits:NO greedy:NO verify:YES result:&result timing:&timing error:error]) return NO;
         if (![self finishRecoveryCommand:cb snapshot:snapshot timing:timing error:error]) return NO;
         q4_bitcache_wait_retired(snapshot);
@@ -2768,6 +3009,7 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
             prefCmd[l] = NULL;
         }
         if (vstats) vstats->bg_drain_wait_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - drainT0;
+        hc_set_b1_fusion_scope(previousHC);
         q4_affine_set_batch_enabled(previousBatch);
         q4_affine_set_b1_scope(previousB1);
         if (chunk) { [_edges finishChunk:chunk success:NO error:NULL]; [_txn invalidate]; _capacity = 0; }
