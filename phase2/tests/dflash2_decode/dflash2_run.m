@@ -963,7 +963,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         if (!state_model_from_config(cfg, &model)) return die(@"config.json text_config lacks a dimension the state estimate needs");
         const state_estimate estimate = state_estimate_compute(model, (state_run){
             .cap = cap, .maxPrompt = maxPrompt, .streamM = streamM, .dense = denseActive,
-            .tileLimit = targetOptions.tileLimit, .heavyExact = targetOptions.heavyExact});
+            .tileLimit = targetOptions.tileLimit, .heavyExact = targetOptions.heavyExact, .taps = !runsUntapped});
         const uint64_t autoMiB = estimate.totalBytes >> 20;
         estimatedStateBytes = estimate.totalBytes;
         NSMutableDictionary *terms = [NSMutableDictionary new];

@@ -14,6 +14,8 @@
 #define M1MOE_STATE_ESTIMATE_H
 #import <Foundation/Foundation.h>
 #import "../../../src/kernels/dense_experts.h"
+#import "../../../src/kernels/sparse_attn.h"
+#import "../../../src/runtime/decoder.h"
 
 enum { STATE_TERMS_MAX = 24 };
 
@@ -36,8 +38,8 @@ typedef struct {
     uint64_t linearKeyHeads, linearValueHeads, linearKeyDim, linearValueDim, convKernel;
 } state_model;
 
-/* Reads the dimensions from text_config; NO when one is missing or zero. Layer i is full attention when
- * (i + 1) % full_attention_interval == 0, so there are layers / full_attention_interval of them. */
+/* Reads the dimensions from text_config; NO when one is missing or zero. The full-attention layers are counted from
+ * layer_types, the list the decoder's binder validates. */
 static inline BOOL state_model_from_config(NSDictionary *cfg, state_model *m) {
     struct { NSString *key; uint64_t *field; } keys[] = {
         {@"hidden_size", &m->hidden}, {@"hc_count", &m->hcCount}, {@"hc_lowrank", &m->hcLowrank},
@@ -56,10 +58,10 @@ static inline BOOL state_model_from_config(NSDictionary *cfg, state_model *m) {
             [cfg[keys[i].key] unsignedLongLongValue] : 0;
         if (!*keys[i].field) return NO;
     }
-    const uint64_t interval = [cfg[@"full_attention_interval"] respondsToSelector:@selector(unsignedLongLongValue)] ?
-        [cfg[@"full_attention_interval"] unsignedLongLongValue] : 0;
-    if (!interval) return NO;
-    m->fullAttentionLayers = m->layers / interval;
+    NSArray *types = cfg[@"layer_types"];
+    if (![types isKindOfClass:NSArray.class] || types.count != m->layers) return NO;
+    m->fullAttentionLayers = 0;
+    for (id type in types) m->fullAttentionLayers += [type isEqual:@"full_attention"];
     return YES;
 }
 
@@ -70,6 +72,7 @@ typedef struct {
     BOOL dense;         /* dense (wide) streaming prefill is active */
     uint64_t tileLimit; /* --target-tile-limit */
     BOOL heavyExact;    /* the 30 DeltaNet rollback snapshots exist */
+    BOOL taps;          /* the draft's target taps are captured during prefill */
 } state_run;
 
 /* ---- Measured constants. Each is exact bytes (or MiB) read off the allocation trace of the long_ledger run
@@ -79,8 +82,6 @@ typedef struct {
  * router/shared-expert and DeltaNet workspaces, the premixed/pre-block/inject rows. Linear in B: the same 254,496
  * bytes per row at B = 32 (no dense prefill) and B = 512 (dense). */
 static const uint64_t StateTileRowBytes = 254496;
-/* Dense prefill's two per-tile FP16 row operands next to the encode: 2 * B * 16,384 bytes. */
-static const uint64_t StateDenseTileRowBytes = 2 * 16384;
 /* Everything else that is small and constant: the bit cache, the logit/embedding edges, PLE tables and the part of the
  * layer reset buffers that is not DeltaNet state (the long_ledger and chat_sky traces: 6.6 MiB, rounded up). */
 static const uint64_t StateSmallBuffersBytes = 7ull << 20;
@@ -156,6 +157,8 @@ static inline state_estimate state_estimate_compute(state_model m, state_run r) 
         state_add(&e, "stream_chunk_rows", M * ((m.hcCount * m.hidden + 2 * m.hidden + m.hcCount) * f +
                                                  m.expertsPerToken * 2 * sizeof(uint32_t) + sizeof(uint32_t)));
         state_add(&e, "stream_expert_compact", stored * (m.expertIntermediate + m.hidden) * f);
+        /* The five tapped layers' outputs for the chunk, kept for the draft. */
+        if (r.taps) state_add(&e, "stream_taps", Q4_DFLASH2_TAP_COUNT * M * m.hidden * f);
         state_add(&e, "stream_tile_scratch", B * StateTileRowBytes);
         /* The shared sparse-attention scratch is created for the whole prompt: queries per tile row, then the index
          * scores and selection for the rows past the sparse start. */
@@ -176,7 +179,10 @@ static inline state_estimate state_estimate_compute(state_model m, state_run r) 
             /* Decoded HC mix weights of one layer (attention and MLP): (2 * lowrank + hc) rows of hc * hidden. */
             state_add(&e, "dense_hc_mix_weights", 2 * (2 * m.hcLowrank + m.hcCount) * (m.hcCount * m.hidden) * f);
             state_add(&e, "dense_shared_expert_fp32", 3 * m.hidden * m.sharedIntermediate * f);
-            state_add(&e, "dense_encode_rows", M * m.hidden * f + B * StateDenseTileRowBytes);
+            /* Wide attention tiles: the stacked score matrix, whose rows reach the keys up to the end of the last
+             * chunk, and the tile's packed queries and outputs. */
+            state_add(&e, "dense_attention_scratch",
+                      q4_sparse_attn_dense_score_words((q4_u32)len, (q4_u32)B) * f + 2 * B * queryWords * f);
         }
         e.hostBytes = state_mib(r.dense ? STATE_HOST_DENSE_BASE_MIB + STATE_HOST_DENSE_PER_TOKEN_MIB * (double)M
                                         : STATE_HOST_MIB);

@@ -67,6 +67,9 @@ Q4SparseAttentionCache *q4_sparse_attn_cache_create(Q4SparseAttention *attn, q4_
  * all sparse attention layers with matching config without growing per-layer caches. */
 Q4SparseAttentionScratch *q4_sparse_attn_scratch_create(Q4SparseAttention *attn, q4_u32 capacity,
                                                         q4_u32 max_batch, NSError **error);
+/* Floats of the score scratch that the wide tiles of a scratch of this capacity and batch allocate on first use: one
+ * stacked score matrix of the longest run, a row per query head and tile row and a column per key. */
+q4_u64 q4_sparse_attn_dense_score_words(q4_u32 capacity, q4_u32 max_batch);
 
 /* Encode a nonempty contiguous append; finite FP32 input/output are
  * [tokens, hidden] at byte offsets. first_token=0 restarts the sequence;

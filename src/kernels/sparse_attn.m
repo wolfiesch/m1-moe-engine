@@ -456,6 +456,10 @@ static q4_u32 dense_score_capacity(q4_u32 capacity) {
     return dense_score_stride(MIN((q4_u64)capacity, (q4_u64)QSA_DENSE_SOFTMAX_MAX_STRIDE));
 }
 
+q4_u64 q4_sparse_attn_dense_score_words(q4_u32 capacity, q4_u32 max_batch) {
+    return (q4_u64)QSA_GQA_HEADS * MIN(max_batch, QSA_DENSE_SUB_ROWS) * dense_score_capacity(capacity);
+}
+
 static BOOL dense_gemm_geometry(Q4SparseAttention *a) {
     const q4_sparse_attn_config c = a->config;
     return a->dense_softmax && c.head_dim == 256 && c.compress_ratio == 4 &&
@@ -578,8 +582,7 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
             gemm_rows = dense_rows;
     }
     if (gemm_rows && !sc->dense_o &&
-        !((sc->dense_scores = allocate(a->device, (q4_u64)QSA_GQA_HEADS * MIN(max_batch, QSA_DENSE_SUB_ROWS) *
-                                                      dense_score_capacity(sc->capacity))) &&
+        !((sc->dense_scores = allocate(a->device, q4_sparse_attn_dense_score_words(sc->capacity, max_batch))) &&
           (sc->dense_q = allocate(a->device, (q4_u64)c.query_heads * max_batch * c.head_dim)) &&
           (sc->dense_o = allocate(a->device, (q4_u64)c.query_heads * max_batch * c.head_dim))))
         return qsa_error(error, @"Could not allocate sparse-attention dense attention scratch");
