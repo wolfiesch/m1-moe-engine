@@ -34,23 +34,17 @@ _SPLIT_KINDS = {'hi': 4, 'lo': 5}
 
 
 def bf16_fingerprint(root) -> str:
-    """Fast content digest of every BF16 expert file in `root` so resumed fits cannot mix checkpoints."""
+    """SHA-256 content digest of every BF16 expert file in `root` so resumed fits cannot mix checkpoints."""
     root = Path(root)
     files = sorted(f for f in root.glob('layer_??.*.bf16') if f.is_file())
     if not files:
         raise ValueError(f'{root}: no layer_NN.*.bf16 files found')
     h = hashlib.sha256()
-    sample = 65536
     for f in files:
         size = f.stat().st_size
         h.update(f'{f.name}:{size}\0'.encode())
         with f.open('rb') as fp:
-            if size <= 3 * sample:
-                h.update(fp.read())
-            else:
-                for off in (0, (size - sample) // 2, size - sample):
-                    fp.seek(off)
-                    h.update(fp.read(sample))
+            h.update(hashlib.file_digest(fp, 'sha256').digest())
     return h.hexdigest()
 
 def _path(root, layer: int, proj: str, plane: str) -> Path:

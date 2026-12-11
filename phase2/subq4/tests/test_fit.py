@@ -111,6 +111,21 @@ def test_fit_cli_writes_stores_the_harness_reads_back(tmp_path):
                   '--out', str(tmp_path / 'fits'), '--imatrix', str(tmp_path / 'imatrix.npz'),
                   '--workers', '2', '--codes', 'b3'])
 
+    # editing bytes in-place at the same path (including interior bytes of a large file) must also be rejected
+    large = tmp_path / 'large_bf16'
+    large.mkdir()
+    write_bf16(large, experts=12, hidden=128, inter=64, layers=(0, 1))
+    large_argv = ['--bf16', str(large), '--hidden', str(hidden), '--inter', str(inter),
+                  '--out', str(tmp_path / 'fits_large'), '--workers', '2', '--codes', 'b3']
+    assert fit.main(large_argv + ['--layers', '0']) == 0
+    p_large = large / 'layer_00.gate_up.bf16'
+    raw = bytearray(p_large.read_bytes())
+    assert len(raw) > 256 * 1024
+    raw[100_000] ^= 0xff
+    p_large.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match='different inputs or settings'):
+        fit.main(large_argv)
+
 
 def test_store_arms_are_sized_at_their_code_width_plus_tables(tmp_path):
     tensors = {'gate_up': {'rows': 1024, 'k': 2048}, 'down': {'rows': 2048, 'k': 512}}
