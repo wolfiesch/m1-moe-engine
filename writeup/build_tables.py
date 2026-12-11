@@ -749,6 +749,11 @@ WRITEUP_ALLOW = {
     "1,617": "Splash 1.8.0 12 GB fixed-budget probe 1024/512: reclaimable MiB at refusal",
     "2,048": "Splash 1.8.0 12 GB fixed-budget probe 1024/512: MiB it protects for macOS",
     "3.47": "Splash 1.8.0 12 GB fixed-budget probe 877/198: load1 at start (gate is below 3.0)",
+    "1.69": "Splash 1.8.0 12 GB fixed-budget probe 877/198 clean-start repeat: load1 after settle",
+    "18,761": "Splash 1.8.0 12 GB fixed-budget probe 877/198 clean-start repeat: avail MiB after settle",
+    "2.5": "Splash 1.8.0 12 GB 877/198 clean-start repeat: GiB less avail than the 1024/512 start (21,298 - 18,761 MiB)",
+    "6.63": "Splash 1.8.0 12 GB fixed-budget probe 877/198 clean-start repeat: peak footprint GiB",
+    "7.12": "Splash 1.8.0 12 GB fixed-budget probe 877/198 clean-start repeat: peak footprint GB",
 }
 
 

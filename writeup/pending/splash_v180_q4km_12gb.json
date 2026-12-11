@@ -1,7 +1,7 @@
 {
   "outcome": "failed",
   "cell": "**Refused / killed**",
-  "config": "no stable run in four attempts: `auto` host kernel panic; `512` below its smallest store; `1024`/`512` refused for host memory; `877`/`198` killed at critical memory pressure on a start that missed the load gate",
-  "reason": "No stable run in four attempts at the `12 GB` cap (`auto`: host kernel panic; `--expert-memory 512`: below its smallest store; `1024`/`512`: refused for host memory; `877`/`198`: killed at critical memory pressure on a start that missed the load gate). Fixed budget plus `--max-memory` untested",
+  "config": "no stable run in five attempts: `auto` host kernel panic; `512` below its smallest store; `1024`/`512` refused for host memory; `877`/`198` killed at critical memory pressure twice, once on a start that met the launch gate",
+  "reason": "No stable run in five attempts at the `12 GB` cap (`auto`: host kernel panic; `--expert-memory 512`: below its smallest store; `1024`/`512`: refused for host memory; `877`/`198`: killed at critical memory pressure twice, once on a start that met the launch gate). Fixed budget plus `--max-memory` untested",
   "receipt": "out_splash_v180_nvme/cap12g_q4km_sweep_auto_host_panic.json"
 }
