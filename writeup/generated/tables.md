@@ -122,8 +122,9 @@ Notes: `oQ3e-mtp` weights are shared by the `jundot/omlx` and `mlx-vlm` rows. Th
 | Move 1: layer-major streaming prefill (`88213a9`) | 11.4 | 11.6x | 11.6x | 10240 |
 | Move 1 + dense attention projections (Phase 1) | 9.48, 9.57 | n/a | n/a | 9216 |
 | Move 1 + dense projections + dense experts (Phase 3) | 7.35 | 1.55x | 18.1x | 9216 |
+| Pipelined streaming prefill (`a4cce38`) | 5.49 | 1.40x | 24.2x | 9216 |
 
-Progression: `132.8 s -> 11.4 s -> 7.35 s`. For reference `oMLX oQ3e-mtp` measured `9.58 s` on the same prompt.
+Progression: `132.8 s -> 11.4 s -> 7.35 s -> 5.49 s`. For reference `oMLX oQ3e-mtp` measured `9.58 s` on the same prompt. The speedup in the last row is the back-to-back pair `f6c17ee` to `a4cce38` (`7.68 s` to `5.49 s`), not `7.35 s` to `5.49 s`.
 
 SSD reads during prefill fall from `198.70 GB` to `9.81 GB` (about `20x` less). A profiled baseline run read `201.48 GB`, `11.1x` the `18.12 GB` expert corpus.
 
@@ -138,6 +139,18 @@ Dense stages A/B (two runs per arm, interleaved, same binary; `tile` = packed ti
 | tool_weather | 424 | 2.76 / 2.78 | 2.60 / 2.46 | 0.85 to 0.59 | 0.78 to 0.61 |
 
 Output tokens are identical on all 20 prompts in every run. Dense state adds `0.30 GiB` of footprint (`8.294` to `8.596 GiB`). Decode speed is unchanged.
+
+Pipelined streaming prefill A/B (`f6c17ee` against `a4cce38`, same machine, back to back, two repeats per commit run as main, merged, main, merged; receipt `phase2/results/prefill-ttft-m4.json`):
+
+| Prompt | Prompt tokens | TTFT `f6c17ee` (s), r1 / r2 | TTFT `a4cce38` (s), r1 / r2 | Mean (s), before to after | SSD read (GiB), before to after |
+|---|---:|---:|---:|---:|---:|
+| long_ledger | 2,693 | 7.98 / 7.38 | 5.74 / 5.25 | 7.68 to 5.49 | 8.83 to 1.01 |
+| long_registry | 913 | 3.06 / 3.00 | 2.41 / 2.38 | 3.03 to 2.39 | 7.53 to 0.95 |
+| tool_event | 454 | 2.48 / 2.24 | 2.16 / 2.14 | 2.36 to 2.15 | 7.57 to 7.57 |
+| tool_roundtrip | 437 | 2.45 / 2.20 | 2.14 / 2.08 | 2.33 to 2.11 | 7.06 to 7.06 |
+| tool_weather | 424 | 2.50 / 2.35 | 2.16 / 2.15 | 2.42 to 2.15 | 7.88 to 7.88 |
+
+On `long_ledger` the mean falls from `7.68 s` to `5.49 s` (`1.40x`). Generated tokens are identical on all 20 prompts in all four runs, and mean decode over the 20 prompts is `23.66` against `23.84` tok/s. `Splash v1.8.0` reaches the first token on `long_ledger` in `3.65 s`, so at `5.49 s` we are still `1.50x` slower to the first token. The `7.68 s` before figure was measured back to back with the after figure; the earlier `7.35 s` came from a different day.
 
 ## 5. Real 8 GB M1 and the M5 resident ceiling
 
