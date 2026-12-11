@@ -128,7 +128,12 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     if (!tokens) return 0;
     const uint64_t limit = _device.maxBufferLength;
     uint64_t offset = 0;
-    for (unsigned i = 0; i < ScratchCount; ++i) {
+    // QKV, beta and alpha logits are adjacent, so a wide call can produce them as one stacked product whose
+    // rows hold channels + 2 * value_heads floats.
+    static const unsigned order[ScratchCount] = {Q4DeltaNetQKV, Q4DeltaNetBetaLogits, Q4DeltaNetAlphaLogits, Q4DeltaNetZ,
+                                                 Q4DeltaNetBeforeNorm, Q4DeltaNetAfterNorm, Convolved, Gates};
+    for (unsigned n = 0; n < ScratchCount; ++n) {
+        const unsigned i = order[n];
         const uint64_t rowBytes = widths[i] * sizeof(float);
         if (tokens > (limit - offset) / rowBytes) return 0;
         const uint64_t bytes = tokens * rowBytes;
@@ -208,18 +213,29 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
 
     id<MTLComputePipelineState> const __strong *dense =
         tokens >= 4 && tokens <= 8 && q4_affine_dense_mma_enabled() ? _denseProjectors : NULL;
+
+    // Wide prefill with 128-wide heads does the convolution, history advance, gates and Q/K normalization in one launch.
+    // It takes beta and alpha from the end of each qkv row: the qkv, beta and alpha weight rows are stacked in that
+    // order and multiplied together.
+    const BOOL fused = wide && s.key_dim == 128 && s.value_dim == 128 && s.conv_width - 1 <= Q4_DELTANET_CONV_TOKENS &&
+                       s.value_heads % 2 == 0;
+    const NSUInteger zSlot = fused ? 3 : 1, outSlot = fused ? 4 : 2;
     if (wide) {
-        const q4_dense_affine_source sources[] = {{w->qkv.buffer, w->qkv.view}, {w->z.buffer, w->z.view},
+        const q4_dense_affine_source stacked[] = {{w->qkv.buffer, w->qkv.view}, {w->beta.buffer, w->beta.view},
+                                                  {w->alpha.buffer, w->alpha.view}, {w->z.buffer, w->z.view},
                                                   {w->out.buffer, w->out.view}};
+        const q4_dense_affine_source separate[] = {{w->qkv.buffer, w->qkv.view}, {w->z.buffer, w->z.view},
+                                                   {w->out.buffer, w->out.view}};
         e = [wide computeCommandEncoder];
         if (!e) return NO;
-        const BOOL ok = [gemm encodeExpand:e sources:sources count:3] &&
-            project(e, _projector, _batchProjector, NULL, w->beta, input, inputOffset, scratch, r[Q4DeltaNetBetaLogits].offset, tokens) &&
-            project(e, _projector, _batchProjector, NULL, w->alpha, input, inputOffset, scratch, r[Q4DeltaNetAlphaLogits].offset, tokens);
+        const BOOL ok = fused ? [gemm encodeExpand:e sources:stacked count:5] :
+            ([gemm encodeExpand:e sources:separate count:3] &&
+             project(e, _projector, _batchProjector, NULL, w->beta, input, inputOffset, scratch, r[Q4DeltaNetBetaLogits].offset, tokens) &&
+             project(e, _projector, _batchProjector, NULL, w->alpha, input, inputOffset, scratch, r[Q4DeltaNetAlphaLogits].offset, tokens));
         [e endEncoding];
-        if (!ok || ![gemm encodeMultiply:wide slot:0 input:input inputOffset:inputOffset
+        if (!ok || ![gemm encodeMultiply:wide slot:0 count:(fused ? 3 : 1) input:input inputOffset:inputOffset
                                   output:scratch outputOffset:r[Q4DeltaNetQKV].offset tokens:tokens] ||
-            ![gemm encodeMultiply:wide slot:1 input:input inputOffset:inputOffset
+            ![gemm encodeMultiply:wide slot:zSlot input:input inputOffset:inputOffset
                            output:scratch outputOffset:r[Q4DeltaNetZ].offset tokens:tokens]) return NO;
         e = [wide computeCommandEncoder];
         if (!e) return NO;
@@ -231,8 +247,6 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
         barrier(e);
     }
 
-    // Wide prefill with 128-wide heads does the convolution, history advance, gates and Q/K normalization in one launch.
-    const BOOL fused = wide && s.key_dim == 128 && s.value_dim == 128 && s.conv_width - 1 <= Q4_DELTANET_CONV_TOKENS;
     if (fused) {
         id<MTLComputePipelineState> conv = _kernels[ConvWideKernel];
         [e setComputePipelineState:conv];
@@ -241,13 +255,11 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
         // Width 1 has no history; the kernel won't dereference the binding.
         [e setBuffer:state offset:(s.conv_width > 1 ? _recurrentBytes : 0) atIndex:2];
         [e setBuffer:scratch offset:r[Convolved].offset atIndex:3];
-        [e setBuffer:scratch offset:r[Q4DeltaNetBetaLogits].offset atIndex:4];
-        [e setBuffer:scratch offset:r[Q4DeltaNetAlphaLogits].offset atIndex:5];
-        [e setBuffer:w->a_log.buffer offset:w->a_log.view.range.offset atIndex:6];
-        [e setBuffer:w->dt_bias.buffer offset:w->dt_bias.view.range.offset atIndex:7];
-        [e setBuffer:scratch offset:r[Gates].offset atIndex:8];
-        [e setBytes:&s length:sizeof(s) atIndex:9];
-        [e setBytes:&tokens length:sizeof(tokens) atIndex:10];
+        [e setBuffer:w->a_log.buffer offset:w->a_log.view.range.offset atIndex:4];
+        [e setBuffer:w->dt_bias.buffer offset:w->dt_bias.view.range.offset atIndex:5];
+        [e setBuffer:scratch offset:r[Gates].offset atIndex:6];
+        [e setBytes:&s length:sizeof(s) atIndex:7];
+        [e setBytes:&tokens length:sizeof(tokens) atIndex:8];
         [e dispatchThreadgroups:MTLSizeMake(_channels / 128, (tokens + Q4_DELTANET_CONV_TOKENS - 1) / Q4_DELTANET_CONV_TOKENS, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier(e);
@@ -321,7 +333,7 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
 
     if (wide) {
         [e endEncoding];
-        return [gemm encodeMultiply:wide slot:2 input:scratch inputOffset:r[Q4DeltaNetAfterNorm].offset
+        return [gemm encodeMultiply:wide slot:outSlot input:scratch inputOffset:r[Q4DeltaNetAfterNorm].offset
                              output:output outputOffset:outputOffset tokens:tokens];
     }
     if (!project(e, _projector, _batchProjector, dense, w->out, scratch, r[Q4DeltaNetAfterNorm].offset, output, outputOffset, tokens)) return NO;
