@@ -890,8 +890,11 @@ def main(argv=None) -> int:
           sorted(k for k, v in base.items() if not v) == ["llama_iq2xxs", "ours_a4cce38_spec_9216"])
     base12 = pareto(points_from(ROWS_12, kl_reg))
     check("12 GB sealed rows: frontier is Move 1 plain @ 5120 only", [k for k, v in base12.items() if not v] == ["ours_move1_5120"])
-    check("16 GB frontier with the Splash Q4_K_M row: a4cce38 spec @ 9216, UD-IQ2_XXS, Splash Q4_K_M",
-          sorted(k for k, v in par16.items() if not v) == ["llama_iq2xxs", "ours_a4cce38_spec_9216", "splash_v180_q4km_16gb"])
+    # Sealed rows plus the one filled Splash Q4_K_M row, so other pending arms that join the frontier cannot break regeneration.
+    splash16 = [x for x in pending16 if x["id"] == "splash_v180_q4km_16gb" and x["status"] == "filled"]
+    base_splash = pareto(points_from(ROWS_16 + splash16, kl_reg))
+    check("16 GB sealed rows plus the Splash Q4_K_M row: frontier is a4cce38 spec @ 9216, UD-IQ2_XXS, Splash Q4_K_M",
+          sorted(k for k, v in base_splash.items() if not v) == ["llama_iq2xxs", "ours_a4cce38_spec_9216", "splash_v180_q4km_16gb"])
 
     pre = prefill_section(rc)
     pipe = pipelined_prefill_section()

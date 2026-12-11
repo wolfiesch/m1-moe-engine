@@ -2689,7 +2689,7 @@
         "detail": ""
       },
       {
-        "check": "16 GB frontier with the Splash Q4_K_M row: a4cce38 spec @ 9216, UD-IQ2_XXS, Splash Q4_K_M",
+        "check": "16 GB sealed rows plus the Splash Q4_K_M row: frontier is a4cce38 spec @ 9216, UD-IQ2_XXS, Splash Q4_K_M",
         "ok": true,
         "detail": ""
       },
