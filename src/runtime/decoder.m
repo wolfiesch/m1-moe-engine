@@ -2112,14 +2112,15 @@ static int compare_stream_freq(const void *a, const void *b) {
 static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u; }
 
 /* Starts reading every expert of one layer into the cache, pinned, ahead of the layer's first batch. The reads
- * queue behind everything already queued, so the layer being computed is never delayed. NULL when the cache
- * cannot take the pins right now; the layer then loads through its batches as usual. */
-static q4_bitcache_command *stream_issue_ahead(q4_bitcache *cache, uint32_t cacheLayer) {
+ * run behind every demand read, take only free or cold idle slots, and start only if `reserve` more slots remain
+ * free or evictable for demand requests. NULL when the cache cannot take the layer on those terms right now; the
+ * layer then loads through its batches as usual. */
+static q4_bitcache_command *stream_issue_ahead(q4_bitcache *cache, uint32_t cacheLayer, size_t reserve) {
     q4_bitcache_key keys[ExpertCount];
     for (uint32_t e = 0; e < ExpertCount; ++e) keys[e] = (q4_bitcache_key){cacheLayer, e};
     q4_bitcache_command *cmd = NULL;
     if (q4_bitcache_begin(cache, &cmd) || !cmd) return NULL;
-    if (q4_bitcache_enqueue_ahead(cmd, keys, ExpertCount)) {
+    if (q4_bitcache_enqueue_ahead(cmd, keys, ExpertCount, reserve)) {
         q4_bitcache_release(cmd);
         return NULL;
     }
@@ -2352,7 +2353,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                     return err;
                 };
                 @try {
-                    if (readAhead) aheadCmd[0] = stream_issue_ahead(_cache, _cacheSlots[0]);
+                    if (readAhead) aheadCmd[0] = stream_issue_ahead(_cache, _cacheSlots[0], (size_t)2 * StreamPrefillMaxExperts);
                     for (unsigned layer = 0; layer < _layerCount; ++layer) {
                         if (layer && _pressure && [_pressure poll]) _activeSlots = _pressure.activeSlots;
                         const q4_layer_model *model = [_layers modelAtLayer:layer];
@@ -2662,7 +2663,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                 chunkOK = cache_error(&chunkError, @"Enqueuing streaming MoE batch 0", status);
                             }
                             if (aheadNext && numBatches == 1 && chunkOK)
-                                aheadCmd[(layer + 1) & 1] = stream_issue_ahead(_cache, _cacheSlots[layer + 1]);
+                                aheadCmd[(layer + 1) & 1] = stream_issue_ahead(_cache, _cacheSlots[layer + 1], workSlots);
                             for (uint32_t bi = 0; chunkOK && bi < numBatches; ++bi) {
                                 const stream_batch_plan *bp = &batches[bi];
                                 const uint64_t joining = [self profileClock];
@@ -2809,7 +2810,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                     }
                                     /* Every read of this layer is queued: the next layer's reads may follow them. */
                                     if (aheadNext && bi + 2 == numBatches)
-                                        aheadCmd[(layer + 1) & 1] = stream_issue_ahead(_cache, _cacheSlots[layer + 1]);
+                                        aheadCmd[(layer + 1) & 1] = stream_issue_ahead(_cache, _cacheSlots[layer + 1], workSlots);
                                 }
                             }
                             /* The tail retires this batch after the next layer's Phase 1 is encoded. */

@@ -158,13 +158,19 @@ int q4_bitcache_enqueue_exact(q4_bitcache_command *command, const q4_bitcache_ke
                               const bool *promote, size_t count);
 int q4_bitcache_seal_enqueued(q4_bitcache_command *command);
 
-/* Read-ahead for the next streaming-prefill layer. enqueue_ahead pins and enqueues urgent reads for
- * keys[0..count-1] like enqueue_exact, but earns no use credit: a key's first demand request after the
- * ahead fill is still its admission, so the eviction queues see the same accesses with or without it.
- * The command is never sealed. release_ahead unpins; keys with promote[i] false whose only pin is this
- * command demote to their queue's tail when unpinned. Both release pins on failure (enqueue_ahead) or
- * on return (release_ahead), as release does. */
-int q4_bitcache_enqueue_ahead(q4_bitcache_command *command, const q4_bitcache_key *keys, size_t count);
+/* Read-ahead for the next streaming-prefill layer. enqueue_ahead pins what is resident and starts background
+ * reads for the rest of keys[0..count-1], without waiting on IO, and without ever costing a demand request a
+ * slot: it takes only free slots and idle slots already marked cold (demoted after use), never evicts a hot slot,
+ * never waits, and starts nothing unless all its misses fit with `reserve` free or evictable slots still left
+ * over for demand requests. Otherwise it returns EAGAIN with no pins left behind. A read-ahead earns no use
+ * credit and does not refresh the recency of resident keys: a key's first demand request after the fill is still
+ * its admission, and a demand request that arrives while a fill is queued moves it to the urgent lane. A
+ * read-ahead fill that fails is not a cache error: it is dropped when released, and a demand request for the
+ * same key reads it again and reports the outcome. The command is never sealed. release_ahead unpins; keys with
+ * promote[i] false whose only pin is this command demote to their queue's tail (cold) when unpinned. Both
+ * release pins on failure (enqueue_ahead) or on return (release_ahead), as release does. */
+int q4_bitcache_enqueue_ahead(q4_bitcache_command *command, const q4_bitcache_key *keys, size_t count,
+                              size_t reserve);
 void q4_bitcache_release_ahead(q4_bitcache_command *command, const q4_bitcache_key *keys, const bool *promote,
                                size_t count);
 
