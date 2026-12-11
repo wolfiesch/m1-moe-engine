@@ -31,6 +31,8 @@
 
 *Later TTFT A/B, not a replacement row: PR #20 (`b2dc93e`) against its parent (`988466e`, the `a4cce38` binary), plain decode at `9216`, 3 interleaved pairs on an idle machine: `long_ledger` TTFT median `5.23 s` to `4.95 s` (`1.06x`), tokens identical on 20 prompts, KL not re-scored, speculative arm not run. Receipt: `phase2/results/prefill-ttft-m4-pr20.md`.*
 
+*Later TTFT A/B, not a replacement row: PR #23 (`de4d27b`) against `b2dc93e`, plain decode at `9216`, 6 interleaved pairs on the `8192 MiB` balloon: `long_ledger` TTFT median `5.01 s` to `4.46 s` (`1.12x`), faster in 5 of 6 pairs. Generated tokens are not identical to `b2dc93e`: 4 of 20 prompts differ, and KL was not re-scored on the pack, so the `0.03703` above does not cover this build. Speculative arm not run. Receipt: `phase2/results/prefill-ttft-m4-pr23.md`.*
+
 ## `12 GB` Emulated Cap (`12288 MiB` Balloon, Move 2)
 
 | Engine / Arm | Best Stable Config / Outcome | Decode `tok/s` `[CI95]` | End-to-End `tok/s` | `long_ledger` TTFT | Peak Wired / Min Avail | Swap Δ / `p2` s | BF16 KL |
