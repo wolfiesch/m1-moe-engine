@@ -118,7 +118,7 @@ typedef struct {
 enum { Q4_DECODER_SPEC_INDIRECT_AUTO = 0xffffffffu };
 /* The streaming prefill runs the DeltaNet z product of a chunk of at least this many tokens on the CPU beside the GPU
  * (dense prefill only), unless M1MOE_STREAM_CPU_Z=0. */
-enum { Q4_DECODER_STREAM_CPU_Z_MIN_TOKENS = 512 };
+enum { Q4_DECODER_STREAM_CPU_Z_MIN_TOKENS = 1024 };
 BOOL q4_decoder_stream_cpu_z_enabled(void);
 
 /* Prediction quality per lookahead distance d=1..depth (index d-1). pred_keys are
