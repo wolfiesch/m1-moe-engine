@@ -305,6 +305,16 @@ BOOL moe_batched_workspace_layout(M1MoE *moe, q4_u32 tokens, moe_workspace *out)
            moe_workspace_layout(moe, tokens, out) && batch_tail(moe->shape, tokens, out, &bw);
 }
 
+BOOL moe_batch_grids_offset(M1MoE *moe, q4_u32 tokens, NSUInteger *out_offset) {
+    moe_workspace w;
+    batch_workspace bw = {0};
+    if (!moe || !out_offset || tokens < 2 || tokens > MOE_BATCH_MAX_TOKENS ||
+        !(moe->group_split_route || moe->group_route) ||
+        !moe_workspace_layout(moe, tokens, &w) || !batch_tail(moe->shape, tokens, &w, &bw)) return NO;
+    *out_offset = bw.grids;
+    return YES;
+}
+
 BOOL moe_validate_expert(M1MoE *moe, const moe_expert_view *view, NSUInteger slab_bytes) {
     if (!moe || !view) return NO;
     moe_shape s = moe->shape;

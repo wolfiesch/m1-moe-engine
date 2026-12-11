@@ -68,6 +68,7 @@ typedef NS_OPTIONS(uint32_t, Q4EdgeTailDispatches) {
 /* After all encoded GPU work has settled. Pass NO to abandon (including after
  * prefetch/encode failure); previous token and convolution history survives. */
 - (BOOL)finishChunk:(Q4EdgeChunk *)chunk success:(BOOL)success error:(NSError **)error;
+- (void)resetUnencodedPLEForChunk:(Q4EdgeChunk *)chunk fromLayer:(uint32_t)layer;
 /* After the forward settles, encode the selected convolution tail on the
  * caller's unsubmitted resolve command (with no encoder open). Strict
  * partial keeps only. Neither this nor completing the command commits CPU

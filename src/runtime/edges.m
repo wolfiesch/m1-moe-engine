@@ -465,6 +465,12 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
     return YES;
 }
 
+- (void)resetUnencodedPLEForChunk:(Q4EdgeChunk *)chunk fromLayer:(uint32_t)layer {
+    if (!chunk || chunk != _active) return;
+    for (NSNumber *key in chunk->ple)
+        if (key.unsignedIntValue >= layer) chunk->ple[key]->encoded = NO;
+}
+
 - (BOOL)canCommitChunk:(Q4EdgeChunk *)chunk error:(NSError **)error {
     if (!chunk->ingressEncoded || (_ple.count && !chunk->ready))
         return failure(error,PACKFMT_INVALID,@"Cannot commit an incomplete ingress/PLE tile");

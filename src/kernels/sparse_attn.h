@@ -121,6 +121,7 @@ BOOL q4_sparse_attn_speculation_begin(Q4SparseAttentionCache *cache, id<MTLComma
                                       q4_u32 max_tokens, NSError **error);
 BOOL q4_sparse_attn_speculation_rollback(Q4SparseAttentionCache *cache, id<MTLCommandBuffer> command,
                                          NSError **error);
+void q4_sparse_attn_rewind_unexecuted(Q4SparseAttentionCache *cache, q4_u32 first_token);
 BOOL q4_sparse_attn_speculation_commit(Q4SparseAttentionCache *cache, NSError **error);
 
 /* Prefix selection requires one append of exactly width on the begin

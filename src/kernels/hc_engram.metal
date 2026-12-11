@@ -112,7 +112,9 @@ kernel void hc_norm(device const float *x [[buffer(0)]], device const uchar *w [
         out[off + i] = x[off + i] * inv * (1.0f + raw_value(w, view, c + i));
 }
 
-kernel void hc_rank_silu(device float *x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+kernel void hc_rank_silu(device float *x [[buffer(0)]], constant uint &count [[buffer(1)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (i >= count) return;
     x[i] = silu(x[i]/float(Q4_HC_STREAMS));
 }
 
@@ -138,6 +140,7 @@ kernel void hc_mix_out(device const float *x [[buffer(0)]], device const float *
 kernel void hc_combine(device const float *x [[buffer(0)]], device const float *block [[buffer(1)]],
                        device const float *inject [[buffer(2)]], device float *out [[buffer(3)]],
                        constant uint &hidden [[buffer(4)]], uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= hidden * Q4_HC_STREAMS) return;
     const ulong stream = ulong(p.y)*Q4_HC_STREAMS + p.x/hidden;
     const ulong i = ulong(p.y)*Q4_HC_STREAMS*hidden+p.x;
     out[i] = x[i] + block[ulong(p.y)*hidden+p.x%hidden]*inject[stream];
@@ -519,6 +522,7 @@ kernel void hc_q8_up_mix(device const uchar *up [[buffer(0)]],
 kernel void hc_ple_gather(device const uchar *rows [[buffer(0)]], constant hc_weight_layout &w [[buffer(1)]],
                           device const uint *indices [[buffer(2)]], device float *out [[buffer(3)]],
                           constant hc_ple_params &p [[buffer(4)]], uint2 i [[thread_position_in_grid]]) {
+    if (i.x >= p.heads * p.row_width) return;
     const ulong head = ulong(i.y)*p.heads+i.x/p.row_width;
     const uint row = p.has_indices ? indices[head] : uint(head);
     out[ulong(i.y)*p.heads*p.row_width+i.x] = weight(rows, w, row, i.x%p.row_width);
@@ -578,6 +582,7 @@ kernel void hc_ple_fuse(device const float *hidden [[buffer(0)]], device const f
                         constant q4_tensor_view &view [[buffer(6)]], device const uchar *valid [[buffer(7)]],
                         device float *out [[buffer(8)]], device float *delta [[buffer(9)]],
                         constant hc_ple_params &p [[buffer(10)]], uint2 i [[thread_position_in_grid]]) {
+    if (i.x >= p.width) return;
     const uint h = p.width/Q4_HC_STREAMS;
     const ulong t = ulong(i.y) + p.previous;
     const ulong pos = ulong(i.y)*p.width+i.x;
@@ -600,6 +605,7 @@ kernel void hc_ple_state(device const float *normalized [[buffer(0)]], device co
                          device float *next [[buffer(2)]], constant uint4 &p [[buffer(3)]],
                          uint2 i [[thread_position_in_grid]]) {
     const uint width = p.x, previous = p.y, tokens = p.z, count = p.w;
+    if (i.x >= width || i.y >= count) return;
     const ulong end = ulong(previous)+tokens+i.y;
     float v = 0.0f;
     if (end >= count) {

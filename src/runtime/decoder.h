@@ -113,7 +113,9 @@ typedef struct {
     uint32_t gateWarmDepth;      /* warm buffers in flight, 1..8 (2) */
     BOOL fusedVerifyLayers;         /* opt in outside the resident batched-affine route, which enables this automatically */
     BOOL noStreamPrefill;           /* disable layer-major streaming prefill on lockstep split-exact (enabled by default) */
+    uint32_t specIndirectChunkLayers; /* 0 = off, 1–40 = fixed layers/chunk, Q4_DECODER_SPEC_INDIRECT_AUTO = adaptive */
 } q4_decoder_options;
+enum { Q4_DECODER_SPEC_INDIRECT_AUTO = 0xffffffffu };
 
 /* Prediction quality per lookahead distance d=1..depth (index d-1). pred_keys are
  * the unique experts a target layer's prediction asked the cache for; pred_hits
