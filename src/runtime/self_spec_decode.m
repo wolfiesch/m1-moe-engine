@@ -383,6 +383,11 @@ static uint32_t max_k_cap_for_tile_limit(uint32_t tileLim) {
     stats->decode_s = now_s() - t0;
     stats->stop = stop;
     stats->n_tokens = n;
+    NSError *pending = nil;
+    if ([_target respondsToSelector:@selector(finishPendingWork:)] && ![_target finishPendingWork:&pending]) {
+        if (error) *error = where(pending, @"target pending work");
+        return NO;
+    }
     return YES;
 }
 

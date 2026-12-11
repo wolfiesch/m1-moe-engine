@@ -65,11 +65,16 @@ static BOOL df2_fail(NSError **error, NSString *message) {
     return NO;
 }
 
+/* Every plane holds exactly the [rows, cols] matrix and lies inside the buffer: the fast heads index the full
+ * native shape without per-row bounds checks. */
 static BOOL native_matrix(q4_affine_view v, uint32_t rows, uint32_t cols, NSUInteger bufferBytes) {
-    const q4_range planes[3] = {v.q, v.scale, v.bias};
     if (v.rows != rows || v.cols != cols || v.group != Q4_GROUP_SIZE || (v.bits != 4 && v.bits != 8)) return NO;
+    const uint64_t count = (uint64_t)rows * cols, sb = count / Q4_GROUP_SIZE * 2;
+    const q4_range planes[3] = {v.q, v.scale, v.bias};
+    const uint64_t need[3] = {count / 8 * v.bits, sb, sb};
     for (int i = 0; i < 3; ++i)
-        if (planes[i].offset > bufferBytes || planes[i].bytes > bufferBytes - planes[i].offset) return NO;
+        if (planes[i].bytes != need[i] || planes[i].offset > bufferBytes || need[i] > bufferBytes - planes[i].offset)
+            return NO;
     return YES;
 }
 
@@ -90,9 +95,11 @@ static id<MTLComputePipelineState> df2_pipeline(id<MTLDevice> device, id<MTLLibr
 }
 
 /* Draft-local FP32 tail-MMA lm_head (df2_head_mma_q4 / df2_head_mma_q8): same allowlist as the target's tail MMA
- * (M4/M5 Pro, Apple9, the 248320 x 2048 Q4/Q8 group-64 head); nil leaves the scalar head. */
+ * (M4/M5 Pro, Apple9, the 248320 x 2048 Q4/Q8 group-64 head); nil leaves the scalar head. The Q4 kernels read codes
+ * as uint2/uint4, so the code plane must start 16-byte aligned. */
 static id<MTLComputePipelineState> df2_head_mma_pipeline(id<MTLDevice> device, id<MTLLibrary> library, q4_affine_view v) {
     if ((v.bits != 4 && v.bits != 8) || !q4_affine_tail_mma_shape(v) || ((v.scale.offset | v.bias.offset) & 1) ||
+        (v.bits == 4 && (v.q.offset & 15)) ||
         (![device.name isEqualToString:@"Apple M4 Pro"] && ![device.name isEqualToString:@"Apple M5 Pro"])) return nil;
     if (@available(macOS 14.0, *)) {
         if (![device supportsFamily:MTLGPUFamilyApple9]) return nil;
@@ -103,9 +110,19 @@ static id<MTLComputePipelineState> df2_head_mma_pipeline(id<MTLDevice> device, i
     return nil;
 }
 
+/* Q4 head over 1 or 2 rows (df2_head_rows{1,2}_q4): built only beside the Q4 MMA head, whose gate it shares. From 3 rows
+ * on, the MMA pass is as fast or faster on M5 Pro. */
+enum { DF2_HEAD_ROWS_MAX = 2, DF2_HEAD_ROWS_THREADS = 128, DF2_HEAD_ROWS_PER_GROUP = 32 };
+
+static id<MTLComputePipelineState> df2_head_rows_pipeline(id<MTLDevice> device, id<MTLLibrary> library, uint32_t tokens) {
+    id<MTLFunction> f = [library newFunctionWithName:[NSString stringWithFormat:@"df2_head_rows%u_q4", tokens]];
+    id<MTLComputePipelineState> p = f ? [device newComputePipelineStateWithFunction:f error:NULL] : nil;
+    return p && p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= DF2_HEAD_ROWS_THREADS ? p : nil;
+}
+
 static BOOL df2_encode_head_mma(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p, id<MTLBuffer> weights,
                                 q4_affine_view v, id<MTLBuffer> in, NSUInteger inOff, id<MTLBuffer> out, uint32_t tokens) {
-    if (tokens < 4 || tokens > 8 || in.length < inOff + (NSUInteger)tokens * v.cols * sizeof(float) ||
+    if (tokens < 1 || tokens > 8 || in.length < inOff + (NSUInteger)tokens * v.cols * sizeof(float) ||
         out.length < (NSUInteger)tokens * v.rows * sizeof(float)) return NO;
     const uint64_t offsets[] = {inOff, 0};
     [e setComputePipelineState:p];
@@ -121,8 +138,26 @@ static BOOL df2_encode_head_mma(id<MTLComputeCommandEncoder> e, id<MTLComputePip
     return YES;
 }
 
+/* tokens selects the pipeline: p must be df2_head_rows<tokens>_q4. Activations are read as float4. */
+static BOOL df2_encode_head_rows(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p, id<MTLBuffer> weights,
+                                 q4_affine_view v, id<MTLBuffer> in, NSUInteger inOff, id<MTLBuffer> out, uint32_t tokens) {
+    if ((tokens - 1u) >= DF2_HEAD_ROWS_MAX || (inOff & 15) || v.rows % DF2_HEAD_ROWS_PER_GROUP ||
+        in.length < inOff + (NSUInteger)tokens * v.cols * sizeof(float) ||
+        out.length < (NSUInteger)tokens * v.rows * sizeof(float)) return NO;
+    const uint64_t offsets[] = {inOff, 0};
+    [e setComputePipelineState:p];
+    [e setBuffer:weights offset:0 atIndex:0];
+    [e setBuffer:in offset:0 atIndex:1];
+    [e setBuffer:out offset:0 atIndex:2];
+    [e setBytes:&v length:sizeof v atIndex:3];
+    [e setBytes:offsets length:sizeof offsets atIndex:4];
+    [e dispatchThreadgroups:MTLSizeMake(v.rows / DF2_HEAD_ROWS_PER_GROUP, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(DF2_HEAD_ROWS_THREADS, 1, 1)];
+    return YES;
+}
+
 /* Which lm_head kernel a propose of n rows runs; the dispatch counters key off the same selection. */
-typedef enum { DF2_HEAD_SCALAR, DF2_HEAD_TILED, DF2_HEAD_FLOAT_MMA } df2_head_kind;
+typedef enum { DF2_HEAD_SCALAR, DF2_HEAD_TILED, DF2_HEAD_FLOAT_MMA, DF2_HEAD_FLOAT_MMA_SMALL, DF2_HEAD_FLOAT_ROWS } df2_head_kind;
 
 static id<MTLBuffer> df2_buffer(id<MTLDevice> device, NSUInteger bytes, NSString *label, NSError **error) {
     id<MTLBuffer> b = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -191,17 +226,18 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
     NSUInteger _wiredWeightBytes, _workingBufferBytes;
     q4_affine_view _embedView, _lmView;
 
-    id<MTLComputePipelineState> _affine, _affineBatch, _pGateUp, _pGemv, _pEmbed, _pRms, _pHead, _pRing, _pGather, _pConv,
-        _pAttn, _pSilu, _pAdd, _pTopChunk, _pTopMerge;
+    id<MTLComputePipelineState> _affine, _affineBatch, _affineB1, _pGateUp, _pGemv, _pEmbed, _pRms, _pHead, _pRing, _pGather, _pConv,
+        _pAttn, _pSilu, _pTopChunk, _pTopMerge;
     id<MTLComputePipelineState> _lmHeadMMAFloat;
+    id<MTLComputePipelineState> _lmHeadRows[DF2_HEAD_ROWS_MAX]; /* [n - 1]: Q4 head over n = 1...3 rows */
 
     /* context */
     id<MTLBuffer> _ringK, _ringV;
     /* inject chunk work; _kc/_vc hold one [8][256] slice per layer so the ten K/V projections of a chunk are independent */
     id<MTLBuffer> _feats, _fcOut, _hn, _kc, _vc;
     /* block pass work */
-    id<MTLBuffer> _ids, _emb, _layerX, _nrm, _coefA, _coefM, _nconv, _qb, _kb, _vb, _ao, _op, _a2, _res, _gate6, _up6,
-        _act, _dn, _f2, _final, _tabBlock, _tabAppend;
+    id<MTLBuffer> _ids, _emb, _layerX, _nrm, _coefA, _coefM, _nconv, _qb, _kb, _vb, _ao, _op, _res, _gate6, _up6,
+        _act, _dn, _final, _tabBlock, _tabAppend;
     /* selector */
     id<MTLBuffer> _logits, _partV, _partId, _candV, _candId, _gate, _score, _walk, _status;
     NSDictionary<NSString *, id<MTLBuffer>> *_debug;
@@ -247,7 +283,9 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
 - (void)setFusedGateUp:(BOOL)fused { _fuseRequested = fused; }
 - (df2_head_kind)headKindForRows:(uint32_t)n {
     if (_batchedHead && n >= 4) return DF2_HEAD_TILED;
-    if (_floatMMAHead && _lmHeadMMAFloat && n >= 4) return DF2_HEAD_FLOAT_MMA;
+    /* n < 4: the Q4 row kernel when built (n <= 2), else one MMA pass (the scalar head re-reads all 270 MB per row). */
+    if (_floatMMAHead && _lmHeadMMAFloat && n <= DF2_HEAD_ROWS_MAX && _lmHeadRows[n - 1]) return DF2_HEAD_FLOAT_ROWS;
+    if (_floatMMAHead && _lmHeadMMAFloat) return n >= 4 ? DF2_HEAD_FLOAT_MMA : DF2_HEAD_FLOAT_MMA_SMALL;
     return DF2_HEAD_SCALAR;
 }
 - (double)lastAppendGPUSeconds { return _appendSeconds; }
@@ -281,11 +319,9 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
         (NSUInteger)kBlock * kH * f,
         (NSUInteger)kBlock * kH * f,
         (NSUInteger)kBlock * kH * f,
-        (NSUInteger)kBlock * kH * f,
         (NSUInteger)kBlock * kFFN * f,
         (NSUInteger)kBlock * kFFN * f,
         (NSUInteger)kBlock * kFFN * f,
-        (NSUInteger)kBlock * kH * f,
         (NSUInteger)kBlock * kH * f,
         (NSUInteger)kBlock * kH * f,
         (NSUInteger)kBlock * 64 * 2 * f,
@@ -397,8 +433,11 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
         _affineBatch = q4_affine_batch_pipeline(device, library, error);
         if (!_affineBatch) return nil;
     }
+    if (bits) _affineB1 = q4_affine_b1_pipeline(device, library, NULL); /* nil: M == 1 stays on the baseline kernel */
     _floatMMAHead = YES; /* default FP32 MMA head where the pipeline exists: see dflash2.h */
     if (!batchedHead) _lmHeadMMAFloat = df2_head_mma_pipeline(device, library, lmHeadView); /* nil: scalar head */
+    if (_lmHeadMMAFloat && lmHeadView.bits == 4)
+        for (uint32_t r = 1; r <= DF2_HEAD_ROWS_MAX; ++r) _lmHeadRows[r - 1] = df2_head_rows_pipeline(device, library, r);
     if (bits) {
         _pGateUp = q4_affine_gate_up_silu_pipeline(device, library, error);
         if (!_pGateUp) return nil;
@@ -410,7 +449,7 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
         {@"df2_embed", 256, &_pEmbed},       {@"df2_rms_rows", 256, &_pRms},
         {@"df2_head_norm_rope", 128, &_pHead}, {@"df2_ring_copy", 1, &_pRing},    {@"df2_gather_feats", 1, &_pGather},
         {@"df2_conv_mix", 1, &_pConv},       {@"df2_attention", 256, &_pAttn},    {@"df2_silu_mul", 1, &_pSilu},
-        {@"df2_add", 1, &_pAdd},             {@"df2_topk_chunk", 256, &_pTopChunk}, {@"df2_topk_merge", 256, &_pTopMerge},
+        {@"df2_topk_chunk", 256, &_pTopChunk}, {@"df2_topk_merge", 256, &_pTopMerge},
     };
     for (size_t i = 0; i < sizeof kernels / sizeof kernels[0]; ++i) {
         *kernels[i].slot = df2_pipeline(device, library, kernels[i].name, kernels[i].threads, error);
@@ -439,13 +478,11 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
         {@"v", (NSUInteger)kBlock * kKV * f, &_vb},
         {@"attn_out", (NSUInteger)kBlock * kH * f, &_ao},
         {@"o_proj", (NSUInteger)kBlock * kH * f, &_op},
-        {@"attn_conv", (NSUInteger)kBlock * kH * f, &_a2},
         {@"res", (NSUInteger)kBlock * kH * f, &_res},
         {@"gate6", (NSUInteger)kBlock * kFFN * f, &_gate6},
         {@"up6", (NSUInteger)kBlock * kFFN * f, &_up6},
         {@"act", (NSUInteger)kBlock * kFFN * f, &_act},
         {@"down", (NSUInteger)kBlock * kH * f, &_dn},
-        {@"mlp_conv", (NSUInteger)kBlock * kH * f, &_f2},
         {@"final", (NSUInteger)kBlock * kH * f, &_final},
         {@"rope_block", (NSUInteger)kBlock * 64 * 2 * f, &_tabBlock},
         {@"rope_append", (NSUInteger)kTabAppendRows * 64 * 2 * f, &_tabAppend},
@@ -582,13 +619,16 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
             return;
         }
         const BOOL tiled = M >= 4;
-        id<MTLComputePipelineState> pTile = _affineBatch, pBase = _affine;
+        id<MTLComputePipelineState> pTile = _affineBatch, pBase = _affine, pB1 = M == 1 ? _affineB1 : nil;
         ++_encodedPackedProjections;
         _encodedBatchedPackedProjections += tiled;
         [self op:acc n:2 emit:^(id<MTLComputeCommandEncoder> e) {
-            const BOOL encoded = tiled
-                ? q4_affine_encode_tile_f32(e, pTile, wbuf, v, x, xo, y, yo, M)
-                : q4_affine_encode(e, pBase, wbuf, v, x, xo, y, yo, M, Q4_DTYPE_F32, Q4_DTYPE_F32);
+            /* One row: the single-row kernel (same per-row FMA chain as the baseline). Two or three rows: the target's
+             * small-batch selection, which honors its batch override. Four or more: the explicit tile. */
+            BOOL encoded;
+            if (pB1) encoded = q4_affine_encode_b1_f32(e, pB1, wbuf, v, x, xo, y, yo);
+            else if (tiled) encoded = q4_affine_encode_tile_f32(e, pTile, wbuf, v, x, xo, y, yo, M);
+            else encoded = q4_affine_encode_batched(e, pBase, pTile, wbuf, v, x, xo, y, yo, M, Q4_DTYPE_F32, Q4_DTYPE_F32);
             if (!encoded) self->_fault = YES;
         }];
         return;
@@ -710,43 +750,30 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
     }];
 }
 
-- (void)convBase:(const dflash2_tensor *)base side:(uint32_t)side rows:(uint32_t)rows
-               x:(id<MTLBuffer>)x coef:(id<MTLBuffer>)coef out:(id<MTLBuffer>)out {
+- (void)convBase:(const dflash2_tensor *)base x:(id<MTLBuffer>)x coef:(id<MTLBuffer>)coef
+        residual:(id<MTLBuffer>)res resOff:(NSUInteger)ro out:(id<MTLBuffer>)out outOff:(NSUInteger)oo {
     if (base->rank != 3 || base->shape[0] != 2 || base->shape[1] != 2 || base->shape[2] != kH) {
         _fault = YES;
         return;
     }
-    const NSUInteger bytes = (NSUInteger)rows * kH * sizeof(float);
-    const df2_access acc[] = {df2_rd(x, 0, bytes), df2_rd(coef, 0, (NSUInteger)rows * kCoef * sizeof(float)),
-                              df2_wr(out, 0, bytes)};
+    const NSUInteger bytes = (NSUInteger)kBlock * kH * sizeof(float);
+    df2_access acc[4] = {df2_rd(x, 0, bytes), df2_rd(coef, 0, (NSUInteger)kBlock * kCoef * sizeof(float)),
+                         df2_wr(out, oo, bytes)};
+    if (res) acc[3] = df2_rd(res, ro, bytes);
     uint64_t wOff = 0;
     id<MTLBuffer> wbuf = [self weightBufferFor:base offset:&wOff];
-    const df2_conv_args a = {.base_off = wOff, .side = side, .rows = rows, .width = kH, .x_stride = kH,
+    const df2_conv_args a = {.base_off = wOff, .side = res != nil, .rows = kBlock, .width = kH, .x_stride = kH,
                              .coef_stride = kCoef, .out_stride = kH};
     id<MTLComputePipelineState> p = _pConv;
-    [self op:acc n:3 emit:^(id<MTLComputeCommandEncoder> e) {
+    [self op:acc n:res ? 4 : 3 emit:^(id<MTLComputeCommandEncoder> e) {
         df2_bind(e, p);
         df2_buf(e, x, 0, 0);
         df2_buf(e, coef, 0, 1);
         df2_buf(e, wbuf, 0, 2);
-        df2_buf(e, out, 0, 3);
+        df2_buf(e, out, oo, 3);
         [e setBytes:&a length:sizeof a atIndex:4];
-        df2_grid(e, p, (NSUInteger)rows * kH);
-    }];
-}
-
-- (void)addA:(id<MTLBuffer>)a aOff:(NSUInteger)ao b:(id<MTLBuffer>)b
-         out:(id<MTLBuffer>)out outOff:(NSUInteger)oo count:(uint32_t)count {
-    const NSUInteger bytes = (NSUInteger)count * sizeof(float);
-    const df2_access acc[] = {df2_rd(a, ao, bytes), df2_rd(b, 0, bytes), df2_wr(out, oo, bytes)};
-    id<MTLComputePipelineState> p = _pAdd;
-    [self op:acc n:3 emit:^(id<MTLComputeCommandEncoder> e) {
-        df2_bind(e, p);
-        df2_buf(e, a, ao, 0);
-        df2_buf(e, b, 0, 1);
-        df2_buf(e, out, oo, 2);
-        [e setBytes:&count length:sizeof count atIndex:3];
-        df2_grid(e, p, count);
+        df2_buf(e, res ?: x, ro, 5);
+        df2_grid(e, p, (NSUInteger)kBlock * kH);
     }];
 }
 
@@ -905,7 +932,7 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
 
         [self rmsW:&L->input_norm rows:kBlock in:xin inOff:xoff out:_nrm outOff:0];
         [self gemvW:&L->attn_conv_proj K:kH N:kCoef M:kBlock x:_nrm xOff:0 xStride:kH y:_coefA yOff:0 yStride:kCoef];
-        [self convBase:&L->attn_conv_base side:0 rows:kBlock x:_nrm coef:_coefA out:_nconv];
+        [self convBase:&L->attn_conv_base x:_nrm coef:_coefA residual:nil resOff:0 out:_nconv outOff:0];
         [self gemvW:&L->q_proj K:kH N:kH M:kBlock x:_nconv xOff:0 xStride:kH y:_qb yOff:0 yStride:kH];
         [self gemvW:&L->k_proj K:kH N:kKV M:kBlock x:_nconv xOff:0 xStride:kH y:_kb yOff:0 yStride:kKV];
         [self gemvW:&L->v_proj K:kH N:kKV M:kBlock x:_nconv xOff:0 xStride:kH y:_vb yOff:0 yStride:kKV];
@@ -935,16 +962,14 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
             }];
         }
         [self gemvW:&L->o_proj K:kH N:kH M:kBlock x:_ao xOff:0 xStride:kH y:_op yOff:0 yStride:kH];
-        [self convBase:&L->attn_conv_base side:1 rows:kBlock x:_op coef:_coefA out:_a2];
-        [self addA:xin aOff:xoff b:_a2 out:_res outOff:0 count:kBlock * kH];
+        [self convBase:&L->attn_conv_base x:_op coef:_coefA residual:xin resOff:xoff out:_res outOff:0];
 
         [self rmsW:&L->post_attn_norm rows:kBlock in:_res inOff:0 out:_nrm outOff:0];
         [self gemvW:&L->mlp_conv_proj K:kH N:kCoef M:kBlock x:_nrm xOff:0 xStride:kH y:_coefM yOff:0 yStride:kCoef];
-        [self convBase:&L->mlp_conv_base side:0 rows:kBlock x:_nrm coef:_coefM out:_nconv];
+        [self convBase:&L->mlp_conv_base x:_nrm coef:_coefM residual:nil resOff:0 out:_nconv outOff:0];
         [self gateUpSilu:L x:_nconv];
         [self gemvW:&L->down_proj K:kFFN N:kH M:kBlock x:_act xOff:0 xStride:kFFN y:_dn yOff:0 yStride:kH];
-        [self convBase:&L->mlp_conv_base side:1 rows:kBlock x:_dn coef:_coefM out:_f2];
-        [self addA:_res aOff:0 b:_f2 out:_layerX outOff:(NSUInteger)l * rowBytes count:kBlock * kH];
+        [self convBase:&L->mlp_conv_base x:_dn coef:_coefM residual:_res resOff:0 out:_layerX outOff:(NSUInteger)l * rowBytes];
     }
     [self rmsW:&_w.model.final_norm rows:kBlock in:_layerX inOff:(NSUInteger)(kLayers - 1) * rowBytes out:_final outOff:0];
 
@@ -957,10 +982,15 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
         id<MTLBuffer> lmBuf = _lmBuf, final = _final, logits = _logits;
         const q4_affine_view lmView = _lmView;
         id<MTLComputePipelineState> pTile = _affineBatch, pBase = _affine, pFloat = _lmHeadMMAFloat;
+        id<MTLComputePipelineState> pRows = n >= 1 && n <= DF2_HEAD_ROWS_MAX ? _lmHeadRows[n - 1] : nil;
         [self op:acc n:2 emit:^(id<MTLComputeCommandEncoder> e) {
             BOOL encoded;
             switch (kind) {
+            case DF2_HEAD_FLOAT_ROWS:
+                encoded = df2_encode_head_rows(e, pRows, lmBuf, lmView, final, hiddenBytes, logits, n);
+                break;
             case DF2_HEAD_FLOAT_MMA:
+            case DF2_HEAD_FLOAT_MMA_SMALL:
                 encoded = df2_encode_head_mma(e, pFloat, lmBuf, lmView, final, hiddenBytes, logits, n);
                 break;
             case DF2_HEAD_TILED:

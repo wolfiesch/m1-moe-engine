@@ -198,42 +198,57 @@ kernel void q4_affine_project_gate_up_silu_tile(device const uchar *w [[buffer(0
 }
 
 #include "affine_q8_fast.inc"
+#include "affine_q4_fast.inc"
 
-#define Q8_MMA_SK_KERNEL(Name, SGs, Frags) \
+#define AFFINE_MMA_SK_KERNEL(Name, Impl, SGs, Frags) \
 kernel void Name(device const uchar *w [[buffer(0)]], device const uchar *x [[buffer(1)]], \
                  device uchar *y [[buffer(2)]], constant q4_affine_view &v [[buffer(3)]], \
                  constant ulong2 &offsets [[buffer(4)]], constant uint &tokens [[buffer(5)]], \
                  uint2 pos [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
                  uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float scratch[(SGs) * (Frags) * 64u]; \
-    q8_mma_f32_splitk<(SGs), (Frags)>(w, x, y, v, offsets, tokens, scratch, pos, sg, lane); \
+    Impl<(SGs), (Frags)>(w, x, y, v, offsets, tokens, scratch, pos, sg, lane); \
 }
 
-Q8_MMA_SK_KERNEL(q4_affine_q8_mma_sk4_r32, 4, 4)
-Q8_MMA_SK_KERNEL(q4_affine_q8_mma_sk2_r32, 2, 4)
-Q8_MMA_SK_KERNEL(q4_affine_q8_mma_sk4_r16, 4, 2)
-Q8_MMA_SK_KERNEL(q4_affine_q8_mma_sk8_r16, 8, 2)
-Q8_MMA_SK_KERNEL(q4_affine_q8_mma_sk8_r8,  8, 1)
+AFFINE_MMA_SK_KERNEL(q4_affine_q8_mma_sk4_r32, q8_mma_f32_splitk, 4, 4)
+AFFINE_MMA_SK_KERNEL(q4_affine_q8_mma_sk2_r32, q8_mma_f32_splitk, 2, 4)
+AFFINE_MMA_SK_KERNEL(q4_affine_q8_mma_sk4_r16, q8_mma_f32_splitk, 4, 2)
+AFFINE_MMA_SK_KERNEL(q4_affine_q8_mma_sk8_r16, q8_mma_f32_splitk, 8, 2)
+AFFINE_MMA_SK_KERNEL(q4_affine_q8_mma_sk8_r8,  q8_mma_f32_splitk, 8, 1)
+AFFINE_MMA_SK_KERNEL(q4_affine_q4_mma_sk4_r32, q4_mma_f32_splitk, 4, 4)
+AFFINE_MMA_SK_KERNEL(q4_affine_q4_mma_sk2_r32, q4_mma_f32_splitk, 2, 4)
+AFFINE_MMA_SK_KERNEL(q4_affine_q4_mma_sk4_r16, q4_mma_f32_splitk, 4, 2)
+AFFINE_MMA_SK_KERNEL(q4_affine_q4_mma_sk8_r16, q4_mma_f32_splitk, 8, 2)
+AFFINE_MMA_SK_KERNEL(q4_affine_q4_mma_sk8_r8,  q4_mma_f32_splitk, 8, 1)
+#undef AFFINE_MMA_SK_KERNEL
 
-#define Q8_DIR_SK_KERNEL(Name, SGs) \
+#define AFFINE_DIR_SK_KERNEL(Name, Impl, SGs) \
 kernel void Name(device const uchar *w [[buffer(0)]], device const uchar *x [[buffer(1)]], \
                  device uchar *y [[buffer(2)]], constant q4_affine_view &v [[buffer(3)]], \
                  constant ulong2 &offsets [[buffer(4)]], constant uint &tokens [[buffer(5)]], \
                  uint2 pos [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
                  uint lane [[thread_index_in_simdgroup]]) { \
     threadgroup float partials[(SGs) * 8u]; \
-    q8_direct_splitk_1row<(SGs)>(w, x, y, v, offsets, tokens, partials, pos, sg, lane); \
+    Impl<(SGs)>(w, x, y, v, offsets, tokens, partials, pos, sg, lane); \
 }
 
-Q8_DIR_SK_KERNEL(q4_affine_q8_dir_8sg,  8)
-Q8_DIR_SK_KERNEL(q4_affine_q8_dir_16sg, 16)
+AFFINE_DIR_SK_KERNEL(q4_affine_q8_dir_8sg,  q8_direct_splitk_1row, 8)
+AFFINE_DIR_SK_KERNEL(q4_affine_q8_dir_16sg, q8_direct_splitk_1row, 16)
+AFFINE_DIR_SK_KERNEL(q4_affine_q4_dir_8sg,  q4_direct_splitk_1row, 8)
+AFFINE_DIR_SK_KERNEL(q4_affine_q4_dir_16sg, q4_direct_splitk_1row, 16)
+#undef AFFINE_DIR_SK_KERNEL
 
-kernel void q4_affine_q8_gate_up_silu_sk4_r16(device const uchar *w [[buffer(0)]], device const uchar *x [[buffer(1)]],
-                                              device uchar *y [[buffer(2)]], constant q4_affine_view &vg [[buffer(3)]],
-                                              constant ulong2 &offsets [[buffer(4)]], constant uint &tokens [[buffer(5)]],
-                                              constant q4_affine_view &vu [[buffer(6)]],
-                                              uint2 pos [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
-                                              uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup float scratch[4u * 4u * 64u];
-    q8_gate_up_silu_mma_f32_splitk<4u, 2u>(w, x, y, vg, vu, offsets, tokens, scratch, pos, sg, lane);
+#define AFFINE_GATE_UP_SK_KERNEL(Name, Impl) \
+kernel void Name(device const uchar *w [[buffer(0)]], device const uchar *x [[buffer(1)]], \
+                 device uchar *y [[buffer(2)]], constant q4_affine_view &vg [[buffer(3)]], \
+                 constant ulong2 &offsets [[buffer(4)]], constant uint &tokens [[buffer(5)]], \
+                 constant q4_affine_view &vu [[buffer(6)]], \
+                 uint2 pos [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], \
+                 uint lane [[thread_index_in_simdgroup]]) { \
+    threadgroup float scratch[4u * 4u * 64u]; \
+    Impl<4u, 2u>(w, x, y, vg, vu, offsets, tokens, scratch, pos, sg, lane); \
 }
+
+AFFINE_GATE_UP_SK_KERNEL(q4_affine_q8_gate_up_silu_sk4_r16, q8_gate_up_silu_mma_f32_splitk)
+AFFINE_GATE_UP_SK_KERNEL(q4_affine_q4_gate_up_silu_sk4_r16, q4_gate_up_silu_mma_f32_splitk)
+#undef AFFINE_GATE_UP_SK_KERNEL

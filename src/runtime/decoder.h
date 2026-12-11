@@ -274,6 +274,9 @@ typedef struct {
 - (BOOL)verifyInputs:(const uint32_t *)ids count:(uint32_t)count argmax:(uint32_t *)rows
                logits:(float *)logits error:(NSError **)error;
 - (BOOL)resolveKeeping:(uint32_t)keep error:(NSError **)error;
+/* Waits for work resolveKeeping: left on the queue (a partial-prefix restore) and reports its failure.
+ * Call once a generation ends; later calls into the decoder also drain it first. */
+- (BOOL)finishPendingWork:(NSError **)error;
 /* Self-speculation support (SplitExact + enableSelfSpecDraft). */
 @property(nonatomic, readonly) BOOL selfSpecDraftEnabled;
 @property(nonatomic) BOOL selfSpecInMemoryDraft;
