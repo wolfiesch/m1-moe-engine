@@ -1393,7 +1393,8 @@
       "pipelined_streaming": 5.49,
       "a4cce38_plain_9216_default_path_median": 5.3,
       "pr20_kernel_tightening_median": 4.95,
-      "pr23_fp16_experts_median": 4.46
+      "pr23_fp16_experts_median": 4.46,
+      "pr25_cpu_z_and_shared_expert_median": 4.08
     },
     "ssd_read_gb": {
       "before": 198.7,
@@ -1911,7 +1912,190 @@
       "docs/BENCHMARKS.md",
       "phase2/results/prefill-ttft-m4.json",
       "phase2/results/prefill-ttft-m4-pr20.json",
-      "phase2/results/prefill-ttft-m4-pr23.json"
+      "phase2/results/prefill-ttft-m4-pr23.json",
+      "phase2/results/prefill-ttft-m4-pr25.json"
+    ]
+  },
+  "pr25_ab": {
+    "commits": {
+      "main": "ff1ad54",
+      "merged": "9ba4281",
+      "branch_runs": {
+        "all_pairs": "1c477ab"
+      }
+    },
+    "convention": "median of six pairs",
+    "main_median_s": 4.41,
+    "merged_median_s": 4.08,
+    "speedup": 1.08,
+    "main_repeats_s": [
+      4.425,
+      4.416,
+      4.572,
+      4.401,
+      4.378,
+      4.392
+    ],
+    "merged_repeats_s": [
+      4.141,
+      4.081,
+      4.109,
+      4.05,
+      4.032,
+      4.08
+    ],
+    "vs_baseline": 32.54901960784314,
+    "splash_long_ledger_ttft_s": 3.65,
+    "merged_vs_splash": 1.12,
+    "tokens_identical_prompts": 19,
+    "tokens_differing_prompts": [
+      "long_ledger"
+    ],
+    "unballooned_median_s": {
+      "main": 4.27,
+      "branch": 4.04
+    },
+    "per_prompt": [
+      {
+        "prompt": "long_ledger",
+        "tokens": 2693,
+        "ttft_main_s": [
+          4.425,
+          4.416,
+          4.572,
+          4.401,
+          4.378,
+          4.392
+        ],
+        "ttft_merged_s": [
+          4.141,
+          4.081,
+          4.109,
+          4.05,
+          4.032,
+          4.08
+        ],
+        "demand_read_prefill_gib": [
+          1.01,
+          1.01
+        ],
+        "request_disk_read_gib": [
+          18.97,
+          19.67
+        ]
+      },
+      {
+        "prompt": "long_registry",
+        "tokens": 913,
+        "ttft_main_s": [
+          2.28,
+          2.414,
+          2.413,
+          2.356,
+          2.346,
+          2.367
+        ],
+        "ttft_merged_s": [
+          2.312,
+          2.345,
+          2.345,
+          2.383,
+          2.276,
+          2.393
+        ],
+        "demand_read_prefill_gib": [
+          0.95,
+          0.95
+        ],
+        "request_disk_read_gib": [
+          19.7,
+          19.7
+        ]
+      },
+      {
+        "prompt": "tool_event",
+        "tokens": 454,
+        "ttft_main_s": [
+          2.025,
+          2.004,
+          2.041,
+          2.035,
+          2.085,
+          1.966
+        ],
+        "ttft_merged_s": [
+          1.96,
+          2.046,
+          1.965,
+          2.011,
+          2.037,
+          2.026
+        ],
+        "demand_read_prefill_gib": [
+          7.61,
+          7.61
+        ],
+        "request_disk_read_gib": [
+          15.06,
+          15.06
+        ]
+      },
+      {
+        "prompt": "tool_roundtrip",
+        "tokens": 437,
+        "ttft_main_s": [
+          3.004,
+          1.949,
+          1.865,
+          1.85,
+          1.926,
+          2.074
+        ],
+        "ttft_merged_s": [
+          1.864,
+          1.966,
+          1.862,
+          1.911,
+          2.01,
+          3.617
+        ],
+        "demand_read_prefill_gib": [
+          7.07,
+          7.07
+        ],
+        "request_disk_read_gib": [
+          11.13,
+          11.13
+        ]
+      },
+      {
+        "prompt": "tool_weather",
+        "tokens": 424,
+        "ttft_main_s": [
+          2.058,
+          2.029,
+          2.039,
+          2.002,
+          2.076,
+          2.051
+        ],
+        "ttft_merged_s": [
+          2.033,
+          2.108,
+          2.0,
+          2.044,
+          2.067,
+          2.08
+        ],
+        "demand_read_prefill_gib": [
+          7.87,
+          7.87
+        ],
+        "request_disk_read_gib": [
+          12.02,
+          12.02
+        ]
+      }
     ]
   },
   "m1_8gb": {
@@ -2305,7 +2489,7 @@
     }
   ],
   "validation": {
-    "checks_total": 310,
+    "checks_total": 338,
     "checks_failed": 0,
     "checks": [
       {
@@ -3442,6 +3626,146 @@
         "check": "PR23: unballooned medians are 4.79 s on main (36 runs) and 4.24 s on the branch (27 runs)",
         "ok": true,
         "detail": "4.792 4.242"
+      },
+      {
+        "check": "PR25 receipt: six pairs of base and new runs",
+        "ok": true,
+        "detail": "['base_r1', 'base_r2', 'base_r3', 'base_r4', 'base_r5', 'base_r6', 'new_r1', 'new_r2', 'new_r3', 'new_r4', 'new_r5', 'new_r6']"
+      },
+      {
+        "check": "PR25 receipt: base is ff1ad54, new runs are 1c477ab, head is ae6c3af, merged is 9ba4281",
+        "ok": true,
+        "detail": "{'base': 'ff1ad54dfe1dc0168eee3e24e1d1e2b19773e902', 'new': '1c477ab554a2514b92ce54d0494908ceebc3a48f', 'pull_request_head': 'ae6c3af219fae93c319604f1e77e3e8e451e03f5', 'merged': '9ba4281d134e3635d8844018ef801acc09778ee0'}"
+      },
+      {
+        "check": "PR25 receipt: 20 prompts per run",
+        "ok": true,
+        "detail": "{'base_r1': 20, 'new_r1': 20, 'base_r2': 20, 'new_r2': 20, 'base_r3': 20, 'new_r3': 20, 'base_r4': 20, 'new_r4': 20, 'base_r5': 20, 'new_r5': 20, 'base_r6': 20, 'new_r6': 20}"
+      },
+      {
+        "check": "PR25 receipt: base and new runs are interleaved in the stated order",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR25 receipt: output tokens identical on 19 of 20 prompts, stable within each arm on all 20",
+        "ok": true,
+        "detail": "['chat_kyoto', 'chat_sky', 'chat_status', 'code_debounce', 'code_lru', 'code_merge', 'code_sql', 'long_registry', 'math_arrangements', 'math_quadratic', 'math_trains', 'ml_ar', 'ml_es', 'ml_ja', 'ml_zh', 'tool_event', 'tool_json_extract', 'tool_roundtrip', 'tool_weather']"
+      },
+      {
+        "check": "PR25 receipt: the differing prompt is long_ledger",
+        "ok": true,
+        "detail": "['long_ledger']"
+      },
+      {
+        "check": "PR25 receipt: generated tokens per run match the receipt",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR25 receipt: the M5 token runs differ on long_ledger only",
+        "ok": true,
+        "detail": "{'m4': 3, 'm5': 44}"
+      },
+      {
+        "check": "PR25 receipt: only long_ledger reports CPU z layers or shared-expert jobs, in every new run and in no base run",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR25 receipt long_ledger: tokens in all twelve runs",
+        "ok": true,
+        "detail": "[2693, 2693, 2693, 2693, 2693, 2693, 2693, 2693, 2693, 2693, 2693, 2693]"
+      },
+      {
+        "check": "PR25 receipt long_ledger: demand reads agree across pairs within each arm",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR25 receipt long_registry: tokens in all twelve runs",
+        "ok": true,
+        "detail": "[913, 913, 913, 913, 913, 913, 913, 913, 913, 913, 913, 913]"
+      },
+      {
+        "check": "PR25 receipt long_registry: demand reads agree across pairs within each arm",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR25 receipt tool_event: tokens in all twelve runs",
+        "ok": true,
+        "detail": "[454, 454, 454, 454, 454, 454, 454, 454, 454, 454, 454, 454]"
+      },
+      {
+        "check": "PR25 receipt tool_event: demand reads agree across pairs within each arm",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR25 receipt tool_roundtrip: tokens in all twelve runs",
+        "ok": true,
+        "detail": "[437, 437, 437, 437, 437, 437, 437, 437, 437, 437, 437, 437]"
+      },
+      {
+        "check": "PR25 receipt tool_roundtrip: demand reads agree across pairs within each arm",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR25 receipt tool_weather: tokens in all twelve runs",
+        "ok": true,
+        "detail": "[424, 424, 424, 424, 424, 424, 424, 424, 424, 424, 424, 424]"
+      },
+      {
+        "check": "PR25 receipt tool_weather: demand reads agree across pairs within each arm",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "PR25 receipt: headline medians match the per-run records",
+        "ok": true,
+        "detail": "4.4085 4.080500000000001"
+      },
+      {
+        "check": "PR25: base long_ledger median rounds to 4.41 s",
+        "ok": true,
+        "detail": "4.4085"
+      },
+      {
+        "check": "PR25: new long_ledger median rounds to 4.08 s",
+        "ok": true,
+        "detail": "4.080500000000001"
+      },
+      {
+        "check": "PR25: new build is faster in all 6 long_ledger pairs",
+        "ok": true,
+        "detail": "6"
+      },
+      {
+        "check": "PR25: phase 1 median of long_ledger is 2.35 s before and 2.04 s after",
+        "ok": true,
+        "detail": "(2.348, 2.042)"
+      },
+      {
+        "check": "PR25: 19 prompts other than long_ledger, paired medians from -47 to +39 ms",
+        "ok": true,
+        "detail": "(-46.6, 39.2)"
+      },
+      {
+        "check": "PR25 receipt: production KL change is +0.00018 on the M4 and -0.00011 on the M5",
+        "ok": true,
+        "detail": "{'m4': (0.00018, 0.0, 0.00055), 'm5': (-0.00011, -0.00032, 0.0)}"
+      },
+      {
+        "check": "PR25: unballooned medians are 4.27 s on main (9 runs) and 4.04 s on the branch (9 runs)",
+        "ok": true,
+        "detail": "4.272 4.038"
+      },
+      {
+        "check": "PR25: slow GPU stages in 1 of 9 main runs and 4 of 9 branch runs",
+        "ok": true,
+        "detail": "1 4"
       },
       {
         "check": "M1 host is an 8 GiB MacBookPro17,1",
