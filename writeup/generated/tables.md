@@ -10,17 +10,19 @@ Decode and end-to-end are medians with `[min, max]` over repeats when three clea
 
 | Engine / arm | Decode tok/s | End-to-end tok/s | `long_ledger` TTFT (prompt tok/s) | Peak wired / min avail (MiB) | Swap delta (MiB) / `p2` (s) | BF16 KL | Top-1 | Pareto frontier |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| **Wolf Inference** Move 1 (`plain @ 10240`) | 25.93 [25.90, 26.20] | 18.45 [18.23, 18.63] | 11.4s (236) | 20,798 / 1,006 | -8 / 0.0 | 0.03703 | 95.31% | **yes** |
-| **Wolf Inference** Move 1 (`plain @ 9216`, high margin) | 23.80 [22.64, 24.94] | 17.12 | 11.3s (239) | 19,806 / 1,565 | 0 / 0.0 | 0.03703 | 95.31% | no (dominated by Wolf Inference Move 1 @ 10240) |
-| Wolf Inference baseline, pre-streaming-prefill (`plain @ 10240`) | 25.70 [25.34, 25.71] | 6.74 [6.59, 6.78] | 132.8s (20) | 20,765 / 1,004 | -128 / 0.0 | 0.03703 | 95.31% | no (dominated by Wolf Inference Move 1 @ 10240) |
-| `jundot/omlx` `oQ4e-mtp` (`mtp=0`) | 13.50 | 10.22 | 9.76s (276) | 19,738 / 1,334 | 934 / 0.0 | 0.03788 | 95.89% | no (dominated by Wolf Inference Move 1 @ 10240) |
-| `jundot/omlx` `oQ3e-mtp` (`mtp=1`) | 16.90 [16.90, 17.18] | 12.28 [12.24, 12.72] | 9.58s (281) | 19,964 / 1,338 | 0 / 0.0 | 0.07281 | 93.16% | no (dominated by Wolf Inference Move 1 @ 10240) |
-| `Blaizzy/mlx-vlm` `oQ3e-offload` (`5.0 GB` cache) | 8.03 [8.02, 8.23] | 5.80 [5.71, 5.87] | 40.78s (66) | 20,944 / 780 | 0 / 0.0 | 0.07281 | 93.16% | no (dominated by Wolf Inference Move 1 @ 10240) |
-| `llama.cpp` `UD-IQ3_XXS` (`N=32`) | 9.42 [8.42, 10.45] | 4.09 | 111.47s | 16,509 / 1,566 | 152 / 328.8 | 0.04988 | 94.07% | no (dominated by Wolf Inference Move 1 @ 10240) |
-| `llama.cpp` `UD-Q2_K_XL` (`N=32`) | 12.79 [11.56, 14.03] | 5.19 | 95.32s | 16,169 / 2,093 | 0 / 0.0 | 0.05726 | 93.84% | no (dominated by Wolf Inference Move 1 @ 10240) |
-| `llama.cpp` `UD-IQ2_M` (`N=24`) | 13.26 [11.67, 14.90] | 5.82 | 72.29s | 18,168 / 1,258 | 128 / 191.6 | 0.06716 | 93.37% | no (dominated by Wolf Inference Move 1 @ 10240) |
-| `llama.cpp` `UD-IQ2_S` (`N=24`) | 19.21 [17.08, 21.36] | 7.89 | 64.17s | 17,810 / 1,372 | 0 / 108.4 | 0.08736 | 92.27% | no (dominated by Wolf Inference Move 1 @ 10240) |
-| `llama.cpp` `UD-IQ2_XS` (`N=16`) | 16.56 [15.97, 16.69] | 7.86 [7.66, 7.88] | 49.12s (55) | 19,450 / 902 | 1,395 / 270.8 | 0.10008 | 91.86% | no (dominated by Wolf Inference Move 1 @ 10240) |
+| **Wolf Inference** `a4cce38` (`spec @ 9216`, thin margin) | 27.08 [26.86, 27.78] | 20.11 [19.80, 20.49] | 6.7s (401) | 21,061 / 622 | 143 / 116.4 | 0.03703 | 95.31% | **yes** |
+| Wolf Inference `a4cce38` (`plain @ 9216`, thin margin) | 24.02 [23.59, 24.56] | 18.76 [18.51, 19.43] | 5.3s (512) | 20,993 / 602 | 231 / 70.0 | 0.03703 | 95.31% | no (dominated by Wolf Inference a4cce38 spec @ 9216) |
+| Wolf Inference Move 1 (`88213a9`, `plain @ 10240`) | 25.93 [25.90, 26.20] | 18.45 [18.23, 18.63] | 11.4s (236) | 20,798 / 1,006 | -8 / 0.0 | 0.03703 | 95.31% | no (dominated by Wolf Inference a4cce38 spec @ 9216) |
+| Wolf Inference Move 1 (`88213a9`, `plain @ 9216`, high margin) | 23.80 [22.64, 24.94] | 17.12 | 11.3s (239) | 19,806 / 1,565 | 0 / 0.0 | 0.03703 | 95.31% | no (dominated by Wolf Inference a4cce38 spec @ 9216) |
+| Wolf Inference baseline, pre-streaming-prefill (`plain @ 10240`) | 25.70 [25.34, 25.71] | 6.74 [6.59, 6.78] | 132.8s (20) | 20,765 / 1,004 | -128 / 0.0 | 0.03703 | 95.31% | no (dominated by Wolf Inference a4cce38 spec @ 9216) |
+| `jundot/omlx` `oQ4e-mtp` (`mtp=0`) | 13.50 | 10.22 | 9.76s (276) | 19,738 / 1,334 | 934 / 0.0 | 0.03788 | 95.89% | no (dominated by Wolf Inference a4cce38 spec @ 9216) |
+| `jundot/omlx` `oQ3e-mtp` (`mtp=1`) | 16.90 [16.90, 17.18] | 12.28 [12.24, 12.72] | 9.58s (281) | 19,964 / 1,338 | 0 / 0.0 | 0.07281 | 93.16% | no (dominated by Wolf Inference a4cce38 spec @ 9216) |
+| `Blaizzy/mlx-vlm` `oQ3e-offload` (`5.0 GB` cache) | 8.03 [8.02, 8.23] | 5.80 [5.71, 5.87] | 40.78s (66) | 20,944 / 780 | 0 / 0.0 | 0.07281 | 93.16% | no (dominated by Wolf Inference a4cce38 spec @ 9216) |
+| `llama.cpp` `UD-IQ3_XXS` (`N=32`) | 9.42 [8.42, 10.45] | 4.09 | 111.47s | 16,509 / 1,566 | 152 / 328.8 | 0.04988 | 94.07% | no (dominated by Wolf Inference a4cce38 spec @ 9216) |
+| `llama.cpp` `UD-Q2_K_XL` (`N=32`) | 12.79 [11.56, 14.03] | 5.19 | 95.32s | 16,169 / 2,093 | 0 / 0.0 | 0.05726 | 93.84% | no (dominated by Wolf Inference a4cce38 spec @ 9216) |
+| `llama.cpp` `UD-IQ2_M` (`N=24`) | 13.26 [11.67, 14.90] | 5.82 | 72.29s | 18,168 / 1,258 | 128 / 191.6 | 0.06716 | 93.37% | no (dominated by Wolf Inference a4cce38 spec @ 9216) |
+| `llama.cpp` `UD-IQ2_S` (`N=24`) | 19.21 [17.08, 21.36] | 7.89 | 64.17s | 17,810 / 1,372 | 0 / 108.4 | 0.08736 | 92.27% | no (dominated by Wolf Inference a4cce38 spec @ 9216) |
+| `llama.cpp` `UD-IQ2_XS` (`N=16`) | 16.56 [15.97, 16.69] | 7.86 [7.66, 7.88] | 49.12s (55) | 19,450 / 902 | 1,395 / 270.8 | 0.10008 | 91.86% | no (dominated by Wolf Inference a4cce38 spec @ 9216) |
 | `llama.cpp` `UD-IQ2_XXS` (`N=8`) | 29.12 [27.39, 30.27] | 13.65 [13.49, 15.11] | 31.41s (84) | 20,504 / 688 | 1,685 / 150.4 | 0.12708 | 91.33% | **yes** |
 | `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe | 23.11 [22.18, 23.33] | 17.66 [16.69, 17.80] | 3.65s (737) | 19,776 / 1,602 | 0 / 0.0 | 0.03344 | 95.11% | **yes** |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`) | 2.12 [2.11, 2.26] | 1.30 [1.22, 1.39] | 197.67s (14) | 15,639 / 1,971 | 20 / 1534.4 | 0.03676 | 95.30% | no (dominated by `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe) |
@@ -29,7 +31,7 @@ Decode and end-to-end are medians with `[min, max]` over repeats when three clea
 | `Locals` MLX `mixed-3-4bit` | **Failed** | **Failed** | n/a | n/a | n/a | 0.14430 | 91.03% | excluded: Killed within 5 s of launch (VM pressure level 4); needs about `17.5` to `18` GiB |
 | `incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe | **Not run** | **Not run** | n/a | n/a | n/a | 0.12283 | 91.60% | excluded: Speed arm not run after the `12 GB` host panic; KL scored |
 
-Frontier members: Wolf Inference Move 1 (`plain @ 10240`), `llama.cpp` `UD-IQ2_XXS` (`N=8`), `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe.
+Frontier members: Wolf Inference `a4cce38` (`spec @ 9216`, thin margin), `llama.cpp` `UD-IQ2_XXS` (`N=8`), `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe.
 
 Sensitivity: with the earlier measurement KL for `oQ4e-mtp` (0.03357 instead of the sealed 0.03788), that row would still be off the frontier, dominated by `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe. The sealed paired difference (rival minus ours) is +0.00085 [-0.00564, +0.00864], which spans zero, so the two are quality-matched either way.
 
@@ -37,8 +39,10 @@ Sensitivity: with the earlier measurement KL for `oQ4e-mtp` (0.03357 instead of 
 
 | Engine / arm | KL | Decode tok/s | End-to-end tok/s |
 |---|---:|---:|---:|
-| **Wolf Inference** Move 1 (`plain @ 10240`) | 0.03703 | 25.93 | 18.45 |
-| **Wolf Inference** Move 1 (`plain @ 9216`, high margin) | 0.03703 | 23.80 | 17.12 |
+| **Wolf Inference** `a4cce38` (`spec @ 9216`, thin margin) | 0.03703 | 27.08 | 20.11 |
+| Wolf Inference `a4cce38` (`plain @ 9216`, thin margin) | 0.03703 | 24.02 | 18.76 |
+| Wolf Inference Move 1 (`88213a9`, `plain @ 10240`) | 0.03703 | 25.93 | 18.45 |
+| Wolf Inference Move 1 (`88213a9`, `plain @ 9216`, high margin) | 0.03703 | 23.80 | 17.12 |
 | `jundot/omlx` `oQ4e-mtp` (`mtp=0`) | 0.03788 | 13.50 | 10.22 |
 | Wolf Inference baseline, pre-streaming-prefill (`plain @ 10240`) | 0.03703 | 25.70 | 6.74 |
 | `llama.cpp` `UD-IQ3_XXS` (`N=32`) | 0.04988 | 9.42 | 4.09 |
@@ -47,7 +51,21 @@ Sensitivity: with the earlier measurement KL for `oQ4e-mtp` (0.03357 instead of 
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`) | 0.03676 | 2.12 | 1.30 |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache) | 0.03676 | 5.27 | 2.24 |
 
-Derived ratios (Move 1 @ 10240 versus each rival, computed from the rows above):
+Derived ratios (a4cce38 `spec @ 9216` versus each rival, computed from the rows above):
+
+| Rival | Decode | End-to-end | KL (rival / ours) |
+|---|---:|---:|---:|
+| `oQ4e-mtp` (best run) | 2.01x | 1.97x | 1.02x (sealed receipt) |
+| `oQ3e-mtp` | 1.60x | 1.64x | 1.97x |
+| `mlx-vlm` `oQ3e-offload` | 3.37x | 3.47x | 1.97x |
+| `llama.cpp` `UD-IQ2_XXS` | 0.93x | 1.47x | 3.43x |
+
+- `UD-IQ2_XXS` decode over a4cce38 `spec @ 9216`: `1.08x`, at `3.43x` the KL and `0.68x` the end-to-end rate.
+- Speculative against plain decode on the same build and budget (`a4cce38`, `9216`): `1.13x` decode, `1.07x` end-to-end.
+- `a4cce38` `long_ledger` TTFT over the three repeats, in run order: `spec @ 9216` `6.7`, `6.5`, `8.0` s; `plain @ 9216` `5.3`, `5.2`, `5.4` s. The rows report the median.
+- Plain decode `long_ledger` TTFT at the `9216` budget: `11.3 s` for Move 1 (`88213a9`), `5.3 s` for `a4cce38` (`2.13x` less).
+
+Earlier Move 1 (`88213a9`) ratios, kept as history (Move 1 @ 10240 versus each rival):
 
 | Rival | Decode | End-to-end | KL (rival / ours) |
 |---|---:|---:|---:|
@@ -58,6 +76,16 @@ Derived ratios (Move 1 @ 10240 versus each rival, computed from the rows above):
 
 - Move 1 at the high-margin `9216` budget versus `oQ4e-mtp`: `1.76x` decode, `1.68x` end-to-end.
 - `UD-IQ2_XXS` decode over Move 1 @ 10240: `1.12x`, at `3.43x` the KL and `0.74x` the end-to-end rate.
+
+- a4cce38 `spec @ 9216` versus `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe: `1.17x` decode, `1.14x` end-to-end; its `long_ledger` TTFT is `0.54x` ours; its KL is `0.00359` below ours.
+
+- a4cce38 `spec @ 9216` versus `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`): `12.77x` decode, `15.47x` end-to-end; its `long_ledger` TTFT is `29.50x` ours; its KL is `0.00027` below ours.
+
+- a4cce38 `spec @ 9216` versus `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache): `5.14x` decode, `8.98x` end-to-end; its `long_ledger` TTFT is `29.44x` ours; its KL is `0.00027` below ours.
+
+- Time to first token against `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe: a4cce38 `spec @ 9216` is `1.84x` and `plain @ 9216` is `1.45x` its `3.65 s`.
+
+Earlier Move 1 (`88213a9`, `plain @ 10240`) against the same pending-drop-in rivals, kept as history:
 
 - Move 1 @ 10240 versus `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe: `1.12x` decode, `1.04x` end-to-end; its `long_ledger` TTFT is `0.32x` ours; its KL is `0.00359` below ours.
 
@@ -77,8 +105,8 @@ Derived ratios (Move 1 @ 10240 versus each rival, computed from the rows above):
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`) | `--moe-cache-mib 2048`, `--n-cpu-moe 40`; one repeat (shortened to free the M4); `4096` watchdog-killed | 1.56 | 1.08 | 196.38s (14) | 20,878 / 564 | 1,893 / 1996.8 | 0.03676 | 95.30% | **yes** |
 | `jundot/omlx` `oQ3e-mtp` |  | **Failed** | **Failed** | n/a | n/a | n/a | 0.07281 | 93.16% | excluded: All 5 configurations failed (HTTP `507`) |
 | `llama.cpp` `Q4_K_M` (default repack path) |  | **Failed** | **Failed** | n/a | n/a | n/a | 0.03676 | 95.30% | excluded: Watchdog kill on `-ngl 0` and `N=40` under default CPU repack (swap growth above `3,072` MiB) |
-| `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe |  | **Host panic** | **Host panic** | n/a | n/a | n/a | 0.03344 | 95.11% | excluded: Host panic (watchdog timeout) on the first point (`--expert-memory auto`), not retried |
-| `incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe |  | **Not run** | **Not run** | n/a | n/a | n/a | 0.12283 | 91.60% | excluded: Not run after the `12 GB` `Q4_K_M` host panic |
+| `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe | no stable run in four attempts: `auto` host kernel panic; `512` below its smallest store; `1024`/`512` refused for host memory; `877`/`198` killed at critical memory pressure on a start that missed the load gate | **Refused / killed** | **Refused / killed** | n/a | n/a | n/a | 0.03344 | 95.11% | excluded: No stable run in four attempts at the `12 GB` cap (`auto`: host kernel panic; `--expert-memory 512`: below its smallest store; `1024`/`512`: refused for host memory; `877`/`198`: killed at critical memory pressure on a start that missed the load gate). Fixed budget plus `--max-memory` untested |
+| `incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe |  | **Not run** | **Not run** | n/a | n/a | n/a | 0.12283 | 91.60% | excluded: Not run after the `12 GB` `Q4_K_M` attempts produced no stable run |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache) |  | **Stopped** | **Stopped** | n/a | n/a | n/a | 0.03676 | 95.30% | excluded: stopped 7 minutes into the first gen20 repeat to free the M4 for other work; no scored repeat |
 
 Frontier members: Wolf Inference Move 1 (`plain @ 5120 MiB`), `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`).
@@ -123,8 +151,9 @@ Notes: `oQ3e-mtp` weights are shared by the `jundot/omlx` and `mlx-vlm` rows. Th
 | Move 1 + dense attention projections (Phase 1) | 9.48, 9.57 | n/a | n/a | 9216 |
 | Move 1 + dense projections + dense experts (Phase 3) | 7.35 | 1.55x | 18.1x | 9216 |
 | Pipelined streaming prefill (`a4cce38`) | 5.49 | 1.40x (against 7.68 s, same day) | 24.2x | 9216 |
+| Default path, `a4cce38`, plain decode (median of 3 repeats) | 5.3 | 2.13x (against 11.3 s, Move 1 plain at `9216`) | 25.1x | 9216 |
 
-Progression: `132.8 s -> 11.4 s -> 7.35 s -> 5.49 s`. For reference `oMLX oQ3e-mtp` measured `9.58 s` on the same prompt. The last row's speedup over the previous stage is measured against `f6c17ee` on the same day (`7.68 s` to `5.49 s`), not against the `7.35 s` row, which came from a different day.
+Progression: `132.8 s -> 11.4 s -> 7.35 s -> 5.49 s`. For reference `oMLX oQ3e-mtp` measured `9.58 s` on the same prompt. The pipelined row's speedup over the previous stage is measured against `f6c17ee` on the same day (`7.68 s` to `5.49 s`), not against the `7.35 s` row, which came from a different day. The last row is a separate three-repeat run of `a4cce38` with plain decode at `9216` in the default path (dense stages off), against `11.3 s` for Move 1 plain at the same budget.
 
 SSD reads during prefill fall from `198.70 GB` to `9.81 GB` (about `20x` less). A profiled baseline run read `201.48 GB`, `11.1x` the `18.12 GB` expert corpus.
 
@@ -201,7 +230,7 @@ On that tree, reads fall as predicted by trace replay; decode moves by about the
 | plain decode | 40.149 [39.239, 44.245] | 33.822 | 19,163 | exact, 3 of 3 |
 | DFlash2 speculative, K=4 | 39.711 [29.577, 40.455] | 26.713 | 19,510 | exact, 3 of 3 |
 
-The resident model uses `18.7 GiB` of footprint and decodes at `40.15` tok/s on a 64 GiB M5 Pro. The `16 GB`-cap M4 result (`25.93` tok/s) is `65%` of that resident figure on a different machine; the two are shown for scale only. Speculation at `K=4` gives `0.99x` the plain decode rate when every weight is resident.
+The resident model uses `18.7 GiB` of footprint and decodes at `40.15` tok/s on a 64 GiB M5 Pro. The `16 GB`-cap M4 plain-decode result (`24.02` tok/s, `a4cce38` at `9216`) is `60%` of that resident figure on a different machine; the two are shown for scale only. Speculation at `K=4` gives `0.99x` the plain decode rate when every weight is resident.
 
 ## 6. Pending arms
 
