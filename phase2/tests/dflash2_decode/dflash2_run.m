@@ -585,7 +585,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     BOOL draftSerial = NO, draftNoFusedGate = NO, draftNoFusedRound = NO;
     BOOL noExactEventCB = NO;
     BOOL noSpecIndirect = NO;
-    /* Dense prefill GEMMs add ~420-530 MiB of peak prefill footprint (the 242 MiB GPU scratch is freed when
+    /* Dense prefill GEMMs add ~445-555 MiB of peak prefill footprint (the 242 MiB GPU scratch is freed when
      * prefill finishes). Default ON only on >=16 GiB hosts when unbudgeted or split budget >= 8 GiB. */
     int densePrefillOpt = -1; /* -1 = auto, 0 = force off, 1 = force on */
     BOOL autoStateReserve = NO;
@@ -970,9 +970,10 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                                    sparseRows * blocks * 40ull + streamScoreExcess;
         const uint64_t tileMiB = (tileBytes + (1ull << 20) - 1ull) >> 20;
         /* Measured on M5 (8efc6d13): steady + runtime ~192 MiB + 0.041*cap MiB (FP32 KV+pooled) + 0.046*M MiB
-         * (streaming macro buffers); dense prefill adds ~340 + 0.060*M MiB peak (GPU scratch + MPS + B=256 tile). */
+         * (streaming macro buffers); dense prefill adds ~364 + 0.060*M MiB peak (GPU scratch + MPS + B=256 tile +
+         * the 24 MiB dense sparse-attention score scratch: 8 heads * 256 rows * 3072 keys * 4 B). */
         uint64_t autoMiB = 192 + (41 * cap + 999) / 1000 + (46 * streamM + 999) / 1000 + tileMiB;
-        if (denseActive) autoMiB += 340 + (60 * streamM + 999) / 1000;
+        if (denseActive) autoMiB += 364 + (60 * streamM + 999) / 1000;
         if (targetOptions.heavyExact) autoMiB += 64; /* 30 DeltaNet rollback snapshots */
         targetOptions.splitStateReserveBytes = autoMiB << 20;
         if (targetOptions.splitStateReserveBytes >= targetOptions.splitMemoryBudgetBytes)
