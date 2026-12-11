@@ -11,6 +11,52 @@ static inline ulong prefix_log_row_elems(constant q4_deltanet_shape &s, uint cha
     return ulong(s.conv_width > 1 ? 2 * channels : channels) + 2 * ulong(s.value_heads);
 }
 
+// One output of the causal depthwise convolution (then SiLU) of `channel` at token t, reading the persistent
+// history for rows before this call's first token.
+static inline float conv_output(device const float *qkv, device const float *history, device const q4_bf16_bits *w,
+                                uint channel, uint t, uint channels, uint width) {
+    const uint past = width - 1;
+    float acc = 0;
+    for (uint i = 0; i < width; ++i) {
+        const ulong row = ulong(t) + i;
+        const float x = row < past ? history[row * channels + channel] : qkv[(row - past) * channels + channel];
+        acc = fma(x, bf16(w[i]), acc);
+    }
+    return acc * sigmoid(acc);
+}
+
+// Advance oldest to newest. If this call had fewer than `past` tokens,
+// source slots still in history are strictly ahead of their destinations.
+static inline void conv_roll(device const float *qkv, device float *history, uint channel, uint tokens,
+                             uint channels, uint width) {
+    const uint past = width - 1;
+    for (uint i = 0; i < past; ++i) {
+        const ulong row = ulong(tokens) + i;
+        history[ulong(i) * channels + channel] =
+            row < past ? history[row * channels + channel] : qkv[(row - past) * channels + channel];
+    }
+}
+
+// beta and decay of one (token, value head) from its projection logits.
+static inline float2 gate_pair(float beta_logit, float alpha_logit, q4_bf16_bits a_log, q4_bf16_bits dt_bias) {
+    const float alpha = alpha_logit + bf16(dt_bias);
+    const float x = exp(-abs(alpha));
+    // MSL has no log1p. Near zero use its series to avoid rounding 1 + x.
+    const float log1px = x < 0.015625f
+        ? x * (1.0f + x * (-0.5f + x * (1.0f / 3.0f - 0.25f * x)))
+        : log(1.0f + x);
+    const float softplus = max(alpha, 0.0f) + log1px;
+    return float2(sigmoid(beta_logit), exp(-exp(bf16(a_log)) * softplus));
+}
+
+// 1 / sqrt(sum of squares + eps) of one head vector; the sum is lane-strided so its order is fixed.
+template <typename P>
+static inline float l2_inverse(P x, uint width, uint lane, uint lanes) {
+    float ss = 0;
+    for (uint i = lane; i < width; i += lanes) ss = fma(x[i], x[i], ss);
+    return rsqrt(simd_sum(ss) + 1e-6f);
+}
+
 kernel void deltanet_conv(device const float *qkv [[buffer(0)]],
                           device const q4_bf16_bits *weights [[buffer(1)]],
                           device float *history [[buffer(2)]],
@@ -20,23 +66,9 @@ kernel void deltanet_conv(device const float *qkv [[buffer(0)]],
                           uint c [[thread_position_in_grid]]) {
     const uint channels = 2 * s.key_heads * s.key_dim + s.value_heads * s.value_dim;
     if (c >= channels) return;
-    const uint past = s.conv_width - 1;
     const device q4_bf16_bits *w = weights + ulong(c) * s.conv_width;
-    for (uint t = 0; t < tokens; ++t) {
-        float acc = 0;
-        for (uint i = 0; i < s.conv_width; ++i) {
-            const ulong row = ulong(t) + i;
-            const float x = row < past ? history[row * channels + c] : qkv[(row - past) * channels + c];
-            acc = fma(x, bf16(w[i]), acc);
-        }
-        convolved[ulong(t) * channels + c] = acc * sigmoid(acc);
-    }
-    // Advance oldest to newest. If this call had fewer than `past` tokens,
-    // source slots still in history are strictly ahead of their destinations.
-    for (uint i = 0; i < past; ++i) {
-        const ulong row = ulong(tokens) + i;
-        history[ulong(i) * channels + c] = row < past ? history[row * channels + c] : qkv[(row - past) * channels + c];
-    }
+    for (uint t = 0; t < tokens; ++t) convolved[ulong(t) * channels + c] = conv_output(qkv, history, w, c, t, channels, s.conv_width);
+    conv_roll(qkv, history, c, tokens, channels, s.conv_width);
 }
 
 // Pack rows 0..rows-1 of (raw_qkv if conv_width > 1, post-L2 convolved, gates)
@@ -91,15 +123,9 @@ kernel void deltanet_gates(device const float *beta_logits [[buffer(0)]],
                             uint2 pos [[thread_position_in_grid]]) {
     if (pos.x >= s.value_heads) return;
     const ulong i = ulong(pos.y) * s.value_heads + pos.x;
-    const float alpha = alpha_logits[i] + bf16(dt_bias[pos.x]);
-    const float x = exp(-abs(alpha));
-    // MSL has no log1p. Near zero use its series to avoid rounding 1 + x.
-    const float log1px = x < 0.015625f
-        ? x * (1.0f + x * (-0.5f + x * (1.0f / 3.0f - 0.25f * x)))
-        : log(1.0f + x);
-    const float softplus = max(alpha, 0.0f) + log1px;
-    gates[2 * i] = sigmoid(beta_logits[i]);
-    gates[2 * i + 1] = exp(-exp(bf16(a_log[pos.x])) * softplus);
+    const float2 g = gate_pair(beta_logits[i], alpha_logits[i], a_log[pos.x], dt_bias[pos.x]);
+    gates[2 * i] = g.x;
+    gates[2 * i + 1] = g.y;
 }
 
 kernel void deltanet_qk_l2(device float *convolved [[buffer(0)]],
@@ -111,11 +137,61 @@ kernel void deltanet_qk_l2(device float *convolved [[buffer(0)]],
     // attention scale after the L2 normalization, not in its epsilon.
     const uint channels = 2 * s.key_heads * s.key_dim + s.value_heads * s.value_dim;
     device float *x = convolved + ulong(vec.y) * channels + ulong(vec.x) * s.key_dim;
-    float ss = 0;
-    for (uint i = lane; i < s.key_dim; i += lanes) ss = fma(x[i], x[i], ss);
-    float inv = rsqrt(simd_sum(ss) + 1e-6f);
+    float inv = l2_inverse(x, s.key_dim, lane, lanes);
     if (vec.x < s.key_heads) inv *= rsqrt(float(s.key_dim));
     for (uint i = lane; i < s.key_dim; i += lanes) x[i] *= inv;
+}
+
+// Wide-prefill replacement for deltanet_conv, deltanet_gates and deltanet_qk_l2 when key_dim == value_dim == 128.
+// A 128-thread threadgroup owns one 128-channel chunk (one Q, K or V head) of Q4_DELTANET_CONV_TOKENS tokens, so
+// a Q or K head is L2-normalized from threadgroup memory and no intermediate round-trips through the device. Only
+// the first token block reads the history (width - 1 <= Q4_DELTANET_CONV_TOKENS) and it advances the history
+// itself after its own reads. Results are bit-identical to the three kernels it replaces.
+kernel void deltanet_conv_wide(device const float *qkv [[buffer(0)]],
+                               device const q4_bf16_bits *weights [[buffer(1)]],
+                               device float *history [[buffer(2)]],
+                               device float *convolved [[buffer(3)]],
+                               device const float *beta_logits [[buffer(4)]],
+                               device const float *alpha_logits [[buffer(5)]],
+                               device const q4_bf16_bits *a_log [[buffer(6)]],
+                               device const q4_bf16_bits *dt_bias [[buffer(7)]],
+                               device float *gates [[buffer(8)]],
+                               constant q4_deltanet_shape &s [[buffer(9)]],
+                               constant uint &tokens [[buffer(10)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tile[Q4_DELTANET_CONV_TOKENS * 128];
+    const uint channels = (2 * s.key_heads + s.value_heads) * 128;
+    const uint chunk = group.x, t0 = group.y * Q4_DELTANET_CONV_TOKENS;
+    const uint nt = min(uint(Q4_DELTANET_CONV_TOKENS), tokens - t0);
+    const uint c = chunk * 128 + tid;
+    const bool qk = chunk < 2 * s.key_heads;
+    const device q4_bf16_bits *w = weights + ulong(c) * s.conv_width;
+    for (uint tt = 0; tt < nt; ++tt) {
+        const float y = conv_output(qkv, history, w, c, t0 + tt, channels, s.conv_width);
+        if (qk) tile[tt * 128 + tid] = y;
+        else convolved[ulong(t0 + tt) * channels + c] = y;
+    }
+    if (t0 == 0) conv_roll(qkv, history, c, tokens, channels, s.conv_width);
+    if (qk) {
+        // Include Q's 1/sqrt(d_k) attention scale after the L2 normalization, not in its epsilon.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint tt = sg; tt < nt; tt += 4) {
+            threadgroup float *x = tile + tt * 128;
+            float inv = l2_inverse(x, 128, lane, 32);
+            if (chunk < s.key_heads) inv *= rsqrt(128.0f);
+            device float *out = convolved + ulong(t0 + tt) * channels + chunk * 128;
+            for (uint i = lane; i < 128; i += 32) out[i] = x[i] * inv;
+        }
+    } else if (tid < nt) {
+        const uint head = chunk - 2 * s.key_heads;
+        const ulong i = ulong(t0 + tid) * s.value_heads + head;
+        const float2 g = gate_pair(beta_logits[i], alpha_logits[i], a_log[head], dt_bias[head]);
+        gates[2 * i] = g.x;
+        gates[2 * i + 1] = g.y;
+    }
 }
 
 // torch_recurrent_gated_delta_rule: one GPU thread owns a value column.

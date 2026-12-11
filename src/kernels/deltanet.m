@@ -5,7 +5,8 @@
 
 // The first slots are the public trace stages; the rest are internal scratch.
 enum { Convolved = Q4DeltaNetAfterNorm + 1, Gates, ScratchCount };
-enum { ConvKernel, GateKernel, QKKernel, UpdateKernel, NormKernel, CaptureLogKernel, ReplayHistoryKernel, ReplayStateKernel, KernelCount };
+enum { ConvKernel, GateKernel, QKKernel, UpdateKernel, NormKernel, CaptureLogKernel, ReplayHistoryKernel, ReplayStateKernel,
+       ConvWideKernel, KernelCount };
 
 static void bad_shape(NSError **error) {
     if (error) *error = [NSError errorWithDomain:@"m1moe.deltanet" code:1
@@ -101,7 +102,8 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     _denseProjectors[0] = q4_affine_dense_mma_pipeline(device, library, 4);
     _denseProjectors[1] = q4_affine_dense_mma_pipeline(device, library, 8);
     NSString *names[KernelCount] = {@"deltanet_conv", @"deltanet_gates", @"deltanet_qk_l2", @"deltanet_update",
-        @"deltanet_norm", @"deltanet_capture_prefix_log", @"deltanet_replay_history", @"deltanet_replay_state"};
+        @"deltanet_norm", @"deltanet_capture_prefix_log", @"deltanet_replay_history", @"deltanet_replay_state",
+        @"deltanet_conv_wide"};
     for (unsigned i = 0; i < KernelCount; ++i) {
         id<MTLFunction> f = [library newFunctionWithName:names[i]];
         if (!f) {
@@ -229,32 +231,53 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
         barrier(e);
     }
 
-    id<MTLComputePipelineState> conv = _kernels[ConvKernel];
-    [e setComputePipelineState:conv];
-    [e setBuffer:scratch offset:r[Q4DeltaNetQKV].offset atIndex:0];
-    [e setBuffer:w->conv.buffer offset:w->conv.view.range.offset atIndex:1];
-    // Width 1 has no history; the kernel won't dereference the binding.
-    [e setBuffer:state offset:(s.conv_width > 1 ? _recurrentBytes : 0) atIndex:2];
-    [e setBuffer:scratch offset:r[Convolved].offset atIndex:3];
-    [e setBytes:&s length:sizeof(s) atIndex:4];
-    [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
-    grid(e, conv, _channels, 1);
+    // Wide prefill with 128-wide heads does the convolution, history advance, gates and Q/K normalization in one launch.
+    if (wide && s.key_dim == 128 && s.value_dim == 128 && s.conv_width - 1 <= Q4_DELTANET_CONV_TOKENS) {
+        id<MTLComputePipelineState> fused = _kernels[ConvWideKernel];
+        [e setComputePipelineState:fused];
+        [e setBuffer:scratch offset:r[Q4DeltaNetQKV].offset atIndex:0];
+        [e setBuffer:w->conv.buffer offset:w->conv.view.range.offset atIndex:1];
+        // Width 1 has no history; the kernel won't dereference the binding.
+        [e setBuffer:state offset:(s.conv_width > 1 ? _recurrentBytes : 0) atIndex:2];
+        [e setBuffer:scratch offset:r[Convolved].offset atIndex:3];
+        [e setBuffer:scratch offset:r[Q4DeltaNetBetaLogits].offset atIndex:4];
+        [e setBuffer:scratch offset:r[Q4DeltaNetAlphaLogits].offset atIndex:5];
+        [e setBuffer:w->a_log.buffer offset:w->a_log.view.range.offset atIndex:6];
+        [e setBuffer:w->dt_bias.buffer offset:w->dt_bias.view.range.offset atIndex:7];
+        [e setBuffer:scratch offset:r[Gates].offset atIndex:8];
+        [e setBytes:&s length:sizeof(s) atIndex:9];
+        [e setBytes:&tokens length:sizeof(tokens) atIndex:10];
+        [e dispatchThreadgroups:MTLSizeMake(_channels / 128, (tokens + Q4_DELTANET_CONV_TOKENS - 1) / Q4_DELTANET_CONV_TOKENS, 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        barrier(e);
+    } else {
+        id<MTLComputePipelineState> conv = _kernels[ConvKernel];
+        [e setComputePipelineState:conv];
+        [e setBuffer:scratch offset:r[Q4DeltaNetQKV].offset atIndex:0];
+        [e setBuffer:w->conv.buffer offset:w->conv.view.range.offset atIndex:1];
+        // Width 1 has no history; the kernel won't dereference the binding.
+        [e setBuffer:state offset:(s.conv_width > 1 ? _recurrentBytes : 0) atIndex:2];
+        [e setBuffer:scratch offset:r[Convolved].offset atIndex:3];
+        [e setBytes:&s length:sizeof(s) atIndex:4];
+        [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
+        grid(e, conv, _channels, 1);
 
-    [e setComputePipelineState:_kernels[GateKernel]];
-    [e setBuffer:scratch offset:r[Q4DeltaNetBetaLogits].offset atIndex:0];
-    [e setBuffer:scratch offset:r[Q4DeltaNetAlphaLogits].offset atIndex:1];
-    [e setBuffer:w->a_log.buffer offset:w->a_log.view.range.offset atIndex:2];
-    [e setBuffer:w->dt_bias.buffer offset:w->dt_bias.view.range.offset atIndex:3];
-    [e setBuffer:scratch offset:r[Gates].offset atIndex:4];
-    [e setBytes:&s length:sizeof(s) atIndex:5];
-    grid(e, _kernels[GateKernel], s.value_heads, tokens);
-    barrier(e);
+        [e setComputePipelineState:_kernels[GateKernel]];
+        [e setBuffer:scratch offset:r[Q4DeltaNetBetaLogits].offset atIndex:0];
+        [e setBuffer:scratch offset:r[Q4DeltaNetAlphaLogits].offset atIndex:1];
+        [e setBuffer:w->a_log.buffer offset:w->a_log.view.range.offset atIndex:2];
+        [e setBuffer:w->dt_bias.buffer offset:w->dt_bias.view.range.offset atIndex:3];
+        [e setBuffer:scratch offset:r[Gates].offset atIndex:4];
+        [e setBytes:&s length:sizeof(s) atIndex:5];
+        grid(e, _kernels[GateKernel], s.value_heads, tokens);
+        barrier(e);
 
-    [e setComputePipelineState:_kernels[QKKernel]];
-    [e setBuffer:scratch offset:r[Convolved].offset atIndex:0];
-    [e setBytes:&s length:sizeof(s) atIndex:1];
-    rows(e, _kernels[QKKernel], 2 * s.key_heads, tokens);
-    barrier(e);
+        [e setComputePipelineState:_kernels[QKKernel]];
+        [e setBuffer:scratch offset:r[Convolved].offset atIndex:0];
+        [e setBytes:&s length:sizeof(s) atIndex:1];
+        rows(e, _kernels[QKKernel], 2 * s.key_heads, tokens);
+        barrier(e);
+    }
 
     id<MTLComputePipelineState> update = _kernels[UpdateKernel];
     [e setComputePipelineState:update];
