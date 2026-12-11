@@ -21,4 +21,6 @@ Copy `TEMPLATE.json`, fill every field from the sealed receipt, and set `receipt
 
     {"outcome": "failed", "reason": "watchdog kill, swap growth above 3072 MiB", "receipt": "<receipt file name>"}
 
+A failed arm may also set `cell` (the text shown in the speed columns) and `config` (shown in the `12 GB` table's configuration column).
+
 The `llama.cpp` `Q4_K_M` arms reuse the measured `Q4_K_M` KL (0.03676) unless `kl` is given. The generator recomputes the Pareto frontier, the Q4-class table, and the ledger, and exits non-zero if a required field is missing.

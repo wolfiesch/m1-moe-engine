@@ -184,10 +184,16 @@ def build_kl_registry(rc: Receipts) -> dict:
 # Fields: id, label, engine, kl_key, decode (med, lo, hi), e2e (med, lo, hi), ttft_s, ptps, wired, min_avail,
 #         swap_mib, p2_s, reps, bench_key (row anchor in docs/BENCHMARKS.md)
 ROWS_16 = [
-    dict(id="ours_move1_10240", label="**Wolf Inference** Move 1 (`plain @ 10240`)", engine="ours", kl="ours",
+    dict(id="ours_a4cce38_spec_9216", label="**Wolf Inference** `a4cce38` (`spec @ 9216`, thin margin)", engine="ours", kl="ours",
+         dec=(27.08, 26.86, 27.78), e2e=(20.11, 19.80, 20.49), ttft=6.7, ptps=401, wired=21061, avail=622,
+         swap=143, p2=116.4, reps="3, clean", ttft_reps=(6.7, 6.5, 8.0), bench="`a4cce38`, `spec @ 9216`"),
+    dict(id="ours_a4cce38_plain_9216", label="Wolf Inference `a4cce38` (`plain @ 9216`, thin margin)", engine="ours", kl="ours",
+         dec=(24.02, 23.59, 24.56), e2e=(18.76, 18.51, 19.43), ttft=5.3, ptps=512, wired=20993, avail=602,
+         swap=231, p2=70.0, reps="3, clean", ttft_reps=(5.3, 5.2, 5.4), bench="`a4cce38`, `plain @ 9216`"),
+    dict(id="ours_move1_10240", label="Wolf Inference Move 1 (`88213a9`, `plain @ 10240`)", engine="ours", kl="ours",
          dec=(25.93, 25.90, 26.20), e2e=(18.45, 18.23, 18.63), ttft=11.4, ptps=236, wired=20798, avail=1006,
          swap=-8, p2=0.0, reps="3, clean", bench="`plain @ 10240`, 3× clean)"),
-    dict(id="ours_move1_9216", label="**Wolf Inference** Move 1 (`plain @ 9216`, high margin)", engine="ours", kl="ours",
+    dict(id="ours_move1_9216", label="Wolf Inference Move 1 (`88213a9`, `plain @ 9216`, high margin)", engine="ours", kl="ours",
          dec=(23.80, 22.64, 24.94), e2e=(17.12, None, None), ttft=11.3, ptps=239, wired=19806, avail=1565,
          swap=0, p2=0.0, reps="1", bench="`plain @ 9216`, high margin"),
     dict(id="ours_baseline", label="Wolf Inference baseline, pre-streaming-prefill (`plain @ 10240`)", engine="ours", kl="ours",
@@ -277,7 +283,22 @@ PENDING_12 = [
 ]
 
 SHORT = {"ours_move1_10240": "Wolf Inference Move 1 @ 10240", "ours_move1_5120": "Wolf Inference Move 1 @ 5120",
-         "ours_move1_9216": "Wolf Inference Move 1 @ 9216", "ours_move1_spec_5120": "Wolf Inference Move 1 spec @ 5120"}
+         "ours_move1_9216": "Wolf Inference Move 1 @ 9216", "ours_move1_spec_5120": "Wolf Inference Move 1 spec @ 5120",
+         "ours_a4cce38_spec_9216": "Wolf Inference a4cce38 spec @ 9216", "ours_a4cce38_plain_9216": "Wolf Inference a4cce38 plain @ 9216"}
+
+# long_ledger TTFT values the ledger prints with one decimal (the rest print two).
+TTFT_1DP = (11.4, 11.3, 132.8, 6.7, 5.3)
+
+# a4cce38 at the 16 GB cap, 9216 MiB budget: three interleaved repeats per arm, as reported (r1, r2, r3).
+# The ROWS_16 rows above must be the median [min, max] / worst-of-3 reduction of these; checked on every run.
+A4CCE38_REPEATS = {
+    "ours_a4cce38_spec_9216": dict(dec=(26.86, 27.78, 27.08), e2e=(19.80, 20.49, 20.11), ttft=(6.7, 6.5, 8.0),
+                                   ptps=(400.6, 416.2, 338.1), wired=(21061, 20999, 20975), avail=(622, 710, 730),
+                                   swap=(143, 0, 0), p2=(116.4, 16.6, 6.6)),
+    "ours_a4cce38_plain_9216": dict(dec=(24.56, 24.02, 23.59), e2e=(19.43, 18.76, 18.51), ttft=(5.3, 5.2, 5.4),
+                                    ptps=(512.2, 514.2, 496.6), wired=(20974, 20968, 20993), avail=(657, 693, 602),
+                                    swap=(0, 0, 231), p2=(17.4, 3.0, 70.0)),
+}
 
 PENDING_REQUIRED = ["decode_tok_s", "e2e_tok_s", "long_ledger_ttft_s", "peak_wired_mib", "min_avail_mib",
                     "swap_delta_mib", "p2_s", "receipt"]
@@ -303,6 +324,7 @@ def load_pending(pend_dir: Path, spec: dict, kl_reg: dict) -> dict:
         out["status"] = "failed"
         out["outcome"] = d.get("reason", "failed")
         out["cell"] = d.get("cell", "**Failed**")
+        out["cfg"] = d.get("config")
         out["receipt"] = d.get("receipt")
         check(f"pending drop-in {p.name}: failed arm has a receipt name", bool(d.get("receipt")))
         if d.get("kl") is not None:
@@ -389,7 +411,7 @@ def doc_check(bench_text: str | None, rows: list[dict], section: str, kl_reg: di
         miss = [w for w in want if w not in ln]
         check(f"BENCHMARKS.md matches transcribed row: {row['id']}", not miss, f"not found in row: {miss}")
         if row["ttft"] is not None:
-            tt = f"{row['ttft']}s" if row["ttft"] in (11.4, 11.3, 132.8) else f"{row['ttft']:.2f}s"
+            tt = f"{row['ttft']}s" if row["ttft"] in TTFT_1DP else f"{row['ttft']:.2f}s"
             check(f"BENCHMARKS.md TTFT matches: {row['id']}", tt in ln or f"{row['ttft']}s" in ln, tt)
         # KL: the ledger carries 4 or 5 decimals
         k = kl_reg[row["kl"]]["kl"]
@@ -633,7 +655,7 @@ def e2e_cell(row):
 def ttft_cell(row):
     if row["ttft"] is None:
         return "n/a"
-    s = f"{row['ttft']:.2f}s" if row["ttft"] not in (11.4, 11.3, 132.8) else f"{row['ttft']}s"
+    s = f"{row['ttft']:.2f}s" if row["ttft"] not in TTFT_1DP else f"{row['ttft']}s"
     return f"{s} ({row['ptps']})" if row.get("ptps") else s
 
 
@@ -696,7 +718,7 @@ def render_cap(title_id, rows, failed, pending, kl_reg, pareto_res, pareto_alt, 
             cells = [row["label"], PENDING_TAG, PENDING_TAG, PENDING_TAG, PENDING_TAG, PENDING_TAG, klv, t1,
                      PENDING_TAG]
         if cfg_col:
-            cells.insert(1, "")
+            cells.insert(1, row.get("cfg") or "")
         body.append(cells)
     return md_table(header, aligns, body)
 
@@ -719,6 +741,14 @@ WRITEUP_ALLOW = {
     "14,568": "m4_lamq_14p0_24g_speed.json probe peak footprint MiB", "17,686": "m4_lamq_14p0_24g_speed.json r1 peak footprint MiB",
     "12,197": "m4_lamq_14p0_24g_speed.json r1 max compressor MiB", "2,888": "m4_lamq_14p0_24g_speed.json r1 swap delta MiB",
     "16,249": "m4_lamq_14p0_24g_speed.json r1 vm_before free MiB",
+    "11,372": "a4cce38 16 GB run: wired MiB before launch of the refused 10240 arm (harness gate)",
+    "3.2": "a4cce38 16 GB run: baseline wired GB outside the balloon",
+    "5.10": "Splash 1.8.0 12 GB fixed-budget probe 1024/512: peak footprint GiB at load",
+    "5.68": "Splash 1.8.0 12 GB fixed-budget probe 877/198: peak footprint GiB",
+    "6.10": "Splash 1.8.0 12 GB fixed-budget probe 877/198: peak footprint GB",
+    "1,617": "Splash 1.8.0 12 GB fixed-budget probe 1024/512: reclaimable MiB at refusal",
+    "2,048": "Splash 1.8.0 12 GB fixed-budget probe 1024/512: MiB it protects for macOS",
+    "3.47": "Splash 1.8.0 12 GB fixed-budget probe 877/198: load1 at start (gate is below 3.0)",
 }
 
 
@@ -779,6 +809,8 @@ def main(argv=None) -> int:
     R16 = {x["id"]: x for x in ROWS_16}
     R12 = {x["id"]: x for x in ROWS_12}
     o = R16["ours_move1_10240"]
+    best = R16["ours_a4cce38_spec_9216"]
+    new_plain = R16["ours_a4cce38_plain_9216"]
 
     def ratio(a, b, nd=2):
         return r(a / b, nd)
@@ -806,6 +838,38 @@ def main(argv=None) -> int:
         "16gb_move1_vs_oq4e_ttft_gap_s": r(o["ttft"] - R16["omlx_oq4e"]["ttft"], 2),
         "m1_8gb_footprint_gib_4gib_cache": r(3477 / 1024, 2),
     }
+    # Lead row is a4cce38 `spec @ 9216`. The Move 1 (`88213a9`) ratios above stay as history.
+    for tag, rid in (("oq4e", "omlx_oq4e"), ("oq3e", "omlx_oq3e"), ("mlxvlm", "mlxvlm_oq3e"), ("iq2xxs", "llama_iq2xxs")):
+        derived[f"16gb_a4cce38_spec_vs_{tag}_decode"] = ratio(best["dec"][0], R16[rid]["dec"][0])
+        derived[f"16gb_a4cce38_spec_vs_{tag}_e2e"] = ratio(best["e2e"][0], R16[rid]["e2e"][0])
+    derived["16gb_a4cce38_iq2xxs_decode_over_spec"] = ratio(R16["llama_iq2xxs"]["dec"][0], best["dec"][0])
+    derived["16gb_a4cce38_iq2xxs_e2e_over_spec"] = ratio(R16["llama_iq2xxs"]["e2e"][0], best["e2e"][0])
+    derived["16gb_a4cce38_spec_vs_plain_decode"] = ratio(best["dec"][0], new_plain["dec"][0])
+    derived["16gb_a4cce38_spec_vs_plain_e2e"] = ratio(best["e2e"][0], new_plain["e2e"][0])
+    derived["16gb_a4cce38_plain_ttft_gain_vs_move1_9216"] = ratio(R16["ours_move1_9216"]["ttft"], new_plain["ttft"])
+    derived["prefill_baseline_to_a4cce38_plain_9216"] = ratio(R16["ours_baseline"]["ttft"], new_plain["ttft"], 1)
+    expect_a4cce38 = {"16gb_a4cce38_spec_vs_oq4e_decode": 2.01, "16gb_a4cce38_spec_vs_oq4e_e2e": 1.97,
+                      "16gb_a4cce38_spec_vs_oq3e_decode": 1.60, "16gb_a4cce38_spec_vs_oq3e_e2e": 1.64,
+                      "16gb_a4cce38_spec_vs_mlxvlm_decode": 3.37, "16gb_a4cce38_spec_vs_mlxvlm_e2e": 3.47,
+                      "16gb_a4cce38_spec_vs_iq2xxs_decode": 0.93, "16gb_a4cce38_spec_vs_iq2xxs_e2e": 1.47,
+                      "16gb_a4cce38_iq2xxs_decode_over_spec": 1.08, "16gb_a4cce38_iq2xxs_e2e_over_spec": 0.68,
+                      "16gb_a4cce38_spec_vs_plain_decode": 1.13, "16gb_a4cce38_spec_vs_plain_e2e": 1.07,
+                      "16gb_a4cce38_plain_ttft_gain_vs_move1_9216": 2.13, "prefill_baseline_to_a4cce38_plain_9216": 25.1}
+    for k, v in expect_a4cce38.items():
+        check(f"derived ratio {k} matches the hand-computed figure", derived[k] == v, f"{derived[k]} vs {v}")
+    # The transcribed a4cce38 rows are the median [min, max] / worst-of-3 reduction of the three repeats.
+    for rid, rep in A4CCE38_REPEATS.items():
+        row = R16[rid]
+        check(f"{rid}: decode median [min, max] recomputes from three repeats",
+              row["dec"] == (statistics.median(rep["dec"]), min(rep["dec"]), max(rep["dec"])), str(rep["dec"]))
+        check(f"{rid}: e2e median [min, max] recomputes from three repeats",
+              row["e2e"] == (statistics.median(rep["e2e"]), min(rep["e2e"]), max(rep["e2e"])), str(rep["e2e"]))
+        check(f"{rid}: long_ledger TTFT median and prompt tok/s median recompute",
+              row["ttft"] == statistics.median(rep["ttft"]) and row["ptps"] == r(statistics.median(rep["ptps"]), 0)
+              and row["ttft_reps"] == rep["ttft"], str(rep["ttft"]))
+        check(f"{rid}: memory columns are worst of three",
+              row["wired"] == max(rep["wired"]) and row["avail"] == min(rep["avail"])
+              and row["swap"] == max(rep["swap"]) and row["p2"] == max(rep["p2"]), str(rep))
     expect = {"16gb_vs_oq4e_decode": 1.92, "16gb_vs_oq4e_e2e": 1.81, "16gb_vs_oq3e_decode": 1.53,
               "16gb_vs_oq3e_e2e": 1.50, "16gb_vs_oq3e_kl": 1.97, "16gb_vs_mlxvlm_decode": 3.23,
               "16gb_vs_mlxvlm_e2e": 3.18, "16gb_vs_iq2xxs_e2e": 1.35, "16gb_vs_iq2xxs_kl": 3.43,
@@ -816,13 +880,21 @@ def main(argv=None) -> int:
     # Pareto assertions on the sealed (non-pending) rows, so late-arriving arms cannot break regeneration.
     base = pareto(points_from(ROWS_16, kl_reg))
     base_alt = pareto(points_from(ROWS_16, kl_reg, overrides={"omlx_oq4e": 0.03357}))
-    check("16 GB sealed rows: Move 1 @ 10240 is non-dominated", base["ours_move1_10240"] == [])
-    check("16 GB sealed rows: Move 1 @ 10240 dominates oQ4e at the sealed KL", "ours_move1_10240" in base["omlx_oq4e"])
+    check("16 GB sealed rows: a4cce38 spec @ 9216 is non-dominated", base["ours_a4cce38_spec_9216"] == [])
+    check("16 GB sealed rows: a4cce38 spec @ 9216 dominates oQ4e at the sealed KL", "ours_a4cce38_spec_9216" in base["omlx_oq4e"])
+    check("16 GB sealed rows: Move 1 @ 10240 still dominates oQ4e at the sealed KL", "ours_move1_10240" in base["omlx_oq4e"])
+    check("16 GB sealed rows: a4cce38 spec @ 9216 dominates a4cce38 plain @ 9216 and both Move 1 rows",
+          all("ours_a4cce38_spec_9216" in base[k] for k in ("ours_a4cce38_plain_9216", "ours_move1_10240", "ours_move1_9216")))
     check("16 GB sealed rows: oQ4e is non-dominated if the earlier KL 0.03357 is used", base_alt["omlx_oq4e"] == [])
-    check("16 GB sealed rows: frontier is Move 1 @ 10240 and UD-IQ2_XXS only",
-          sorted(k for k, v in base.items() if not v) == ["llama_iq2xxs", "ours_move1_10240"])
+    check("16 GB sealed rows: frontier is a4cce38 spec @ 9216 and UD-IQ2_XXS only",
+          sorted(k for k, v in base.items() if not v) == ["llama_iq2xxs", "ours_a4cce38_spec_9216"])
     base12 = pareto(points_from(ROWS_12, kl_reg))
     check("12 GB sealed rows: frontier is Move 1 plain @ 5120 only", [k for k, v in base12.items() if not v] == ["ours_move1_5120"])
+    # Sealed rows plus the one filled Splash Q4_K_M row, so other pending arms that join the frontier cannot break regeneration.
+    splash16 = [x for x in pending16 if x["id"] == "splash_v180_q4km_16gb" and x["status"] == "filled"]
+    base_splash = pareto(points_from(ROWS_16 + splash16, kl_reg))
+    check("16 GB sealed rows plus the Splash Q4_K_M row: frontier is a4cce38 spec @ 9216, UD-IQ2_XXS, Splash Q4_K_M",
+          sorted(k for k, v in base_splash.items() if not v) == ["llama_iq2xxs", "ours_a4cce38_spec_9216", "splash_v180_q4km_16gb"])
 
     pre = prefill_section(rc)
     pipe = pipelined_prefill_section()
@@ -883,7 +955,25 @@ def main(argv=None) -> int:
             q4.append([x["label"], kls, PENDING_TAG, PENDING_TAG])
     md.append(md_table(["Engine / arm", "KL", "Decode tok/s", "End-to-end tok/s"], ["l", "r", "r", "r"], q4))
     md.append("")
-    md.append("Derived ratios (Move 1 @ 10240 versus each rival, computed from the rows above):\n")
+    md.append("Derived ratios (a4cce38 `spec @ 9216` versus each rival, computed from the rows above):\n")
+    md.append(md_table(["Rival", "Decode", "End-to-end", "KL (rival / ours)"], ["l", "r", "r", "r"], [
+        ["`oQ4e-mtp` (best run)", sx(derived["16gb_a4cce38_spec_vs_oq4e_decode"]), sx(derived["16gb_a4cce38_spec_vs_oq4e_e2e"]),
+         f"{kl_reg['oq4e_m5']['kl'] / kl_reg['ours']['kl']:.2f}x (sealed receipt)"],
+        ["`oQ3e-mtp`", sx(derived["16gb_a4cce38_spec_vs_oq3e_decode"]), sx(derived["16gb_a4cce38_spec_vs_oq3e_e2e"]), sx(derived["16gb_vs_oq3e_kl"])],
+        ["`mlx-vlm` `oQ3e-offload`", sx(derived["16gb_a4cce38_spec_vs_mlxvlm_decode"]), sx(derived["16gb_a4cce38_spec_vs_mlxvlm_e2e"]), sx(derived["16gb_vs_oq3e_kl"])],
+        ["`llama.cpp` `UD-IQ2_XXS`", sx(derived["16gb_a4cce38_spec_vs_iq2xxs_decode"]), sx(derived["16gb_a4cce38_spec_vs_iq2xxs_e2e"]), sx(derived["16gb_vs_iq2xxs_kl"])],
+    ]))
+    md.append("")
+    md.append(f"- `UD-IQ2_XXS` decode over a4cce38 `spec @ 9216`: `{derived['16gb_a4cce38_iq2xxs_decode_over_spec']:.2f}x`, at `{derived['16gb_vs_iq2xxs_kl']:.2f}x` the KL "
+              f"and `{derived['16gb_a4cce38_iq2xxs_e2e_over_spec']:.2f}x` the end-to-end rate.")
+    md.append(f"- Speculative against plain decode on the same build and budget (`a4cce38`, `9216`): `{derived['16gb_a4cce38_spec_vs_plain_decode']:.2f}x` decode, "
+              f"`{derived['16gb_a4cce38_spec_vs_plain_e2e']:.2f}x` end-to-end.")
+    sp, pl = best, new_plain
+    md.append(f"- `a4cce38` `long_ledger` TTFT over the three repeats, in run order: `spec @ 9216` `{sp['ttft_reps'][0]}`, `{sp['ttft_reps'][1]}`, `{sp['ttft_reps'][2]}` s; "
+              f"`plain @ 9216` `{pl['ttft_reps'][0]}`, `{pl['ttft_reps'][1]}`, `{pl['ttft_reps'][2]}` s. The rows report the median.")
+    md.append(f"- Plain decode `long_ledger` TTFT at the `9216` budget: `{R16['ours_move1_9216']['ttft']} s` for Move 1 (`88213a9`), `{pl['ttft']} s` for `a4cce38` "
+              f"(`{derived['16gb_a4cce38_plain_ttft_gain_vs_move1_9216']:.2f}x` less).\n")
+    md.append("Earlier Move 1 (`88213a9`) ratios, kept as history (Move 1 @ 10240 versus each rival):\n")
     md.append(md_table(["Rival", "Decode", "End-to-end", "KL (rival / ours)"], ["l", "r", "r", "r"], [
         ["`oQ4e-mtp` (best run)", sx(derived["16gb_vs_oq4e_decode"]), sx(derived["16gb_vs_oq4e_e2e"]),
          f"{kl_reg['oq4e_m5']['kl'] / kl_reg['ours']['kl']:.2f}x (sealed receipt)"],
@@ -892,27 +982,34 @@ def main(argv=None) -> int:
         ["`llama.cpp` `UD-IQ2_XXS`", sx(derived["16gb_vs_iq2xxs_decode"]), sx(derived["16gb_vs_iq2xxs_e2e"]), sx(derived["16gb_vs_iq2xxs_kl"])],
     ]))
     md.append("")
-
     md.append(f"- Move 1 at the high-margin `9216` budget versus `oQ4e-mtp`: `{derived['16gb_9216_vs_oq4e_decode']:.2f}x` decode, "
               f"`{derived['16gb_9216_vs_oq4e_e2e']:.2f}x` end-to-end.")
     md.append(f"- `UD-IQ2_XXS` decode over Move 1 @ 10240: `{derived['16gb_iq2xxs_decode_over_ours']:.2f}x`, at `{derived['16gb_vs_iq2xxs_kl']:.2f}x` the KL "
               f"and `{R16['llama_iq2xxs']['e2e'][0] / o['e2e'][0]:.2f}x` the end-to-end rate.\n")
-    def pending_ratios(cap, ours_row, ours_label, pend):
+    def pending_ratios(cap, ours_row, ours_label, pend, tag=""):
         for x in pend:
             if x["status"] != "filled":
                 continue
-            dec_x = derived[f"{cap}gb_vs_{x['id']}_decode"] = ratio(ours_row["dec"][0], x["dec"][0])
-            e2e_x = derived[f"{cap}gb_vs_{x['id']}_e2e"] = ratio(ours_row["e2e"][0], x["e2e"][0])
-            ttft_x = derived[f"{cap}gb_{x['id']}_ttft_over_ours"] = ratio(x["ttft"], ours_row["ttft"])
+            dec_x = derived[f"{cap}gb{tag}_vs_{x['id']}_decode"] = ratio(ours_row["dec"][0], x["dec"][0])
+            e2e_x = derived[f"{cap}gb{tag}_vs_{x['id']}_e2e"] = ratio(ours_row["e2e"][0], x["e2e"][0])
+            ttft_x = derived[f"{cap}gb{tag}_{x['id']}_ttft_over_ours"] = ratio(x["ttft"], ours_row["ttft"])
             if x["kl"] in kl_reg:
-                gap = derived[f"{cap}gb_{x['id']}_kl_gap_to_ours"] = r(kl_reg["ours"]["kl"] - kl_reg[x["kl"]]["kl"], 5)
+                gap = derived[f"{cap}gb{tag}_{x['id']}_kl_gap_to_ours"] = r(kl_reg["ours"]["kl"] - kl_reg[x["kl"]]["kl"], 5)
                 kl_txt = f"its KL is `{abs(gap):.5f}` {'below' if gap > 0 else 'above'} ours"
             else:
                 kl_txt = "its KL is pending"
             md.append(f"- {ours_label} versus {x['label']}: `{dec_x:.2f}x` decode, `{e2e_x:.2f}x` end-to-end; "
                       f"its `long_ledger` TTFT is `{ttft_x:.2f}x` ours; {kl_txt}.\n")
 
-    pending_ratios(16, o, "Move 1 @ 10240", pending16)
+    pending_ratios(16, best, "a4cce38 `spec @ 9216`", pending16, tag="_a4cce38_spec_9216")
+    for x in pending16:
+        if x["status"] == "filled" and x["id"] == "splash_v180_q4km_16gb":
+            derived["16gb_a4cce38_spec_ttft_over_splash"] = ratio(best["ttft"], x["ttft"])
+            derived["16gb_a4cce38_plain_ttft_over_splash"] = ratio(new_plain["ttft"], x["ttft"])
+            md.append(f"- Time to first token against {x['label']}: a4cce38 `spec @ 9216` is `{derived['16gb_a4cce38_spec_ttft_over_splash']:.2f}x` "
+                      f"and `plain @ 9216` is `{derived['16gb_a4cce38_plain_ttft_over_splash']:.2f}x` its `{x['ttft']} s`.\n")
+    md.append("Earlier Move 1 (`88213a9`, `plain @ 10240`) against the same pending-drop-in rivals, kept as history:\n")
+    pending_ratios(16, o, "Move 1 @ 10240", pending16, tag="_move1_10240")
     md.append("## 2. `12 GB` cap: blowout\n")
     md.append(render_cap("12", ROWS_12, FAILED_12, pending12, kl_reg, par12, None, cfg_col=True))
     md.append("")
@@ -957,6 +1054,7 @@ def main(argv=None) -> int:
     md.append("## 4. Prefill progression, `long_ledger` (2,693 prompt tokens)\n")
     base_ttft = R16["ours_baseline"]["ttft"]
     move1_ttft = o["ttft"]
+    check("prefill: a4cce38 plain @ 9216 default-path TTFT row is the 3-repeat median", new_plain["ttft"] == 5.3)
     dense_ttft = pre["dense_mean"]
     md.append(md_table(["Stage", "TTFT (s)", "Speedup vs previous", "Speedup vs baseline", "Budget (MiB)"], ["l", "r", "r", "r", "r"], [
         ["Baseline, tile-limited multi-pass prefill (`da339ff`)", f(base_ttft, 1), "n/a", "1.0x", "10240"],
@@ -964,11 +1062,15 @@ def main(argv=None) -> int:
         ["Move 1 + dense attention projections (Phase 1)", f"{pre['phase1_only'][0]:.2f}, {pre['phase1_only'][1]:.2f}", "n/a", "n/a", "9216"],
         ["Move 1 + dense projections + dense experts (Phase 3)", f(dense_ttft, 2), sx(move1_ttft / dense_ttft, 2), sx(base_ttft / dense_ttft, 1), "9216"],
         ["Pipelined streaming prefill (`a4cce38`)", f(pipe["new_mean"], 2), f"{sx(pipe['speedup'], 2)} (against {pipe['main_mean']:.2f} s, same day)", sx(base_ttft / pipe["new_mean"], 1), "9216"],
+        ["Default path, `a4cce38`, plain decode (median of 3 repeats)", f(new_plain["ttft"], 1), f"{sx(derived['16gb_a4cce38_plain_ttft_gain_vs_move1_9216'], 2)} (against {R16['ours_move1_9216']['ttft']} s, Move 1 plain at `9216`)",
+         sx(derived["prefill_baseline_to_a4cce38_plain_9216"], 1), "9216"],
     ]))
     md.append("")
     md.append(f"Progression: `{base_ttft} s -> {move1_ttft} s -> {dense_ttft} s -> {pipe['new_mean']:.2f} s`. For reference `oMLX oQ3e-mtp` measured "
-              f"`{R16['omlx_oq3e']['ttft']} s` on the same prompt. The last row's speedup over the previous stage is measured against `f6c17ee` on the same day "
-              f"(`{pipe['main_mean']:.2f} s` to `{pipe['new_mean']:.2f} s`), not against the `{dense_ttft} s` row, which came from a different day.\n")
+              f"`{R16['omlx_oq3e']['ttft']} s` on the same prompt. The pipelined row's speedup over the previous stage is measured against `f6c17ee` on the same day "
+              f"(`{pipe['main_mean']:.2f} s` to `{pipe['new_mean']:.2f} s`), not against the `{dense_ttft} s` row, which came from a different day. "
+              f"The last row is a separate three-repeat run of `a4cce38` with plain decode at `9216` in the default path (dense stages off), "
+              f"against `{R16['ours_move1_9216']['ttft']} s` for Move 1 plain at the same budget.\n")
     amp = r(201.48 / EXPERT_CORPUS_GB, 1)
     check("profiled baseline read amplification rounds to 11.1x", amp == 11.1, f"{201.48 / EXPERT_CORPUS_GB:.3f}")
     check("SSD read reduction is about 20x", 20.0 <= 198.70 / 9.81 < 20.5)
@@ -1030,10 +1132,10 @@ def main(argv=None) -> int:
                         ["DFlash2 speculative, K=4", f_ci(agg["spec"]["decode_tok_per_s_median"], min(agg["spec"]["decode_tok_per_s_reps"]), max(agg["spec"]["decode_tok_per_s_reps"]), 3),
                          f(agg["spec"]["e2e_tok_per_s_median"], 3), f"{agg['spec']['max_phys_footprint_mib_max']:,.0f}", "exact, 3 of 3"]]))
     md.append("")
-    ratio_res = o["dec"][0] / agg["plain"]["decode_tok_per_s_median"]
+    ratio_res = new_plain["dec"][0] / agg["plain"]["decode_tok_per_s_median"]
     md.append(f"The resident model uses `{agg['plain']['max_phys_footprint_mib_max'] / 1024:.1f} GiB` of footprint and decodes at "
-              f"`{agg['plain']['decode_tok_per_s_median']:.2f}` tok/s on a 64 GiB M5 Pro. The `16 GB`-cap M4 result "
-              f"(`{o['dec'][0]}` tok/s) is `{ratio_res * 100:.0f}%` of that resident figure on a different machine; the two are shown for scale only. "
+              f"`{agg['plain']['decode_tok_per_s_median']:.2f}` tok/s on a 64 GiB M5 Pro. The `16 GB`-cap M4 plain-decode result "
+              f"(`{new_plain['dec'][0]}` tok/s, `a4cce38` at `9216`) is `{ratio_res * 100:.0f}%` of that resident figure on a different machine; the two are shown for scale only. "
               f"Speculation at `K=4` gives `{agg['spec']['decode_tok_per_s_median'] / agg['plain']['decode_tok_per_s_median']:.2f}x` the plain decode rate when every weight is resident.\n")
 
     md.append("## 6. Pending arms\n")
@@ -1050,7 +1152,7 @@ def main(argv=None) -> int:
     def rowjson(x, cap):
         e = kl_reg.get(x["kl"], dict(kl=None, ci=None, top1=None, src=None))
         return dict(id=x["id"], cap=cap, engine=x["engine"], label=x["label"].replace("**", ""), decode_tok_s=trip(x["dec"]),
-                    e2e_tok_s=trip(x["e2e"]), long_ledger_ttft_s=x["ttft"], long_ledger_prompt_tok_s=x.get("ptps"),
+                    e2e_tok_s=trip(x["e2e"]), long_ledger_ttft_s=x["ttft"], long_ledger_ttft_repeats_s=x.get("ttft_reps"), long_ledger_prompt_tok_s=x.get("ptps"),
                     peak_wired_mib=x["wired"], min_avail_mib=x["avail"], swap_delta_mib=x["swap"], p2_s=x["p2"],
                     repeats=x["reps"], kl=e["kl"], kl_ci95=e["ci"], top1=e["top1"],
                     kl_source=e["src"], row_source="docs/BENCHMARKS.md" if x["id"] not in {p["id"] for p in pending16 + pending12} else x.get("receipt"))
@@ -1073,7 +1175,7 @@ def main(argv=None) -> int:
                       paired_vs_ours=v["paired"]) for k, v in order],
         prefill=dict(long_ledger_tokens=2693,
                      progression_s=dict(baseline=base_ttft, move1_streaming=move1_ttft, phase1_dense_projections=pre["phase1_only"],
-                                        phase3_dense_experts=dense_ttft, pipelined_streaming=pipe["new_mean"]),
+                                        phase3_dense_experts=dense_ttft, pipelined_streaming=pipe["new_mean"], a4cce38_plain_9216_default_path_median=new_plain["ttft"]),
                      ssd_read_gb=dict(before=198.70, after=9.81),
                      per_prompt=[dict(prompt=x["prompt"], tokens=x["tokens"], ttft_tile_s=list(x["tile"]), ttft_dense_s=list(x["dense"])) for x in pre["rows"]],
                      pipelined_ab=dict(commits=dict(main="f6c17ee", merged="a4cce38"), convention="mean of two repeats",

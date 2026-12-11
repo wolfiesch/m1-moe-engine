@@ -1,6 +1,6 @@
 # Wolf Inference — Verified Benchmark Ledger (`Qwen4-35B-A3B`)
 
-*Last updated: `2026-12-10 03:20 PST` — Sealed from live `Mac16,8` (`Apple M4 Pro`, `24 GB`, `273 GB/s`, macOS `26.6.2 (25G83)`) receipts. Hold on `main` merge / public writeup / `git push` remains active.*
+*Last updated: `2026-12-11 01:32 PST` — Sealed from live `Mac16,8` (`Apple M4 Pro`, `24 GB`, `273 GB/s`, macOS `26.6.2 (25G83)`) receipts. Hold on `main` merge / public writeup / `git push` remains active.*
 
 ## Protocol (`parity-v2-5hz-ctypes`)
 - **Emulated caps:** `16 GB` = `8192 MiB` wired `mem_balloon`; `12 GB` = `12288 MiB` wired `mem_balloon_12g`; `iogpu.wired_limit_mb=0`; cold page-cache eviction before every trial; `load1 < 3.0`; symmetric pre-arm VM settle gate; background scheduled jobs unloaded (`20:32:48 PST`).
@@ -11,6 +11,8 @@
 
 | Engine / Arm | Decode `tok/s` (3× Med `[Min, Max]` or Mean `[CI95]`) | End-to-End `tok/s` | `long_ledger` TTFT (`ptps`) | Peak Wired / Min Avail | Swap Δ / `p2` s | BF16 KL `[95% CI]` (Top-1) |
 |---|---:|---:|---:|---:|---:|---:|
+| **Ours (`a4cce38`, `spec @ 9216`, 3× clean, thin margin)** | **`27.08`** `[26.86, 27.78]` | **`20.11`** `[19.80, 20.49]` | `6.7s` (`401`) | `21,061M` / `622M` | `143M` / `116.4s` | `0.03703` (`95.31%`, pack KL) |
+| Ours (`a4cce38`, `plain @ 9216`, 3× clean, thin margin) | `24.02` `[23.59, 24.56]` | `18.76` `[18.51, 19.43]` | `5.3s` (`512`) | `20,993M` / `602M` | `231M` / `70.0s` | `0.03703` (`95.31%`, pack KL) |
 | **Ours Move 1 (`88213a9`, `plain @ 10240`, 3× clean)** | **`25.93`** `[25.90, 26.20]` | **`18.45`** `[18.23, 18.63]` | **`11.4s`** (`236`) | `20,798M` / **`1,006M`** | **`-8M`** / **`0.0s`** | **`0.03703`** `[0.0229, 0.0537]` (`95.31%`, 20/20 exact) |
 | **Ours Move 1 (`88213a9`, `plain @ 9216`, high margin)** | **`23.80`** `[22.64, 24.94]` | **`17.12`** | **`11.3s`** (`239`) | `19,806M` / **`1,565M`** | **`0M`** / **`0.0s`** | **`0.03703`** (`95.31%`, 20/20 exact) |
 | Ours Baseline (`da339ff`, `plain @ 10240`, 3× clean) | `25.70` `[25.34, 25.71]` | `6.74` `[6.59, 6.78]` | `132.8s` (`20`) | `20,765M` / `1,004M` | `-128M` / `0.0s` | `0.03703` (`95.31%`) |
@@ -24,6 +26,8 @@
 | `llama.cpp` `UD-IQ2_XS` (`N=16`, 3× clean) | `16.56` `[15.97, 16.69]` *(outlier `19.83`)* | `7.86` `[7.66, 7.88]` | `49.12s` (`55`) | `19,450M` / `902M` | `1,395M` / `270.8s` | `0.10008` `[0.0596, 0.1499]` (`91.86%`) |
 | `llama.cpp` `UD-IQ2_XXS` (`N=8`, 3× clean) | `29.12` `[27.39, 30.27]` | `13.65` `[13.49, 15.11]` | `31.41s` (`84`) | `20,504M` / `688M` | `1,685M` / `150.4s` | `0.12708` `[0.0756, 0.1887]` (`91.33%`) |
 | `llama.cpp` & `ik_llama.cpp` (`0af42f7c`) `Q4_K_M` | Watchdog-killed at `5 GiB` (`~19 GB`) | Failed | — | — | — | `0.03676` (`95.3%`) |
+
+*`a4cce38` rows: M4 Pro `Mac16,8`, `8192 MiB` balloon, `parity-v2-5hz-ctypes`, `gen20` x 128 new tokens, cold page cache, `pack_combo_v2`, `9216` MiB budget, 3 interleaved repeats (spec, then plain), all 6 stable, 2026-12-11. TTFT is the median of three; memory columns are the worst of three. `10240` was not run: the pre-launch wired gate refused it (`11,372M` wired before launch + `10,240M` > `21,504M` ceiling). Min Avail `602`-`730M` at `9216` is above the `512M` kill line but thin, so the `88213a9` "high margin" label does not carry over. KL `0.03703` is the pack's measured value; the prefill change in `a4cce38` produced identical token IDs on 20 prompts and DFlash2 verification is exact, so it applies.*
 
 ## `12 GB` Emulated Cap (`12288 MiB` Balloon, Move 2)
 
