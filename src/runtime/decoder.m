@@ -821,8 +821,30 @@ typedef struct {
             if (!prewarm_lo2(_cache,seedFile,_cacheSlots,&_lo2SeedStartup,error)) return nil;
             _lo2Seeded = YES;
         }
+        [self wireCacheBuffers];
     }
     return self;
+}
+/* Metal makes a buffer resident when the first command buffer that binds it is scheduled. For the multi-GiB cache
+ * slabs that takes about 0.2 s, which would stall the first routed-expert batch of the first prefill. One blit that
+ * reads a word of each buffer, committed without waiting on its own queue, takes that cost off the prefill. */
+- (void)wireCacheBuffers {
+    id<MTLCommandBuffer> cb = [[_device newCommandQueue] commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    id<MTLBuffer> sink = [_device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    NSMutableSet<id<MTLBuffer>> *seen = [NSMutableSet set];
+    NSUInteger n = 0;
+    for (uint32_t l = 0; l < _layerCount; ++l) {
+        id<MTLBuffer> bufs[2] = {q4_bitcache_hi_buffer_for_layer(_cache, _cacheSlots[l]),
+                                 q4_bitcache_lo_buffer_for_layer(_cache, _cacheSlots[l])};
+        for (int i = 0; i < 2; ++i) {
+            if (!bufs[i] || [seen containsObject:bufs[i]]) continue;
+            [seen addObject:bufs[i]];
+            [blit copyFromBuffer:bufs[i] sourceOffset:0 toBuffer:sink destinationOffset:(n++ % 1024) * 4 size:4];
+        }
+    }
+    [blit endEncoding];
+    [cb commit];
 }
 - (void)releaseDraftPrefetchCommands {
     for (uint32_t i = 0; i < Q4_SPARSE_ATTN_SPECULATION_MAX; ++i) {
@@ -1118,7 +1140,7 @@ typedef struct {
         if (snapshot) {
             const int status = q4_bitcache_submit(cb,snapshot,NULL);
             if (status) return cache_error(error,@"Submitting split snapshot",status);
-        } else [cb commit];
+        } else if (cb.status < MTLCommandBufferStatusCommitted) [cb commit];
         waiting = [self profileClock];
         [cb waitUntilCompleted];
     }
@@ -2388,6 +2410,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         q4_bitcache_cool_idle(_cache);
                         aheadCmd[0] = stream_issue_ahead(_cache, _cacheSlots[0], (size_t)2 * StreamPrefillMaxExperts);
                     }
+                    /* Engram rows of every sub-tile are planned and read while the first layers run, not when the layer
+                     * that needs them is encoded. */
+                    [_edges stageTilesForTokenIDs:chunkIDs count:M tile:B];
                     for (unsigned layer = 0; layer < _layerCount; ++layer) {
                         if (layer && _pressure && [_pressure poll]) _activeSlots = _pressure.activeSlots;
                         const q4_layer_model *model = [_layers modelAtLayer:layer];
@@ -2579,9 +2604,12 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         pleWork = nil;
                         if (!chunkOK) break;
                         [enc1 endEncoding];
+                        /* Phase 1 is committed before the tail batch is retired: the queue starts it the moment the batch
+                         * ends, so the GPU does not wait for the host to wake, release the batch and commit. */
+                        [cb1 commit];
                         {
                             NSString *tailErr = drainTail();
-                            if (tailErr) { chunkOK = reject(&chunkError, tailErr); break; }
+                            if (tailErr) { [cb1 waitUntilCompleted]; chunkOK = reject(&chunkError, tailErr); break; }
                             p1GPU = _profile.gpu_elapsed_ns;
                         }
                         if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:&chunkError]) {
