@@ -669,6 +669,9 @@ WRITEUP_ALLOW = {
     "17.1": "checkpoint name", "14.0": "checkpoint name", "15.5": "Ora size GB", "11.9": "Ora size GB",
     "20.2": "STATUS: Move 1 prefill pread reduction as stated", "2,428": "STATUS: token parity total (20 prompts)", "21,504": "harness wired pre-launch ceiling MiB (BENCHMARKS)",
     "39.71": "ledger: M5 spec K4 median 39.711 tok/s rounded", "32.80": "oQ4e checkpoint GiB", "28.74": "oQ3e checkpoint GiB",
+    "14,568": "m4_lamq_14p0_24g_speed.json probe peak footprint MiB", "17,686": "m4_lamq_14p0_24g_speed.json r1 peak footprint MiB",
+    "12,197": "m4_lamq_14p0_24g_speed.json r1 max compressor MiB", "2,888": "m4_lamq_14p0_24g_speed.json r1 swap delta MiB",
+    "16,249": "m4_lamq_14p0_24g_speed.json r1 vm_before free MiB",
 }
 
 
