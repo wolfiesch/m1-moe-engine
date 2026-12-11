@@ -666,12 +666,8 @@ static void run_turn(synth_model_t *m, q4_bitcache *cache, bool wholeLRU,
                 /* Phase 1 */
                 id<MTLCommandBuffer> cb1 = [m->queue commandBuffer];
                 if (cpuTicket) [sc->assist encodeJoin:cpuTicket inCommandBuffer:cb1];
-                if (cpuShared) {
-                    id<MTLBlitCommandEncoder> zero = [cb1 blitCommandEncoder];
-                    [zero fillBuffer:moeOut range:NSMakeRange(0, (NSUInteger)M * SynthHidden * sizeof(float)) value:0];
-                    [zero endEncoding];
-                }
                 id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoder];
+                if (cpuShared) check(moe_encode_zero_f32(lm->moe, enc1, moeOut, 0, (NSUInteger)M * SynthHidden), "stream output clear");
                 if (l == 0) {
                     check([m->edges encodeEmbeddings:enc1 tokenIDs:tokenIDsBuf count:M output:whole(hStream) error:&err], "stream embed");
                     [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];

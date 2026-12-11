@@ -265,6 +265,9 @@ NSUInteger moe_dense_shared_weight_bytes(M1MoE *moe);
 NSUInteger moe_dense_shared_workspace_bytes(M1MoE *moe, q4_u32 tokens);
 BOOL moe_encode_shared_decode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
                               id<MTLBuffer> weights, NSUInteger weights_offset, moe_decode_block decode);
+/* Zeroes `floats` FP32 values (a multiple of 4) at offset (a multiple of 16) from inside an open compute encoder. */
+BOOL moe_encode_zero_f32(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> buffer, NSUInteger offset,
+                         NSUInteger floats);
 BOOL moe_encode_router_and_shared_prefill_dense(M1MoE *moe, id<MTLComputeCommandEncoder> __strong *encoder,
                                                 id<MTLBuffer> resident,
                                                 id<MTLBuffer> input, NSUInteger input_offset,

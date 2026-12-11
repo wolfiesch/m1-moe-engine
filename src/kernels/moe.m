@@ -19,7 +19,7 @@ _Static_assert(sizeof(moe_batch_tile) == 12, "MoE tile ABI");
     id<MTLBuffer> router_done;
     id<MTLComputePipelineState> split_classify, split_gate_up, split_down, split_combine;
     id<MTLComputePipelineState> stream_shared_gate_up, stream_shared_down, stream_dense_shared_act, router_project_block;
-    id<MTLComputePipelineState> stream_split_gate_up, stream_split_down, stream_scatter_add;
+    id<MTLComputePipelineState> stream_split_gate_up, stream_split_down, stream_scatter_add, zero_f32x4;
     id<MTLComputePipelineState> group_split_route, group_split_classify_route, group_split_gate_up, group_split_down;
     id<MTLComputePipelineState> group_router_shared_gate_up, group_topk_shared_down, group_route, group_gate_up, group_down;
     id<MTLComputePipelineState> hybrid_gate_up, hybrid_down;
@@ -164,6 +164,8 @@ M1MoE *moe_create_split(id<MTLDevice> device, id<MTLLibrary> library,
     if (!moe->stream_split_down) return nil;
     moe->stream_scatter_add = pipeline(device, library, @"moe_stream_scatter_add", error);
     if (!moe->stream_scatter_add) return nil;
+    moe->zero_f32x4 = pipeline(device, library, @"moe_zero_f32x4", error);
+    if (!moe->zero_f32x4) return nil;
     if (moe->split_gate_up.threadExecutionWidth != 32 || moe->split_down.threadExecutionWidth != 32 ||
         moe->stream_shared_gate_up.threadExecutionWidth != 32 || moe->stream_shared_down.threadExecutionWidth != 32 ||
         moe->stream_dense_shared_act.threadExecutionWidth != 32 ||
@@ -1165,6 +1167,18 @@ NSUInteger moe_dense_shared_weight_bytes(M1MoE *moe) {
 NSUInteger moe_dense_shared_workspace_bytes(M1MoE *moe, q4_u32 tokens) {
     dense_shared_layout l;
     return tokens && dense_shared_layout_compute(moe, tokens, &l) ? l.bytes : 0;
+}
+
+BOOL moe_encode_zero_f32(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> buffer, NSUInteger offset,
+                         NSUInteger floats) {
+    if (!moe || !e || !buffer || !moe->zero_f32x4 || offset % 16 || floats % 4 || !floats ||
+        !contains(buffer.length, offset, floats * sizeof(float)) || floats / 4 > UINT32_MAX) return NO;
+    const uint32_t count4 = (uint32_t)(floats / 4);
+    [e setComputePipelineState:moe->zero_f32x4];
+    [e setBuffer:buffer offset:offset atIndex:0];
+    [e setBytes:&count4 length:sizeof(count4) atIndex:1];
+    [e dispatchThreads:MTLSizeMake(count4, 1, 1) threadsPerThreadgroup:MTLSizeMake(MIN(count4, 256u), 1, 1)];
+    return YES;
 }
 
 BOOL moe_encode_shared_decode(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,

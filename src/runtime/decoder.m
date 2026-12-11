@@ -56,8 +56,9 @@ enum {
      * dispatches cost more than its grouped tiles. */
     StreamPrefillDenseExpertMinTokens = 32,
     /* The shared expert of a streaming prefill chunk runs on the CPU, beside the GPU's routed experts, from this many
-     * tokens: below it the GPU's two GEMMs are shorter than the hand-off between the two. */
-    StreamPrefillCpuSharedMinTokens = 64,
+     * tokens. Shorter chunks wait on the SSD reads of the routed experts rather than on GPU time, so the GPU time the
+     * move frees does not shorten them and the CPU job only adds contention. */
+    StreamPrefillCpuSharedMinTokens = 1024,
     /* Streaming prefill reads layer L+1's experts from SSD while layer L's last batches and layer L+1's
      * attention run. A shorter chunk routes to too few experts for one layer's whole set to be worth reading. */
     StreamPrefillReadAheadMinTokens = 512
@@ -2480,15 +2481,15 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         id<MTLCommandBuffer> cb1 = [_queue commandBuffer];
                         if (!cb1) { chunkOK = reject(&chunkError, @"Could not create Phase 1 command buffer"); break; }
                         if (cpuTicket) [_cpuAssist encodeJoin:cpuTicket inCommandBuffer:cb1];
-                        if (cpuShared) {
-                            /* The routed experts accumulate onto moeOut; the CPU's shared expert is added at the combine. */
-                            id<MTLBlitCommandEncoder> zero = [cb1 blitCommandEncoder];
-                            if (!zero) { chunkOK = reject(&chunkError, @"Could not create Phase 1 blit encoder"); break; }
-                            [zero fillBuffer:moeOut range:NSMakeRange(0, (NSUInteger)M * hidden * sizeof(float)) value:0];
-                            [zero endEncoding];
-                        }
                         id<MTLComputeCommandEncoder> enc1 = [cb1 computeCommandEncoder];
                         if (!enc1) { chunkOK = reject(&chunkError, @"Could not create Phase 1 compute encoder"); break; }
+                        if (cpuShared) {
+                            /* The routed experts accumulate onto moeOut; the CPU's shared expert is added at the combine. */
+                            if (!moe_encode_zero_f32(model->moe, enc1, moeOut, 0, (NSUInteger)M * hidden)) {
+                                [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 output clear"); break;
+                            }
+                        }
+
 
                         if (layer == 0) {
                             if (![_edges encodeEmbeddings:enc1 tokenIDs:tokenIDsBuf count:M output:whole(hStream) error:&chunkError]) {
