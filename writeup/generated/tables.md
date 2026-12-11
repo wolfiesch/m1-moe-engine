@@ -105,7 +105,7 @@ Earlier Move 1 (`88213a9`, `plain @ 10240`) against the same pending-drop-in riv
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, `--moe-cache-mib`) | `--moe-cache-mib 2048`, `--n-cpu-moe 40`; one repeat (shortened to free the M4); `4096` watchdog-killed | 1.56 | 1.08 | 196.38s (14) | 20,878 / 564 | 1,893 / 1996.8 | 0.03676 | 95.30% | **yes** |
 | `jundot/omlx` `oQ3e-mtp` |  | **Failed** | **Failed** | n/a | n/a | n/a | 0.07281 | 93.16% | excluded: All 5 configurations failed (HTTP `507`) |
 | `llama.cpp` `Q4_K_M` (default repack path) |  | **Failed** | **Failed** | n/a | n/a | n/a | 0.03676 | 95.30% | excluded: Watchdog kill on `-ngl 0` and `N=40` under default CPU repack (swap growth above `3,072` MiB) |
-| `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe | no stable run in four attempts: `auto` host kernel panic; `512` below its smallest store; `1024`/`512` refused for host memory; `877`/`198` killed at critical memory pressure on a start that missed the load gate | **Refused / killed** | **Refused / killed** | n/a | n/a | n/a | 0.03344 | 95.11% | excluded: No stable run in four attempts at the `12 GB` cap (`auto`: host kernel panic; `--expert-memory 512`: below its smallest store; `1024`/`512`: refused for host memory; `877`/`198`: killed at critical memory pressure on a start that missed the load gate). Fixed budget plus `--max-memory` untested |
+| `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe | no stable run in five attempts: `auto` host kernel panic; `512` below its smallest store; `1024`/`512` refused for host memory; `877`/`198` killed at critical memory pressure twice, once on a start that met the launch gate | **Refused / killed** | **Refused / killed** | n/a | n/a | n/a | 0.03344 | 95.11% | excluded: No stable run in five attempts at the `12 GB` cap (`auto`: host kernel panic; `--expert-memory 512`: below its smallest store; `1024`/`512`: refused for host memory; `877`/`198`: killed at critical memory pressure twice, once on a start that met the launch gate). Fixed budget plus `--max-memory` untested |
 | `incoai/splash` `v1.8.0` `IQ2` (DFlash2 speculative), clean NVMe |  | **Not run** | **Not run** | n/a | n/a | n/a | 0.12283 | 91.60% | excluded: Not run after the `12 GB` `Q4_K_M` attempts produced no stable run |
 | `llama.cpp` `Q4_K_M` (`--no-repack --load-mode mmap`, no expert cache) |  | **Stopped** | **Stopped** | n/a | n/a | n/a | 0.03676 | 95.30% | excluded: stopped 7 minutes into the first gen20 repeat to free the M4 for other work; no scored repeat |
 
@@ -152,6 +152,7 @@ Notes: `oQ3e-mtp` weights are shared by the `jundot/omlx` and `mlx-vlm` rows. Th
 | Move 1 + dense projections + dense experts (Phase 3) | 7.35 | 1.55x | 18.1x | 9216 |
 | Pipelined streaming prefill (`a4cce38`) | 5.49 | 1.40x (against 7.68 s, same day) | 24.2x | 9216 |
 | Default path, `a4cce38`, plain decode (median of 3 repeats) | 5.3 | 2.13x (against 11.3 s, Move 1 plain at `9216`) | 25.1x | 9216 |
+| Prefill kernel tightening (`b2dc93e`), plain decode (median of 3 repeats) | 4.95 | 1.06x (against 5.23 s, `988466e`, same run) | 26.8x | 9216 |
 
 Progression: `132.8 s -> 11.4 s -> 7.35 s -> 5.49 s`. For reference `oMLX oQ3e-mtp` measured `9.58 s` on the same prompt. The pipelined row's speedup over the previous stage is measured against `f6c17ee` on the same day (`7.68 s` to `5.49 s`), not against the `7.35 s` row, which came from a different day. The last row is a separate three-repeat run of `a4cce38` with plain decode at `9216` in the default path (dense stages off), against `11.3 s` for Move 1 plain at the same budget.
 
@@ -182,6 +183,18 @@ Pipelined streaming prefill A/B (`f6c17ee` against `a4cce38`, same machine, back
 On `long_ledger` the mean falls from `7.68 s` to `5.49 s` (`1.40x`). Generated tokens are identical on all 20 prompts in all four runs, and mean decode over the 20 prompts is `23.66` against `23.84` tok/s. `Splash v1.8.0` reaches the first token on `long_ledger` in `3.65 s`, so at `5.49 s` we are still `1.50x` slower to the first token. The `7.68 s` before figure was measured back to back with the after figure; the earlier `7.35 s` came from a different day.
 
 Demand reads are the reads the host waits on during prefill. They fall because `a4cce38` reads each layer's experts ahead of use, and those read-ahead bytes are not in the demand counter. Total disk traffic rises: bytes read from disk over the whole `long_ledger` request, prefill plus the generated tokens, go from `16.86 GiB` to `19.61 GiB` (mean of the two repeats, from the kernel's per-process disk counter).
+
+PR #20 kernel tightening A/B (`988466e` against `b2dc93e`, same machine, three repeats per commit run as base, new, base, new, base, new, plain decode at `9216`; receipt `phase2/results/prefill-ttft-m4-pr20.json`):
+
+| Prompt | Prompt tokens | TTFT `988466e` (s), r1 / r2 / r3 | TTFT `b2dc93e` (s), r1 / r2 / r3 | Median (s), before to after | Demand read in prefill (GiB), before to after | Disk read, whole request (GiB), before to after |
+|---|---:|---:|---:|---:|---:|---:|
+| long_ledger | 2,693 | 5.23 / 5.21 / 5.23 | 4.94 / 4.99 / 4.95 | 5.23 to 4.95 | 1.01 to 1.01 | 19.58 to 19.58 |
+| long_registry | 913 | 2.45 / 2.33 / 2.38 | 2.35 / 2.42 / 2.27 | 2.38 to 2.36 | 0.95 to 0.95 | 19.69 to 19.69 |
+| tool_event | 454 | 2.14 / 2.13 / 2.10 | 2.00 / 2.00 / 2.00 | 2.13 to 2.00 | 7.57 to 7.57 | 15.00 to 15.05 |
+| tool_roundtrip | 437 | 3.83 / 1.98 / 3.52 | 1.86 / 1.97 / 1.86 | 3.52 to 1.86 | 7.06 to 7.06 | 11.11 to 11.06 |
+| tool_weather | 424 | 2.17 / 2.14 / 2.13 | 2.03 / 2.03 / 2.03 | 2.14 to 2.03 | 7.88 to 7.88 | 11.83 to 11.83 |
+
+On `long_ledger` the median of three repeats falls from `5.23 s` to `4.95 s` (`1.06x`, `0.29 s` less). The new build is faster in all three repeat pairs on `long_ledger`. On `long_registry` the two medians are `2.38 s` and `2.36 s`, which is inside the run-to-run spread. Generated tokens are identical on all 20 prompts in all six runs, and median mean decode over the 20 prompts is `24.02` against `24.52` tok/s. KL was not re-scored; identical tokens on 20 prompts is the evidence that output is unchanged. At `4.95 s` we are `1.36x` `Splash v1.8.0`'s `3.65 s` to the first token. Bytes read from disk over the whole `long_ledger` request are `19.58 GiB` before and `19.58 GiB` after, so the saving is compute in the prefill stages, not fewer reads.
 
 ## 5. Real 8 GB M1 and the M5 resident ceiling
 

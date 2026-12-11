@@ -548,6 +548,57 @@ def pipelined_prefill_section():
                 disk_gib=next(x["disk_gib"] for x in rows if x["prompt"] == "long_ledger"))
 
 
+# Repo-local receipt for PR #20's kernel tightening (988466e against b2dc93e), same machine, three interleaved pairs.
+PR20_RECEIPT = HERE.parent / "phase2" / "results" / "prefill-ttft-m4-pr20.json"
+PR20_PROMPTS = {"long_ledger": 2693, "long_registry": 913, "tool_event": 454, "tool_roundtrip": 437, "tool_weather": 424}
+
+
+def pr20_ttft_section():
+    """Read the PR #20 A/B receipt and recompute every figure the writeup quotes from its per-run records."""
+    d = load_json(PR20_RECEIPT)
+    arms = d["full_run"]["arms"]
+    runs = {k: {x["prompt"]: x for x in v["runs"]} for k, v in arms.items()}
+    check("PR20 receipt: three repeats of each commit", sorted(runs) == ["base_r1", "base_r2", "base_r3", "new_r1", "new_r2", "new_r3"], str(sorted(runs)))
+    check("PR20 receipt: commits are 988466e and b2dc93e",
+          d["commits"]["base"].startswith("988466e") and d["commits"]["new"].startswith("b2dc93e"), str(d["commits"]))
+    check("PR20 receipt: 20 prompts per run", all(len(v) == 20 for v in runs.values()), str({k: len(v) for k, v in runs.items()}))
+    ident = d["output_identity"]
+    check("PR20 receipt: output tokens identical on 20/20 prompts in all six runs",
+          ident["identical_prompts_all_six_runs"] == 20 and ident["prompts"] == 20 and
+          all(len({runs[a][p]["output_ids_sha256_16"] for a in runs}) == 1 for p in runs["base_r1"]))
+    check("PR20 receipt: base and new runs are interleaved in the stated order",
+          [arms[a]["conditions"]["run_order"] for a in ("base_r1", "new_r1", "base_r2", "new_r2", "base_r3", "new_r3")] == [1, 2, 3, 4, 5, 6])
+
+    def med(side, prompt):  # convention: median of the three repeats
+        return statistics.median(runs[f"{side}_r{i}"][prompt]["ttft_s"] for i in (1, 2, 3))
+
+    rows = []
+    for name, ntok in PR20_PROMPTS.items():
+        a = [runs[f"base_r{i}"][name] for i in (1, 2, 3)]
+        b = [runs[f"new_r{i}"][name] for i in (1, 2, 3)]
+        check(f"PR20 receipt {name}: tokens in all six runs", all(x["prompt_tokens"] == ntok for x in a + b), str([x["prompt_tokens"] for x in a + b]))
+        check(f"PR20 receipt {name}: demand reads agree across repeats", len({x["pread_gib"] for x in a}) == 1 and len({x["pread_gib"] for x in b}) == 1)
+        rows.append(dict(prompt=name, tokens=ntok, base=tuple(x["ttft_s"] for x in a), new=tuple(x["ttft_s"] for x in b),
+                         base_median=r(med("base", name), 2), new_median=r(med("new", name), 2),
+                         pread_gib=(a[0]["pread_gib"], b[0]["pread_gib"]),
+                         disk_gib=tuple(r(statistics.median(x["request_disk_read_gib"] for x in side), 2) for side in (a, b))))
+    base_med, new_med = med("base", "long_ledger"), med("new", "long_ledger")
+    h = d["headline"]["long_ledger"]
+    check("PR20 receipt: headline medians match the per-run records",
+          close(h["base_median_s"], base_med, 0.0005) and close(h["new_median_s"], new_med, 0.0005), f"{base_med} {new_med}")
+    check("PR20: new long_ledger median rounds to 4.95 s", r(new_med, 2) == 4.95, f"{new_med}")
+    check("PR20: base long_ledger median rounds to 5.23 s", r(base_med, 2) == 5.23, f"{base_med}")
+    check("PR20: new build is faster in every long_ledger repeat pair",
+          all(runs[f"new_r{i}"]["long_ledger"]["ttft_s"] < runs[f"base_r{i}"]["long_ledger"]["ttft_s"] for i in (1, 2, 3)))
+    dec = {side: statistics.median(d["decode"]["mean_over_prompts_tok_s"][f"{side}_r{i}"] for i in (1, 2, 3)) for side in ("base", "new")}
+    check("PR20: generated tokens per run match the receipt", all(sum(x["output_tokens"] for x in v.values()) == ident["generated_tokens_total_per_run"] for v in runs.values()))
+    return dict(rows=rows, base_median=r(base_med, 2), new_median=r(new_med, 2), speedup=r(base_med / new_med, 2), saved=r(base_med - new_med, 2),
+                decode_base=r(dec["base"], 2), decode_new=r(dec["new"], 2),
+                base_repeats=[runs[f"base_r{i}"]["long_ledger"]["ttft_s"] for i in (1, 2, 3)],
+                new_repeats=[runs[f"new_r{i}"]["long_ledger"]["ttft_s"] for i in (1, 2, 3)],
+                disk_gib=next(x["disk_gib"] for x in rows if x["prompt"] == "long_ledger"))
+
+
 
 # --------------------------------------------------------------------------- M1 8 GB
 M1_ROWS = [
@@ -749,6 +800,11 @@ WRITEUP_ALLOW = {
     "1,617": "Splash 1.8.0 12 GB fixed-budget probe 1024/512: reclaimable MiB at refusal",
     "2,048": "Splash 1.8.0 12 GB fixed-budget probe 1024/512: MiB it protects for macOS",
     "3.47": "Splash 1.8.0 12 GB fixed-budget probe 877/198: load1 at start (gate is below 3.0)",
+    "1.69": "Splash 1.8.0 12 GB fixed-budget probe 877/198 clean-start repeat: load1 after settle",
+    "18,761": "Splash 1.8.0 12 GB fixed-budget probe 877/198 clean-start repeat: avail MiB after settle",
+    "2.5": "Splash 1.8.0 12 GB 877/198 clean-start repeat: GiB less avail than the 1024/512 start (21,298 - 18,761 MiB)",
+    "6.63": "Splash 1.8.0 12 GB fixed-budget probe 877/198 clean-start repeat: peak footprint GiB",
+    "7.12": "Splash 1.8.0 12 GB fixed-budget probe 877/198 clean-start repeat: peak footprint GB",
 }
 
 
@@ -901,6 +957,9 @@ def main(argv=None) -> int:
     splash = next((x for x in pending16 if x["id"] == "splash_v180_q4km_16gb" and x["status"] == "filled"), None)
     check("Splash v1.8.0 Q4_K_M 16 GB row is filled (long_ledger TTFT comparison)", splash is not None)
     pipe["vs_splash"] = r(pipe["new_mean"] / splash["ttft"], 2)
+    pr20 = pr20_ttft_section()
+    pr20["vs_splash"] = r(pr20["new_median"] / splash["ttft"], 2)
+    pr20["vs_baseline"] = R16["ours_baseline"]["ttft"] / pr20["new_median"]
     m1_rows, m1_llama, m1_lru = m1_section(rc)
     m5 = m5_section(rc)
     agg = m5
@@ -1064,6 +1123,8 @@ def main(argv=None) -> int:
         ["Pipelined streaming prefill (`a4cce38`)", f(pipe["new_mean"], 2), f"{sx(pipe['speedup'], 2)} (against {pipe['main_mean']:.2f} s, same day)", sx(base_ttft / pipe["new_mean"], 1), "9216"],
         ["Default path, `a4cce38`, plain decode (median of 3 repeats)", f(new_plain["ttft"], 1), f"{sx(derived['16gb_a4cce38_plain_ttft_gain_vs_move1_9216'], 2)} (against {R16['ours_move1_9216']['ttft']} s, Move 1 plain at `9216`)",
          sx(derived["prefill_baseline_to_a4cce38_plain_9216"], 1), "9216"],
+        ["Prefill kernel tightening (`b2dc93e`), plain decode (median of 3 repeats)", f(pr20["new_median"], 2), f"{sx(pr20['speedup'], 2)} (against {pr20['base_median']:.2f} s, `988466e`, same run)",
+         sx(pr20["vs_baseline"], 1), "9216"],
     ]))
     md.append("")
     md.append(f"Progression: `{base_ttft} s -> {move1_ttft} s -> {dense_ttft} s -> {pipe['new_mean']:.2f} s`. For reference `oMLX oQ3e-mtp` measured "
@@ -1102,6 +1163,21 @@ def main(argv=None) -> int:
     md.append("Demand reads are the reads the host waits on during prefill. They fall because `a4cce38` reads each layer's experts ahead of use, and those read-ahead bytes are not in the demand counter. "
               f"Total disk traffic rises: bytes read from disk over the whole `long_ledger` request, prefill plus the generated tokens, go from `{pipe['disk_gib'][0]:.2f} GiB` to `{pipe['disk_gib'][1]:.2f} GiB` "
               "(mean of the two repeats, from the kernel's per-process disk counter).\n")
+    md.append("PR #20 kernel tightening A/B (`988466e` against `b2dc93e`, same machine, three repeats per commit run as base, new, base, new, base, new, plain decode at `9216`; "
+              "receipt `phase2/results/prefill-ttft-m4-pr20.json`):\n")
+    md.append(md_table(["Prompt", "Prompt tokens", "TTFT `988466e` (s), r1 / r2 / r3", "TTFT `b2dc93e` (s), r1 / r2 / r3", "Median (s), before to after",
+                        "Demand read in prefill (GiB), before to after", "Disk read, whole request (GiB), before to after"],
+                       ["l", "r", "r", "r", "r", "r", "r"],
+                       [[x["prompt"], f"{x['tokens']:,}", " / ".join(f"{v:.2f}" for v in x["base"]), " / ".join(f"{v:.2f}" for v in x["new"]),
+                         f"{x['base_median']:.2f} to {x['new_median']:.2f}", f"{x['pread_gib'][0]:.2f} to {x['pread_gib'][1]:.2f}",
+                         f"{x['disk_gib'][0]:.2f} to {x['disk_gib'][1]:.2f}"] for x in pr20["rows"]]))
+    md.append("")
+    md.append(f"On `long_ledger` the median of three repeats falls from `{pr20['base_median']:.2f} s` to `{pr20['new_median']:.2f} s` (`{pr20['speedup']:.2f}x`, `{pr20['saved']:.2f} s` less). "
+              f"The new build is faster in all three repeat pairs on `long_ledger`. On `long_registry` the two medians are `{pr20['rows'][1]['base_median']:.2f} s` and `{pr20['rows'][1]['new_median']:.2f} s`, "
+              f"which is inside the run-to-run spread. Generated tokens are identical on all 20 prompts in all six runs, and median mean decode over the 20 prompts is `{pr20['decode_base']:.2f}` "
+              f"against `{pr20['decode_new']:.2f}` tok/s. KL was not re-scored; identical tokens on 20 prompts is the evidence that output is unchanged. "
+              f"At `{pr20['new_median']:.2f} s` we are `{pr20['vs_splash']:.2f}x` `Splash v1.8.0`'s `{f(splash['ttft'], 2)} s` to the first token. "
+              f"Bytes read from disk over the whole `long_ledger` request are `{pr20['disk_gib'][0]:.2f} GiB` before and `{pr20['disk_gib'][1]:.2f} GiB` after, so the saving is compute in the prefill stages, not fewer reads.\n")
 
     md.append("## 5. Real 8 GB M1 and the M5 resident ceiling\n")
     md.append("### 5a. Real 8 GB M1 (`MacBookPro17,1`, no balloon), 5 turns x 160 tokens, whole-expert LRU\n")
@@ -1175,7 +1251,8 @@ def main(argv=None) -> int:
                       paired_vs_ours=v["paired"]) for k, v in order],
         prefill=dict(long_ledger_tokens=2693,
                      progression_s=dict(baseline=base_ttft, move1_streaming=move1_ttft, phase1_dense_projections=pre["phase1_only"],
-                                        phase3_dense_experts=dense_ttft, pipelined_streaming=pipe["new_mean"], a4cce38_plain_9216_default_path_median=new_plain["ttft"]),
+                                        phase3_dense_experts=dense_ttft, pipelined_streaming=pipe["new_mean"], a4cce38_plain_9216_default_path_median=new_plain["ttft"],
+                                        pr20_kernel_tightening_median=pr20["new_median"]),
                      ssd_read_gb=dict(before=198.70, after=9.81),
                      per_prompt=[dict(prompt=x["prompt"], tokens=x["tokens"], ttft_tile_s=list(x["tile"]), ttft_dense_s=list(x["dense"])) for x in pre["rows"]],
                      pipelined_ab=dict(commits=dict(main="f6c17ee", merged="a4cce38"), convention="mean of two repeats",
@@ -1184,8 +1261,14 @@ def main(argv=None) -> int:
                                        splash_long_ledger_ttft_s=splash["ttft"], merged_vs_splash=pipe["vs_splash"],
                                        per_prompt=[dict(prompt=x["prompt"], tokens=x["tokens"], ttft_main_s=list(x["main"]), ttft_merged_s=list(x["merged"]),
                                                         demand_read_prefill_gib=list(x["pread_gib"]), request_disk_read_gib=list(x["disk_gib"])) for x in pipe["rows"]]),
+                     pr20_ab=dict(commits=dict(main="988466e", merged="b2dc93e"), convention="median of three repeats",
+                                  main_median_s=pr20["base_median"], merged_median_s=pr20["new_median"], speedup=pr20["speedup"],
+                                  main_repeats_s=pr20["base_repeats"], merged_repeats_s=pr20["new_repeats"],
+                                  vs_baseline=pr20["vs_baseline"], splash_long_ledger_ttft_s=splash["ttft"], merged_vs_splash=pr20["vs_splash"],
+                                  per_prompt=[dict(prompt=x["prompt"], tokens=x["tokens"], ttft_main_s=list(x["base"]), ttft_merged_s=list(x["new"]),
+                                                   demand_read_prefill_gib=list(x["pread_gib"]), request_disk_read_gib=list(x["disk_gib"])) for x in pr20["rows"]]),
                      provenance=["m4_prefill_dense/summary_p3d.json", "m4_prefill_dense/summary.json", "m4_prefill_dense/README.md", "docs/BENCHMARKS.md",
-                                 "phase2/results/prefill-ttft-m4.json"]),
+                                 "phase2/results/prefill-ttft-m4.json", "phase2/results/prefill-ttft-m4-pr20.json"]),
         m1_8gb=dict(host="MacBookPro17,1, 8 GiB, macOS 15.7.7", arms=m1_rows, llama_cpp_q4_k_m_not_loaded=m1_llama, layer_lru_pairs=m1_lru,
                     provenance=["m1_8g/summary.json", "m1_8g/README.md", "m1_8g_llama_cpp/summary.json", "m1_8g_llama_cpp/runs_dio/summary.json", "m1_8g_layer_lru/README.md"]),
         m5_resident=dict(host="Apple M5 Pro, 64 GiB, fully resident", plain=agg["plain"], spec_dflash2_k4=agg["spec"], provenance=["m5_resident_ceiling.json"]),
