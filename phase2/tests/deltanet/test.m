@@ -538,10 +538,10 @@ static void wide_cpu_failure_cases(const wide_env *env) {
         dispatch_block_t watchdog = arm_watchdog("failure with the trigger buffer uncommitted");
         [assist drain];
         disarm_watchdog(watchdog);
-        require(atomic_load(&busyNs) > 0, "the outstanding job did not finish before drain returned");
+        require(atomic_load(&busyNs) == 0, "a job whose trigger buffer was never committed ran on unwritten input");
         const float *zf = z.contents;
-        for (size_t i = 0; i < (size_t)tiles[0] * WideZWidth; ++i) require(isfinite(zf[i]), "the job's output is incomplete");
-        puts("  trigger buffer never committed: error returned, drain released the job, no hang");
+        for (size_t i = 0; i < (size_t)tiles[0] * WideZWidth; ++i) require(isnan(zf[i]), "the skipped job wrote output");
+        puts("  trigger buffer never committed: error returned, drain skipped the job, no hang");
     }
 
     /* 2: the trigger buffer and a joining buffer were committed, then a later tile is refused. The job's output must be
@@ -561,15 +561,20 @@ static void wide_cpu_failure_cases(const wide_env *env) {
         [assist drain];
         wide_cpu_wait(&plan, "committed buffers after a failure");
         disarm_watchdog(watchdog);
-        /* drain releases a job whose signal has not arrived, so the products need not be right here; they must be whole. */
+        /* drain skips a job whose signal has not arrived and lets the others finish: each tile's product is whole or
+         * untouched, never partly written. */
         const float *zf = z.contents;
-        for (size_t i = 0; i < tokens * WideZWidth; ++i) require(isfinite(zf[i]), "a job's output is incomplete");
-        require(atomic_load(&busyNs) > 0, "the outstanding jobs did not run");
+        for (size_t t = 0, row = 0; t < 2; row += tiles[t++]) {
+            size_t written = 0;
+            const size_t n = (size_t)tiles[t] * WideZWidth;
+            for (size_t i = 0; i < n; ++i) written += !isnan(zf[row * WideZWidth + i]);
+            require(written == 0 || written == n, "tile %zu's z product is partly written", t);
+        }
         puts("  committed buffers, later tile refused: error returned, buffers completed, no hang");
     }
 
     /* 3: a buffer that joins on a job was committed while the buffer that triggers the job never will be. The GPU is
-     * blocked on the join until drain releases the job. */
+     * blocked on the join until drain gives up on the job. */
     {
         M1CpuAssist *assist = [[M1CpuAssist alloc] initWithDevice:env->device label:@"test-z-fail"];
         id<MTLBuffer> z = buffer(env->device, zBytes);
@@ -590,8 +595,8 @@ static void wide_cpu_failure_cases(const wide_env *env) {
         [assist drain];
         require_completed(joiner, "joining buffer");
         disarm_watchdog(watchdog);
-        require(atomic_load(&busyNs) > 0, "the outstanding job did not run");
-        puts("  join committed, trigger buffer never committed: drain released the job, the joining buffer completed");
+        require(atomic_load(&busyNs) == 0, "a job whose trigger buffer was never committed ran on unwritten input");
+        puts("  join committed, trigger buffer never committed: drain skipped the job, the joining buffer completed");
     }
 }
 

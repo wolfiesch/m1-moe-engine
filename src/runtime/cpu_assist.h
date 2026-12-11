@@ -10,8 +10,12 @@ NS_ASSUME_NONNULL_BEGIN
 ///
 /// A job's result reaches the GPU through a shared event: encodeJoin makes the commands encoded after it wait until
 /// the job with that ticket has finished. Everything a job reads or writes that the GPU also touches must be in
-/// shared storage; the job block must retain what it uses. The worker never waits on a command buffer, so a job can
+/// shared storage; the job block must retain what it uses. The worker never blocks on a command buffer, so a job can
 /// never deadlock against a join that waits for it.
+///
+/// A ticket always finishes, but its work runs only when its input is known to be written: a GPU-triggered job is
+/// skipped when its command buffer fails before the signal, or when `drain` is called before the signal has fired.
+/// The caller learns of both from its own error handling (the failed command buffer, the path that called `drain`).
 @interface M1CpuAssist : NSObject
 - (instancetype)init NS_UNAVAILABLE;
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device label:(NSString *)label;
@@ -25,9 +29,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Encodes a wait into `cb`: commands encoded after this call do not start until the job with `ticket` has finished.
 /// No encoder may be open on `cb`.
 - (void)encodeJoin:(uint64_t)ticket inCommandBuffer:(id<MTLCommandBuffer>)cb;
-/// Blocks until every submitted job has finished. Call on every error path before any buffer a job touches is released.
-/// A GPU-triggered job whose command buffer never reached its signal (never committed, or aborted) is released by the
-/// host and still runs, so the call cannot hang and a command buffer that joins on it can complete.
+/// Blocks until every submitted job has finished or been skipped. Call on every error path before any buffer a job
+/// touches is released. A GPU-triggered job whose signal has not fired yet (its command buffer was never committed, or
+/// is still running) is skipped, so the call cannot hang, a command buffer that joins on the job can complete, and no
+/// job reads a buffer the GPU is still writing. Jobs whose signal has fired, and host-triggered jobs, run to the end.
 - (void)drain;
 @end
 
