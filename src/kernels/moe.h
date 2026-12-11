@@ -21,8 +21,10 @@ typedef struct {
 
 enum { MOE_BATCH_MAX_TOKENS = 512, MOE_BATCH_TILE_TOKENS = 4 };
 /* Multi-token router projection: one SIMD per router row and block of up to
- * MOE_ROUTER_TOKENS tokens. */
-enum { MOE_MAX_EXPERTS = 256, MOE_DOWN_ROWS_PER_SIMD = 2, MOE_DOWN_COMBINE_ROWS = 8, MOE_ROUTER_TOKENS = 2 };
+ * MOE_ROUTER_TOKENS tokens; the dense prefill's blocked form takes MOE_ROUTER_BLOCK_ROWS rows and up to
+ * MOE_ROUTER_BLOCK_TOKENS tokens per SIMD. */
+enum { MOE_MAX_EXPERTS = 256, MOE_DOWN_ROWS_PER_SIMD = 2, MOE_DOWN_COMBINE_ROWS = 8, MOE_ROUTER_TOKENS = 2,
+       MOE_ROUTER_BLOCK_ROWS = 4, MOE_ROUTER_BLOCK_TOKENS = 4 };
 /* Grouped native Q4 reads each routed expert's weights once per tile of up
  * to MOE_GROUP_TILE_TOKENS rows of that expert, and the shared expert's once
  * per tile of rows. Per-token sums keep the scalar path's FP32 order. Each

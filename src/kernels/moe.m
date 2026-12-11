@@ -18,7 +18,7 @@ _Static_assert(sizeof(moe_batch_tile) == 12, "MoE tile ABI");
     /* moe_router_shared_gate_up's per-token last-router-row counters; zero between dispatches. */
     id<MTLBuffer> router_done;
     id<MTLComputePipelineState> split_classify, split_gate_up, split_down, split_combine;
-    id<MTLComputePipelineState> stream_shared_gate_up, stream_shared_down, stream_dense_shared_act;
+    id<MTLComputePipelineState> stream_shared_gate_up, stream_shared_down, stream_dense_shared_act, router_project_block;
     id<MTLComputePipelineState> stream_split_gate_up, stream_split_down, stream_scatter_add;
     id<MTLComputePipelineState> group_split_route, group_split_classify_route, group_split_gate_up, group_split_down;
     id<MTLComputePipelineState> group_router_shared_gate_up, group_topk_shared_down, group_route, group_gate_up, group_down;
@@ -156,6 +156,8 @@ M1MoE *moe_create_split(id<MTLDevice> device, id<MTLLibrary> library,
     if (!moe->stream_shared_down) return nil;
     moe->stream_dense_shared_act = pipeline(device, library, @"moe_stream_dense_shared_act", error);
     if (!moe->stream_dense_shared_act) return nil;
+    moe->router_project_block = pipeline(device, library, @"moe_router_project_block", error);
+    if (!moe->router_project_block) return nil;
     moe->stream_split_gate_up = pipeline(device, library, @"moe_stream_split_gate_up", error);
     if (!moe->stream_split_gate_up) return nil;
     moe->stream_split_down = pipeline(device, library, @"moe_stream_split_down", error);
@@ -166,6 +168,8 @@ M1MoE *moe_create_split(id<MTLDevice> device, id<MTLLibrary> library,
         moe->stream_shared_gate_up.threadExecutionWidth != 32 || moe->stream_shared_down.threadExecutionWidth != 32 ||
         moe->stream_dense_shared_act.threadExecutionWidth != 32 ||
         moe->stream_dense_shared_act.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
+        moe->router_project_block.threadExecutionWidth != 32 ||
+        moe->router_project_block.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
         moe->stream_split_gate_up.threadExecutionWidth != 32 || moe->stream_split_down.threadExecutionWidth != 32 ||
         moe->split_classify.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
         moe->split_gate_up.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
@@ -1189,17 +1193,16 @@ BOOL moe_encode_router_and_shared_prefill_dense(M1MoE *moe, id<MTLComputeCommand
         !contains(moe_out.length, moe_out_offset, io_bytes)) return NO;
 
     id<MTLComputeCommandEncoder> e = *encp;
-    const BOOL blocked = tokens > 1;
-    [e setComputePipelineState:blocked ? moe->router_project_tokens : moe->router_project];
+    [e setComputePipelineState:moe->router_project_block];
     [e setBuffer:resident offset:0 atIndex:0];
     [e setBuffer:input offset:input_offset atIndex:1];
     [e setBuffer:workspace offset:workspace_offset + l.stream.logits atIndex:2];
     [e setBuffer:workspace offset:workspace_offset + l.stream.shared_logit atIndex:3];
     [e setBytes:&moe->views length:sizeof(moe->views) atIndex:4];
     [e setBuffer:workspace offset:workspace_offset + l.stream.shared_gate atIndex:5];
-    if (blocked) [e setBytes:&tokens length:sizeof(tokens) atIndex:6];
-    const q4_u32 rblocks = blocked ? (tokens + MOE_ROUTER_TOKENS - 1) / MOE_ROUTER_TOKENS : 1;
-    rows(e, moe->simd_threads, (NSUInteger)s.experts + 1, blocked ? rblocks : tokens, 1);
+    [e setBytes:&tokens length:sizeof(tokens) atIndex:6];
+    rows(e, moe->simd_threads, ((NSUInteger)s.experts + MOE_ROUTER_BLOCK_ROWS) / MOE_ROUTER_BLOCK_ROWS,
+         (tokens + MOE_ROUTER_BLOCK_TOKENS - 1) / MOE_ROUTER_BLOCK_TOKENS, 1);
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     [e setComputePipelineState:moe->router_topk];
     [e setBuffer:workspace offset:workspace_offset + l.stream.logits atIndex:0];
