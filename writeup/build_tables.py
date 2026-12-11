@@ -801,8 +801,12 @@ def main(argv=None) -> int:
     md.append("")
     front16 = [x for x in ROWS_16 + pending16 if x["id"] in par16 and not par16[x["id"]]]
     md.append("Frontier members: " + ", ".join(x["label"].replace("**", "") for x in front16) + ".\n")
+    alt_doms = par16_alt["omlx_oq4e"]
+    labels16 = {x["id"]: x["label"].replace("**", "") for x in ROWS_16 + pending16}
+    alt_place = ("that row would sit on the frontier because its KL would be 0.0035 below ours" if not alt_doms else
+                 "that row would still be off the frontier, dominated by " + ", ".join(labels16[i] for i in alt_doms))
     md.append(f"Sensitivity: with the earlier measurement KL for `oQ4e-mtp` (0.03357 instead of the sealed 0.03788), "
-              f"that row would sit on the frontier because its KL would be 0.0035 below ours. The sealed paired difference "
+              f"{alt_place}. The sealed paired difference "
               f"(rival minus ours) "
               f"is {kl_reg['oq4e_m5']['paired']['delta']:+.5f} "
               f"[{kl_reg['oq4e_m5']['paired']['ci'][0]:+.5f}, {kl_reg['oq4e_m5']['paired']['ci'][1]:+.5f}], "

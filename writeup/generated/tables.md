@@ -31,7 +31,7 @@ Decode and end-to-end are medians with `[min, max]` over repeats when three clea
 
 Frontier members: Wolf Inference Move 1 (`plain @ 10240`), `llama.cpp` `UD-IQ2_XXS` (`N=8`), `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe.
 
-Sensitivity: with the earlier measurement KL for `oQ4e-mtp` (0.03357 instead of the sealed 0.03788), that row would sit on the frontier because its KL would be 0.0035 below ours. The sealed paired difference (rival minus ours) is +0.00085 [-0.00564, +0.00864], which spans zero, so the two are quality-matched either way.
+Sensitivity: with the earlier measurement KL for `oQ4e-mtp` (0.03357 instead of the sealed 0.03788), that row would still be off the frontier, dominated by `incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe. The sealed paired difference (rival minus ours) is +0.00085 [-0.00564, +0.00864], which spans zero, so the two are quality-matched either way.
 
 ### Speed at Q4-class quality (KL <= 0.055)
 
