@@ -295,7 +295,8 @@ def load_pending(pend_dir: Path, spec: dict, kl_reg: dict) -> dict:
 
     def register_kl():
         kl_reg[spec["id"]] = dict(label=spec["label"], kl=d["kl"], ci=d.get("kl_ci95"), top1=d.get("top1"),
-                                  src=d["receipt"], kind="receipt", engine=spec["engine"], paired=None)
+                                  src=d.get("kl_receipt", d["receipt"]), kind="receipt", engine=spec["engine"],
+                                  paired=d.get("paired_vs_ours"))
         out["kl"] = spec["id"]
 
     if d.get("outcome") == "failed":
