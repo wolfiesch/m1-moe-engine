@@ -3127,6 +3127,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
     @try { return [self resolveTargetPrefix:keep error:error]; }
     @finally { if (begin) _profile.host_wall_ns += [self profileClock]-begin; }
 }
+- (BOOL)finishPendingWork:(NSError **)error { return [self drainPendingRestore:error]; }
 
 - (BOOL)pinLayersExact:(uint32_t)firstLayer count:(uint32_t)count error:(NSError **)error {
     if (![self drainPendingRestore:error]) return NO;

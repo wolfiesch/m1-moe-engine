@@ -65,11 +65,16 @@ static BOOL df2_fail(NSError **error, NSString *message) {
     return NO;
 }
 
+/* Every plane holds exactly the [rows, cols] matrix and lies inside the buffer: the fast heads index the full
+ * native shape without per-row bounds checks. */
 static BOOL native_matrix(q4_affine_view v, uint32_t rows, uint32_t cols, NSUInteger bufferBytes) {
-    const q4_range planes[3] = {v.q, v.scale, v.bias};
     if (v.rows != rows || v.cols != cols || v.group != Q4_GROUP_SIZE || (v.bits != 4 && v.bits != 8)) return NO;
+    const uint64_t count = (uint64_t)rows * cols, sb = count / Q4_GROUP_SIZE * 2;
+    const q4_range planes[3] = {v.q, v.scale, v.bias};
+    const uint64_t need[3] = {count / 8 * v.bits, sb, sb};
     for (int i = 0; i < 3; ++i)
-        if (planes[i].offset > bufferBytes || planes[i].bytes > bufferBytes - planes[i].offset) return NO;
+        if (planes[i].bytes != need[i] || planes[i].offset > bufferBytes || need[i] > bufferBytes - planes[i].offset)
+            return NO;
     return YES;
 }
 

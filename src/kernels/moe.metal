@@ -1771,7 +1771,7 @@ static inline bool verify_split_tile(device const uchar *hi, device const uchar 
                                      device const uint *lists, device const float *input, device float *out,
                                      constant q4bp_geometry &layout, constant moe_shape &s, moe_batch_tile tile,
                                      uint tokens, uint whole, uint simd_row, uint lane) {
-    if (!whole || layout.scale_format == Q4BP_SCALE_U8_SUPERSCALE || s.hidden != 2048 ||
+    if (!whole || layout.scale_format == Q4BP_SCALE_U8_SUPERSCALE || split_lo1(layout, Down) || s.hidden != 2048 ||
         s.intermediate != 512 || s.shared_intermediate != 512 || tile.expert == s.experts || tokens > 8) return false;
     const uint row = simd_row * 4;
     if (row >= (Down ? 2048u : 1024u)) return true;

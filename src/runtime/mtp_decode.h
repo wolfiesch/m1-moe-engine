@@ -44,6 +44,7 @@ enum {
 @optional
 @property(nonatomic, readonly) uint32_t streamPrefillLimit;
 - (void)markPrefillProfileEnd;
+- (BOOL)finishPendingWork:(NSError **)error; /* the runners call it once a generation ends */
 @end
 
 @interface Q4Decoder (Q4SpecTarget) <Q4SpecTarget>

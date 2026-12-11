@@ -8,6 +8,9 @@
 #define q4_bitcache_wait_reads cold_cache_wait_reads
 #define q4_bitcache_get_stats cold_cache_stats
 #define q4_bitcache_release cold_cache_release
+#define q4_bitcache_layer_pool cold_cache_layer_pool
+#define q4_bitcache_active_slots_for_layer cold_cache_active_slots
+#define q4_bitcache_layer_geometry cold_cache_layer_geometry
 #import "../../../src/runtime/decoder.m"
 #undef q4_bitcache_wait_io_idle
 #undef q4_bitcache_get_sizes
@@ -16,6 +19,9 @@
 #undef q4_bitcache_wait_reads
 #undef q4_bitcache_get_stats
 #undef q4_bitcache_release
+#undef q4_bitcache_layer_pool
+#undef q4_bitcache_active_slots_for_layer
+#undef q4_bitcache_layer_geometry
 #include <unistd.h>
 #include <stdlib.h>
 
@@ -35,6 +41,12 @@ struct q4_bitcache { q4_bitcache_command command; };
 q4_bitcache_sizes cold_cache_sizes(const q4_bitcache *cache) {
     CHECK(cache);
     return (q4_bitcache_sizes){.low={.slots=MockSlots,.slot_bytes=MockSlotBytes}};
+}
+/* One low pool holding every layer, no per-layer geometry: the seed fills at most MockSlots slots. */
+uint32_t cold_cache_layer_pool(const q4_bitcache *cache, uint32_t slot) { (void)slot; CHECK(cache); return 0; }
+size_t cold_cache_active_slots(const q4_bitcache *cache, uint32_t slot) { (void)slot; CHECK(cache); return MockSlots; }
+const q4bp_geometry *cold_cache_layer_geometry(const q4_bitcache *cache, uint32_t slot) {
+    (void)slot; CHECK(cache); return NULL;
 }
 int cold_cache_begin(q4_bitcache *cache, q4_bitcache_command **out) {
     CHECK(!cache->command.active && !cache->command.used);
@@ -73,7 +85,9 @@ static BOOL parse(const char *json, size_t slots, lo2_seed *seed) {
     FILE *f = tmpfile();
     CHECK(f && fputs(json,f) >= 0);
     rewind(f);
-    const BOOL valid = read_lo2_seed(f,slots,seed);
+    const size_t caps[2] = {slots, 0};
+    const uint32_t pools[Q4_DECODER_LAYERS] = {0};
+    const BOOL valid = read_lo2_seed(f,caps,pools,seed);
     CHECK(!fclose(f));
     return valid;
 }
@@ -170,7 +184,8 @@ static id<MTLBuffer> buffer(NSUInteger length) {
 @interface ColdMachine : NSObject
 @property(nonatomic) uint64_t value, base;
 @property(nonatomic) BOOL active;
-@property(nonatomic) unsigned resets, restores, commits;
+@property(nonatomic) unsigned resets, restores, commits, submits;
+@property(nonatomic) BOOL failRestore; /* the submitted restore completes with a Metal error */
 @end
 @implementation ColdMachine {
 @public uint64_t prefix[8];
@@ -184,7 +199,14 @@ static id<MTLBuffer> buffer(NSUInteger length) {
     CHECK(_active && keep > 0 && keep < 8); _value = prefix[keep-1]; _active = NO; ++_restores; return YES;
 }
 - (void)invalidate { _active = NO; }
+/* Command-buffer role: resolveTargetPrefix: submits the restore and drainPendingRestore: completes it. */
 - (id)commandBuffer { return self; }
+- (void)commit { ++_submits; }
+- (void)waitUntilCompleted {}
+- (MTLCommandBufferStatus)status { return _failRestore ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted; }
+- (NSError *)error { return _failRestore ? [NSError errorWithDomain:@"cold" code:1 userInfo:nil] : nil; }
+- (CFTimeInterval)GPUStartTime { return 0; } /* untimed: collectGPU records nothing */
+- (CFTimeInterval)GPUEndTime { return 0; }
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options { (void)options; return buffer(length); }
 @end
 
@@ -295,8 +317,12 @@ static void test_resolve(BOOL prefix, uint32_t keep) {
     CHECK(!memcmp(decisions,want,sizeof want));
     uint64_t retained = keep ? want[keep-1] : first;
     CHECK([d resolveKeeping:keep error:NULL]);
-    CHECK(d.machine.value == retained && d.fixtureEdges.position == 1+keep);
     BOOL partial = keep == 2;
+    /* A prefix restore stays on the queue; its Engram position commits when the generation drains it. */
+    CHECK(d.machine.submits == (unsigned)(partial && prefix));
+    CHECK(d.fixtureEdges.position == (partial && prefix ? 1 : 1+keep));
+    CHECK([d finishPendingWork:NULL] && [d finishPendingWork:NULL]);
+    CHECK(d.machine.value == retained && d.fixtureEdges.position == 1+keep);
     CHECK(d.lastResolveReplayed == (partial && !prefix));
     CHECK(d.machine.restores == (unsigned)(partial && prefix));
     CHECK(d.exactForwards == (unsigned)(2+(partial && !prefix)));
@@ -307,6 +333,16 @@ static void test_resolve(BOOL prefix, uint32_t keep) {
     CHECK([d verifyInputs:branch count:3 argmax:decisions error:NULL]);
     CHECK([d resetWithCapacity:32 error:NULL]);
     CHECK(![d resolveKeeping:2 error:NULL] && d.machine.value == 0 && d.fixtureEdges.position == 0);
+    if (partial && prefix) {
+        /* A failed restore on the last round must fail the generation that drains it, once. */
+        CHECK([d append:&first count:1 logits:NULL greedy:NULL error:NULL]);
+        CHECK([d verifyInputs:branch count:3 argmax:decisions error:NULL]);
+        d.machine.failRestore = YES;
+        CHECK([d resolveKeeping:2 error:NULL]);
+        NSError *err = nil;
+        CHECK(![d finishPendingWork:&err] && err && [d finishPendingWork:NULL]);
+        CHECK(![d resolveKeeping:2 error:NULL]);
+    }
 }
 
 int main(void) { @autoreleasepool {
