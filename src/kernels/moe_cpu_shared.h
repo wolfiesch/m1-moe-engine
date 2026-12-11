@@ -10,8 +10,9 @@
  *   output = act * down^T                         (FP32 GEMM, [tokens, hidden])
  * It is the arithmetic of moe_stream_dense_shared_act and the two GEMMs, with Accelerate's SGEMM and vForce's exp
  * in place of the GPU's, so its results differ from the GPU's by FP32 rounding only. Rows are processed in blocks
- * of MOE_CPU_SHARED_BLOCK_ROWS to keep the projection resident in cache. */
-enum { MOE_CPU_SHARED_BLOCK_ROWS = 256 };
+ * of MOE_CPU_SHARED_BLOCK_ROWS to keep the projection resident in cache, and the blocks are split over up to
+ * MOE_CPU_SHARED_THREADS threads, because an SGEMM of this size runs on one core. */
+enum { MOE_CPU_SHARED_BLOCK_ROWS = 256, MOE_CPU_SHARED_THREADS = 3 };
 
 typedef struct {
     const float *input;   /* [tokens][hidden] */
