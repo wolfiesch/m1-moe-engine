@@ -21,6 +21,7 @@ kernel void edges_embed_tile(device const uchar *weights [[buffer(0)]],
 kernel void edges_select(device const float *hidden [[buffer(0)]], device const uint *rows [[buffer(1)]],
                           device float *selected [[buffer(2)]], constant uint &stride [[buffer(3)]],
                           uint2 p [[thread_position_in_grid]]) {
+    if (p.x >= stride) return;
     selected[ulong(p.y)*stride+p.x] = hidden[ulong(rows[p.y])*stride+p.x];
 }
 

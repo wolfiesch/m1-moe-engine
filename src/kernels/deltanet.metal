@@ -19,6 +19,7 @@ kernel void deltanet_conv(device const float *qkv [[buffer(0)]],
                           constant uint &tokens [[buffer(5)]],
                           uint c [[thread_position_in_grid]]) {
     const uint channels = 2 * s.key_heads * s.key_dim + s.value_heads * s.value_dim;
+    if (c >= channels) return;
     const uint past = s.conv_width - 1;
     const device q4_bf16_bits *w = weights + ulong(c) * s.conv_width;
     for (uint t = 0; t < tokens; ++t) {
@@ -71,6 +72,7 @@ kernel void deltanet_replay_history(device const float *src_history [[buffer(0)]
                                     constant uint &keep [[buffer(4)]],
                                     uint c [[thread_position_in_grid]]) {
     const uint channels = 2 * s.key_heads * s.key_dim + s.value_heads * s.value_dim;
+    if (c >= channels) return;
     const uint past = s.conv_width - 1;
     const ulong row_elems = prefix_log_row_elems(s, channels);
     for (uint i = 0; i < past; ++i) {
@@ -87,6 +89,7 @@ kernel void deltanet_gates(device const float *beta_logits [[buffer(0)]],
                             device float *gates [[buffer(4)]],
                             constant q4_deltanet_shape &s [[buffer(5)]],
                             uint2 pos [[thread_position_in_grid]]) {
+    if (pos.x >= s.value_heads) return;
     const ulong i = ulong(pos.y) * s.value_heads + pos.x;
     const float alpha = alpha_logits[i] + bf16(dt_bias[pos.x]);
     const float x = exp(-abs(alpha));

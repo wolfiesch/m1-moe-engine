@@ -128,6 +128,7 @@ M1MoE *moe_create_batched(id<MTLDevice> device, id<MTLLibrary> library,
 /* Preserves every base workspace offset and adds bounded GPU routing/indirect
  * dispatch scratch. Allocate this layout for a grouped encode of 1–512 rows. */
 BOOL moe_batched_workspace_layout(M1MoE *moe, q4_u32 tokens, moe_workspace *out);
+BOOL moe_batch_grids_offset(M1MoE *moe, q4_u32 tokens, NSUInteger *out_offset);
 /* Opt-in native Q4 path: scalar routed projections and directly tiled shared
  * projections. Uses the ordinary workspace and original scalar path at B1. */
 M1MoE *moe_create_hybrid(id<MTLDevice> device, id<MTLLibrary> library,

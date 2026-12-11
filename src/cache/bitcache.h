@@ -128,6 +128,10 @@ int q4_bitcache_copy_ready_lru(q4_bitcache *cache, uint32_t *keys, size_t capaci
  * No subsequent reads can change the table until the command is released
  * and GPU work is terminal. Does not wait for a GPU or for prefetch IO. */
 int q4_bitcache_freeze(q4_bitcache_command *command, uint32_t first_layer, uint32_t layer_count);
+/* Extend an already-frozen command with all READY slots in [first_layer, first_layer+layer_count)
+ * that are not yet published in this command's table. Used by speculative indirect-gated recovery
+ * after sealing a miss layer so the resume CB can immediately run downstream layers speculatively. */
+int q4_bitcache_freeze_additional(q4_bitcache_command *command, uint32_t first_layer, uint32_t layer_count);
 
 /* Exact recovery: resolve and pin just these IDs, waiting for successful IO.
  * Misses queue ahead of prediction reads, and a prediction read of one of

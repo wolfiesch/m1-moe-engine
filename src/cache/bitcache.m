@@ -460,6 +460,29 @@ int q4_bitcache_freeze(q4_bitcache_command *cmd, uint32_t first, uint32_t count)
     return 0;
 }
 
+int q4_bitcache_freeze_additional(q4_bitcache_command *cmd, uint32_t first, uint32_t count) {
+    if (!cmd || !cmd->held || !cmd->frozen || cmd->submitted) return EINVAL;
+    q4_bitcache *cache = cmd->owner;
+    if (first > cache->sizes.layers || count > cache->sizes.layers - first) return EINVAL;
+    if (!count) return 0;
+    q4_slab *s = cache->slab;
+    pthread_mutex_lock(&s->lock);
+    for (unsigned q = 0; q < 2; ++q) {
+        for (uint32_t i = s->q_head[q]; i != NONE; i = s->slots[i].next) {
+            struct slot *slot = &s->slots[i];
+            if (slot->key.layer < first || slot->key.layer - first >= count || slot->state != SLOT_READY) continue;
+            const size_t at = key_at(cache, (q4_bitcache_key){slot->key.layer, slot->key.expert});
+            if (cmd->table[at] != NONE) continue;
+            cmd->table[at] = i;
+            ++slot->pins;
+            mark_ready(cmd, slot);
+        }
+    }
+    cmd->touched_overflow = true;
+    pthread_mutex_unlock(&s->lock);
+    return 0;
+}
+
 static void unpin_locked(q4_bitcache_command *cmd) {
     q4_bitcache *cache = cmd->owner;
     if (!cmd->touched_overflow) {

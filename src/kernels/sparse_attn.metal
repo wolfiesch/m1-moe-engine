@@ -83,6 +83,7 @@ kernel void qsa_save_tail(device const float *raw [[buffer(0)]],
     const uint block_start = end - end % c.compress_ratio;
     const uint t = max(block_start, b.first) + cell.y;
     const uint j = cell.x;
+    if (j >= c.index_dim) return;
     tail[size_t(t - block_start) * c.index_dim + j] = raw[size_t(t - b.first) * c.index_dim + j];
 }
 
@@ -419,6 +420,7 @@ kernel void qsa_indices(device const uint *selected [[buffer(0)]],
                         constant qsa_batch &b [[buffer(3)]],
                         uint2 cell [[thread_position_in_grid]]) {
     const uint slot = cell.x, t = cell.y;
+    if (slot >= c.token_budget + c.compress_ratio - 1) return;
     const uint prefix = b.first + t + 1;
     const uint complete = prefix / c.compress_ratio;
     const uint block_budget = c.token_budget / c.compress_ratio;

@@ -561,7 +561,7 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma | --target-trunk-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--profile-gpu-ranges | --profile-gpu-stages] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB|auto] [--target-no-app-lru | --target-whole-expert-lru [--target-layer-lru] [--target-whole-prefetch off|lookahead|lookahead-remix [--target-whole-prefetch-depth 1..4] [--target-whole-prefetch-max-live N] [--target-whole-prefetch-bg-workers N] [--target-whole-prefetch-max-rows N] [--target-whole-prefetch-topk 1..8]]] [--target-allow-os-cache] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-gate-warm | --target-gate-warm-shape THREADS,ITERATIONS,DEPTH] [--target-gate-poll] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK]] [--target-commit-only-lo2] [--target-pressure-adapt [--target-pressure-warn-fraction F] [--target-pressure-floor-slots N] [--target-pressure-regrow-step F] [--target-pressure-regrow-interval S] [--target-pressure-script SEC:LEVEL,#TILE:LEVEL,..]] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma | --target-trunk-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--profile-gpu-ranges | --profile-gpu-stages] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB|auto] [--target-no-app-lru | --target-whole-expert-lru [--target-layer-lru] [--target-whole-prefetch off|lookahead|lookahead-remix [--target-whole-prefetch-depth 1..4] [--target-whole-prefetch-max-live N] [--target-whole-prefetch-bg-workers N] [--target-whole-prefetch-max-rows N] [--target-whole-prefetch-topk 1..8]]] [--target-allow-os-cache] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-gate-warm | --target-gate-warm-shape THREADS,ITERATIONS,DEPTH] [--target-gate-poll] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK] | --target-no-exact-event-cb] [--target-spec-indirect | --target-no-spec-indirect | --target-spec-indirect-chunk 1..40] [--target-commit-only-lo2] [--target-pressure-adapt [--target-pressure-warn-fraction F] [--target-pressure-floor-slots N] [--target-pressure-regrow-step F] [--target-pressure-regrow-interval S] [--target-pressure-script SEC:LEVEL,#TILE:LEVEL,..]] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
@@ -583,6 +583,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     BOOL draftHeadAudit = NO;
     BOOL draftSerial = NO, draftNoFusedGate = NO, draftNoFusedRound = NO;
     BOOL noExactEventCB = NO;
+    BOOL noSpecIndirect = NO;
     /* Dense prefill GEMMs add ~420-530 MiB of peak prefill footprint (the 242 MiB GPU scratch is freed when
      * prefill finishes). Default ON only on >=16 GiB hosts when unbudgeted or split budget >= 8 GiB. */
     int densePrefillOpt = -1; /* -1 = auto, 0 = force off, 1 = force on */
@@ -649,6 +650,13 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             targetOptions.gateWarmThreads = threads; targetOptions.gateWarmIterations = iterations;
             targetOptions.gateWarmDepth = depth;
         }
+        else if (!strcmp(a, "--target-spec-indirect")) targetOptions.specIndirectChunkLayers = Q4_DECODER_SPEC_INDIRECT_AUTO;
+        else if (!strcmp(a, "--target-spec-indirect-chunk") && more) {
+            long chunk = strtol(argv[++i], NULL, 10);
+            if (chunk < 1 || chunk > Q4_DECODER_LAYERS) return die(@"--target-spec-indirect-chunk must be 1..40");
+            targetOptions.specIndirectChunkLayers = (uint32_t)chunk;
+        }
+        else if (!strcmp(a, "--target-no-spec-indirect")) noSpecIndirect = YES;
         else if (!strcmp(a, "--target-exact-event-width-mask") && more && !targetOptions.exactRecoveryCBWidthMask) {
             const char *arg = argv[++i];
             char *end = NULL;
@@ -846,6 +854,15 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if (!noExactEventCB && !targetOptions.exactRecoveryCBLayers &&
         targetOptions.expertMode == Q4DecoderExpertSplitExact)
         targetOptions.exactRecoveryCBLayers = Q4_DECODER_LAYERS;
+    if (noSpecIndirect && targetOptions.specIndirectChunkLayers)
+        return die(@"--target-spec-indirect/--target-spec-indirect-chunk and --target-no-spec-indirect are mutually exclusive");
+    if (!noSpecIndirect && !targetOptions.specIndirectChunkLayers &&
+        !targetOptions.gateWarm && !targetOptions.gatePoll &&
+        targetOptions.expertMode == Q4DecoderExpertSplitExact)
+        targetOptions.specIndirectChunkLayers = Q4_DECODER_SPEC_INDIRECT_AUTO;
+    if (targetOptions.specIndirectChunkLayers && targetOptions.expertMode != Q4DecoderExpertSplitExact &&
+        !targetOptions.heavyExact)
+        return die(@"--target-spec-indirect requires split-exact or --target-heavy-exact");
     if (targetOptions.exactRecoveryCBLayers && targetOptions.expertMode != Q4DecoderExpertSplitExact &&
         !targetOptions.heavyExact)
         return die(@"--target-exact-event-cb requires split-exact or --target-heavy-exact");
@@ -1093,6 +1110,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                             @"legacy_midpoint_gain":@(targetOptions.legacyMidpointGain),
                             @"exact_recovery_cb_layers":@(targetOptions.exactRecoveryCBLayers),
                             @"exact_recovery_cb_width_mask":@(targetOptions.exactRecoveryCBWidthMask),
+                            @"spec_indirect_chunk_layers":(targetOptions.specIndirectChunkLayers == Q4_DECODER_SPEC_INDIRECT_AUTO ? @"auto" : @(targetOptions.specIndirectChunkLayers)),
                             @"midpoint_gain_mode":dec.usesCalibratedMidpointGain ? @"calibrated" :
                                 (targetOptions.expertMode == Q4DecoderExpertSplitResearchMidpoint ? @"unity" : @"not_applicable"),
                             @"step_profile":@(profileTarget), @"expert_mode":(targetOptions.mmapExperts ? @"resident-mmap" : expertMode), @"mmap_experts":@(targetOptions.mmapExperts), @"allow_os_cache":@(targetOptions.allowOSCache),

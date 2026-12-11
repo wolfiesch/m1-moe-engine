@@ -420,6 +420,7 @@ kernel void moe_combine(device const q4_router_topk *topk [[buffer(0)]],
                         constant uint &hidden [[buffer(7)]],
                         uint2 pos [[thread_position_in_grid]]) {
     uint row = pos.x, token = pos.y;
+    if (row >= hidden) return;
     ulong i = ulong(token) * hidden + row;
     if (missing[token]) {
         routed[i] = NAN;
@@ -670,6 +671,7 @@ kernel void moe_split_combine(device const q4_router_topk *topk [[buffer(0)]],
                               constant uint &active_k [[buffer(9)]],
                               uint2 pos [[thread_position_in_grid]]) {
     uint row = pos.x, token = pos.y;
+    if (row >= hidden) return;
     ulong i = ulong(token) * hidden + row;
     if (verdicts[token].replay_mask) {
         routed[i] = 0.0f;
@@ -2007,4 +2009,50 @@ kernel void moe_stream_activate(device const float2 *gate_up [[buffer(0)]],
     if (pos.x >= intermediate) return;
     const float2 v = gate_up[ulong(pos.y) * intermediate + pos.x];
     activated[ulong(pos.y) * intermediate + pos.x] = (v.x * sigmoid(v.x)) * v.y;
+}
+
+struct moe_spec_gate_params {
+    uint layer;
+    uint tokens;
+    uint experts;
+    uint low_slots;
+    uint zero_from_slot;
+    uint route_stride;
+    uint clear_batch_grids;
+};
+
+kernel void moe_spec_gate_check(device const q4_router_topk *topk [[buffer(0)]],
+                                device const uint *ready [[buffer(1)]],
+                                device uint *indirect_args [[buffer(2)]],
+                                device uint *abort_state [[buffer(3)]],
+                                device uint *route_log [[buffer(4)]],
+                                device uint *batch_grids [[buffer(5)]],
+                                constant moe_spec_gate_params &p [[buffer(6)]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    if (abort_state[0] != 0xffffffffu) return;
+    const uint total_routes = p.tokens * Q4_ROUTER_K;
+    bool miss = false;
+    for (uint idx = tid; idx < total_routes; idx += 32u) {
+        const uint t = idx / Q4_ROUTER_K;
+        const uint k = idx % Q4_ROUTER_K;
+        const uint id = topk[t].ids[k];
+        route_log[p.layer * p.route_stride + idx] = id;
+        if (id >= p.experts) {
+            miss = true;
+        } else {
+            const uint slot = ready[id];
+            if (slot == 0xffffffffu || slot >= p.low_slots) miss = true;
+        }
+    }
+    if (simd_any(miss)) {
+        if (tid == 0u) abort_state[0] = p.layer;
+        const uint total_slots = abort_state[1];
+        for (uint s = p.zero_from_slot + tid; s < total_slots; s += 32u) {
+            const uint base = s * 3u;
+            indirect_args[base] = 0u;
+            indirect_args[base + 1u] = 0u;
+            indirect_args[base + 2u] = 0u;
+        }
+        if (p.clear_batch_grids && tid < 6u) batch_grids[tid] = 0u;
+    }
 }

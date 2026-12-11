@@ -355,8 +355,9 @@ static BOOL encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile
         encode_down_inject(enc,down,w,norm,lo,injection);
     } else {
         if (!project(gpu,enc,dense,w->down,norm,lo,w->rank,tile.tokens)) return NO;
-        [enc setComputePipelineState:gpu->hc_rank_silu]; bind(enc,lo,0);
-        threads(enc,gpu->hc_rank_silu,(NSUInteger)tile.tokens*w->rank,1);
+        const q4_u32 siluCount = tile.tokens * w->rank;
+        [enc setComputePipelineState:gpu->hc_rank_silu]; bind(enc,lo,0); ARG(siluCount,1);
+        threads(enc,gpu->hc_rank_silu,siluCount,1);
     }
     /* Native mix only activates the injection logits not already computed
      * as multipliers by the fused down kernel. */

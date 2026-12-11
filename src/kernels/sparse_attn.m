@@ -374,6 +374,10 @@ BOOL q4_sparse_attn_speculation_commit(Q4SparseAttentionCache *s, NSError **erro
     return YES;
 }
 
+void q4_sparse_attn_rewind_unexecuted(Q4SparseAttentionCache *s, q4_u32 first_token) {
+    if (s) s->next_token = first_token;
+}
+
 static void simd_grid(id<MTLComputeCommandEncoder> e, NSUInteger x, NSUInteger y) {
     [e dispatchThreadgroups:MTLSizeMake(x, y, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
