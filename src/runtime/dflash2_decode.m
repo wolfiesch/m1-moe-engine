@@ -429,6 +429,11 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
         return fail(error, [NSString stringWithFormat:@"speculative decode failed: %s%@", sd_strerror(status),
                             failedName ? [NSString stringWithFormat:@" (component %@)", failedName] : @""]);
     }
+    NSError *pending = nil;
+    if ([_target respondsToSelector:@selector(finishPendingWork:)] && ![_target finishPendingWork:&pending]) {
+        if (error) *error = where(pending, @"target pending work");
+        return NO;
+    }
     return YES;
 }
 @end

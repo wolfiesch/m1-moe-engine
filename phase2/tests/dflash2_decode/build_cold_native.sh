@@ -7,5 +7,6 @@ mkdir -p "$1"; out=$(cd "$1" && pwd -P)
 xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE= -fobjc-arc -O2 -Wall -Wextra -Werror \
     -framework Foundation -framework Metal -lz -lm \
     src/kernels/{affine,deltanet,sparse_attn,hc_engram,moe}.m src/runtime/{bind,edges,txn}.m \
-    src/layer.m src/engram.c src/packfmt/{internal,packfmt,bitplanes}.c src/cache/{slab.m,bitcache.m,budget.c} \
+    src/layer.m src/engram.c src/packfmt/{internal,packfmt,bitplanes}.c \
+    src/cache/{slab.m,bitcache.m,budget.c,pressure.m,pressure_policy.c,xtrace.c} \
     phase2/tests/dflash2_decode/test_cold_native.m -o "$out/test_cold_native"

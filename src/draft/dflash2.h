@@ -110,8 +110,10 @@ NS_ASSUME_NONNULL_BEGIN
 /* Default YES (floatMMAHead): the lm_head over 4...7 proposals runs a draft-local simdgroup_float8x8 kernel (FP32
  * activations, FP32 reconstructed weights, FP32 accumulate), which passes the DFlash2 oracle's candidate gate and moves
  * the logits by ~1e-6 against the float64 reference. It needs the library to carry df2_head_mma_q4, the device and head
- * shape on the MMA allowlist, and batchedHead NO; otherwise the scalar head runs. 1...3 rows always use the scalar
- * head. Set NO to force the scalar head (the pre-MMA default, kept as the control). */
+ * shape on the MMA allowlist, and batchedHead NO; otherwise the scalar head runs. With a Q4 head, 1 or 2 rows run the
+ * draft-local FP32 row kernels (df2_head_rows{1,2}_q4) instead of padding the MMA to 8 tokens; 3 rows pad the MMA.
+ * floatMMAHeadDispatches counts only the 4...7-row MMA. Set NO to force the scalar head (the pre-MMA default, kept as
+ * the control). */
 @property(nonatomic) BOOL floatMMAHead;
 @property(nonatomic, readonly) BOOL floatMMAHeadAvailable;
 @property(nonatomic, readonly) uint64_t floatMMAHeadDispatches;
