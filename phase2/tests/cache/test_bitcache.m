@@ -471,6 +471,12 @@ static void v4_hybrid_test(const char *base_dir, const char *v4_dir, packfmt *ba
         const q4_bitcache_key one_each[] = {a, b};
         assert(!q4_bitcache_freeze_exact(cmd, one_each, 2));
         q4_bitcache_release(cmd);
+        /* Out-of-range layer keys must fail cleanly with ENOENT before touching the v4 pool map. */
+        assert(!q4_bitcache_begin(cache, &cmd));
+        const q4_bitcache_key oob = {99, 0};
+        assert(q4_bitcache_prefetch(cmd, &oob, 1) == ENOENT);
+        q4_bitcache_release(cmd);
+        assert(q4_bitcache_prefetch_whole(cache, &oob, 1, &oob, 1) == ENOENT);
 
         (void)q4_bitcache_reclaim(cache, false, NULL);
         assert(!q4_bitcache_resize(cache, s.low.slots, &rep));

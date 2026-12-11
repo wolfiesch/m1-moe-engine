@@ -24,8 +24,10 @@ forward restarts from layer 0 (streams are not kept).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import multiprocessing as mp
+import os
 import re
 import sys
 import time
@@ -262,16 +264,23 @@ def main(argv=None) -> int:
     hidden, inter = cfg.hidden_size, cfg.moe_intermediate_size
     tensors = {'gate_up': {'rows': 2 * inter, 'k': hidden}, 'down': {'rows': hidden, 'k': inter}}
     last = cfg.num_hidden_layers - 1 if args.last_layer is None else args.last_layer
-    fit = {'source': str(bf16), 'windows': str(args.windows), 'tokens': doc['tokens'], 'prior': args.prior,
-           'damp': args.damp, 'min_tokens': args.min_tokens, 'shrink': list(SHRINK),
+    fit = {'source': str(bf16.resolve()), 'source_fingerprint': store.bf16_fingerprint(bf16),
+           'pack_id': pack.manifest.get('pack_id'), 'windows': str(args.windows),
+           'windows_sha256': hashlib.sha256(Path(args.windows).read_bytes()).hexdigest(),
+           'tokens': doc['tokens'], 'prior': args.prior, 'damp': args.damp,
+           'min_tokens': args.min_tokens, 'shrink': list(SHRINK),
            'argv': sys.argv[1:] if argv is None else list(argv)}
+    check_keys = ('source', 'source_fingerprint', 'pack_id', 'windows', 'windows_sha256',
+                  'tokens', 'prior', 'damp', 'min_tokens', 'shrink')
     metas = {}
     for code in codes:
         name = code.name
-        metas[name] = store.read_meta(out / name) or code_meta(code, cfg.num_experts, tensors, fit)
-        kept = {k: metas[name]['fit'][k] for k in ('windows', 'prior', 'damp', 'min_tokens')}
-        if kept != {k: fit[k] for k in kept}:
-            raise ValueError(f'{out / name}: already fitted with other settings {kept}')
+        expected = code_meta(code, cfg.num_experts, tensors, fit)
+        metas[name] = store.read_meta(out / name) or expected
+        existing = metas[name]
+        if (existing.get('experts') != expected['experts'] or existing.get('tensors') != expected['tensors'] or
+                any(existing['fit'].get(k) != fit.get(k) for k in check_keys)):
+            raise ValueError(f'{out / name}: already fitted with other inputs or settings')
 
     ids = {w['name']: torch.tensor([w['ids']]) for w in wins}
     embeds = {n: pack.embed(i) for n, i in ids.items()}
@@ -280,9 +289,12 @@ def main(argv=None) -> int:
     # the streams of all windows (hc_count hidden states per token) live in files, so they cost page cache, not anon
     stash.mkdir(parents=True, exist_ok=True)
     streams = {}
+    stream_paths = []
     for i, n in enumerate(ids):
         h = ref.initial_stream(embeds[n], cfg.hc_count)
-        streams[n] = torch.from_numpy(np.lib.format.open_memmap(stash / f'stream_{i:03d}.npy', mode='w+',
+        path = stash / f'stream_{os.getpid()}_{i:03d}.npy'
+        stream_paths.append(path)
+        streams[n] = torch.from_numpy(np.lib.format.open_memmap(path, mode='w+',
                                                                  dtype=np.float32, shape=tuple(h.shape)))
         streams[n].copy_(h)
     del embeds, h
@@ -321,8 +333,8 @@ def main(argv=None) -> int:
                 if not args.keep_stash:
                     drop_stash(stash, idx)
     streams.clear()
-    for f in stash.glob('stream_*.npy'):
-        f.unlink()
+    for path in stream_paths:
+        path.unlink(missing_ok=True)
     print('FEEDBACK_DONE', flush=True)
     return 0
 

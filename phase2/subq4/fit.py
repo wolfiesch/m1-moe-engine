@@ -16,6 +16,7 @@ by its input column's importance. Layers a store already holds are skipped, so a
 from __future__ import annotations
 
 import argparse
+import hashlib
 import multiprocessing as mp
 import re
 import sys
@@ -136,13 +137,19 @@ def main(argv=None) -> int:
             importance = {proj: z[key].astype(np.float32) for proj, key in IMPORTANCE.items()}
         for a in importance.values():
             np.maximum(a, IMPORTANCE_FLOOR * a.mean(-1, keepdims=True), out=a)
-    fit = {'source': str(bf16), 'imatrix': args.imatrix, 'shrink': list(SHRINK),
+    imatrix_sha = hashlib.sha256(Path(args.imatrix).read_bytes()).hexdigest() if args.imatrix else None
+    fit = {'source': str(bf16.resolve()), 'source_fingerprint': store.bf16_fingerprint(bf16),
+           'imatrix': args.imatrix, 'imatrix_sha256': imatrix_sha, 'shrink': list(SHRINK),
            'argv': sys.argv[1:] if argv is None else list(argv)}
+    check_keys = ('source', 'source_fingerprint', 'imatrix', 'imatrix_sha256', 'shrink')
     metas = {}
     for c in codes:
-        metas[c.name] = store.read_meta(out / c.name) or c.meta(experts, tensors, fit)
-        if metas[c.name]['fit']['imatrix'] != args.imatrix:
-            raise ValueError(f'{out / c.name}: already fitted with a different --imatrix')
+        expected = c.meta(experts, tensors, fit)
+        metas[c.name] = store.read_meta(out / c.name) or expected
+        existing = metas[c.name]
+        if (existing.get('experts') != expected['experts'] or existing.get('tensors') != expected['tensors'] or
+                any(existing['fit'].get(k) != fit.get(k) for k in check_keys)):
+            raise ValueError(f'{out / c.name}: already fitted with different inputs or settings')
     state = {'bf16': bf16, 'out': out, 'experts': experts, 'tensors': tensors, 'codes': codes}
     with mp.get_context('spawn').Pool(args.workers, _init, (state,)) as pool:
         for layer in layers:

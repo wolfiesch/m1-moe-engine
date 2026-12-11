@@ -12,9 +12,11 @@ checkpoint order [gate; up]. A code narrower than 4 bits still occupies a nibble
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import struct
+import zlib
 from pathlib import Path
-
 import numpy as np
 import torch
 from numpy.lib.format import open_memmap
@@ -25,7 +27,31 @@ from .codes import PROJECTIONS, decode_fit
 
 FORMAT = 'm1-subq4-store-v1'
 AFFINE, LUT = 'affine', 'lut'
+_SPLIT_MAGIC = b'M1MOEBP\0'
+_SPLIT_PREFIX = struct.Struct('<8sII16sQQII')
+_SPLIT_PAGE = 16384
+_SPLIT_KINDS = {'hi': 4, 'lo': 5}
 
+
+def bf16_fingerprint(root) -> str:
+    """Fast content digest of every BF16 expert file in `root` so resumed fits cannot mix checkpoints."""
+    root = Path(root)
+    files = sorted(f for f in root.glob('layer_??.*.bf16') if f.is_file())
+    if not files:
+        raise ValueError(f'{root}: no layer_NN.*.bf16 files found')
+    h = hashlib.sha256()
+    sample = 65536
+    for f in files:
+        size = f.stat().st_size
+        h.update(f'{f.name}:{size}\0'.encode())
+        with f.open('rb') as fp:
+            if size <= 3 * sample:
+                h.update(fp.read())
+            else:
+                for off in (0, (size - sample) // 2, size - sample):
+                    fp.seek(off)
+                    h.update(fp.read(sample))
+    return h.hexdigest()
 
 def _path(root, layer: int, proj: str, plane: str) -> Path:
     return Path(root) / f'layer_{layer:02d}.{proj}.{plane}.npy'
@@ -131,6 +157,24 @@ def split_gate_up(hi: np.ndarray, lo: np.ndarray, geom: dict) -> torch.Tensor:
     return torch.cat((w[0::2], w[1::2]))
 
 
+def _check_split_header(mm: np.memmap, *, path: Path, kind_name: str, version: int, split_id: str,
+                        file_bytes: int, layer: int) -> None:
+    if len(mm) != file_bytes or len(mm) < _SPLIT_PAGE:
+        raise ValueError(f'{path}: size {len(mm)} != declared {file_bytes}')
+    page = bytes(mm[:_SPLIT_PAGE])
+    if zlib.crc32(page[:_SPLIT_PAGE - 4]) != struct.unpack_from('<I', page, _SPLIT_PAGE - 4)[0]:
+        raise ValueError(f'{path}: split header CRC mismatch')
+    mg, wire_ver, kind, ident, size, hbytes, mlen, reserved = _SPLIT_PREFIX.unpack_from(page, 0)
+    if (mg != _SPLIT_MAGIC or wire_ver != version or kind != _SPLIT_KINDS[kind_name] or
+            ident.hex() != split_id or size != file_bytes or hbytes != _SPLIT_PAGE or reserved):
+        raise ValueError(f'{path}: split header mismatch (expected split_id {split_id}, version {version}, {kind_name})')
+    if not 0 < mlen <= _SPLIT_PAGE - 4 - _SPLIT_PREFIX.size or any(page[_SPLIT_PREFIX.size + mlen:_SPLIT_PAGE - 4]):
+        raise ValueError(f'{path}: invalid split header metadata framing')
+    meta = json.loads(page[_SPLIT_PREFIX.size:_SPLIT_PREFIX.size + mlen])
+    if not isinstance(meta, dict) or meta.get('layer') != layer or meta.get('mtp'):
+        raise ValueError(f'{path}: split header layer metadata mismatch')
+
+
 class SplitStore:
     """A fitted split sidecar (`phase1/pack/split.py convert --gate-up-fit`, wire v3 or v4) as a gate_up code.
 
@@ -142,9 +186,16 @@ class SplitStore:
         m = json.loads((self.root / 'split_manifest.json').read_text())
         if m.get('format_version') not in (3, 4) or not m.get('complete'):
             raise ValueError(f'{root}: not a complete v3 or v4 split')
+        split_id = m.get('split_id')
+        if not isinstance(split_id, str) or len(split_id) != 32:
+            raise ValueError(f'{root}: missing or invalid split_id in split_manifest.json')
+        bytes.fromhex(split_id)
+        self.version = m['format_version']
+        self.split_id = split_id
         self.fit_layers = m.get('fit_layers')
         self.geom = m['geometry']
         self.files = {e['layer']: e for e in m['layers'] if not e['mtp']}
+        self._pos = {layer: {eid: idx for idx, eid in enumerate(e['expert_ids'])} for layer, e in self.files.items()}
         self._layer, self._maps = None, None
 
     def code_bytes(self, proj: str) -> int:
@@ -160,11 +211,25 @@ class SplitStore:
             raise KeyError(f'{self.root}: layer {layer} keeps the base gate_up (fit_layers {self.fit_layers}); '
                            f'limit the arm to the fitted layers, e.g. NAME/gu@0-{last}')
         entry = self.files.get(layer)
-        if entry is None or e not in entry['expert_ids']:
+        pos = None if entry is None else self._pos[layer].get(e)
+        if entry is None or pos is None:
             raise KeyError(f'{self.root}: layer {layer} expert {e} is not in the split')
         if self._layer != layer:
+            maps = []
+            for kind in ('hi', 'lo'):
+                path = self.root / entry[f'{kind}_file']
+                mm = np.memmap(path, dtype=np.uint8, mode='r')
+                _check_split_header(mm, path=path, kind_name=kind, version=self.version,
+                                    split_id=self.split_id, file_bytes=self.geom[kind]['file_bytes'], layer=layer)
+                maps.append(mm)
             self._layer = layer
-            self._maps = tuple(np.memmap(self.root / entry[f'{kind}_file'], dtype=np.uint8, mode='r') for kind in ('hi', 'lo'))
-        records = (m[g['first'] + e * g['stride']:][:g[size]] for m, g, size in zip(
+            self._maps = tuple(maps)
+        records = tuple(m[g['first'] + e * g['stride']:][:g[size]] for m, g, size in zip(
             self._maps, (self.geom['hi'], self.geom['lo']), ('record_bytes', 'blob_bytes')))
+        for kind, rec in zip(('hi', 'lo'), records):
+            crcs = entry.get(f'{kind}_crc32')
+            if not isinstance(crcs, list) or len(crcs) != len(entry['expert_ids']):
+                raise ValueError(f'{self.root}: layer {layer} missing {kind}_crc32 in split_manifest.json')
+            if zlib.crc32(rec) != crcs[pos]:
+                raise ValueError(f'{self.root}: layer {layer} expert {e} {kind} record CRC mismatch')
         return split_gate_up(*records, self.geom)

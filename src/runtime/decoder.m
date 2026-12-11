@@ -74,9 +74,11 @@ static int seed_next(FILE *file) {
 /* The wire contract is a plain JSON array of distinct decimal integer keys.
  * Parse the entire file even when the tail won't fit; rank controls selection,
  * not read order. Reject floats/exponents, bools, overflow and trailing data. */
-static BOOL read_lo2_seed(FILE *file, size_t capacity, lo2_seed *out) {
+static BOOL read_lo2_seed(FILE *file, const size_t poolCap[2], const uint32_t layerPool[Q4_DECODER_LAYERS],
+                          lo2_seed *out) {
     *out = (lo2_seed){0};
     uint8_t seen[SeedKeyCount/8] = {0};
+    size_t poolUsed[2] = {0, 0};
     if (seed_next(file) != '[') return NO;
     int ch = seed_next(file);
     if (ch != ']') for (;;) {
@@ -91,8 +93,11 @@ static BOOL read_lo2_seed(FILE *file, size_t capacity, lo2_seed *out) {
         while (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') ch = fgetc(file);
         if (has_seed_key(seen,key)) return NO;
         add_seed_key(seen,key);
-        if (out->ranked++ < capacity) {
+        ++out->ranked;
+        const uint32_t pool = layerPool[key/ExpertCount];
+        if (pool < 2 && poolUsed[pool] < poolCap[pool]) {
             add_seed_key(out->selected,key);
+            ++poolUsed[pool];
             ++out->slots;
         }
         if (ch == ']') break;
@@ -108,8 +113,16 @@ static BOOL prewarm_lo2(q4_bitcache *cache, const char *path, const uint32_t *la
     FILE *file = fopen(path,"rb");
     if (!file) return cache_error(error,@"Opening low-plane seed",errno);
     const q4_bitcache_sizes sizes = q4_bitcache_get_sizes(cache);
+    size_t poolCap[2] = {0, 0};
+    uint32_t layerPool[Q4_DECODER_LAYERS] = {0};
+    for (unsigned layer=0; layer<Q4_DECODER_LAYERS; ++layer) {
+        const uint32_t p = q4_bitcache_layer_pool(cache,layerSlots[layer]);
+        if (p >= 2) { fclose(file); return reject(error,@"Unexpected bitcache pool index"); }
+        layerPool[layer] = p;
+        poolCap[p] = q4_bitcache_active_slots_for_layer(cache,layerSlots[layer]);
+    }
     lo2_seed seed;
-    const BOOL valid = read_lo2_seed(file,sizes.low.slots,&seed);
+    const BOOL valid = read_lo2_seed(file,poolCap,layerPool,&seed);
     fclose(file);
     if (!valid) return reject(error,@"Invalid low-plane seed: expected distinct integer keys 0...10239");
     q4_bitcache_stats stats = {0};
@@ -753,9 +766,13 @@ typedef struct {
         _options.pressureScript = NULL; /* borrowed for init only */
         if (options.pressureAdapt) {
             const uint32_t oneForward = _configuredTileLimit*Q4_ROUTER_K;
-            const uint32_t floorSlots = options.pressureFloorSlots ?: oneForward;
-            if (floorSlots < oneForward) {
-                reject(error,@"Pressure floor is below the experts one tile needs per layer"); return nil;
+            /* Proportional resize must keep at least oneForward slots in the smallest pool. */
+            const size_t minFloor = minPoolSlots
+                ? (size_t)(((uint64_t)oneForward*_activeSlots + minPoolSlots - 1)/minPoolSlots)
+                : _activeSlots + 1;
+            const size_t floorSlots = options.pressureFloorSlots ? (size_t)options.pressureFloorSlots : minFloor;
+            if (floorSlots < minFloor || floorSlots > _activeSlots) {
+                reject(error,@"Pressure floor is below the experts one tile needs per pool"); return nil;
             }
             const q4_pressure_config pressure = {
                 .capacity_slots = _activeSlots, .floor_slots = floorSlots,
@@ -2420,7 +2437,7 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                         const uint32_t layerPool = q4_bitcache_layer_pool(_cache, layerSlot);
                         size_t pinnedLayersInPool = 0;
                         for (uint32_t pl = 0; pl < _pinLayerCount; ++pl)
-                            if (q4_bitcache_layer_pool(_cache, _cacheSlots[pl]) == layerPool) ++pinnedLayersInPool;
+                            if (q4_bitcache_layer_pool(_cache, _cacheSlots[_pinFirstLayer + pl]) == layerPool) ++pinnedLayersInPool;
                         const size_t pinnedByUser = pinnedLayersInPool * ExpertCount;
                         const size_t poolActive = q4_bitcache_active_slots_for_layer(_cache, layerSlot);
                         const size_t availSlots = poolActive > pinnedByUser ? poolActive - pinnedByUser : 0;

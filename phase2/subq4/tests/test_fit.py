@@ -98,6 +98,18 @@ def test_fit_cli_writes_stores_the_harness_reads_back(tmp_path):
     assert done.meta['layers'] == [0, 1]
     assert (tmp_path / 'fits' / 'b3' / 'layer_00.down.q.npy').stat().st_mtime_ns == before
     assert sq(done.weight(1, 0, 'gate_up'), ref[1, 'gate_up'][0]) < 0.05 * sq(ref[1, 'gate_up'][0], 0)
+    # resuming against a different same-shaped BF16 checkpoint must be rejected
+    other = tmp_path / 'other_bf16'
+    other.mkdir()
+    write_bf16(other)
+    p0 = other / 'layer_00.down.bf16'
+    buf = bytearray(p0.read_bytes())
+    buf[0] ^= 0xff
+    p0.write_bytes(bytes(buf))
+    with pytest.raises(ValueError, match='different inputs or settings'):
+        fit.main(['--bf16', str(other), '--hidden', str(hidden), '--inter', str(inter),
+                  '--out', str(tmp_path / 'fits'), '--imatrix', str(tmp_path / 'imatrix.npz'),
+                  '--workers', '2', '--codes', 'b3'])
 
 
 def test_store_arms_are_sized_at_their_code_width_plus_tables(tmp_path):

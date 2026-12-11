@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -39,6 +40,23 @@ def test_split_gate_up_decodes_the_fitted_code_within_half_an_fp16_step_of_the_b
     assert float(err.max()) < float(s.min()) / 100
 
 
+def _write_v4_sidecar(root: Path, geom: dict, hi: bytes, lo: bytes, *, split_id: str) -> None:
+    files = {}
+    for kind, kind_id, record in (('hi', split.KIND_HI, hi), ('lo', split.KIND_LO, lo)):
+        files[f'{kind}_file'] = f'{kind}/layer_00.bin'
+        (root / kind).mkdir(exist_ok=True)
+        hdr = split.make_header(kind_id, split_id, geom[kind]['file_bytes'],
+                                {'layer': 0, 'mtp': False, 'expert_ids': [0]}, version=4)
+        pad = bytes(geom[kind]['first'] - len(hdr))
+        tail = bytes(geom[kind]['file_bytes'] - geom[kind]['first'] - len(record))
+        (root / files[f'{kind}_file']).write_bytes(hdr + pad + record + tail)
+    layers = [{'layer': layer, 'mtp': False, 'expert_ids': [0],
+               'hi_crc32': [zlib.crc32(hi)], 'lo_crc32': [zlib.crc32(lo)], **files} for layer in (0, 1)]
+    (root / 'split_manifest.json').write_text(json.dumps(
+        {'format_version': 4, 'complete': True, 'split_id': split_id,
+         'fit_layers': 1, 'geometry': geom, 'layers': layers}))
+
+
 def test_split_store_serves_only_the_fitted_layers_of_a_v4_split(tmp_path):
     geom = split.split_geometry(2 * GROUP, GROUP, 1, version=3)
     t = geom['tensors']['gate_up']
@@ -46,16 +64,25 @@ def test_split_store_serves_only_the_fitted_layers_of_a_v4_split(tmp_path):
     codes = rng.integers(0, 8, (t['rows'], t['cols']), dtype=np.uint8)
     affine = (rng.uniform(low, 1, (t['rows'], t['cols'] // GROUP)).astype('<f2') for low in (0.25, -1))
     hi, lo = split.split_blob(bytes(geom['base']['blob_bytes']), geom, gate_up_fit=(codes[:, 0::2] | codes[:, 1::2] << 4, *affine))
-    files = {}
-    for kind, record in (('hi', hi), ('lo', lo)):
-        files[f'{kind}_file'] = f'{kind}/layer_00.bin'
-        (tmp_path / kind).mkdir()
-        (tmp_path / files[f'{kind}_file']).write_bytes(bytes(geom[kind]['first']) + record)
-    layers = [{'layer': layer, 'mtp': False, 'expert_ids': [0], **files} for layer in (0, 1)]
-    (tmp_path / 'split_manifest.json').write_text(json.dumps(
-        {'format_version': 4, 'complete': True, 'fit_layers': 1, 'geometry': geom, 'layers': layers}))
-    store = SplitStore(tmp_path)
+    _write_v4_sidecar(tmp_path, geom, hi, lo, split_id='0123456789abcdef0123456789abcdef')
+    st = SplitStore(tmp_path)
     want = split_gate_up(np.frombuffer(hi, dtype=np.uint8), np.frombuffer(lo, dtype=np.uint8), geom)
-    assert torch.equal(store.weight(0, 0, 'gate_up'), want)
+    assert torch.equal(st.weight(0, 0, 'gate_up'), want)
     with pytest.raises(KeyError, match='gu@0-0'):
-        store.weight(1, 0, 'gate_up')
+        st.weight(1, 0, 'gate_up')
+
+    # Reject a low-plane file copied from another fit (mismatched split_id in header).
+    other_hdr = split.make_header(split.KIND_LO, 'fedcba9876543210fedcba9876543210', geom['lo']['file_bytes'],
+                                  {'layer': 0, 'mtp': False, 'expert_ids': [0]}, version=4)
+    lo_path = tmp_path / 'lo' / 'layer_00.bin'
+    orig_lo = lo_path.read_bytes()
+    lo_path.write_bytes(other_hdr + orig_lo[len(other_hdr):])
+    with pytest.raises(ValueError, match='split header mismatch'):
+        SplitStore(tmp_path).weight(0, 0, 'gate_up')
+
+    # Reject a corrupted record payload even when the header matches.
+    bad_lo = bytearray(orig_lo)
+    bad_lo[geom['lo']['first']] ^= 0xff
+    lo_path.write_bytes(bytes(bad_lo))
+    with pytest.raises(ValueError, match='CRC mismatch'):
+        SplitStore(tmp_path).weight(0, 0, 'gate_up')

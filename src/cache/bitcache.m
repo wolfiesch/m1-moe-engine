@@ -476,6 +476,10 @@ static int resolve_sources(const q4_bitcache *cache, q4_bitcache_key key,
 static int request_locked(q4_bitcache_command *cmd, q4_bitcache_key key, bool pin, bool urgent, uint32_t *out,
                           q4_cache_trace_note *note) {
     q4_bitcache *cache = cmd->owner;
+    if (!valid_key(cache, key)) {
+        ++cmd->stats.rejected;
+        return ENOENT;
+    }
     const unsigned p = layer_pool_idx(cache, key.layer);
     q4_slab *s = cache->slabs[p];
     struct slab_source source, hi_source;
@@ -537,9 +541,16 @@ int q4_bitcache_prefetch_whole(q4_bitcache *cache, const q4_bitcache_key *keys, 
     for (size_t i = 0; i < protect_count; ++i) if (!valid_key(cache, protect[i])) return ENOENT;
     int result = 0;
     lock_all_pools(cache);
-    for (size_t i = 0; i < protect_count; ++i)
+    for (size_t i = 0; i < protect_count; ++i) {
+        if (!valid_key(cache, protect[i])) continue;
         slab_prefetch_protect_locked(slab_for(cache, protect[i].layer), slab_key(protect[i]));
+    }
     for (size_t i = 0; i < count; ++i) {
+        if (!valid_key(cache, keys[i])) {
+            ++cache->slabs[0]->pf_stats.rejected;
+            if (!result) result = ENOENT;
+            continue;
+        }
         q4_slab *s = slab_for(cache, keys[i].layer);
         struct slab_source source, hi_source;
         int err = resolve_sources(cache, keys[i], &source, &hi_source);
