@@ -21,6 +21,10 @@
  "method": {
   "ttft_definition": "elapsed time from the start of the request, before the first prefill work, to the moment the first generated token id is ready (ttft_ready_ms in the engine's timing record)",
   "headline_convention": "mean of the two repeats, the same reduction the writeup's builder applies to its earlier long_ledger figures",
+  "read_counters": {
+   "pread_gib": "bytes the engine read for demand fills during prefill, the reads the host waits on; read-ahead bytes are not in this counter",
+   "request_disk_read_gib": "bytes the process read from disk over the whole request (prefill plus the generated tokens), from the kernel's per-process disk counter; it includes read-ahead"
+  },
   "cap_emulation": {
    "balloon_mib": 8192,
    "expert_cache_budget_mib": 9216,
@@ -64,7 +68,15 @@
    "merged_repeats_s": [
     5.738,
     5.247
-   ]
+   ],
+   "demand_read_gib": {
+    "main": 8.83,
+    "merged": 1.01
+   },
+   "request_disk_read_gib_mean": {
+    "main": 16.86,
+    "merged": 19.61
+   }
   },
   "long_registry": {
    "prompt_tokens": 913,
@@ -83,7 +95,15 @@
    "merged_repeats_s": [
     2.408,
     2.379
-   ]
+   ],
+   "demand_read_gib": {
+    "main": 7.53,
+    "merged": 0.95
+   },
+   "request_disk_read_gib_mean": {
+    "main": 14.85,
+    "merged": 19.69
+   }
   }
  },
  "full_run": {
@@ -114,7 +134,8 @@
       "pread_gib": 5.53,
       "decode_tok_s": 27.71,
       "output_ids_sha256_16": "f1884ab2f41797d4",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.86
      },
      {
       "prompt": "chat_kyoto",
@@ -127,7 +148,8 @@
       "pread_gib": 2.62,
       "decode_tok_s": 26.6,
       "output_ids_sha256_16": "4a7a1771301f2e93",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 7.65
      },
      {
       "prompt": "chat_status",
@@ -140,7 +162,8 @@
       "pread_gib": 4.65,
       "decode_tok_s": 23.89,
       "output_ids_sha256_16": "625124026daa7a82",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.84
      },
      {
       "prompt": "code_merge",
@@ -153,7 +176,8 @@
       "pread_gib": 3.36,
       "decode_tok_s": 26.57,
       "output_ids_sha256_16": "68b586c4e1fe86b1",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 7.98
      },
      {
       "prompt": "code_sql",
@@ -166,7 +190,8 @@
       "pread_gib": 4.36,
       "decode_tok_s": 22.03,
       "output_ids_sha256_16": "cd4c9186e41c03c7",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 11.65
      },
      {
       "prompt": "code_lru",
@@ -179,7 +204,8 @@
       "pread_gib": 3.13,
       "decode_tok_s": 22.84,
       "output_ids_sha256_16": "108822ec71be5123",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.56
      },
      {
       "prompt": "code_debounce",
@@ -192,7 +218,8 @@
       "pread_gib": 4.33,
       "decode_tok_s": 23.56,
       "output_ids_sha256_16": "641c56daa18e1c30",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.77
      },
      {
       "prompt": "tool_weather",
@@ -205,7 +232,8 @@
       "pread_gib": 7.88,
       "decode_tok_s": 18.62,
       "output_ids_sha256_16": "7984f0253060c608",
-      "output_tokens": 45
+      "output_tokens": 45,
+      "request_disk_read_gib": 11.83
      },
      {
       "prompt": "tool_event",
@@ -218,7 +246,8 @@
       "pread_gib": 7.57,
       "decode_tok_s": 21.16,
       "output_ids_sha256_16": "8eb4381af297abb9",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 15.07
      },
      {
       "prompt": "tool_roundtrip",
@@ -231,7 +260,8 @@
       "pread_gib": 7.06,
       "decode_tok_s": 21.01,
       "output_ids_sha256_16": "3f5e75f2246f2962",
-      "output_tokens": 79
+      "output_tokens": 79,
+      "request_disk_read_gib": 11.12
      },
      {
       "prompt": "tool_json_extract",
@@ -244,7 +274,8 @@
       "pread_gib": 4.6,
       "decode_tok_s": 21.11,
       "output_ids_sha256_16": "16ddc0f7ee022c5b",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 12.42
      },
      {
       "prompt": "math_trains",
@@ -257,7 +288,8 @@
       "pread_gib": 3.98,
       "decode_tok_s": 21.27,
       "output_ids_sha256_16": "ab4bb94781a1e857",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.89
      },
      {
       "prompt": "math_quadratic",
@@ -270,7 +302,8 @@
       "pread_gib": 2.84,
       "decode_tok_s": 20.85,
       "output_ids_sha256_16": "8b725ec124a62618",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.82
      },
      {
       "prompt": "math_arrangements",
@@ -283,7 +316,8 @@
       "pread_gib": 2.83,
       "decode_tok_s": 25.15,
       "output_ids_sha256_16": "72f5440b333527fe",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.65
      },
      {
       "prompt": "ml_zh",
@@ -296,7 +330,8 @@
       "pread_gib": 3.03,
       "decode_tok_s": 24.22,
       "output_ids_sha256_16": "c416fe83dea91966",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.48
      },
      {
       "prompt": "ml_es",
@@ -309,7 +344,8 @@
       "pread_gib": 2.66,
       "decode_tok_s": 24.41,
       "output_ids_sha256_16": "04fb5d476cbb2641",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.59
      },
      {
       "prompt": "ml_ja",
@@ -322,7 +358,8 @@
       "pread_gib": 3.03,
       "decode_tok_s": 22.13,
       "output_ids_sha256_16": "4bf7e62fcbe14547",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.17
      },
      {
       "prompt": "ml_ar",
@@ -335,7 +372,8 @@
       "pread_gib": 2.61,
       "decode_tok_s": 26.76,
       "output_ids_sha256_16": "76a8eb7f1a0a1d40",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 7.73
      },
      {
       "prompt": "long_ledger",
@@ -348,7 +386,8 @@
       "pread_gib": 8.83,
       "decode_tok_s": 21.52,
       "output_ids_sha256_16": "3ff962910d7b7826",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 16.89
      },
      {
       "prompt": "long_registry",
@@ -361,7 +400,8 @@
       "pread_gib": 7.53,
       "decode_tok_s": 21.6,
       "output_ids_sha256_16": "03646f36ba5405ab",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 14.85
      }
     ]
    },
@@ -392,7 +432,8 @@
       "pread_gib": 5.53,
       "decode_tok_s": 27.4,
       "output_ids_sha256_16": "f1884ab2f41797d4",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.86
      },
      {
       "prompt": "chat_kyoto",
@@ -406,7 +447,8 @@
       "pread_gib": 2.62,
       "decode_tok_s": 26.68,
       "output_ids_sha256_16": "4a7a1771301f2e93",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 7.65
      },
      {
       "prompt": "chat_status",
@@ -420,7 +462,8 @@
       "pread_gib": 4.65,
       "decode_tok_s": 25.81,
       "output_ids_sha256_16": "625124026daa7a82",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.84
      },
      {
       "prompt": "code_merge",
@@ -434,7 +477,8 @@
       "pread_gib": 3.36,
       "decode_tok_s": 27.3,
       "output_ids_sha256_16": "68b586c4e1fe86b1",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 7.99
      },
      {
       "prompt": "code_sql",
@@ -448,7 +492,8 @@
       "pread_gib": 4.36,
       "decode_tok_s": 22.74,
       "output_ids_sha256_16": "cd4c9186e41c03c7",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 11.65
      },
      {
       "prompt": "code_lru",
@@ -462,7 +507,8 @@
       "pread_gib": 3.13,
       "decode_tok_s": 24.27,
       "output_ids_sha256_16": "108822ec71be5123",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.56
      },
      {
       "prompt": "code_debounce",
@@ -476,7 +522,8 @@
       "pread_gib": 4.33,
       "decode_tok_s": 25.79,
       "output_ids_sha256_16": "641c56daa18e1c30",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.76
      },
      {
       "prompt": "tool_weather",
@@ -490,7 +537,8 @@
       "pread_gib": 7.88,
       "decode_tok_s": 18.99,
       "output_ids_sha256_16": "7984f0253060c608",
-      "output_tokens": 45
+      "output_tokens": 45,
+      "request_disk_read_gib": 11.83
      },
      {
       "prompt": "tool_event",
@@ -504,7 +552,8 @@
       "pread_gib": 7.57,
       "decode_tok_s": 21.11,
       "output_ids_sha256_16": "8eb4381af297abb9",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 15.06
      },
      {
       "prompt": "tool_roundtrip",
@@ -518,7 +567,8 @@
       "pread_gib": 7.06,
       "decode_tok_s": 23.39,
       "output_ids_sha256_16": "3f5e75f2246f2962",
-      "output_tokens": 79
+      "output_tokens": 79,
+      "request_disk_read_gib": 11.11
      },
      {
       "prompt": "tool_json_extract",
@@ -532,7 +582,8 @@
       "pread_gib": 4.6,
       "decode_tok_s": 21.43,
       "output_ids_sha256_16": "16ddc0f7ee022c5b",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 12.42
      },
      {
       "prompt": "math_trains",
@@ -546,7 +597,8 @@
       "pread_gib": 3.98,
       "decode_tok_s": 25.86,
       "output_ids_sha256_16": "ab4bb94781a1e857",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.88
      },
      {
       "prompt": "math_quadratic",
@@ -560,7 +612,8 @@
       "pread_gib": 2.84,
       "decode_tok_s": 24.4,
       "output_ids_sha256_16": "8b725ec124a62618",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.81
      },
      {
       "prompt": "math_arrangements",
@@ -574,7 +627,8 @@
       "pread_gib": 2.83,
       "decode_tok_s": 24.56,
       "output_ids_sha256_16": "72f5440b333527fe",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.64
      },
      {
       "prompt": "ml_zh",
@@ -588,7 +642,8 @@
       "pread_gib": 3.03,
       "decode_tok_s": 24.33,
       "output_ids_sha256_16": "c416fe83dea91966",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.48
      },
      {
       "prompt": "ml_es",
@@ -602,7 +657,8 @@
       "pread_gib": 2.66,
       "decode_tok_s": 23.31,
       "output_ids_sha256_16": "04fb5d476cbb2641",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.59
      },
      {
       "prompt": "ml_ja",
@@ -616,7 +672,8 @@
       "pread_gib": 3.03,
       "decode_tok_s": 25.65,
       "output_ids_sha256_16": "4bf7e62fcbe14547",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.17
      },
      {
       "prompt": "ml_ar",
@@ -630,7 +687,8 @@
       "pread_gib": 2.61,
       "decode_tok_s": 25.67,
       "output_ids_sha256_16": "76a8eb7f1a0a1d40",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 7.73
      },
      {
       "prompt": "long_ledger",
@@ -644,7 +702,8 @@
       "pread_gib": 1.01,
       "decode_tok_s": 21.07,
       "output_ids_sha256_16": "3ff962910d7b7826",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 19.63
      },
      {
       "prompt": "long_registry",
@@ -658,7 +717,8 @@
       "pread_gib": 0.95,
       "decode_tok_s": 21.69,
       "output_ids_sha256_16": "03646f36ba5405ab",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 19.69
      }
     ]
    },
@@ -688,7 +748,8 @@
       "pread_gib": 5.53,
       "decode_tok_s": 27.08,
       "output_ids_sha256_16": "f1884ab2f41797d4",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.86
      },
      {
       "prompt": "chat_kyoto",
@@ -701,7 +762,8 @@
       "pread_gib": 2.62,
       "decode_tok_s": 26.64,
       "output_ids_sha256_16": "4a7a1771301f2e93",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 7.65
      },
      {
       "prompt": "chat_status",
@@ -714,7 +776,8 @@
       "pread_gib": 4.65,
       "decode_tok_s": 26.05,
       "output_ids_sha256_16": "625124026daa7a82",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.83
      },
      {
       "prompt": "code_merge",
@@ -727,7 +790,8 @@
       "pread_gib": 3.36,
       "decode_tok_s": 27.03,
       "output_ids_sha256_16": "68b586c4e1fe86b1",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 7.98
      },
      {
       "prompt": "code_sql",
@@ -740,7 +804,8 @@
       "pread_gib": 4.36,
       "decode_tok_s": 22.92,
       "output_ids_sha256_16": "cd4c9186e41c03c7",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 11.65
      },
      {
       "prompt": "code_lru",
@@ -753,7 +818,8 @@
       "pread_gib": 3.13,
       "decode_tok_s": 24.49,
       "output_ids_sha256_16": "108822ec71be5123",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.56
      },
      {
       "prompt": "code_debounce",
@@ -766,7 +832,8 @@
       "pread_gib": 4.33,
       "decode_tok_s": 24.85,
       "output_ids_sha256_16": "641c56daa18e1c30",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.76
      },
      {
       "prompt": "tool_weather",
@@ -779,7 +846,8 @@
       "pread_gib": 7.88,
       "decode_tok_s": 18.98,
       "output_ids_sha256_16": "7984f0253060c608",
-      "output_tokens": 45
+      "output_tokens": 45,
+      "request_disk_read_gib": 11.83
      },
      {
       "prompt": "tool_event",
@@ -792,7 +860,8 @@
       "pread_gib": 7.57,
       "decode_tok_s": 22.49,
       "output_ids_sha256_16": "8eb4381af297abb9",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 15.03
      },
      {
       "prompt": "tool_roundtrip",
@@ -805,7 +874,8 @@
       "pread_gib": 7.06,
       "decode_tok_s": 23.51,
       "output_ids_sha256_16": "3f5e75f2246f2962",
-      "output_tokens": 79
+      "output_tokens": 79,
+      "request_disk_read_gib": 11.12
      },
      {
       "prompt": "tool_json_extract",
@@ -818,7 +888,8 @@
       "pread_gib": 4.6,
       "decode_tok_s": 21.73,
       "output_ids_sha256_16": "16ddc0f7ee022c5b",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 12.42
      },
      {
       "prompt": "math_trains",
@@ -831,7 +902,8 @@
       "pread_gib": 3.98,
       "decode_tok_s": 26.39,
       "output_ids_sha256_16": "ab4bb94781a1e857",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.88
      },
      {
       "prompt": "math_quadratic",
@@ -844,7 +916,8 @@
       "pread_gib": 2.84,
       "decode_tok_s": 24.49,
       "output_ids_sha256_16": "8b725ec124a62618",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.81
      },
      {
       "prompt": "math_arrangements",
@@ -857,7 +930,8 @@
       "pread_gib": 2.83,
       "decode_tok_s": 23.81,
       "output_ids_sha256_16": "72f5440b333527fe",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.64
      },
      {
       "prompt": "ml_zh",
@@ -870,7 +944,8 @@
       "pread_gib": 3.03,
       "decode_tok_s": 23.66,
       "output_ids_sha256_16": "c416fe83dea91966",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.48
      },
      {
       "prompt": "ml_es",
@@ -883,7 +958,8 @@
       "pread_gib": 2.66,
       "decode_tok_s": 24.64,
       "output_ids_sha256_16": "04fb5d476cbb2641",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.59
      },
      {
       "prompt": "ml_ja",
@@ -896,7 +972,8 @@
       "pread_gib": 3.03,
       "decode_tok_s": 25.04,
       "output_ids_sha256_16": "4bf7e62fcbe14547",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.16
      },
      {
       "prompt": "ml_ar",
@@ -909,7 +986,8 @@
       "pread_gib": 2.61,
       "decode_tok_s": 25.15,
       "output_ids_sha256_16": "76a8eb7f1a0a1d40",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 7.73
      },
      {
       "prompt": "long_ledger",
@@ -922,7 +1000,8 @@
       "pread_gib": 8.83,
       "decode_tok_s": 21.47,
       "output_ids_sha256_16": "3ff962910d7b7826",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 16.83
      },
      {
       "prompt": "long_registry",
@@ -935,7 +1014,8 @@
       "pread_gib": 7.53,
       "decode_tok_s": 22.81,
       "output_ids_sha256_16": "03646f36ba5405ab",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 14.85
      }
     ]
    },
@@ -966,7 +1046,8 @@
       "pread_gib": 5.53,
       "decode_tok_s": 27.6,
       "output_ids_sha256_16": "f1884ab2f41797d4",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.86
      },
      {
       "prompt": "chat_kyoto",
@@ -980,7 +1061,8 @@
       "pread_gib": 2.62,
       "decode_tok_s": 23.47,
       "output_ids_sha256_16": "4a7a1771301f2e93",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 7.64
      },
      {
       "prompt": "chat_status",
@@ -994,7 +1076,8 @@
       "pread_gib": 4.65,
       "decode_tok_s": 26.13,
       "output_ids_sha256_16": "625124026daa7a82",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.83
      },
      {
       "prompt": "code_merge",
@@ -1008,7 +1091,8 @@
       "pread_gib": 3.36,
       "decode_tok_s": 27.35,
       "output_ids_sha256_16": "68b586c4e1fe86b1",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 7.98
      },
      {
       "prompt": "code_sql",
@@ -1022,7 +1106,8 @@
       "pread_gib": 4.36,
       "decode_tok_s": 22.03,
       "output_ids_sha256_16": "cd4c9186e41c03c7",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 11.65
      },
      {
       "prompt": "code_lru",
@@ -1036,7 +1121,8 @@
       "pread_gib": 3.13,
       "decode_tok_s": 24.44,
       "output_ids_sha256_16": "108822ec71be5123",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.55
      },
      {
       "prompt": "code_debounce",
@@ -1050,7 +1136,8 @@
       "pread_gib": 4.33,
       "decode_tok_s": 25.81,
       "output_ids_sha256_16": "641c56daa18e1c30",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.76
      },
      {
       "prompt": "tool_weather",
@@ -1064,7 +1151,8 @@
       "pread_gib": 7.88,
       "decode_tok_s": 19.23,
       "output_ids_sha256_16": "7984f0253060c608",
-      "output_tokens": 45
+      "output_tokens": 45,
+      "request_disk_read_gib": 11.83
      },
      {
       "prompt": "tool_event",
@@ -1078,7 +1166,8 @@
       "pread_gib": 7.57,
       "decode_tok_s": 22.63,
       "output_ids_sha256_16": "8eb4381af297abb9",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 15.05
      },
      {
       "prompt": "tool_roundtrip",
@@ -1092,7 +1181,8 @@
       "pread_gib": 7.06,
       "decode_tok_s": 23.6,
       "output_ids_sha256_16": "3f5e75f2246f2962",
-      "output_tokens": 79
+      "output_tokens": 79,
+      "request_disk_read_gib": 11.11
      },
      {
       "prompt": "tool_json_extract",
@@ -1106,7 +1196,8 @@
       "pread_gib": 4.6,
       "decode_tok_s": 22.35,
       "output_ids_sha256_16": "16ddc0f7ee022c5b",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 12.4
      },
      {
       "prompt": "math_trains",
@@ -1120,7 +1211,8 @@
       "pread_gib": 3.98,
       "decode_tok_s": 14.23,
       "output_ids_sha256_16": "ab4bb94781a1e857",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.88
      },
      {
       "prompt": "math_quadratic",
@@ -1134,7 +1226,8 @@
       "pread_gib": 2.84,
       "decode_tok_s": 24.83,
       "output_ids_sha256_16": "8b725ec124a62618",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.83
      },
      {
       "prompt": "math_arrangements",
@@ -1148,7 +1241,8 @@
       "pread_gib": 2.83,
       "decode_tok_s": 23.98,
       "output_ids_sha256_16": "72f5440b333527fe",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.64
      },
      {
       "prompt": "ml_zh",
@@ -1162,7 +1256,8 @@
       "pread_gib": 3.03,
       "decode_tok_s": 23.46,
       "output_ids_sha256_16": "c416fe83dea91966",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 9.48
      },
      {
       "prompt": "ml_es",
@@ -1176,7 +1271,8 @@
       "pread_gib": 2.66,
       "decode_tok_s": 24.53,
       "output_ids_sha256_16": "04fb5d476cbb2641",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.59
      },
      {
       "prompt": "ml_ja",
@@ -1190,7 +1286,8 @@
       "pread_gib": 3.03,
       "decode_tok_s": 26.22,
       "output_ids_sha256_16": "4bf7e62fcbe14547",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 8.17
      },
      {
       "prompt": "ml_ar",
@@ -1204,7 +1301,8 @@
       "pread_gib": 2.61,
       "decode_tok_s": 26.41,
       "output_ids_sha256_16": "76a8eb7f1a0a1d40",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 7.73
      },
      {
       "prompt": "long_ledger",
@@ -1218,7 +1316,8 @@
       "pread_gib": 1.01,
       "decode_tok_s": 21.88,
       "output_ids_sha256_16": "3ff962910d7b7826",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 19.59
      },
      {
       "prompt": "long_registry",
@@ -1232,7 +1331,8 @@
       "pread_gib": 0.95,
       "decode_tok_s": 21.89,
       "output_ids_sha256_16": "03646f36ba5405ab",
-      "output_tokens": 128
+      "output_tokens": 128,
+      "request_disk_read_gib": 19.69
      }
     ]
    }
@@ -1536,6 +1636,7 @@
   "Arms ran in a fixed order (main, then merged, within each repeat) and the order was not randomized, so a drift in machine state across a repeat would affect the two commits unequally.",
   "No rival engine was run in this receipt. Comparisons with other engines use their own sealed receipts.",
   "The writeup's earlier figure for the dense-stage build (7.35 s) came from a different day. The main commit measured here reads 7.68 s, so this receipt compares the two commits only against each other, measured back to back.",
-  "The quick run is a separate check: no balloon, warm page cache after one warm-up run, 16 new tokens. It is not used for the headline."
+  "The quick run is a separate check: no balloon, warm page cache after one warm-up run, 16 new tokens. It is not used for the headline.",
+  "Disk traffic did not fall. Demand reads during prefill fell because the merged commit reads each layer's experts ahead of use, and those read-ahead bytes are not in the demand counter. Bytes read from disk over the whole long_ledger request (prefill plus the generated tokens) rose from 16.86 GiB to 19.61 GiB. The receipt has no prefill-only disk total."
  ]
 }

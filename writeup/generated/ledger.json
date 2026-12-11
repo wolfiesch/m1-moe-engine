@@ -1347,6 +1347,14 @@
           "ttft_merged_s": [
             5.738,
             5.247
+          ],
+          "demand_read_prefill_gib": [
+            8.83,
+            1.01
+          ],
+          "request_disk_read_gib": [
+            16.86,
+            19.61
           ]
         },
         {
@@ -1359,6 +1367,14 @@
           "ttft_merged_s": [
             2.408,
             2.379
+          ],
+          "demand_read_prefill_gib": [
+            7.53,
+            0.95
+          ],
+          "request_disk_read_gib": [
+            14.85,
+            19.69
           ]
         },
         {
@@ -1371,6 +1387,14 @@
           "ttft_merged_s": [
             2.157,
             2.142
+          ],
+          "demand_read_prefill_gib": [
+            7.57,
+            7.57
+          ],
+          "request_disk_read_gib": [
+            15.05,
+            15.06
           ]
         },
         {
@@ -1383,6 +1407,14 @@
           "ttft_merged_s": [
             2.138,
             2.075
+          ],
+          "demand_read_prefill_gib": [
+            7.06,
+            7.06
+          ],
+          "request_disk_read_gib": [
+            11.12,
+            11.11
           ]
         },
         {
@@ -1395,6 +1427,14 @@
           "ttft_merged_s": [
             2.156,
             2.147
+          ],
+          "demand_read_prefill_gib": [
+            7.88,
+            7.88
+          ],
+          "request_disk_read_gib": [
+            11.83,
+            11.83
           ]
         }
       ]
@@ -1770,7 +1810,7 @@
     }
   ],
   "validation": {
-    "checks_total": 231,
+    "checks_total": 236,
     "checks_failed": 0,
     "checks": [
       {
@@ -2474,29 +2514,54 @@
         "detail": ""
       },
       {
-        "check": "prefill A/B receipt long_ledger: tokens",
+        "check": "prefill A/B receipt long_ledger: tokens in all four runs",
         "ok": true,
-        "detail": "2693"
+        "detail": "[2693, 2693, 2693, 2693]"
       },
       {
-        "check": "prefill A/B receipt long_registry: tokens",
+        "check": "prefill A/B receipt long_ledger: demand reads agree across repeats",
         "ok": true,
-        "detail": "913"
+        "detail": ""
       },
       {
-        "check": "prefill A/B receipt tool_event: tokens",
+        "check": "prefill A/B receipt long_registry: tokens in all four runs",
         "ok": true,
-        "detail": "454"
+        "detail": "[913, 913, 913, 913]"
       },
       {
-        "check": "prefill A/B receipt tool_roundtrip: tokens",
+        "check": "prefill A/B receipt long_registry: demand reads agree across repeats",
         "ok": true,
-        "detail": "437"
+        "detail": ""
       },
       {
-        "check": "prefill A/B receipt tool_weather: tokens",
+        "check": "prefill A/B receipt tool_event: tokens in all four runs",
         "ok": true,
-        "detail": "424"
+        "detail": "[454, 454, 454, 454]"
+      },
+      {
+        "check": "prefill A/B receipt tool_event: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill A/B receipt tool_roundtrip: tokens in all four runs",
+        "ok": true,
+        "detail": "[437, 437, 437, 437]"
+      },
+      {
+        "check": "prefill A/B receipt tool_roundtrip: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill A/B receipt tool_weather: tokens in all four runs",
+        "ok": true,
+        "detail": "[424, 424, 424, 424]"
+      },
+      {
+        "check": "prefill A/B receipt tool_weather: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
       },
       {
         "check": "prefill A/B receipt: headline means match the per-run records",

@@ -8,24 +8,26 @@ The commits are `f6c17ee` (`main`, before) and `a4cce38` (`merged`, after: pipel
 
 ## Long prompts, both repeats
 
-Times in seconds, expert bytes in GiB. Phase 1 is the GPU time of the streaming prefill's attention, router and shared-expert stage. Phase 3 is the GPU time of the routed expert batches; the `main` build does not record it. I/O join is the time the host waited for the low-tier expert reads. Bytes read are SSD bytes read for demand fills during prefill.
+Times in seconds, expert bytes in GiB. Phase 1 is the GPU time of the streaming prefill's attention, router and shared-expert stage. Phase 3 is the GPU time of the routed expert batches; the `main` build does not record it. I/O join is the time the host waited for the low-tier expert reads. Demand read is the bytes read during prefill for demand fills, the reads the host waits on. Disk read is every byte the process read from disk over the whole request (prefill plus the generated tokens), from the kernel's per-process counter; it includes the `merged` build's read-ahead, which the demand counter does not.
 
-| Prompt | Commit | Repeat | TTFT | Phase 1 GPU | Phase 3 GPU | I/O join | Bytes read | Demand fills |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| `long_ledger` (2,693 tokens) | `main` | 1 | 7.983 | 4.715 | n/a | 1.603 | 8.83 | 5,361 |
-| `long_ledger` (2,693 tokens) | `main` | 2 | 7.383 | 4.138 | n/a | 1.871 | 8.83 | 5,361 |
-| `long_ledger` | `main` | mean | **7.683** | | | | | |
-| `long_ledger` (2,693 tokens) | `merged` | 1 | 5.738 | 2.979 | 2.185 | 0.203 | 1.01 | 610 |
-| `long_ledger` (2,693 tokens) | `merged` | 2 | 5.247 | 2.727 | 2.026 | 0.199 | 1.01 | 610 |
-| `long_ledger` | `merged` | mean | **5.492** | | | | | |
-| `long_registry` (913 tokens) | `main` | 1 | 3.055 | 1.270 | n/a | 1.266 | 7.53 | 4,568 |
-| `long_registry` (913 tokens) | `main` | 2 | 2.998 | 1.243 | n/a | 1.271 | 7.53 | 4,568 |
-| `long_registry` | `main` | mean | **3.027** | | | | | |
-| `long_registry` (913 tokens) | `merged` | 1 | 2.408 | 0.916 | 0.965 | 0.696 | 0.95 | 576 |
-| `long_registry` (913 tokens) | `merged` | 2 | 2.379 | 0.910 | 0.958 | 0.701 | 0.95 | 576 |
-| `long_registry` | `merged` | mean | **2.393** | | | | | |
+| Prompt | Commit | Repeat | TTFT | Phase 1 GPU | Phase 3 GPU | I/O join | Demand read | Demand fills | Disk read, whole request |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `long_ledger` (2,693 tokens) | `main` | 1 | 7.983 | 4.715 | n/a | 1.603 | 8.83 | 5,361 | 16.89 |
+| `long_ledger` (2,693 tokens) | `main` | 2 | 7.383 | 4.138 | n/a | 1.871 | 8.83 | 5,361 | 16.83 |
+| `long_ledger` | `main` | mean | **7.683** | | | | | | |
+| `long_ledger` (2,693 tokens) | `merged` | 1 | 5.738 | 2.979 | 2.185 | 0.203 | 1.01 | 610 | 19.63 |
+| `long_ledger` (2,693 tokens) | `merged` | 2 | 5.247 | 2.727 | 2.026 | 0.199 | 1.01 | 610 | 19.59 |
+| `long_ledger` | `merged` | mean | **5.492** | | | | | | |
+| `long_registry` (913 tokens) | `main` | 1 | 3.055 | 1.270 | n/a | 1.266 | 7.53 | 4,568 | 14.85 |
+| `long_registry` (913 tokens) | `main` | 2 | 2.998 | 1.243 | n/a | 1.271 | 7.53 | 4,568 | 14.85 |
+| `long_registry` | `main` | mean | **3.027** | | | | | | |
+| `long_registry` (913 tokens) | `merged` | 1 | 2.408 | 0.916 | 0.965 | 0.696 | 0.95 | 576 | 19.69 |
+| `long_registry` (913 tokens) | `merged` | 2 | 2.379 | 0.910 | 0.958 | 0.701 | 0.95 | 576 | 19.69 |
+| `long_registry` | `merged` | mean | **2.393** | | | | | | |
 
-Per repeat, `long_ledger` is 1.39x faster in repeat 1 and 1.41x in repeat 2; `long_registry` is 1.27x and 1.26x. The change shows up as less waiting on reads (8.83 GiB read down to 1.01 GiB on `long_ledger`, I/O join 1.60 s down to 0.20 s in repeat 1) and less GPU time in phase 1.
+Per repeat, `long_ledger` is 1.39x faster in repeat 1 and 1.41x in repeat 2; `long_registry` is 1.27x and 1.26x. The change shows up as less waiting on reads (demand reads 8.83 GiB down to 1.01 GiB on `long_ledger`, I/O join 1.60 s down to 0.20 s in repeat 1) and less GPU time in phase 1.
+
+Total disk traffic went the other way. `merged` reads each layer's experts ahead of use while the GPU works, so the host waits on fewer reads but the process reads more: bytes read from disk over the whole `long_ledger` request rose from 16.86 GiB to 19.61 GiB, and on `long_registry` from 14.85 GiB to 19.69 GiB (means of the two repeats).
 
 ## All 20 prompts
 
@@ -91,7 +93,7 @@ Conditions of each run:
 
 A separate check with no balloon: one warm-up run, then three timed runs per commit back to back (`main` first), 16 new tokens, one request per run. Seconds.
 
-| Commit | Run 1 | Run 2 | Run 3 | Mean | Phase 1 GPU (mean) | I/O join (mean) | Bytes read |
+| Commit | Run 1 | Run 2 | Run 3 | Mean | Phase 1 GPU (mean) | I/O join (mean) | Demand read |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `main` | 7.662 | 7.819 | 7.597 | 7.693 | 4.157 | 2.457 | 14.05 GiB |
 | `merged` | 5.055 | 5.512 | 5.354 | 5.307 | 2.826 | 0.194 | 1.03 GiB |
@@ -107,3 +109,4 @@ The quick run agrees with the full run in direction and size (1.45x). It is not 
 - No rival engine was run in this receipt. Comparisons with other engines use their own sealed receipts.
 - The writeup's earlier figure for the dense-stage build (7.35 s) came from a different day. The main commit measured here reads 7.68 s, so this receipt compares the two commits only against each other, measured back to back.
 - The quick run is a separate check: no balloon, warm page cache after one warm-up run, 16 new tokens. It is not used for the headline.
+- Disk traffic did not fall. Demand reads during prefill fell because the merged commit reads each layer's experts ahead of use, and those read-ahead bytes are not in the demand counter. Bytes read from disk over the whole long_ledger request (prefill plus the generated tokens) rose from 16.86 GiB to 19.61 GiB. The receipt has no prefill-only disk total.

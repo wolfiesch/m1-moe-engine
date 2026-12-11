@@ -505,10 +505,12 @@ def pipelined_prefill_section():
     for name, ntok in PIPELINED_PROMPTS.items():
         a = [runs[f"main_r{i}"][name] for i in (1, 2)]
         b = [runs[f"merged_r{i}"][name] for i in (1, 2)]
-        check(f"prefill A/B receipt {name}: tokens", a[0]["prompt_tokens"] == ntok == b[0]["prompt_tokens"], str(a[0]["prompt_tokens"]))
+        check(f"prefill A/B receipt {name}: tokens in all four runs", all(x["prompt_tokens"] == ntok for x in a + b), str([x["prompt_tokens"] for x in a + b]))
+        check(f"prefill A/B receipt {name}: demand reads agree across repeats", a[0]["pread_gib"] == a[1]["pread_gib"] and b[0]["pread_gib"] == b[1]["pread_gib"])
         rows.append(dict(prompt=name, tokens=ntok, main=tuple(x["ttft_s"] for x in a), merged=tuple(x["ttft_s"] for x in b),
                          main_mean=r(mean_s("main", name), 2), merged_mean=r(mean_s("merged", name), 2),
-                         pread_gib=(a[0]["pread_gib"], b[0]["pread_gib"])))
+                         pread_gib=(a[0]["pread_gib"], b[0]["pread_gib"]),
+                         disk_gib=tuple(r(statistics.mean(x["request_disk_read_gib"] for x in side), 2) for side in (a, b))))
     main_mean, new_mean = mean_s("main", "long_ledger"), mean_s("merged", "long_ledger")
     h = d["headline"]["long_ledger"]
     check("prefill A/B receipt: headline means match the per-run records",
@@ -520,7 +522,8 @@ def pipelined_prefill_section():
     return dict(rows=rows, main_mean=r(main_mean, 2), new_mean=r(new_mean, 2), speedup=r(main_mean / new_mean, 2),
                 decode_main=r(dec["main"], 2), decode_merged=r(dec["merged"], 2),
                 main_repeats=[runs[f"main_r{i}"]["long_ledger"]["ttft_s"] for i in (1, 2)],
-                merged_repeats=[runs[f"merged_r{i}"]["long_ledger"]["ttft_s"] for i in (1, 2)])
+                merged_repeats=[runs[f"merged_r{i}"]["long_ledger"]["ttft_s"] for i in (1, 2)],
+                disk_gib=next(x["disk_gib"] for x in rows if x["prompt"] == "long_ledger"))
 
 
 
@@ -960,12 +963,12 @@ def main(argv=None) -> int:
         ["Move 1: layer-major streaming prefill (`88213a9`)", f(move1_ttft, 1), sx(base_ttft / move1_ttft, 1), sx(base_ttft / move1_ttft, 1), "10240"],
         ["Move 1 + dense attention projections (Phase 1)", f"{pre['phase1_only'][0]:.2f}, {pre['phase1_only'][1]:.2f}", "n/a", "n/a", "9216"],
         ["Move 1 + dense projections + dense experts (Phase 3)", f(dense_ttft, 2), sx(move1_ttft / dense_ttft, 2), sx(base_ttft / dense_ttft, 1), "9216"],
-        ["Pipelined streaming prefill (`a4cce38`)", f(pipe["new_mean"], 2), sx(pipe["speedup"], 2), sx(base_ttft / pipe["new_mean"], 1), "9216"],
+        ["Pipelined streaming prefill (`a4cce38`)", f(pipe["new_mean"], 2), f"{sx(pipe['speedup'], 2)} (against {pipe['main_mean']:.2f} s, same day)", sx(base_ttft / pipe["new_mean"], 1), "9216"],
     ]))
     md.append("")
     md.append(f"Progression: `{base_ttft} s -> {move1_ttft} s -> {dense_ttft} s -> {pipe['new_mean']:.2f} s`. For reference `oMLX oQ3e-mtp` measured "
-              f"`{R16['omlx_oq3e']['ttft']} s` on the same prompt. The speedup in the last row is the back-to-back pair `f6c17ee` to `a4cce38` "
-              f"(`{pipe['main_mean']:.2f} s` to `{pipe['new_mean']:.2f} s`), not `{dense_ttft} s` to `{pipe['new_mean']:.2f} s`.\n")
+              f"`{R16['omlx_oq3e']['ttft']} s` on the same prompt. The last row's speedup over the previous stage is measured against `f6c17ee` on the same day "
+              f"(`{pipe['main_mean']:.2f} s` to `{pipe['new_mean']:.2f} s`), not against the `{dense_ttft} s` row, which came from a different day.\n")
     amp = r(201.48 / EXPERT_CORPUS_GB, 1)
     check("profiled baseline read amplification rounds to 11.1x", amp == 11.1, f"{201.48 / EXPERT_CORPUS_GB:.3f}")
     check("SSD read reduction is about 20x", 20.0 <= 198.70 / 9.81 < 20.5)
@@ -983,15 +986,20 @@ def main(argv=None) -> int:
               f"of footprint (`{pre['footprint'][0]:.3f}` to `{pre['footprint'][1]:.3f} GiB`). Decode speed is unchanged.\n")
     md.append("Pipelined streaming prefill A/B (`f6c17ee` against `a4cce38`, same machine, back to back, two repeats per commit run as main, merged, main, merged; "
               "receipt `phase2/results/prefill-ttft-m4.json`):\n")
-    md.append(md_table(["Prompt", "Prompt tokens", "TTFT `f6c17ee` (s), r1 / r2", "TTFT `a4cce38` (s), r1 / r2", "Mean (s), before to after", "SSD read (GiB), before to after"],
-                       ["l", "r", "r", "r", "r", "r"],
+    md.append(md_table(["Prompt", "Prompt tokens", "TTFT `f6c17ee` (s), r1 / r2", "TTFT `a4cce38` (s), r1 / r2", "Mean (s), before to after",
+                        "Demand read in prefill (GiB), before to after", "Disk read, whole request (GiB), before to after"],
+                       ["l", "r", "r", "r", "r", "r", "r"],
                        [[x["prompt"], f"{x['tokens']:,}", f"{x['main'][0]:.2f} / {x['main'][1]:.2f}", f"{x['merged'][0]:.2f} / {x['merged'][1]:.2f}",
-                         f"{x['main_mean']:.2f} to {x['merged_mean']:.2f}", f"{x['pread_gib'][0]:.2f} to {x['pread_gib'][1]:.2f}"] for x in pipe["rows"]]))
+                         f"{x['main_mean']:.2f} to {x['merged_mean']:.2f}", f"{x['pread_gib'][0]:.2f} to {x['pread_gib'][1]:.2f}",
+                         f"{x['disk_gib'][0]:.2f} to {x['disk_gib'][1]:.2f}"] for x in pipe["rows"]]))
     md.append("")
     md.append(f"On `long_ledger` the mean falls from `{pipe['main_mean']:.2f} s` to `{pipe['new_mean']:.2f} s` (`{pipe['speedup']:.2f}x`). Generated tokens are identical on all 20 prompts "
               f"in all four runs, and mean decode over the 20 prompts is `{pipe['decode_main']:.2f}` against `{pipe['decode_merged']:.2f}` tok/s. "
               f"`Splash v1.8.0` reaches the first token on `long_ledger` in `{f(splash['ttft'], 2)} s`, so at `{pipe['new_mean']:.2f} s` we are still `{pipe['vs_splash']:.2f}x` slower to the first token. "
               f"The `{pipe['main_mean']:.2f} s` before figure was measured back to back with the after figure; the earlier `{dense_ttft} s` came from a different day.\n")
+    md.append("Demand reads are the reads the host waits on during prefill. They fall because `a4cce38` reads each layer's experts ahead of use, and those read-ahead bytes are not in the demand counter. "
+              f"Total disk traffic rises: bytes read from disk over the whole `long_ledger` request, prefill plus the generated tokens, go from `{pipe['disk_gib'][0]:.2f} GiB` to `{pipe['disk_gib'][1]:.2f} GiB` "
+              "(mean of the two repeats, from the kernel's per-process disk counter).\n")
 
     md.append("## 5. Real 8 GB M1 and the M5 resident ceiling\n")
     md.append("### 5a. Real 8 GB M1 (`MacBookPro17,1`, no balloon), 5 turns x 160 tokens, whole-expert LRU\n")
@@ -1072,7 +1080,8 @@ def main(argv=None) -> int:
                                        main_mean_s=pipe["main_mean"], merged_mean_s=pipe["new_mean"], speedup=pipe["speedup"],
                                        main_repeats_s=pipe["main_repeats"], merged_repeats_s=pipe["merged_repeats"],
                                        splash_long_ledger_ttft_s=splash["ttft"], merged_vs_splash=pipe["vs_splash"],
-                                       per_prompt=[dict(prompt=x["prompt"], tokens=x["tokens"], ttft_main_s=list(x["main"]), ttft_merged_s=list(x["merged"])) for x in pipe["rows"]]),
+                                       per_prompt=[dict(prompt=x["prompt"], tokens=x["tokens"], ttft_main_s=list(x["main"]), ttft_merged_s=list(x["merged"]),
+                                                        demand_read_prefill_gib=list(x["pread_gib"]), request_disk_read_gib=list(x["disk_gib"])) for x in pipe["rows"]]),
                      provenance=["m4_prefill_dense/summary_p3d.json", "m4_prefill_dense/summary.json", "m4_prefill_dense/README.md", "docs/BENCHMARKS.md",
                                  "phase2/results/prefill-ttft-m4.json"]),
         m1_8gb=dict(host="MacBookPro17,1, 8 GiB, macOS 15.7.7", arms=m1_rows, llama_cpp_q4_k_m_not_loaded=m1_llama, layer_lru_pairs=m1_lru,
