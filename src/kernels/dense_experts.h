@@ -20,6 +20,29 @@ typedef struct { q4_u32 expert, first, count, rows; } q4_dense_piece;
 /* Batch rows needed for `rows` real dense rows once small pieces are padded: padding adds at most a quarter. */
 static inline NSUInteger q4_dense_storage_rows(NSUInteger rows) { return rows + rows / 4; }
 
+/* Operand width of the dense products (FP16) and the number of alternating weight sets. */
+enum { Q4_DENSE_OPERAND_BYTES = sizeof(uint16_t), Q4_DENSE_WEIGHT_SETS = 2 };
+
+/* Private GPU bytes a Q4DenseExperts holds once reserve:assignments: has run for `shape` and `assignments` batch
+ * rows (q4_dense_storage_rows of the real rows): the weight sets, the gathered FP16 input rows and the FP32 gate/up
+ * products. reserve:assignments: allocates exactly these sizes, and the run's state estimate charges them. */
+static inline NSUInteger q4_dense_gate_up_set_bytes(moe_shape s) {
+    return Q4_DENSE_GROUP_MAX * 2 * (NSUInteger)s.hidden * s.intermediate * Q4_DENSE_OPERAND_BYTES;
+}
+static inline NSUInteger q4_dense_down_set_bytes(moe_shape s) {
+    return Q4_DENSE_GROUP_MAX * (NSUInteger)s.hidden * s.intermediate * Q4_DENSE_OPERAND_BYTES;
+}
+static inline NSUInteger q4_dense_rows_bytes(moe_shape s, NSUInteger assignments) {
+    return assignments * s.hidden * Q4_DENSE_OPERAND_BYTES;
+}
+static inline NSUInteger q4_dense_products_bytes(moe_shape s, NSUInteger assignments) {
+    return assignments * 2 * s.intermediate * sizeof(float);
+}
+static inline NSUInteger q4_dense_experts_bytes(moe_shape s, NSUInteger assignments) {
+    return Q4_DENSE_WEIGHT_SETS * (q4_dense_gate_up_set_bytes(s) + q4_dense_down_set_bytes(s)) +
+           q4_dense_rows_bytes(s, assignments) + q4_dense_products_bytes(s, assignments);
+}
+
 /* Lays out `count` (<= Q4_DENSE_BATCH_PIECES) pieces whose `expert` and `count` are set: fills `first` and `rows`
  * (batch rows from 0) and `order`, the sequence to pass to encodeRanges. Pieces under Q4_DENSE_BATCH_MAX_ROWS rows
  * whose sizes are within a quarter of each other are placed side by side at their largest size, up to
@@ -37,10 +60,10 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
  * rounding, not bitwise. A row's result does not depend on the other rows of its product, so a padded batched
  * product returns the same bits as one product per expert.
  *
- * Holds private GPU memory, allocated at first use: two sets of Q4_DENSE_GROUP_MAX experts of FP16 weights
- * (3 * hidden * intermediate * 2 bytes each) plus the gathered FP16 inputs and FP32 gate/up products of one
- * batch (2 * hidden + 8 * intermediate bytes per assignment). Nothing is kept between batches. Encode every
- * batch on one serial command queue.
+ * Holds private GPU memory, allocated by reserve:assignments: (encodeRanges reserves what it needs): two sets of
+ * Q4_DENSE_GROUP_MAX experts of FP16 weights (3 * hidden * intermediate * 2 bytes each) plus the gathered FP16
+ * inputs and FP32 gate/up products of one batch (2 * hidden + 8 * intermediate bytes per assignment). Nothing is
+ * kept between batches. Encode every batch on one serial command queue.
  *
  * The values rounded to FP16 at run time, the gathered input rows and the gate/up activations, are not clamped. One
  * outside the finite FP16 range (|v| > 65504, infinity or NaN) is recorded with the layer of its batch, and
@@ -67,6 +90,11 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
 /* YES, with the lowest layer whose encoded batches rounded a value outside the FP16 range, if any batch that has
  * completed did. Read only after the command buffers of the batches to check have completed. */
 - (BOOL)overflowedAtLayer:(q4_u32 *)layer;
+/* Allocates the weight sets and the row and product buffers for batches of up to `assignments` rows. Call it once
+ * per prefill with the most rows any batch will use: encodeRanges grows the buffers on demand otherwise, and a
+ * buffer it replaces stays allocated until the command buffers that reference it are released, so every growth
+ * step adds to the peak footprint for the rest of the prefill. */
+- (BOOL)reserve:(moe_shape)shape assignments:(NSUInteger)assignments;
 /* Drops the private expert and batch scratch buffers so decode does not retain prefill GPU memory. */
 - (void)releaseBuffers;
 @end

@@ -4,7 +4,7 @@
 /* Both matrices of every product are FP16: the expanded expert weights (right) and the gathered input rows or the
  * activations (left). The products' results and everything after them stay FP32. */
 #define OPERAND_TYPE MPSDataTypeFloat16
-enum { OperandBytes = sizeof(uint16_t), WeightSets = 2 };
+enum { OperandBytes = Q4_DENSE_OPERAND_BYTES, WeightSets = Q4_DENSE_WEIGHT_SETS };
 static const uint32_t NoOverflow = 0xffffffffu;
 
 static BOOL contains(NSUInteger length, NSUInteger offset, NSUInteger bytes) {
@@ -100,15 +100,14 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
         [_kernels removeAllObjects];
         _shape = s;
     }
-    const NSUInteger gateUpBytes = Q4_DENSE_GROUP_MAX * 2 * (NSUInteger)s.hidden * s.intermediate * OperandBytes;
-    const NSUInteger downBytes = Q4_DENSE_GROUP_MAX * (NSUInteger)s.hidden * s.intermediate * OperandBytes;
+    const NSUInteger gateUpBytes = q4_dense_gate_up_set_bytes(s), downBytes = q4_dense_down_set_bytes(s);
     BOOL ok = YES;
     for (NSUInteger i = 0; i < WeightSets; ++i) {
         if (!_gateUp[i]) _gateUp[i] = [_device newBufferWithLength:gateUpBytes options:MTLResourceStorageModePrivate];
         if (!_down[i]) _down[i] = [_device newBufferWithLength:downBytes options:MTLResourceStorageModePrivate];
         ok = ok && _gateUp[i] && _down[i];
     }
-    const NSUInteger rows = assignments * s.hidden * OperandBytes, products = assignments * 2 * s.intermediate * sizeof(float);
+    const NSUInteger rows = q4_dense_rows_bytes(s, assignments), products = q4_dense_products_bytes(s, assignments);
     if (_rows.length < rows) { _rows = nil; _rows = [_device newBufferWithLength:rows options:MTLResourceStorageModePrivate]; }
     if (_products.length < products) { _products = nil; _products = [_device newBufferWithLength:products options:MTLResourceStorageModePrivate]; }
     if (!_overflow) {

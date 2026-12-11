@@ -2251,6 +2251,12 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                     streamOK = reject(&chunkError, @"Could not allocate streaming prefill macro buffers");
                     continue;
                 }
+                /* The dense experts' scratch is sized for the chunk's largest batch now. Growing it batch by batch keeps
+                 * every superseded buffer alive until this pool drains. */
+                if (wideExperts && ![wideExperts reserve:moeShape assignments:Astore]) {
+                    streamOK = reject(&chunkError, @"Could not allocate dense expert scratch");
+                    continue;
+                }
 
                 /* Sub-tile Phase 1 scratch (sized to B <= 32, shared across all layers). */
                 const hc_tile maxSubTile = {B, hidden, eps};
