@@ -366,7 +366,7 @@ kernel void qsa_attend_d256(device const float *q_gate [[buffer(0)]],
     constexpr uint kSimds = 8u;
     constexpr uint kDim = 256u;
     threadgroup float tm[kSimds], tl[kSimds], tacc[kSimds][kDim];
-    const uint t = cell.y, h = cell.x;
+    const uint t = b.row_begin + cell.y, h = cell.x;
     const uint kv_head = h / (c.query_heads / c.kv_heads);
     const qsa_attention_span span = qsa_span(selected, c, b, t);
     const size_t q_row = (size_t(t) * c.query_heads + h) * kDim;
@@ -412,6 +412,77 @@ kernel void qsa_attend_d256(device const float *q_gate [[buffer(0)]],
     }
     const float gate = 1.0f / (1.0f + exp(-q[kDim + tid]));
     gated[q_row + tid] = (num / den) * gate;
+}
+
+// Dense rows of wide prefill tiles attend through two batched GEMMs per KV head. S = Q K^T is
+// written to `scores` as [head][row][stride]; this kernel turns each row into the causal softmax
+// of S / sqrt(head_dim) in place (zero for keys the row cannot see), one threadgroup per
+// (row, head). Needs stride <= 3072 and head_dim == 256.
+kernel void qsa_dense_softmax(device float *scores [[buffer(0)]],
+                              constant qsa_batch &b [[buffer(1)]],
+                              constant uint &stride [[buffer(2)]],
+                              uint2 cell [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint kThreads = 256u, kSimds = 8u, kVec = 3u;
+    threadgroup float red[kSimds];
+    const uint t = cell.x, h = cell.y;
+    device float4 *row = reinterpret_cast<device float4 *>(scores + (size_t(h) * b.dense_rows + t) * stride);
+    const uint visible = b.first + t + 1u, vec = stride / 4u;
+    float4 x[kVec];
+    float peak = -INFINITY;
+    #pragma unroll
+    for (uint i = 0; i < kVec; ++i) {
+        const uint idx = i * kThreads + tid;
+        float4 s = float4(-INFINITY);
+        if (idx < vec) {
+            const float4 raw = row[idx];
+            const uint key = idx * 4u;
+            s = float4(key + 0u < visible ? raw.x * 0.0625f : -INFINITY, key + 1u < visible ? raw.y * 0.0625f : -INFINITY,
+                       key + 2u < visible ? raw.z * 0.0625f : -INFINITY, key + 3u < visible ? raw.w * 0.0625f : -INFINITY);
+        }
+        x[i] = s;
+        peak = max(peak, max(max(s.x, s.y), max(s.z, s.w)));
+    }
+    peak = simd_max(peak);
+    if (lane == 0) red[sg] = peak;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    peak = red[0];
+    #pragma unroll
+    for (uint s = 1; s < kSimds; ++s) peak = max(peak, red[s]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.0f;
+    #pragma unroll
+    for (uint i = 0; i < kVec; ++i) {
+        x[i] = exp(x[i] - peak);
+        sum += (x[i].x + x[i].y) + (x[i].z + x[i].w);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) red[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = red[0];
+    #pragma unroll
+    for (uint s = 1; s < kSimds; ++s) sum += red[s];
+    const float inv = 1.0f / sum;
+    #pragma unroll
+    for (uint i = 0; i < kVec; ++i) {
+        const uint idx = i * kThreads + tid;
+        if (idx < vec) row[idx] = x[i] * inv;
+    }
+}
+
+// gated[t][h][:] *= sigmoid(q_gate[t][h][head_dim:]) for the GEMM-attended rows.
+kernel void qsa_dense_gate(device float *gated [[buffer(0)]],
+                           device const float *q_gate [[buffer(1)]],
+                           constant q4_sparse_attn_config &c [[buffer(2)]],
+                           uint3 gid [[thread_position_in_grid]]) {
+    const uint e = gid.x * 4u, h = gid.y, t = gid.z;
+    if (e >= c.head_dim) return;
+    const size_t row = size_t(t) * c.query_heads + h;
+    const float4 g = *reinterpret_cast<device const float4 *>(q_gate + row * 2u * c.head_dim + c.head_dim + e);
+    device float4 *o = reinterpret_cast<device float4 *>(gated + row * c.head_dim + e);
+    *o = *o * (1.0f / (1.0f + exp(-g)));
 }
 
 kernel void qsa_indices(device const uint *selected [[buffer(0)]],

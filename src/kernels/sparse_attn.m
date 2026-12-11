@@ -9,7 +9,7 @@
     id<MTLBuffer> weights, frequencies;
     id<MTLComputePipelineState> project, batch_project, norm, pool, save_tail, score, topk, attend, indices;
     id<MTLComputePipelineState> dense_project[2];
-    id<MTLComputePipelineState> attend_gqa, attend_d256;
+    id<MTLComputePipelineState> attend_gqa, attend_d256, dense_softmax, dense_gate;
     BOOL fuses_encoder;
     q4_sparse_attn_config config;
     q4_sparse_attn_weights views;
@@ -40,6 +40,7 @@
     q4_sparse_attn_config config;
     q4_u32 capacity, max_batch;
     id<MTLBuffer> q_gate, raw, index_q, scores, selected, gated;
+    id<MTLBuffer> dense_scores; /* allocated by the first GEMM-attended tile */
 }
 @end
 @implementation Q4SparseAttentionScratch
@@ -160,6 +161,14 @@ Q4SparseAttention *q4_sparse_attn_create(id<MTLDevice> device, id<MTLLibrary> li
         if (p && p.threadExecutionWidth == 32 && p.maxTotalThreadsPerThreadgroup >= 256 &&
             p.staticThreadgroupMemoryLength <= device.maxThreadgroupMemoryLength)
             a->attend_d256 = p;
+        if (a->attend_d256 && c.query_heads == QSA_GQA_HEADS * c.kv_heads) {
+            id<MTLComputePipelineState> softmax = make_pipeline(device, lib, @"qsa_dense_softmax", NO, NULL);
+            id<MTLComputePipelineState> gate = make_pipeline(device, lib, @"qsa_dense_gate", NO, NULL);
+            if (softmax && gate && softmax.maxTotalThreadsPerThreadgroup >= 256 && gate.maxTotalThreadsPerThreadgroup >= 64) {
+                a->dense_softmax = softmax;
+                a->dense_gate = gate;
+            }
+        }
     }
     return a;
 }
@@ -414,6 +423,63 @@ static BOOL region(id<MTLBuffer> b, id<MTLDevice> device, NSUInteger off, q4_u64
     return b && b.device == device && off % 4 == 0 && off <= b.length && words <= (b.length - off) / 4;
 }
 
+/* Dense rows of a wide tile (those that see every earlier key) attend through FP32 GEMMs, one batch of
+ * QSA_GQA_HEADS query heads per KV head: S = Q K^T, a causal row softmax, then O = P V written straight into
+ * `gated` and gated by the sigmoid half of q_gate. The K and V operands repeat across the batch (matrixBytes 0). */
+enum { QSA_DENSE_GEMM_MIN_ROWS = 32, QSA_DENSE_SOFTMAX_MAX_STRIDE = 3072 };
+
+static q4_u32 dense_score_stride(q4_sparse_attn_config c, q4_u32 capacity) {
+    const q4_u64 keys = MIN((q4_u64)capacity, sparse_start(c));
+    return (q4_u32)((keys + 63) / 64 * 64);
+}
+
+static BOOL dense_gemm_geometry(Q4SparseAttention *a, q4_u32 capacity) {
+    const q4_sparse_attn_config c = a->config;
+    return a->dense_softmax && c.head_dim == 256 && c.query_heads == QSA_GQA_HEADS * c.kv_heads &&
+           dense_score_stride(c, capacity) <= QSA_DENSE_SOFTMAX_MAX_STRIDE;
+}
+
+/* The caller has no encoder open on `command`; none is open on return. */
+static BOOL encode_dense_rows(Q4SparseAttention *a, Q4DenseAffine *gemm, id<MTLCommandBuffer> command, qsa_batch b,
+                              id<MTLBuffer> q_gate, id<MTLBuffer> k, id<MTLBuffer> v, id<MTLBuffer> scores,
+                              id<MTLBuffer> gated, q4_u32 stride) {
+    const q4_sparse_attn_config c = a->config;
+    const NSUInteger rows = b.dense_rows, keys = b.first + b.dense_rows, kv_row_bytes = c.kv_heads * c.head_dim * 4;
+    const NSUInteger head_bytes = QSA_GQA_HEADS * c.head_dim * 4;
+    const NSUInteger score_bytes = (NSUInteger)stride * 4;
+    for (q4_u32 g = 0; g < c.kv_heads; ++g) {
+        const q4_dense_operand q = {q_gate, g * QSA_GQA_HEADS * 2 * c.head_dim * 4, c.query_heads * 2 * c.head_dim * 4,
+                                    2 * c.head_dim * 4};
+        const q4_dense_operand kv_k = {k, (NSUInteger)g * c.head_dim * 4, kv_row_bytes, 0};
+        const q4_dense_operand kv_v = {v, (NSUInteger)g * c.head_dim * 4, kv_row_bytes, 0};
+        const q4_dense_operand s = {scores, 0, score_bytes, rows * score_bytes};
+        const q4_dense_operand o = {gated, (NSUInteger)g * head_bytes, c.query_heads * c.head_dim * 4, c.head_dim * 4};
+        if (![gemm encodeBatchedProduct:command left:q right:kv_k result:s rows:rows columns:keys interior:c.head_dim
+                               matrices:QSA_GQA_HEADS transposeRight:YES]) return NO;
+        id<MTLComputeCommandEncoder> e = [command computeCommandEncoder];
+        if (!e) return NO;
+        e.label = @"Qwen dense attention softmax";
+        [e setComputePipelineState:a->dense_softmax];
+        [e setBuffer:scores offset:0 atIndex:0];
+        [e setBytes:&b length:sizeof b atIndex:1];
+        [e setBytes:&stride length:sizeof stride atIndex:2];
+        [e dispatchThreadgroups:MTLSizeMake(rows, QSA_GQA_HEADS, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [e endEncoding];
+        if (![gemm encodeBatchedProduct:command left:s right:kv_v result:o rows:rows columns:c.head_dim interior:keys
+                               matrices:QSA_GQA_HEADS transposeRight:NO]) return NO;
+    }
+    id<MTLComputeCommandEncoder> e = [command computeCommandEncoder];
+    if (!e) return NO;
+    e.label = @"Qwen dense attention gate";
+    [e setComputePipelineState:a->dense_gate];
+    [e setBuffer:gated offset:0 atIndex:0];
+    [e setBuffer:q_gate offset:0 atIndex:1];
+    [e setBytes:&c length:sizeof c atIndex:2];
+    [e dispatchThreads:MTLSizeMake(c.head_dim / 4, c.query_heads, rows) threadsPerThreadgroup:MTLSizeMake(64, 1, 4)];
+    [e endEncoding];
+    return YES;
+}
+
 /* gemm: q/gate and o run as GEMMs between encoders owned here (borrowed is nil). */
 static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4SparseAttentionScratch *sc,
                           Q4DenseAffine *gemm,
@@ -458,7 +524,14 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
     const q4_u32 sparse_rows = tokens - dense_rows;
     id<MTLComputePipelineState> const __strong *dense =
         tokens >= 4 && tokens <= 8 && q4_affine_dense_mma_enabled() ? a->dense_project : NULL;
-    const qsa_batch b = {first, tokens, dense_rows, blocks};
+    const qsa_batch b = {first, tokens, dense_rows, blocks, 0};
+    /* A wide tile with enough dense rows attends them through GEMMs; the kernel below keeps only the sparse rows. */
+    const BOOL dense_gemm_rows = gemm && sc && a->attend_d256 && dense_rows >= QSA_DENSE_GEMM_MIN_ROWS &&
+                                 dense_gemm_geometry(a, sc->capacity);
+    const q4_u32 dense_stride = dense_gemm_rows ? dense_score_stride(a->config, sc->capacity) : 0;
+    if (dense_gemm_rows && !sc->dense_scores &&
+        !(sc->dense_scores = allocate(a->device, (q4_u64)QSA_GQA_HEADS * max_batch * dense_stride)))
+        return qsa_error(error, @"Could not allocate sparse-attention dense score scratch");
     const NSUInteger kv_offset = (NSUInteger)first * c.kv_heads * c.head_dim * sizeof(float);
     id<MTLComputeCommandEncoder> owned = borrowed ? nil : [command computeCommandEncoder];
     id<MTLComputeCommandEncoder> e = borrowed ?: owned;
@@ -546,10 +619,13 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
     [e setBuffer:selected offset:0 atIndex:3];
     [e setBuffer:b_gated offset:0 atIndex:4];
     [e setBytes:&c length:sizeof c atIndex:5];
-    [e setBytes:&b length:sizeof b atIndex:6];
+    qsa_batch attend_b = b;
+    if (dense_gemm_rows) attend_b.row_begin = dense_rows;
+    [e setBytes:&attend_b length:sizeof attend_b atIndex:6];
     if (d256) {
-        [e dispatchThreadgroups:MTLSizeMake(c.query_heads, tokens, 1)
-           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (sparse_rows || !dense_gemm_rows)
+            [e dispatchThreadgroups:MTLSizeMake(c.query_heads, tokens - attend_b.row_begin, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else if (gqa) {
         [e setThreadgroupMemoryLength:gqa_memory(c) atIndex:0];
         [e dispatchThreadgroups:MTLSizeMake(c.kv_heads, tokens, 1)
@@ -568,6 +644,8 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
     [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
     BOOL projected = gemm || encode_project(e, a, dense, w.o, b_gated, 0, output, output_offset, tokens);
     [owned endEncoding];
+    if (dense_gemm_rows && !encode_dense_rows(a, gemm, command, b, b_q_gate, s->k, s->v, sc->dense_scores, b_gated, dense_stride))
+        return qsa_error(error, @"Could not encode sparse-attention dense attention GEMMs");
     if (gemm) projected = [gemm encodeMultiply:command slot:1 input:b_gated inputOffset:0
                                         output:output outputOffset:output_offset tokens:tokens];
     if (!projected) return qsa_error(error, @"Could not encode sparse-attention output projection");

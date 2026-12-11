@@ -12,6 +12,7 @@ typedef struct {
 /* Private host/Metal dispatch records. All fields are 32-bit words. */
 typedef struct {
     q4_u32 first, tokens, dense_rows, score_stride;
+    q4_u32 row_begin; /* qsa_attend_d256 skips the rows before this one (the GEMM-attended dense rows) */
 } qsa_batch;
 
 typedef struct {
