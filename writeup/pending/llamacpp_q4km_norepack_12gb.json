@@ -1,0 +1,6 @@
+{
+  "outcome": "failed",
+  "cell": "**Stopped**",
+  "reason": "stopped 7 minutes into the first gen20 repeat to free the M4 for other work; no scored repeat",
+  "receipt": "TERMINAL.json (out_pending_q4km, exit_rc 143, cap12_ok 0)"
+}
