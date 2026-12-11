@@ -71,7 +71,7 @@ Every engine is scored against the BF16 model on the same 2,442 positions of the
 | Engine / quant | Macro KL | 95% CI | Top-1 | Gate |
 |---|---:|---:|---:|:---:|
 | `llama.cpp` `Q4_K_M` | 0.03676 | n/a | 95.30% | pass |
-| **Wolf Inference** `pack_combo_v2` | 0.03703 | [0.02287, 0.05368] | 95.31% | pass |
+| **Wolf Inference** `pack_combo_v2`[^12] | 0.03703 | [0.02287, 0.05368] | 95.31% | pass |
 | `oMLX` `oQ4e-mtp` | 0.03788 | [0.02208, 0.05711] | 95.89% | pass |
 | `llama.cpp` `UD-IQ3_XXS` | 0.04988 | [0.03160, 0.07270] | 94.07% | pass |
 | `llama.cpp` `UD-Q2_K_XL` | 0.05726 | [0.03410, 0.08620] | 93.84% | fail |
@@ -173,3 +173,5 @@ Decode speed tracks the cache hit rate. Doubling the hit rate from `34.5%` to `7
 [^10]: The `12 GB` `--moe-cache-mib 2048` row is a single stable run; repeats were cut to free the M4 for other work. It spent `1996.8 s` at VM pressure level 2, grew swap by `1,893 MiB` against the `3,072 MiB` watchdog limit, and bottomed out at `564 MiB` of free plus inactive memory against the `512 MiB` kill line. The `--moe-cache-mib 4096` point at this cap was killed by the watchdog at pressure level 4.
 
 [^11]: `Splash v1.8.0` has no plain decode mode for the Qwen4 family, so every `Splash` row uses its DFlash2 speculative draft. The `16 GB` row is the median of three stable runs at `--expert-memory 3072 --ple-memory 512`, chosen by a probe sweep in which `--expert-memory auto` was killed by the watchdog and `4096` refused to start. The `Q4_K_M` KL pass was killed by the memory watchdog and needs a rerun on an idle machine; until it lands, the row has no quality position. At `12 GB`, the first point (`--expert-memory auto` under the `12288 MiB` balloon) hung the host into a kernel panic, and the fixed budgets were not retried, so this writeup makes no `12 GB` claim against `Splash`. The `IQ2` KL is `0.12283`, outside the gate.
+
+[^12]: The `0.03703` KL was scored on pack `a39c756a` (`pack_combo`). `pack_combo_v2` (`d95c4ba9`) shares its expert blobs, resident weights, and engram base byte for byte; the two packs differ only in a 20-byte `pack_id` and header CRC in `resident.bin` and the matching manifest fields, so the KL applies unchanged.
