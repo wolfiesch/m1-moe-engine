@@ -3,15 +3,38 @@
 #import <Metal/Metal.h>
 #import "moe.h"
 
-enum { Q4_DENSE_EXPERT_SLOTS = 8 };
+enum {
+    /* Dense pieces per encodeRanges call. */
+    Q4_DENSE_BATCH_PIECES = 8,
+    /* Pieces that share one batched matrix product, and the weight slots of one set. Two sets alternate, so the
+     * next group's weights expand while the current group's products run. */
+    Q4_DENSE_GROUP_MAX = 4,
+    /* Pieces below this many rows may be padded to a common row count and multiplied as one batched product. */
+    Q4_DENSE_BATCH_MAX_ROWS = 128
+};
+
+/* One routed expert's dense piece: `count` real rows at batch row `first`, inside a block of `rows` >= count
+ * rows reserved for it (the rows past `count` are padding the products compute and nothing reads). */
+typedef struct { q4_u32 expert, first, count, rows; } q4_dense_piece;
+
+/* Batch rows needed for `rows` real dense rows once small pieces are padded: padding adds at most a quarter. */
+static inline NSUInteger q4_dense_storage_rows(NSUInteger rows) { return rows + rows / 4; }
+
+/* Lays out `count` (<= Q4_DENSE_BATCH_PIECES) pieces whose `expert` and `count` are set: fills `first` and `rows`
+ * (batch rows from 0) and `order`, the sequence to pass to encodeRanges. Pieces under Q4_DENSE_BATCH_MAX_ROWS rows
+ * whose sizes are within a quarter of each other are placed side by side at their largest size, up to
+ * Q4_DENSE_GROUP_MAX per group, so each stage runs as one batched product. Returns the rows used, at most
+ * q4_dense_storage_rows of the real rows. */
+NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_piece *encode);
 
 /* Routed experts of one streaming prefill batch as dense FP32 GEMMs: each expert's split planes are expanded
  * to FP32 once, then its gate/up and down projections run as one matrix product each over all of its routed
  * tokens. That pays off once an expert serves a few dozen tokens; the grouped tile kernels stay cheaper below.
  * The GEMM sums each row in a different order than the tile kernels, so results match them to rounding, not
- * bitwise.
+ * bitwise. A row's result does not depend on the other rows of its product, so a padded batched product
+ * returns the same bits as one product per expert.
  *
- * Holds private GPU memory, allocated at first use: Q4_DENSE_EXPERT_SLOTS experts of FP32 weights
+ * Holds private GPU memory, allocated at first use: two sets of Q4_DENSE_GROUP_MAX experts of FP32 weights
  * (3 * hidden * intermediate * 4 bytes each) plus the gathered inputs and gate/up products of one batch
  * ((hidden + 2 * intermediate) * 4 bytes per assignment). Nothing is kept between batches. Encode every batch
  * on one serial command queue. */
@@ -20,12 +43,14 @@ enum { Q4_DENSE_EXPERT_SLOTS = 8 };
 /* library must include moe.metal. */
 - (instancetype)initWithDevice:(id<MTLDevice>)device library:(id<MTLLibrary>)library error:(NSError **)error;
 
-/* For each range (expert, first, count), count <= Q4_DENSE_EXPERT_SLOTS ranges per call: fills
- * batch->activated and batch->down rows [first, first + count) from the inputs batch->assign_tok names, as
- * moe_encode_stream_split_batch does for a tile. Ranges must not overlap each other or the batch's tiles, and
- * their experts must be pinned and READY in split->ready. Encode this before the batch's
+/* For each piece, count <= Q4_DENSE_BATCH_PIECES pieces per call: fills batch->activated and batch->down rows
+ * [first, first + count) from the inputs batch->assign_tok names, as moe_encode_stream_split_batch does for a
+ * tile; rows [first + count, first + rows) are computed from whatever assign_tok names there and left unused.
+ * Consecutive pieces with the same `rows` that follow one another in the batch (first + rows is the next
+ * first) run as one batched product, Q4_DENSE_GROUP_MAX at a time. Pieces must not overlap each other or the
+ * batch's tiles, and their experts must be pinned and READY in split->ready. Encode this before the batch's
  * moe_encode_stream_split_batch on the same command buffer; no encoder may be open on it. */
-- (BOOL)encodeRanges:(const moe_batch_tile *)ranges count:(NSUInteger)count
+- (BOOL)encodeRanges:(const q4_dense_piece *)pieces count:(NSUInteger)count
                  moe:(M1MoE *)moe split:(const moe_split_buffers *)split
                input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
                batch:(const moe_stream_batch *)batch commandBuffer:(id<MTLCommandBuffer>)commandBuffer;
