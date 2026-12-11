@@ -46,7 +46,7 @@ enum {
     StreamPrefillSubTile = 32, StreamPrefillMaxExperts = 32, StreamPrefillMaxAssign = 1536,
     /* Dense attention projections: a chunk shorter than MinTokens does not repay one expansion per layer;
      * the wider sub-tile spreads the per-sub-tile encoder and GEMM dispatches over more tokens. */
-    StreamPrefillDenseMinTokens = 64, StreamPrefillDenseSubTile = 256,
+    StreamPrefillDenseMinTokens = 64, StreamPrefillDenseSubTile = 512,
     /* Dense Phase 1 HC mixes run over this many tokens at a time (a multiple of the sub-tile): each mix expands
      * its three weight matrices to FP32 once per group, so larger groups amortize that expansion. */
     StreamPrefillDenseMixGroup = 512,
