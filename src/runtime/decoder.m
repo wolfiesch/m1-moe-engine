@@ -2332,7 +2332,8 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 __block q4_bitcache_command *tailCmd = NULL, *tailAhead = NULL;
                 __block uint32_t tailLayer = 0;
                 __block uint64_t tailHostNs = 0;
-                bool *tailKeep = malloc(ExpertCount * sizeof(bool));
+                bool tailKeepStorage[ExpertCount];
+                bool *const tailKeep = tailKeepStorage;
                 NSString *(^drainTail)(void) = ^NSString *{
                     if (!tailCB && !tailAhead) return nil;
                     const uint64_t t0 = [self profileClock];
@@ -2871,7 +2872,6 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                     q4_bitcache_release(aheadCmd[0]);
                     q4_bitcache_release(aheadCmd[1]);
                     drainTail();
-                    free(tailKeep);
                 }
                 if (!chunkOK) {
                     streamOK = NO;
