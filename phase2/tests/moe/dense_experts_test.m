@@ -22,6 +22,7 @@ enum {
     // Mirrors StreamPrefillDenseExpertMinTokens in src/runtime/decoder.m: experts routed fewer tokens use tiles.
     DENSE_MIN_TOKENS = 32,
     VARIANTS = 7,
+    SCENARIO_LAYER = 3, // the fixture's layer
 };
 static const double REL_L2_LIMIT = 1.5e-3, MAX_ABS_LIMIT = 3e-3;
 
@@ -273,10 +274,12 @@ static void run_scenario(id<MTLCommandQueue> queue, M1MoE *moe, Q4DenseExperts *
 
     cmd = [queue commandBuffer];
     require([dense encodeRanges:encode count:dense_count moe:moe split:split input:input inputOffset:0 batch:&mix->batch
-                  commandBuffer:cmd], "dense encode failed");
+                         layer:SCENARIO_LAYER commandBuffer:cmd], "dense encode failed");
     e = [cmd computeCommandEncoder];
     require(moe_encode_stream_split_batch(moe, e, split, input, 0, mix->out, 0, &mix->batch), "mixed batch encode failed");
     finish(cmd, e);
+    q4_u32 flagged = 0;
+    require(![dense overflowedAtLayer:&flagged], "scenario overflowed the FP16 range at layer %u", flagged);
 
     // Everything the dense batch computed is finite, padding rows included; unwritten rows still hold NaN.
     const float *got = mix->down.contents, *want = ref->down.contents;
@@ -322,6 +325,193 @@ static void run_scenario(id<MTLCommandQueue> queue, M1MoE *moe, Q4DenseExperts *
     for (unsigned x = 0; x < n; ++x) free(tokens[x]), free(weights[x]);
 }
 
+// The overflow flag of Q4DenseExperts. moe_stream_gather and moe_stream_activate record the layer of a batch that
+// rounds a value outside the finite FP16 range (|v| > 65504, infinity, NaN) to half, and the lowest layer wins.
+//
+// The gather check is driven through the zero expert, whose weights are all zero, so that no product can overflow:
+// a row holding one value in (65504, 65520) still rounds to the finite half 65504 and every dot product stays 0.
+// Infinity, NaN and values from 65520 up round to infinity or NaN, and 0 * infinity is NaN in the product, so the
+// activation check flags those too; only the finite values in (65504, 65520) isolate the gather check, and the
+// boundary cases below use them. The activation check is driven by a real expert with inputs that are all within
+// range (asserted on the CPU) and large enough that gate * up exceeds 65504.
+//
+// Padding rows of a batched product read token 0 and are checked like real rows (see padding_case).
+enum { PROBE_TOKENS = 64, PROBE_LAYER = 17 };
+
+typedef struct {
+    id<MTLDevice> device;
+    id<MTLLibrary> library;
+    id<MTLCommandQueue> queue;
+    M1MoE *moe;
+    const moe_split_buffers *split;
+    id<MTLBuffer> input; // PROBE_TOKENS rows of HIDDEN floats
+    batch_mem *mem;
+    q4_u32 real_expert, zero_expert;
+} probe_env;
+
+static unsigned flag_failures;
+
+// Unit-variance rows times scale; returns the largest magnitude.
+static float probe_fill(const probe_env *p, float scale) {
+    float *x = p->input.contents, top = 0;
+    fill_random(x, (size_t)PROBE_TOKENS * HIDDEN, 77);
+    for (size_t i = 0; i < (size_t)PROBE_TOKENS * HIDDEN; ++i) {
+        x[i] *= scale;
+        top = MAX(top, fabsf(x[i]));
+    }
+    return top;
+}
+
+static float *probe_at(const probe_env *p, unsigned token, unsigned col) {
+    return (float *)p->input.contents + (size_t)token * HIDDEN + col;
+}
+
+// One dense piece of one expert on its own command buffer, run to completion. Real rows r < count read token
+// first_token + r; the padding rows [count, rows) read token 0, as in production.
+static void probe(const probe_env *p, Q4DenseExperts *dense, q4_u32 expert, unsigned count, unsigned rows,
+                  unsigned first_token, q4_u32 layer) {
+    batch_mem *m = p->mem;
+    q4_u32 *tok = m->assign_tok.contents;
+    for (unsigned r = 0; r < rows; ++r) tok[r] = r < count ? first_token + r : 0;
+    memset(m->down.contents, 0xff, m->down.length);
+    m->batch = (moe_stream_batch){.assign_tok = m->assign_tok, .activated = m->activated, .down = m->down,
+                                  .assignments = rows, .macro_tokens = PROBE_TOKENS};
+    const q4_dense_piece piece = {expert, 0, count, rows};
+    id<MTLCommandBuffer> cmd = [p->queue commandBuffer];
+    require([dense encodeRanges:&piece count:1 moe:p->moe split:p->split input:p->input inputOffset:0 batch:&m->batch
+                          layer:layer commandBuffer:cmd], "probe encode failed");
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    require(cmd.status == MTLCommandBufferStatusCompleted, "probe command: %s",
+            cmd.error.localizedDescription.UTF8String ?: "failed");
+}
+
+static float probe_max_down(const probe_env *p, unsigned rows) {
+    const float *d = p->mem->down.contents;
+    float top = 0;
+    for (size_t i = 0; i < (size_t)rows * HIDDEN; ++i) top = isnan(d[i]) ? INFINITY : MAX(top, fabsf(d[i]));
+    return top;
+}
+
+// Records, without stopping, whether the flag reads as expected, so one run reports every failing case.
+static void expect_flag(Q4DenseExperts *dense, bool want, q4_u32 want_layer, const char *format, ...) {
+    char what[160];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(what, sizeof what, format, args);
+    va_end(args);
+    q4_u32 layer = UINT32_MAX;
+    const bool got = [dense overflowedAtLayer:&layer];
+    const bool ok = got == want && (!want || layer == want_layer);
+    if (ok && want) printf("  %-64s flagged layer %u\n", what, layer);
+    else if (ok) printf("  %-64s clean\n", what);
+    else {
+        ++flag_failures;
+        printf("  %-64s FAIL: %s at layer %u, expected %s", what, got ? "flagged" : "clean", layer, want ? "flagged" : "clean");
+        if (want) printf(" at layer %u", want_layer);
+        putchar('\n');
+    }
+}
+
+// Fresh flag, unit-variance rows, value written at (token 5, col), a batch of 8 rows on `expert`.
+static void value_case(const probe_env *p, Q4DenseExperts *dense, q4_u32 expert, float value, unsigned col,
+                       bool want, const char *name) {
+    [dense releaseBuffers];
+    probe_fill(p, 1.0f);
+    *probe_at(p, 5, col) = value;
+    probe(p, dense, expert, 8, 8, 0, PROBE_LAYER);
+    expect_flag(dense, want, PROBE_LAYER, "%s (col %u)", name, col);
+}
+
+static void overflow_flag_tests(const probe_env *p, Q4DenseExperts *dense) {
+    puts("overflow flag:");
+    q4_u32 layer;
+
+    // Controls: nothing flags on ordinary rows, the zero expert really decodes to zero and a real one does not.
+    [dense releaseBuffers];
+    probe_fill(p, 1.0f);
+    probe(p, dense, p->zero_expert, 8, 8, 0, PROBE_LAYER);
+    require(probe_max_down(p, 8) == 0.0f, "the zero expert does not decode to zero weights");
+    expect_flag(dense, false, 0, "zero expert, ordinary rows");
+    probe(p, dense, p->real_expert, 8, 8, 0, PROBE_LAYER);
+    require(probe_max_down(p, 8) > 0.0f && isfinite(probe_max_down(p, 8)), "a real expert gave no finite output");
+    expect_flag(dense, false, 0, "real expert, ordinary rows");
+
+    // a. Activation overflow alone: every input is within the FP16 range, an activation is not.
+    [dense releaseBuffers];
+    const float top = probe_fill(p, 15000.0f);
+    require(top <= 65504.0f, "activation case inputs reach %g, above the FP16 range", top);
+    probe(p, dense, p->real_expert, 8, 8, 0, PROBE_LAYER);
+    expect_flag(dense, true, PROBE_LAYER, "a. activation overflow, inputs up to %.0f", top);
+
+    // b. Gather overflow alone, on the zero expert: finite values that round to 65504 as half, then the ones that do not.
+    for (unsigned lane = 0; lane < 4; ++lane) {
+        value_case(p, dense, p->zero_expert, 65510.0f, 100 + lane, true, "b. +65510 on the zero expert");
+        value_case(p, dense, p->zero_expert, -65510.0f, 100 + lane, true, "b. -65510 on the zero expert");
+    }
+    value_case(p, dense, p->zero_expert, 65510.0f, HIDDEN - 1, true, "b. +65510 on the zero expert");
+    value_case(p, dense, p->zero_expert, -65510.0f, HIDDEN - 1, true, "b. -65510 on the zero expert");
+    value_case(p, dense, p->zero_expert, 1.0e30f, 7, true, "b. +1e30 on the zero expert");
+    value_case(p, dense, p->zero_expert, INFINITY, 7, true, "b. +inf on the zero expert");
+    value_case(p, dense, p->zero_expert, -INFINITY, 7, true, "b. -inf on the zero expert");
+    value_case(p, dense, p->zero_expert, NAN, 7, true, "b. NaN on the zero expert");
+    value_case(p, dense, p->zero_expert, -NAN, 7, true, "b. -NaN on the zero expert");
+
+    // c. The limit itself is in range, one float step past it is not, on both signs.
+    value_case(p, dense, p->zero_expert, 65504.0f, 7, false, "c. +65504 on the zero expert");
+    value_case(p, dense, p->zero_expert, -65504.0f, 7, false, "c. -65504 on the zero expert");
+    value_case(p, dense, p->zero_expert, 60000.0f, 7, false, "c. +60000 on the zero expert");
+    value_case(p, dense, p->zero_expert, -60000.0f, 7, false, "c. -60000 on the zero expert");
+    value_case(p, dense, p->zero_expert, nextafterf(65504.0f, INFINITY), 7, true, "c. 65504 + 1 ulp on the zero expert");
+    value_case(p, dense, p->zero_expert, nextafterf(-65504.0f, -INFINITY), 7, true, "c. -65504 - 1 ulp on the zero expert");
+
+    // d. The lowest layer wins, whichever order the batches come in, on one instance and on a fresh one.
+    [dense releaseBuffers];
+    probe_fill(p, 1.0f);
+    *probe_at(p, 5, 7) = 65510.0f;
+    probe(p, dense, p->zero_expert, 8, 8, 0, 9);
+    expect_flag(dense, true, 9, "d. layer 9");
+    probe(p, dense, p->zero_expert, 8, 8, 0, 4);
+    expect_flag(dense, true, 4, "d. layer 9 then 4");
+    probe(p, dense, p->zero_expert, 8, 8, 0, 9);
+    expect_flag(dense, true, 4, "d. layer 9 then 4 then 9");
+    [dense releaseBuffers];
+    probe(p, dense, p->zero_expert, 8, 8, 0, 4);
+    probe(p, dense, p->zero_expert, 8, 8, 0, 9);
+    expect_flag(dense, true, 4, "d. reset, then layer 4 then 9");
+    NSError *error = nil;
+    Q4DenseExperts *other = [[Q4DenseExperts alloc] initWithDevice:p->device library:p->library error:&error];
+    require(other != nil, "second dense experts: %s", error.localizedDescription.UTF8String ?: "unknown error");
+    probe(p, other, p->zero_expert, 8, 8, 0, 4);
+    probe(p, other, p->zero_expert, 8, 8, 0, 9);
+    expect_flag(other, true, 4, "d. fresh instance, layer 4 then 9");
+    probe(p, dense, p->zero_expert, 8, 8, 0, 0);
+    expect_flag(dense, true, 0, "d. layer 0 is a layer, not 'none'");
+
+    // e. releaseBuffers drops the flag: it reads clean at once, and a normal batch after it stays clean.
+    [dense releaseBuffers];
+    require(![dense overflowedAtLayer:&layer], "e. the flag survived releaseBuffers");
+    expect_flag(dense, false, 0, "e. after releaseBuffers");
+    probe_fill(p, 1.0f);
+    probe(p, dense, p->real_expert, 8, 8, 0, PROBE_LAYER);
+    expect_flag(dense, false, 0, "e. normal batch after releaseBuffers");
+
+    // f. Padding rows read token 0, so an overflow in token 0's row flags even when no real row uses token 0.
+    [dense releaseBuffers];
+    probe_fill(p, 1.0f);
+    probe(p, dense, p->zero_expert, 3, 4, 1, PROBE_LAYER);
+    expect_flag(dense, false, 0, "f. 3 real rows + 1 padding row, token 0 ordinary");
+    *probe_at(p, 0, 9) = 65510.0f;
+    probe(p, dense, p->zero_expert, 3, 4, 1, PROBE_LAYER);
+    expect_flag(dense, true, PROBE_LAYER, "f. the same, token 0 holds 65510 (read by the padding row only)");
+    [dense releaseBuffers];
+    probe(p, dense, p->zero_expert, 4, 4, 1, PROBE_LAYER);
+    expect_flag(dense, false, 0, "f. 4 real rows (tokens 1..4), token 0 holds 65510, no padding");
+
+    require(flag_failures == 0, "%u overflow flag checks failed", flag_failures);
+    puts("overflow flag checks pass");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
@@ -344,8 +534,8 @@ int main(int argc, char **argv) {
             if (fixture_tensor(fx, name, &t) == FIXTURE_OK) ids[id_count++] = id;
         }
         require(id_count >= 12, "fixture holds only %u routed experts", id_count);
-        id<MTLBuffer> high = buffer(device, (size_t)id_count * geometry.hi_stride);
-        id<MTLBuffer> low = buffer(device, (size_t)id_count * geometry.lo_stride);
+        id<MTLBuffer> high = buffer(device, (size_t)(id_count + 1) * geometry.hi_stride);
+        id<MTLBuffer> low = buffer(device, (size_t)(id_count + 1) * geometry.lo_stride);
         id<MTLBuffer> ready = buffer(device, 16 + EXPERTS * sizeof(q4_u32));
         q4_u32 *lookup = contents_at(ready, 16);
         for (q4_u32 id = 0; id < EXPERTS; ++id) lookup[id] = UINT32_MAX;
@@ -361,6 +551,16 @@ int main(int argc, char **argv) {
         }
         fixture_close(fx);
 
+        // One more cache slot, past the real experts', holds an expert whose planes, scales and biases are all zero. It
+        // decodes to all-zero weights (the overflow tests check this), so it turns any input row into zero products
+        // and lets those tests drive the gather check without the activation check seeing an overflow of its own.
+        memset((uint8_t *)high.contents + (size_t)id_count * geometry.hi_stride, 0, geometry.hi_stride);
+        memset((uint8_t *)low.contents + (size_t)id_count * geometry.lo_stride, 0, geometry.lo_stride);
+        q4_u32 zero_expert = 0;
+        while (lookup[zero_expert] != UINT32_MAX) ++zero_expert;
+        require(zero_expert < EXPERTS, "no free expert id for the zero expert");
+        lookup[zero_expert] = id_count;
+
         const moe_shape s = {HIDDEN, INTER, INTER, EXPERTS};
         NSUInteger resident_bytes = 0;
         moe_resident_views views = resident_layout(&resident_bytes, s);
@@ -370,7 +570,7 @@ int main(int argc, char **argv) {
         Q4DenseExperts *dense = [[Q4DenseExperts alloc] initWithDevice:device library:library error:&error];
         require(dense != nil, "dense experts: %s", error.localizedDescription.UTF8String ?: "unknown error");
         const moe_split_buffers split = {.high = high, .low = low, .ready = ready, .ready_offset = 16,
-            .low_slots = id_count, .geometry = &geometry, .policy = MOE_SPLIT_BOUNDED_BOTTOM, .whole_expert_lru = true};
+            .low_slots = id_count + 1, .geometry = &geometry, .policy = MOE_SPLIT_BOUNDED_BOTTOM, .whole_expert_lru = true};
         require(moe_stream_split_valid(moe, &split), "split buffers rejected");
 
         id<MTLBuffer> input = buffer(device, (size_t)TOKENS * HIDDEN * sizeof(float));
@@ -387,6 +587,12 @@ int main(int argc, char **argv) {
         summarize("relative L2 gap", rel, sample_count, REL_L2_LIMIT);
         summarize("max gap / max output", gap, sample_count, MAX_ABS_LIMIT);
         summarize("max gap (absolute)", abs_gap, sample_count, 0);
+
+        // The FP16 range guard, separately from the tile comparison.
+        const probe_env env = {.device = device, .library = library, .queue = queue, .moe = moe, .split = &split,
+            .input = buffer(device, (size_t)PROBE_TOKENS * HIDDEN * sizeof(float)), .mem = &mix,
+            .real_expert = ids[0], .zero_expert = zero_expert};
+        overflow_flag_tests(&env, dense);
     }
     puts("dense FP16 experts match the tile path");
     return 0;
