@@ -1118,7 +1118,7 @@ typedef struct {
         if (snapshot) {
             const int status = q4_bitcache_submit(cb,snapshot,NULL);
             if (status) return cache_error(error,@"Submitting split snapshot",status);
-        } else [cb commit];
+        } else if (cb.status < MTLCommandBufferStatusCommitted) [cb commit];
         waiting = [self profileClock];
         [cb waitUntilCompleted];
     }
@@ -2577,9 +2577,12 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         pleWork = nil;
                         if (!chunkOK) break;
                         [enc1 endEncoding];
+                        /* Phase 1 is committed before the tail batch is retired: the queue starts it the moment the batch
+                         * ends, so the GPU does not wait for the host to wake, release the batch and commit. */
+                        [cb1 commit];
                         {
                             NSString *tailErr = drainTail();
-                            if (tailErr) { chunkOK = reject(&chunkError, tailErr); break; }
+                            if (tailErr) { [cb1 waitUntilCompleted]; chunkOK = reject(&chunkError, tailErr); break; }
                             p1GPU = _profile.gpu_elapsed_ns;
                         }
                         if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:&chunkError]) {
