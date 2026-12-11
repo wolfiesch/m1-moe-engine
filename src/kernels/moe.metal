@@ -2102,22 +2102,22 @@ kernel void moe_stream_scatter_add(device const float *down [[buffer(0)]],
     moe_out[out_idx] = sum;
 }
 
-// Dense FP32 copy of one routed expert's split matrix for GEMM prefill: out[row, col] = scale * code + bias
-// with the codes and group terms SplitExperts::block reads. One thread per row and 8-column word.
+// Dense FP16 copy of one routed expert's split matrix for GEMM prefill: out[row, col] = half(scale * code + bias)
+// with the codes and group terms SplitExperts::block reads, computed in FP32. One thread per row and 8-column word.
 template <typename Src>
-static inline void split_expand(Src src, uint row, uint word, uint cols, device float4 *out) {
+static inline void split_expand(Src src, uint row, uint word, uint cols, device half4 *out) {
     float4 c0, c1;
     src.decode(src.row(row), word, c0, c1);
     const float2 sb = src.meta(src.row(row), src.group(word));
-    device float4 *o = out + (ulong(row) * cols + 8 * word) / 4;
-    o[0] = fma(float4(sb.x), c0, float4(sb.y));
-    o[1] = fma(float4(sb.x), c1, float4(sb.y));
+    device half4 *o = out + (ulong(row) * cols + 8 * word) / 4;
+    o[0] = half4(fma(float4(sb.x), c0, float4(sb.y)));
+    o[1] = half4(fma(float4(sb.x), c1, float4(sb.y)));
 }
 
 kernel void moe_stream_split_expand(device const uchar *high [[buffer(0)]],
                                     device const uchar *low [[buffer(1)]],
                                     device const uint *ready [[buffer(2)]],
-                                    device float4 *out [[buffer(3)]],
+                                    device half4 *out [[buffer(3)]],
                                     constant q4bp_geometry &layout [[buffer(4)]],
                                     constant uint &whole_expert_lru [[buffer(5)]],
                                     constant moe_stream_expand_args &args [[buffer(6)]],
@@ -2135,24 +2135,24 @@ kernel void moe_stream_split_expand(device const uchar *high [[buffer(0)]],
     else split_expand(make_group_split<false, Exact>(hi, lo, m), pos.y, pos.x, m->cols, out);
 }
 
-// rows[i] = input[assign_tok[i]], in float4 units.
+// rows[i] = half(input[assign_tok[i]]), in float4 units of the input.
 kernel void moe_stream_gather(device const uint *assign_tok [[buffer(0)]],
                               device const float4 *input [[buffer(1)]],
-                              device float4 *rows [[buffer(2)]],
+                              device half4 *rows [[buffer(2)]],
                               constant uint &quads [[buffer(3)]],
                               uint2 pos [[thread_position_in_grid]]) {
     if (pos.x >= quads) return;
-    rows[ulong(pos.y) * quads + pos.x] = input[ulong(assign_tok[pos.y]) * quads + pos.x];
+    rows[ulong(pos.y) * quads + pos.x] = half4(input[ulong(assign_tok[pos.y]) * quads + pos.x]);
 }
 
-// activated[i, p] = silu(gate) * up from the interleaved (gate, up) pairs of a dense gate_up product.
+// activated[i, p] = half(silu(gate) * up) from the interleaved FP32 (gate, up) pairs of a dense gate_up product.
 kernel void moe_stream_activate(device const float2 *gate_up [[buffer(0)]],
-                                device float *activated [[buffer(1)]],
+                                device half *activated [[buffer(1)]],
                                 constant uint &intermediate [[buffer(2)]],
                                 uint2 pos [[thread_position_in_grid]]) {
     if (pos.x >= intermediate) return;
     const float2 v = gate_up[ulong(pos.y) * intermediate + pos.x];
-    activated[ulong(pos.y) * intermediate + pos.x] = (v.x * sigmoid(v.x)) * v.y;
+    activated[ulong(pos.y) * intermediate + pos.x] = half((v.x * sigmoid(v.x)) * v.y);
 }
 
 struct moe_spec_gate_params {

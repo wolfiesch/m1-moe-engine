@@ -27,17 +27,20 @@ static inline NSUInteger q4_dense_storage_rows(NSUInteger rows) { return rows + 
  * q4_dense_storage_rows of the real rows. */
 NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_piece *encode);
 
-/* Routed experts of one streaming prefill batch as dense FP32 GEMMs: each expert's split planes are expanded
- * to FP32 once, then its gate/up and down projections run as one matrix product each over all of its routed
- * tokens. That pays off once an expert serves a few dozen tokens; the grouped tile kernels stay cheaper below.
- * The GEMM sums each row in a different order than the tile kernels, so results match them to rounding, not
- * bitwise. A row's result does not depend on the other rows of its product, so a padded batched product
- * returns the same bits as one product per expert.
+/* Routed experts of one streaming prefill batch as dense FP16 GEMMs: each expert's split planes are expanded
+ * to FP16 once and the routed tokens' input rows are gathered as FP16, then its gate/up and down projections run
+ * as one FP16 x FP16 matrix product each over all of its routed tokens, with FP32 results. The gate/up
+ * activation is computed in FP32 and rounded to FP16 for the down product; the routed-expert outputs, and the
+ * scatter-add into the FP32 hidden state that follows, stay FP32. That pays off once an expert serves a few
+ * dozen tokens; the grouped tile kernels stay cheaper below. The weights, rows and activations are rounded to
+ * FP16 and the GEMM sums each row in a different order than the tile kernels, so results match them to FP16
+ * rounding, not bitwise. A row's result does not depend on the other rows of its product, so a padded batched
+ * product returns the same bits as one product per expert.
  *
- * Holds private GPU memory, allocated at first use: two sets of Q4_DENSE_GROUP_MAX experts of FP32 weights
- * (3 * hidden * intermediate * 4 bytes each) plus the gathered inputs and gate/up products of one batch
- * ((hidden + 2 * intermediate) * 4 bytes per assignment). Nothing is kept between batches. Encode every batch
- * on one serial command queue. */
+ * Holds private GPU memory, allocated at first use: two sets of Q4_DENSE_GROUP_MAX experts of FP16 weights
+ * (3 * hidden * intermediate * 2 bytes each) plus the gathered FP16 inputs and FP32 gate/up products of one
+ * batch (2 * hidden + 8 * intermediate bytes per assignment). Nothing is kept between batches. Encode every
+ * batch on one serial command queue. */
 @interface Q4DenseExperts : NSObject
 - (instancetype)init NS_UNAVAILABLE;
 /* library must include moe.metal. */
@@ -54,7 +57,7 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
                  moe:(M1MoE *)moe split:(const moe_split_buffers *)split
                input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
                batch:(const moe_stream_batch *)batch commandBuffer:(id<MTLCommandBuffer>)commandBuffer;
-/* Drops the private FP32 expert and batch scratch buffers so decode does not retain prefill GPU memory. */
+/* Drops the private expert and batch scratch buffers so decode does not retain prefill GPU memory. */
 - (void)releaseBuffers;
 @end
 #endif

@@ -50,7 +50,7 @@ enum {
     /* Dense Phase 1 HC mixes run over this many tokens at a time (a multiple of the sub-tile): each mix expands
      * its three weight matrices to FP32 once per group, so larger groups amortize that expansion. */
     StreamPrefillDenseMixGroup = 512,
-    /* Dense routed experts: below this many routed tokens in a batch, an expert's FP32 expansion and GEMM
+    /* Dense routed experts: below this many routed tokens in a batch, an expert's FP16 expansion and GEMM
      * dispatches cost more than its grouped tiles. */
     StreamPrefillDenseExpertMinTokens = 32,
     /* Streaming prefill reads layer L+1's experts from SSD while layer L's last batches and layer L+1's
