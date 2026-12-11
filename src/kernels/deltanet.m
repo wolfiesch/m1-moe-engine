@@ -6,7 +6,7 @@
 // The first slots are the public trace stages; the rest are internal scratch.
 enum { Convolved = Q4DeltaNetAfterNorm + 1, Gates, ScratchCount };
 enum { ConvKernel, GateKernel, QKKernel, UpdateKernel, NormKernel, CaptureLogKernel, ReplayHistoryKernel, ReplayStateKernel,
-       ConvWideKernel, KernelCount };
+       ConvWideKernel, UpdateStagedKernel, KernelCount };
 
 static void bad_shape(NSError **error) {
     if (error) *error = [NSError errorWithDomain:@"m1moe.deltanet" code:1
@@ -103,7 +103,7 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     _denseProjectors[1] = q4_affine_dense_mma_pipeline(device, library, 8);
     NSString *names[KernelCount] = {@"deltanet_conv", @"deltanet_gates", @"deltanet_qk_l2", @"deltanet_update",
         @"deltanet_norm", @"deltanet_capture_prefix_log", @"deltanet_replay_history", @"deltanet_replay_state",
-        @"deltanet_conv_wide"};
+        @"deltanet_conv_wide", @"deltanet_update_staged"};
     for (unsigned i = 0; i < KernelCount; ++i) {
         id<MTLFunction> f = [library newFunctionWithName:names[i]];
         if (!f) {
@@ -232,9 +232,10 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     }
 
     // Wide prefill with 128-wide heads does the convolution, history advance, gates and Q/K normalization in one launch.
-    if (wide && s.key_dim == 128 && s.value_dim == 128 && s.conv_width - 1 <= Q4_DELTANET_CONV_TOKENS) {
-        id<MTLComputePipelineState> fused = _kernels[ConvWideKernel];
-        [e setComputePipelineState:fused];
+    const BOOL fused = wide && s.key_dim == 128 && s.value_dim == 128 && s.conv_width - 1 <= Q4_DELTANET_CONV_TOKENS;
+    if (fused) {
+        id<MTLComputePipelineState> conv = _kernels[ConvWideKernel];
+        [e setComputePipelineState:conv];
         [e setBuffer:scratch offset:r[Q4DeltaNetQKV].offset atIndex:0];
         [e setBuffer:w->conv.buffer offset:w->conv.view.range.offset atIndex:1];
         // Width 1 has no history; the kernel won't dereference the binding.
@@ -279,7 +280,8 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
         barrier(e);
     }
 
-    id<MTLComputePipelineState> update = _kernels[UpdateKernel];
+    // The fused path also stages the shared q and k rows of the update in threadgroup memory (one threadgroup per head).
+    id<MTLComputePipelineState> update = _kernels[fused ? UpdateStagedKernel : UpdateKernel];
     [e setComputePipelineState:update];
     [e setBuffer:scratch offset:r[Convolved].offset atIndex:0];
     [e setBuffer:scratch offset:r[Gates].offset atIndex:1];
@@ -288,7 +290,11 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     [e setBytes:&s length:sizeof(s) atIndex:4];
     [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
     const BOOL sharded = s.key_dim == 128 && s.value_dim % 4 == 0 && update.threadExecutionWidth == 32;
-    grid(e, update, (NSUInteger)s.value_dim * (sharded ? 8 : 1), s.value_heads);
+    if (fused && sharded && update.maxTotalThreadsPerThreadgroup >= 256) {
+        [e dispatchThreads:MTLSizeMake((NSUInteger)s.value_dim * 8, s.value_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    } else {
+        grid(e, update, (NSUInteger)s.value_dim * (sharded ? 8 : 1), s.value_heads);
+    }
     if (capture) {
         const uint32_t capturedRows = tokens - 1;
         const NSUInteger rowElems = _prefixLogRowBytes / sizeof(float);

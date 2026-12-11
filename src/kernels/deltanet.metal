@@ -281,6 +281,61 @@ static void update_sharded(device const float *qkv, ulong qkv_stride,
     }
 #define STORE(i) dst_state[base + ulong(i) * s.value_dim] = local[i];
     D16(STORE)
+}
+
+// Wide-prefill variant of the update: the 8 simdgroups of a 256-thread threadgroup are the column groups of one
+// head and all read the same 128-wide q and k rows, so a block of tokens of both is staged once in threadgroup
+// memory. The arithmetic and its order are those of update_sharded, so the results are bit-identical.
+kernel void deltanet_update_staged(device const float *qkv [[buffer(0)]],
+                                   device const float *gates [[buffer(1)]],
+                                   device float *state [[buffer(2)]],
+                                   device float *core [[buffer(3)]],
+                                   constant q4_deltanet_shape &s [[buffer(4)]],
+                                   constant uint &tokens [[buffer(5)]],
+                                   uint2 pos [[thread_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float4 stage_q[Q4_DELTANET_UPDATE_TOKENS][32], stage_k[Q4_DELTANET_UPDATE_TOKENS][32];
+    const ulong qkv_stride = 2 * s.key_heads * 128 + s.value_heads * s.value_dim, gates_stride = 2 * ulong(s.value_heads);
+    const uint lane = pos.x % 32, shard = lane / 4, v = (pos.x / 32) * 4 + lane % 4;
+    const uint h = pos.y, valueWidth = s.value_heads * s.value_dim, keyWidth = s.key_heads * 128;
+    const uint col = h * s.value_dim + v;
+    const uint key = (h / (s.value_heads / s.key_heads)) * 128;
+    const ulong base = (ulong(h) * 128 + shard * 16) * s.value_dim + v;
+    device const float *src_state = state;
+    device float *dst_state = state;
+    float local[16];
+    D16(LOAD)
+    for (uint t0 = 0; t0 < tokens; t0 += Q4_DELTANET_UPDATE_TOKENS) {
+        const uint nt = min(uint(Q4_DELTANET_UPDATE_TOKENS), tokens - t0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < nt * 32) {
+            const device float *row = qkv + ulong(t0 + tid / 32) * qkv_stride + key;
+            stage_q[tid / 32][tid % 32] = ((const device float4 *)row)[tid % 32];
+            stage_k[tid / 32][tid % 32] = ((const device float4 *)(row + keyWidth))[tid % 32];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint tt = 0; tt < nt; ++tt) {
+            const uint t = t0 + tt;
+            float q[16], k[16];
+            for (uint j = 0; j < 4; ++j) {
+                const float4 a = stage_q[tt][shard * 4 + j], b = stage_k[tt][shard * 4 + j];
+                q[4 * j] = a.x; q[4 * j + 1] = a.y; q[4 * j + 2] = a.z; q[4 * j + 3] = a.w;
+                k[4 * j] = b.x; k[4 * j + 1] = b.y; k[4 * j + 2] = b.z; k[4 * j + 3] = b.w;
+            }
+            const ulong gate = t * gates_stride + 2 * ulong(h);
+            const float decay = gates[gate + 1];
+            float kv = 0;
+            D16(DOT)
+            kv = shard_sum(kv);
+            const float d = (qkv[t * qkv_stride + 2 * keyWidth + col] - kv) * gates[gate];
+            D16(NEXT)
+            float y = 0;
+            D16(OUT)
+            y = shard_sum(y);
+            if (shard == 0) core[t * valueWidth + col] = y;
+        }
+    }
+    D16(STORE)
 #undef LOAD
 #undef DOT
 #undef NEXT
