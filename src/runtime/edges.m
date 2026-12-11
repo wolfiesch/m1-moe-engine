@@ -113,6 +113,7 @@ static NSData *read_int64(const packfmt *pack, const char *name, NSUInteger coun
     BOOL ready, ingressEncoded, deferred, scheduled, prefixPrepared;
     uint32_t prefixKeep;
     id<MTLCommandBuffer> prefixCommand;
+    NSData *plannedTail;  /* a staged tile: the token tail its rows were planned against */
 }
 @end
 
@@ -213,6 +214,26 @@ static int fill_rows(const packfmt *pack, Q4EdgePLE *p, Q4EdgeTilePLE *dst) {
     return rc;
 }
 
+/* The token tail after the first `keep` tokens of a tile: the last `capacity` tokens of the old tail then the tile. */
+static NSData *next_tail(NSData *tail, uint32_t capacity, const uint32_t *ids, const uint8_t *mask, uint32_t eos,
+                         uint32_t keep) {
+    const uint32_t added = MIN(capacity,keep);
+    const NSUInteger retained = MIN((NSUInteger)capacity-added,tail.length/sizeof(int64_t));
+    NSMutableData *next = [NSMutableData dataWithLength:(retained+added)*sizeof(int64_t)];
+    int64_t *dst = next.mutableBytes;
+    if (retained) memcpy(dst,(const int64_t *)tail.bytes+tail.length/sizeof(int64_t)-retained,
+                         retained*sizeof(int64_t));
+    for (uint32_t i = 0; i < added; ++i) {
+        const uint32_t t = keep-added+i;
+        dst[retained+i] = mask && !mask[t] ? eos : ids[t];
+    }
+    return next;
+}
+
+static BOOL same_tail(NSData *a, NSData *b) {
+    return a.length == b.length && (!a.length || !memcmp(a.bytes,b.bytes,a.length));
+}
+
 static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong *slot, NSUInteger bytes) {
     if (*slot && (*slot).length >= bytes) return *slot;
     id<MTLBuffer> buffer = [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
@@ -232,6 +253,7 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
     NSDictionary<NSNumber *,Q4EdgePLE *> *_ple;
     dispatch_queue_t _prefetchQueue;
     Q4EdgeChunk *_active;
+    NSMutableArray<Q4EdgeChunk *> *_staged;
     NSData *_tail, *_draftSavedTail;
     BOOL _inDraftSpec;
     uint32_t _tailCapacity, _eos;
@@ -307,6 +329,18 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
     if (_active || !input || !count || count > UINT32_MAX/Q4_HC_STREAMS/_hiddenSize) {
         failure(error,PACKFMT_INVALID,@"Expected a nonempty tile with no other active sequence work"); return nil;
     }
+    Q4EdgeChunk *chunk = mask || deferred ? nil : [self takeStagedTileForTokenIDs:input count:count];
+    if (!chunk) chunk = [self newChunkWithTokenIDs:input count:count validMask:mask deferredRows:deferred tail:_tail
+                                             error:error];
+    if (!chunk) return nil;
+    _active = chunk;
+    return chunk;
+}
+
+/* Plans and reads a tile's Engram rows on the prefetch queue against `tail`; does not make the tile active. */
+- (Q4EdgeChunk *)newChunkWithTokenIDs:(const uint32_t *)input count:(uint32_t)count
+                             validMask:(const uint8_t *)mask deferredRows:(BOOL)deferred tail:(NSData *)tail
+                                 error:(NSError **)error {
     for (uint32_t i = 0; i < count; ++i) if (input[i] >= _vocabSize) {
         failure(error,PACKFMT_INVALID,[NSString stringWithFormat:@"Token %u outside vocabulary",input[i]]); return nil;
     }
@@ -329,7 +363,6 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
         }
         chunk->ple = slots;
         chunk->io = dispatch_group_create();
-        NSData *tail = _tail;
         void (^plan)(void) = ^{
             const uint32_t *source = chunk->ids.contents;
             NSMutableData *tokens = [NSMutableData dataWithLength:(NSUInteger)count*sizeof(int64_t)];
@@ -359,7 +392,31 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
             }
         });
     }
-    _active = chunk;
+    return chunk;
+}
+
+- (void)stageTilesForTokenIDs:(const uint32_t *)input count:(uint32_t)count tile:(uint32_t)tile {
+    [_staged removeAllObjects];
+    if (!_ple.count || !input || !tile) return;
+    if (!_staged) _staged = [NSMutableArray array];
+    NSData *tail = _tail;
+    for (uint32_t s = 0; s < count; s += tile) {
+        const uint32_t b = MIN(tile,count-s);
+        if (b > UINT32_MAX/Q4_HC_STREAMS/_hiddenSize) break;
+        Q4EdgeChunk *chunk = [self newChunkWithTokenIDs:input+s count:b validMask:NULL deferredRows:NO tail:tail error:NULL];
+        if (!chunk) break;
+        chunk->plannedTail = tail;
+        [_staged addObject:chunk];
+        if (_tailCapacity) tail = next_tail(tail,_tailCapacity,input+s,NULL,_eos,b);
+    }
+}
+
+/* The next staged tile when it covers exactly these tokens against the current tail; otherwise nil and the caller plans. */
+- (Q4EdgeChunk *)takeStagedTileForTokenIDs:(const uint32_t *)input count:(uint32_t)count {
+    Q4EdgeChunk *chunk = _staged.firstObject;
+    if (!chunk || chunk->_tokenCount != count || memcmp(chunk->ids.contents,input,(size_t)count*sizeof(uint32_t)) ||
+        !same_tail(chunk->plannedTail,_tail)) return nil;
+    [_staged removeObjectAtIndex:0];
     return chunk;
 }
 
@@ -528,21 +585,7 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
 }
 
 - (BOOL)commitChunk:(Q4EdgeChunk *)chunk keep:(uint32_t)keep {
-    if (_tailCapacity) {
-        const uint32_t added = MIN(_tailCapacity,keep);
-        const NSUInteger retained = MIN((NSUInteger)_tailCapacity-added,_tail.length/sizeof(int64_t));
-        NSMutableData *tail = [NSMutableData dataWithLength:(retained+added)*sizeof(int64_t)];
-        int64_t *dst = tail.mutableBytes;
-        if (retained) memcpy(dst,(const int64_t *)_tail.bytes+_tail.length/sizeof(int64_t)-retained,
-                             retained*sizeof(int64_t));
-        const uint32_t *ids = chunk->ids.contents;
-        const uint8_t *mask = chunk->mask.contents;
-        for (uint32_t i = 0; i < added; ++i) {
-            const uint32_t t = keep-added+i;
-            dst[retained+i] = mask && !mask[t] ? _eos : ids[t];
-        }
-        _tail = tail;
-    }
+    if (_tailCapacity) _tail = next_tail(_tail,_tailCapacity,chunk->ids.contents,chunk->mask.contents,_eos,keep);
     for (Q4EdgePLE *p in _ple.objectEnumerator) {
         id<MTLBuffer> old = p->history;
         if (keep == chunk.tokenCount) {
@@ -629,6 +672,7 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
 - (BOOL)resetSequence {
     if (_active) return NO;
     _tail = nil;
+    [_staged removeAllObjects];
     _draftSavedTail = nil;
     _inDraftSpec = NO;
     for (Q4EdgePLE *p in _ple.objectEnumerator) { p->hasHistory = NO; p->draftSavedHasHistory = NO; }

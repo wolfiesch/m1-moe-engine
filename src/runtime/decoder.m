@@ -2408,6 +2408,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         q4_bitcache_cool_idle(_cache);
                         aheadCmd[0] = stream_issue_ahead(_cache, _cacheSlots[0], (size_t)2 * StreamPrefillMaxExperts);
                     }
+                    /* Engram rows of every sub-tile are planned and read while the first layers run, not when the layer
+                     * that needs them is encoded. */
+                    [_edges stageTilesForTokenIDs:chunkIDs count:M tile:B];
                     for (unsigned layer = 0; layer < _layerCount; ++layer) {
                         if (layer && _pressure && [_pressure poll]) _activeSlots = _pressure.activeSlots;
                         const q4_layer_model *model = [_layers modelAtLayer:layer];
