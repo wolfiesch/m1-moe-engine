@@ -2381,8 +2381,16 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             _profile.stream_phase3_gpu_ns += _profile.gpu_elapsed_ns - g0;
                         }
                     }
-                    if (doneCB.status == MTLCommandBufferStatusCompleted) return nil;
-                    return doneCB.error.localizedDescription ?: @"Streaming MoE batch failed";
+                    if (doneCB.status != MTLCommandBufferStatusCompleted)
+                        return doneCB.error.localizedDescription ?: @"Streaming MoE batch failed";
+                    /* Safe to read now: the batch has completed, so its dense kernels have written the flag. Every batch
+                     * of a chunk is retired, the last through drainTail, before the head that produces its logits is
+                     * encoded, so no token comes out of a chunk that rounded a value outside the FP16 range. */
+                    uint32_t overflowLayer;
+                    if ([wideExperts overflowedAtLayer:&overflowLayer])
+                        return [NSString stringWithFormat:@"Dense expert value outside the FP16 range of 65,504 at layer %u",
+                                                          overflowLayer];
+                    return nil;
                 };
                 /* The last batch of a layer retires only once the next layer's Phase 1 is encoded, so that encode overlaps the
                  * batch's GPU time. The tail holds the batch, the layer's read-ahead pin and the experts read-ahead keeps. */
@@ -2843,7 +2851,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                 };
                                 if (denseCount &&
                                     ![wideExperts encodeRanges:denseEncode count:denseCount moe:model->moe split:&split
-                                                         input:mlpIn inputOffset:0 batch:&sb commandBuffer:cb]) {
+                                                         input:mlpIn inputOffset:0 batch:&sb layer:layer commandBuffer:cb]) {
                                     chunkOK = reject(&chunkError, @"Encoding streaming dense MoE experts");
                                     break;
                                 }

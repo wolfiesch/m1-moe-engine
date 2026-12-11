@@ -40,7 +40,13 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
  * Holds private GPU memory, allocated at first use: two sets of Q4_DENSE_GROUP_MAX experts of FP16 weights
  * (3 * hidden * intermediate * 2 bytes each) plus the gathered FP16 inputs and FP32 gate/up products of one
  * batch (2 * hidden + 8 * intermediate bytes per assignment). Nothing is kept between batches. Encode every
- * batch on one serial command queue. */
+ * batch on one serial command queue.
+ *
+ * The values rounded to FP16 at run time, the gathered input rows and the gate/up activations, are not clamped. One
+ * outside the finite FP16 range (|v| > 65504, infinity or NaN) is recorded with the layer of its batch, and
+ * overflowedAtLayer reports it once that batch's command buffer has completed. The expanded weights are not checked
+ * at run time: they depend only on the pack, not on the prompt, so no prompt can push them out of range. The padding
+ * rows of a batched product are checked like the real ones. */
 @interface Q4DenseExperts : NSObject
 - (instancetype)init NS_UNAVAILABLE;
 /* library must include moe.metal. */
@@ -52,11 +58,15 @@ NSUInteger q4_dense_layout(q4_dense_piece *pieces, NSUInteger count, q4_dense_pi
  * Consecutive pieces with the same `rows` that follow one another in the batch (first + rows is the next
  * first) run as one batched product, Q4_DENSE_GROUP_MAX at a time. Pieces must not overlap each other or the
  * batch's tiles, and their experts must be pinned and READY in split->ready. Encode this before the batch's
- * moe_encode_stream_split_batch on the same command buffer; no encoder may be open on it. */
+ * moe_encode_stream_split_batch on the same command buffer; no encoder may be open on it. `layer` names the batch's
+ * layer in overflowedAtLayer. */
 - (BOOL)encodeRanges:(const q4_dense_piece *)pieces count:(NSUInteger)count
                  moe:(M1MoE *)moe split:(const moe_split_buffers *)split
                input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
-               batch:(const moe_stream_batch *)batch commandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+               batch:(const moe_stream_batch *)batch layer:(q4_u32)layer commandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+/* YES, with the lowest layer whose encoded batches rounded a value outside the FP16 range, if any batch that has
+ * completed did. Read only after the command buffers of the batches to check have completed. */
+- (BOOL)overflowedAtLayer:(q4_u32 *)layer;
 /* Drops the private expert and batch scratch buffers so decode does not retain prefill GPU memory. */
 - (void)releaseBuffers;
 @end

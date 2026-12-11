@@ -2135,24 +2135,43 @@ kernel void moe_stream_split_expand(device const uchar *high [[buffer(0)]],
     else split_expand(make_group_split<false, Exact>(hi, lo, m), pos.y, pos.x, m->cols, out);
 }
 
+// True when v does not round to a finite half under the 65504 limit: |v| > 65504, infinity or NaN. Compares the bits
+// of |v|, which stay correct if the compiler assumes no NaN.
+inline bool outside_half_range(float v) { return (as_type<uint>(v) & 0x7fffffffu) > as_type<uint>(65504.0f); }
+
+// The dense expert path rounds runtime data to FP16 in the two kernels below and does not clamp. A value outside the
+// FP16 range records its layer in *overflow, which starts at 0xffffffff; the lowest layer wins.
+inline void record_half_overflow(device atomic_uint *overflow, uint layer) {
+    atomic_fetch_min_explicit(overflow, layer, memory_order_relaxed);
+}
+
 // rows[i] = half(input[assign_tok[i]]), in float4 units of the input.
 kernel void moe_stream_gather(device const uint *assign_tok [[buffer(0)]],
                               device const float4 *input [[buffer(1)]],
                               device half4 *rows [[buffer(2)]],
                               constant uint &quads [[buffer(3)]],
+                              device atomic_uint *overflow [[buffer(4)]],
+                              constant uint &layer [[buffer(5)]],
                               uint2 pos [[thread_position_in_grid]]) {
     if (pos.x >= quads) return;
-    rows[ulong(pos.y) * quads + pos.x] = half4(input[ulong(assign_tok[pos.y]) * quads + pos.x]);
+    const float4 v = input[ulong(assign_tok[pos.y]) * quads + pos.x];
+    if (outside_half_range(v.x) || outside_half_range(v.y) || outside_half_range(v.z) || outside_half_range(v.w))
+        record_half_overflow(overflow, layer);
+    rows[ulong(pos.y) * quads + pos.x] = half4(v);
 }
 
 // activated[i, p] = half(silu(gate) * up) from the interleaved FP32 (gate, up) pairs of a dense gate_up product.
 kernel void moe_stream_activate(device const float2 *gate_up [[buffer(0)]],
                                 device half *activated [[buffer(1)]],
                                 constant uint &intermediate [[buffer(2)]],
+                                device atomic_uint *overflow [[buffer(3)]],
+                                constant uint &layer [[buffer(4)]],
                                 uint2 pos [[thread_position_in_grid]]) {
     if (pos.x >= intermediate) return;
     const float2 v = gate_up[ulong(pos.y) * intermediate + pos.x];
-    activated[ulong(pos.y) * intermediate + pos.x] = half((v.x * sigmoid(v.x)) * v.y);
+    const float a = (v.x * sigmoid(v.x)) * v.y;
+    if (outside_half_range(a)) record_half_overflow(overflow, layer);
+    activated[ulong(pos.y) * intermediate + pos.x] = half(a);
 }
 
 struct moe_spec_gate_params {
