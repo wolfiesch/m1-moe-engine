@@ -373,6 +373,58 @@ static void layer_lru_test(const char *base, const char *split, id<MTLDevice> de
     assert(!q4_bitcache_destroy(cache));
 }
 
+/* Streaming-prefill batch: exact request through enqueue/seal. Returns the reads it queued. */
+static uint64_t demand(q4_bitcache *cache, const q4_bitcache_key *keys, size_t count, uint64_t *hits) {
+    q4_bitcache_command *cmd;
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(!q4_bitcache_enqueue_exact(cmd, keys, NULL, count));
+    assert(!q4_bitcache_seal_enqueued(cmd));
+    const q4_bitcache_stats st = q4_bitcache_get_stats(cmd);
+    if (hits) *hits = st.ready_hits;
+    q4_bitcache_release(cmd);
+    return st.queued;
+}
+
+static q4_bitcache_command *ahead(q4_bitcache *cache, const q4_bitcache_key *keys, size_t count, uint64_t queued) {
+    q4_bitcache_command *cmd;
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(!q4_bitcache_enqueue_ahead(cmd, keys, count));
+    assert(q4_bitcache_get_stats(cmd).queued == queued);
+    assert(!q4_bitcache_wait_io_idle(cache));
+    return cmd;
+}
+
+static void read_ahead_test(const char *base, const char *split, id<MTLDevice> dev) {
+    uint64_t hits;
+    const q4_bitcache_key ab[] = {a, b};
+    const bool keep_b[] = {false, true};
+
+    /* A read-ahead fill is not a use: the first demand after it is still the admission, so a key read
+     * ahead and then used once is evicted like one read on demand, not promoted to Main. */
+    q4_bitcache *cache = make_whole(base, split, dev, 2, false, false);
+    q4_bitcache_command *cmd = ahead(cache, &a, 1, 1);
+    assert(demand(cache, &b, 1, &hits) == 1 && !hits);
+    assert(demand(cache, &a, 1, &hits) == 0 && hits == 1);
+    q4_bitcache_release_ahead(cmd, &a, (const bool[]){true}, 1);
+    assert(demand(cache, &c, 1, NULL) == 1);        /* evicts a, the oldest, which earned no re-reference */
+    assert(demand(cache, &b, 1, &hits) == 0 && hits == 1);
+    assert(demand(cache, &a, 1, NULL) == 1);
+    assert(!q4_bitcache_destroy(cache));
+
+    /* Read-ahead pins: experts it holds survive demand for other experts, and are served without reads. */
+    cache = make_whole(base, split, dev, 4, false, false);
+    assert(demand(cache, &c, 1, NULL) == 1 && demand(cache, &d, 1, NULL) == 1);
+    cmd = ahead(cache, ab, 2, 2);
+    assert(demand(cache, &e, 1, NULL) == 1);        /* takes the slot of c or d, never a pinned one */
+    assert(demand(cache, ab, 2, &hits) == 0 && hits == 2);
+    /* Released with b promoted and a not: a is the next victim although c and d are older. */
+    q4_bitcache_release_ahead(cmd, ab, keep_b, 2);
+    assert(demand(cache, &f, 1, NULL) == 1);
+    assert(demand(cache, &b, 1, &hits) == 0 && hits == 1);
+    assert(demand(cache, &a, 1, NULL) == 1);
+    assert(!q4_bitcache_destroy(cache));
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     @autoreleasepool {
@@ -383,6 +435,7 @@ int main(int argc, char **argv) {
         assert(!make_cache(argv[1], argv[2], dev, 0));
         snapshot_test(argv[1], argv[2], base, dev);
         layer_lru_test(argv[1], argv[2], dev);   /* before the tests that damage the staged planes */
+        read_ahead_test(argv[1], argv[2], dev);
         deferred_high_crc_test(argv[1], argv[2], dev);
         failure_test(argv[1], argv[2], dev);
         packfmt_close(base);

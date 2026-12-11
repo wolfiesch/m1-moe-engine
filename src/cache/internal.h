@@ -154,10 +154,12 @@ int slab_nocache(int fd);
 /* These three operations require slab->lock; wait may release it. An urgent
  * acquire queues a miss ahead of background reads and promotes a matching
  * background read that no worker has started. A non-NULL evicted receives the key a miss
- * displaced, or layer UINT32_MAX when it took a free slot or the key was already resident. */
+ * displaced, or layer UINT32_MAX when it took a free slot or the key was already resident.
+ * demand false (read-ahead) pins and queues the fill but earns no use credit, so the key's first
+ * demand request is still its admission. */
 int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source source,
                         const struct slab_source *hi_source,
-                        bool pin, bool wait_for_slot, bool urgent, struct slab_io_account *account,
+                        bool pin, bool wait_for_slot, bool urgent, bool demand, struct slab_io_account *account,
                         enum slab_access *access, uint32_t *out, struct expert_key *evicted);
 int slab_wait_locked(q4_slab *s, uint32_t slot, bool wait_for_io);
 void slab_touch_locked(q4_slab *s, struct expert_key key);

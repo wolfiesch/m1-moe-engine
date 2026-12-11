@@ -435,7 +435,7 @@ void slab_touch_locked(q4_slab *s, struct expert_key key) {
 
 int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source source,
                         const struct slab_source *hi_source,
-                        bool pin, bool wait_for_slot, bool urgent, struct slab_io_account *account,
+                        bool pin, bool wait_for_slot, bool urgent, bool demand, struct slab_io_account *account,
                         enum slab_access *access, uint32_t *out, struct expert_key *evicted) {
     if (evicted) *evicted = (struct expert_key){.layer = UINT32_MAX};
     for (;;) {
@@ -460,9 +460,10 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
             }
             if (s->touched) s->touched[index] = s->generation;
             slot->demote = 0;
-            /* Pinned or urgent requests are demand; the rest are predictions. */
+            /* Pinned or urgent requests are demand; the rest are predictions. A read-ahead (demand false) takes
+             * no credit, so the first real use of its fill is still the admission. */
             if (!s->no_app_lru) {
-                if (pin || urgent) slot_demand_locked(s, index);
+                if (demand && (pin || urgent)) slot_demand_locked(s, index);
                 else slot_predict_locked(s, index);
             }
         } else {
@@ -492,7 +493,7 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
             }
             if (admit_main) ghost_take(s, key);
             s->slots[index] = (struct slot){.key = key, .state = SLOT_LOADING, .source = source,
-                                           .io_account = account, .used = pin || urgent};
+                                           .io_account = account, .used = demand && (pin || urgent)};
             if (s->hi_stride) s->hi_sources[index] = *hi_source;
             if (account) ++account->pending;
             s->lookup[find_bucket(s, key)] = index;
@@ -647,7 +648,7 @@ int q4_slab_acquire(q4_slab *s, uint32_t layer, bool mtp, uint32_t expert,
     ++s->cpu_pins;
     uint32_t index;
     enum slab_access access;
-    err = slab_acquire_locked(s, key, source, NULL, true, wait_for_slot, false, NULL, &access, &index, NULL);
+    err = slab_acquire_locked(s, key, source, NULL, true, wait_for_slot, false, true, NULL, &access, &index, NULL);
     if (err) --s->cpu_pins;
     pthread_mutex_unlock(&s->lock);
     if (err) return err;

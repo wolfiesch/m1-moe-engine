@@ -158,6 +158,16 @@ int q4_bitcache_enqueue_exact(q4_bitcache_command *command, const q4_bitcache_ke
                               const bool *promote, size_t count);
 int q4_bitcache_seal_enqueued(q4_bitcache_command *command);
 
+/* Read-ahead for the next streaming-prefill layer. enqueue_ahead pins and enqueues urgent reads for
+ * keys[0..count-1] like enqueue_exact, but earns no use credit: a key's first demand request after the
+ * ahead fill is still its admission, so the eviction queues see the same accesses with or without it.
+ * The command is never sealed. release_ahead unpins; keys with promote[i] false whose only pin is this
+ * command demote to their queue's tail when unpinned. Both release pins on failure (enqueue_ahead) or
+ * on return (release_ahead), as release does. */
+int q4_bitcache_enqueue_ahead(q4_bitcache_command *command, const q4_bitcache_key *keys, size_t count);
+void q4_bitcache_release_ahead(q4_bitcache_command *command, const q4_bitcache_key *keys, const bool *promote,
+                               size_t count);
+
 /* Record externally known/returned routed IDs against this frozen command.
  * Repeat IDs count as individual routes; a match touches a still-resident
  * key's cache position. Report each realized route once. */
