@@ -11,6 +11,52 @@ static inline ulong prefix_log_row_elems(constant q4_deltanet_shape &s, uint cha
     return ulong(s.conv_width > 1 ? 2 * channels : channels) + 2 * ulong(s.value_heads);
 }
 
+// One output of the causal depthwise convolution (then SiLU) of `channel` at token t, reading the persistent
+// history for rows before this call's first token. Rows of qkv are qkv_stride floats apart.
+static inline float conv_output(device const float *qkv, ulong qkv_stride, device const float *history,
+                                device const q4_bf16_bits *w, uint channel, uint t, uint channels, uint width) {
+    const uint past = width - 1;
+    float acc = 0;
+    for (uint i = 0; i < width; ++i) {
+        const ulong row = ulong(t) + i;
+        const float x = row < past ? history[row * channels + channel] : qkv[(row - past) * qkv_stride + channel];
+        acc = fma(x, bf16(w[i]), acc);
+    }
+    return acc * sigmoid(acc);
+}
+
+// Advance oldest to newest. If this call had fewer than `past` tokens,
+// source slots still in history are strictly ahead of their destinations.
+static inline void conv_roll(device const float *qkv, ulong qkv_stride, device float *history, uint channel, uint tokens,
+                             uint channels, uint width) {
+    const uint past = width - 1;
+    for (uint i = 0; i < past; ++i) {
+        const ulong row = ulong(tokens) + i;
+        history[ulong(i) * channels + channel] =
+            row < past ? history[row * channels + channel] : qkv[(row - past) * qkv_stride + channel];
+    }
+}
+
+// beta and decay of one (token, value head) from its projection logits.
+static inline float2 gate_pair(float beta_logit, float alpha_logit, q4_bf16_bits a_log, q4_bf16_bits dt_bias) {
+    const float alpha = alpha_logit + bf16(dt_bias);
+    const float x = exp(-abs(alpha));
+    // MSL has no log1p. Near zero use its series to avoid rounding 1 + x.
+    const float log1px = x < 0.015625f
+        ? x * (1.0f + x * (-0.5f + x * (1.0f / 3.0f - 0.25f * x)))
+        : log(1.0f + x);
+    const float softplus = max(alpha, 0.0f) + log1px;
+    return float2(sigmoid(beta_logit), exp(-exp(bf16(a_log)) * softplus));
+}
+
+// 1 / sqrt(sum of squares + eps) of one head vector; the sum is lane-strided so its order is fixed.
+template <typename P>
+static inline float l2_inverse(P x, uint width, uint lane, uint lanes) {
+    float ss = 0;
+    for (uint i = lane; i < width; i += lanes) ss = fma(x[i], x[i], ss);
+    return rsqrt(simd_sum(ss) + 1e-6f);
+}
+
 kernel void deltanet_conv(device const float *qkv [[buffer(0)]],
                           device const q4_bf16_bits *weights [[buffer(1)]],
                           device float *history [[buffer(2)]],
@@ -20,23 +66,9 @@ kernel void deltanet_conv(device const float *qkv [[buffer(0)]],
                           uint c [[thread_position_in_grid]]) {
     const uint channels = 2 * s.key_heads * s.key_dim + s.value_heads * s.value_dim;
     if (c >= channels) return;
-    const uint past = s.conv_width - 1;
     const device q4_bf16_bits *w = weights + ulong(c) * s.conv_width;
-    for (uint t = 0; t < tokens; ++t) {
-        float acc = 0;
-        for (uint i = 0; i < s.conv_width; ++i) {
-            const ulong row = ulong(t) + i;
-            const float x = row < past ? history[row * channels + c] : qkv[(row - past) * channels + c];
-            acc = fma(x, bf16(w[i]), acc);
-        }
-        convolved[ulong(t) * channels + c] = acc * sigmoid(acc);
-    }
-    // Advance oldest to newest. If this call had fewer than `past` tokens,
-    // source slots still in history are strictly ahead of their destinations.
-    for (uint i = 0; i < past; ++i) {
-        const ulong row = ulong(tokens) + i;
-        history[ulong(i) * channels + c] = row < past ? history[row * channels + c] : qkv[(row - past) * channels + c];
-    }
+    for (uint t = 0; t < tokens; ++t) convolved[ulong(t) * channels + c] = conv_output(qkv, channels, history, w, c, t, channels, s.conv_width);
+    conv_roll(qkv, channels, history, c, tokens, channels, s.conv_width);
 }
 
 // Pack rows 0..rows-1 of (raw_qkv if conv_width > 1, post-L2 convolved, gates)
@@ -91,15 +123,9 @@ kernel void deltanet_gates(device const float *beta_logits [[buffer(0)]],
                             uint2 pos [[thread_position_in_grid]]) {
     if (pos.x >= s.value_heads) return;
     const ulong i = ulong(pos.y) * s.value_heads + pos.x;
-    const float alpha = alpha_logits[i] + bf16(dt_bias[pos.x]);
-    const float x = exp(-abs(alpha));
-    // MSL has no log1p. Near zero use its series to avoid rounding 1 + x.
-    const float log1px = x < 0.015625f
-        ? x * (1.0f + x * (-0.5f + x * (1.0f / 3.0f - 0.25f * x)))
-        : log(1.0f + x);
-    const float softplus = max(alpha, 0.0f) + log1px;
-    gates[2 * i] = sigmoid(beta_logits[i]);
-    gates[2 * i + 1] = exp(-exp(bf16(a_log[pos.x])) * softplus);
+    const float2 g = gate_pair(beta_logits[i], alpha_logits[i], a_log[pos.x], dt_bias[pos.x]);
+    gates[2 * i] = g.x;
+    gates[2 * i + 1] = g.y;
 }
 
 kernel void deltanet_qk_l2(device float *convolved [[buffer(0)]],
@@ -111,11 +137,62 @@ kernel void deltanet_qk_l2(device float *convolved [[buffer(0)]],
     // attention scale after the L2 normalization, not in its epsilon.
     const uint channels = 2 * s.key_heads * s.key_dim + s.value_heads * s.value_dim;
     device float *x = convolved + ulong(vec.y) * channels + ulong(vec.x) * s.key_dim;
-    float ss = 0;
-    for (uint i = lane; i < s.key_dim; i += lanes) ss = fma(x[i], x[i], ss);
-    float inv = rsqrt(simd_sum(ss) + 1e-6f);
+    float inv = l2_inverse(x, s.key_dim, lane, lanes);
     if (vec.x < s.key_heads) inv *= rsqrt(float(s.key_dim));
     for (uint i = lane; i < s.key_dim; i += lanes) x[i] *= inv;
+}
+
+// Wide-prefill replacement for deltanet_conv, deltanet_gates and deltanet_qk_l2 when key_dim == value_dim == 128.
+// A 128-thread threadgroup owns one 128-channel chunk (one Q, K or V head) of Q4_DELTANET_CONV_TOKENS tokens, so
+// a Q or K head is L2-normalized from threadgroup memory and no intermediate round-trips through the device. Only
+// the first token block reads the history (width - 1 <= Q4_DELTANET_CONV_TOKENS) and it advances the history
+// itself after its own reads. For the same inputs the results are bit-identical to the three kernels it replaces.
+// Each row of qkv is the stacked projection of one token: Q, K and V channels, then the beta and alpha logits.
+kernel void deltanet_conv_wide(device const float *qkv [[buffer(0)]],
+                               device const q4_bf16_bits *weights [[buffer(1)]],
+                               device float *history [[buffer(2)]],
+                               device float *convolved [[buffer(3)]],
+                               device const q4_bf16_bits *a_log [[buffer(4)]],
+                               device const q4_bf16_bits *dt_bias [[buffer(5)]],
+                               device float *gates [[buffer(6)]],
+                               constant q4_deltanet_shape &s [[buffer(7)]],
+                               constant uint &tokens [[buffer(8)]],
+                               uint2 group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tile[Q4_DELTANET_CONV_TOKENS * 128];
+    const uint channels = (2 * s.key_heads + s.value_heads) * 128;
+    const ulong stride = channels + 2 * ulong(s.value_heads);
+    const uint chunk = group.x, t0 = group.y * Q4_DELTANET_CONV_TOKENS;
+    const uint nt = min(uint(Q4_DELTANET_CONV_TOKENS), tokens - t0);
+    const uint c = chunk * 128 + tid;
+    const bool qk = chunk < 2 * s.key_heads;
+    const device q4_bf16_bits *w = weights + ulong(c) * s.conv_width;
+    for (uint tt = 0; tt < nt; ++tt) {
+        const float y = conv_output(qkv, stride, history, w, c, t0 + tt, channels, s.conv_width);
+        if (qk) tile[tt * 128 + tid] = y;
+        else convolved[ulong(t0 + tt) * channels + c] = y;
+    }
+    if (t0 == 0) conv_roll(qkv, stride, history, c, tokens, channels, s.conv_width);
+    if (qk) {
+        // Include Q's 1/sqrt(d_k) attention scale after the L2 normalization, not in its epsilon.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint tt = sg; tt < nt; tt += 4) {
+            threadgroup float *x = tile + tt * 128;
+            float inv = l2_inverse(x, 128, lane, 32);
+            if (chunk < s.key_heads) inv *= rsqrt(128.0f);
+            device float *out = convolved + ulong(t0 + tt) * channels + chunk * 128;
+            for (uint i = lane; i < 128; i += 32) out[i] = x[i] * inv;
+        }
+    } else if (tid < nt) {
+        const uint head = chunk - 2 * s.key_heads;
+        const ulong i = ulong(t0 + tid) * s.value_heads + head;
+        const device float *logits = qkv + ulong(t0 + tid) * stride + channels;
+        const float2 g = gate_pair(logits[head], logits[s.value_heads + head], a_log[head], dt_bias[head]);
+        gates[2 * i] = g.x;
+        gates[2 * i + 1] = g.y;
+    }
 }
 
 // torch_recurrent_gated_delta_rule: one GPU thread owns a value column.
@@ -204,6 +281,61 @@ static void update_sharded(device const float *qkv, ulong qkv_stride,
         }
     }
 #define STORE(i) dst_state[base + ulong(i) * s.value_dim] = local[i];
+    D16(STORE)
+}
+
+// Wide-prefill variant of the update: the 8 simdgroups of a 256-thread threadgroup are the column groups of one
+// head and all read the same 128-wide q and k rows, so a block of tokens of both is staged once in threadgroup
+// memory. The arithmetic and its order are those of update_sharded, so the results are bit-identical.
+kernel void deltanet_update_staged(device const float *qkv [[buffer(0)]],
+                                   device const float *gates [[buffer(1)]],
+                                   device float *state [[buffer(2)]],
+                                   device float *core [[buffer(3)]],
+                                   constant q4_deltanet_shape &s [[buffer(4)]],
+                                   constant uint &tokens [[buffer(5)]],
+                                   uint2 pos [[thread_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float4 stage_q[Q4_DELTANET_UPDATE_TOKENS][32], stage_k[Q4_DELTANET_UPDATE_TOKENS][32];
+    const ulong qkv_stride = 2 * s.key_heads * 128 + s.value_heads * s.value_dim, gates_stride = 2 * ulong(s.value_heads);
+    const uint lane = pos.x % 32, shard = lane / 4, v = (pos.x / 32) * 4 + lane % 4;
+    const uint h = pos.y, valueWidth = s.value_heads * s.value_dim, keyWidth = s.key_heads * 128;
+    const uint col = h * s.value_dim + v;
+    const uint key = (h / (s.value_heads / s.key_heads)) * 128;
+    const ulong base = (ulong(h) * 128 + shard * 16) * s.value_dim + v;
+    device const float *src_state = state;
+    device float *dst_state = state;
+    float local[16];
+    D16(LOAD)
+    for (uint t0 = 0; t0 < tokens; t0 += Q4_DELTANET_UPDATE_TOKENS) {
+        const uint nt = min(uint(Q4_DELTANET_UPDATE_TOKENS), tokens - t0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < nt * 32) {
+            const device float *row = qkv + ulong(t0 + tid / 32) * qkv_stride + key;
+            stage_q[tid / 32][tid % 32] = ((const device float4 *)row)[tid % 32];
+            stage_k[tid / 32][tid % 32] = ((const device float4 *)(row + keyWidth))[tid % 32];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint tt = 0; tt < nt; ++tt) {
+            const uint t = t0 + tt;
+            float q[16], k[16];
+            for (uint j = 0; j < 4; ++j) {
+                const float4 a = stage_q[tt][shard * 4 + j], b = stage_k[tt][shard * 4 + j];
+                q[4 * j] = a.x; q[4 * j + 1] = a.y; q[4 * j + 2] = a.z; q[4 * j + 3] = a.w;
+                k[4 * j] = b.x; k[4 * j + 1] = b.y; k[4 * j + 2] = b.z; k[4 * j + 3] = b.w;
+            }
+            const ulong gate = t * gates_stride + 2 * ulong(h);
+            const float decay = gates[gate + 1];
+            float kv = 0;
+            D16(DOT)
+            kv = shard_sum(kv);
+            const float d = (qkv[t * qkv_stride + 2 * keyWidth + col] - kv) * gates[gate];
+            D16(NEXT)
+            float y = 0;
+            D16(OUT)
+            y = shard_sum(y);
+            if (shard == 0) core[t * valueWidth + col] = y;
+        }
+    }
     D16(STORE)
 #undef LOAD
 #undef DOT

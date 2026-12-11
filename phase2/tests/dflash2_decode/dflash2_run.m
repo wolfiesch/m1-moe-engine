@@ -970,11 +970,12 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                                    sparseRows * blocks * 40ull + streamScoreExcess;
         const uint64_t tileMiB = (tileBytes + (1ull << 20) - 1ull) >> 20;
         /* Measured on M5 (8efc6d13): steady + runtime ~192 MiB + 0.041*cap MiB (FP32 KV+pooled) + 0.046*M MiB
-         * (streaming macro buffers); dense prefill adds ~448 + 0.060*M MiB peak (GPU scratch + MPS + B=256 tile +
-         * the 24 MiB dense sparse-attention score scratch: 8 heads * 256 rows * 3072 keys * 4 B, + 84 MiB for the
-         * HC mix group workspace (34 MB), the layer's decoded HC mix weights (34 MB) and FP32 shared expert (12 MiB)). */
+         * (streaming macro buffers); dense prefill adds ~540 + 0.060*M MiB peak (GPU scratch + MPS + B=512 tile +
+         * the 48 MiB dense sparse-attention score scratch: 8 heads * 512 rows * 3072 keys * 4 B, + 84 MiB for the
+         * HC mix group workspace (34 MB), the layer's decoded HC mix weights (34 MB) and FP32 shared expert (12 MiB),
+         * + 68 MiB for the 512-row DeltaNet scratch and attention projections and the padded small expert pieces). */
         uint64_t autoMiB = 192 + (41 * cap + 999) / 1000 + (46 * streamM + 999) / 1000 + tileMiB;
-        if (denseActive) autoMiB += 448 + (60 * streamM + 999) / 1000;
+        if (denseActive) autoMiB += 540 + (60 * streamM + 999) / 1000;
         if (targetOptions.heavyExact) autoMiB += 64; /* 30 DeltaNet rollback snapshots */
         targetOptions.splitStateReserveBytes = autoMiB << 20;
         if (targetOptions.splitStateReserveBytes >= targetOptions.splitMemoryBudgetBytes)

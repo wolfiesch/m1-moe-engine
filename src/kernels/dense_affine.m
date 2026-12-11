@@ -75,8 +75,21 @@ static BOOL fits(id<MTLBuffer> b, NSUInteger offset, uint64_t floats) {
 - (BOOL)encodeMultiply:(id<MTLCommandBuffer>)commandBuffer slot:(NSUInteger)slot
                  input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
                 output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset tokens:(NSUInteger)tokens {
-    if (!commandBuffer || slot >= Q4_DENSE_AFFINE_SLOTS || !_slots[slot].weights || !tokens) return NO;
-    const dense_slot s = _slots[slot];
+    return [self encodeMultiply:commandBuffer slot:slot count:1 input:input inputOffset:inputOffset
+                         output:output outputOffset:outputOffset tokens:tokens];
+}
+
+- (BOOL)encodeMultiply:(id<MTLCommandBuffer>)commandBuffer slot:(NSUInteger)slot count:(NSUInteger)count
+                 input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
+                output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset tokens:(NSUInteger)tokens {
+    if (!commandBuffer || !count || slot >= Q4_DENSE_AFFINE_SLOTS || count > Q4_DENSE_AFFINE_SLOTS - slot ||
+        !_slots[slot].weights || !tokens) return NO;
+    dense_slot s = _slots[slot];
+    for (NSUInteger i = 1; i < count; ++i) {
+        const dense_slot next = _slots[slot + i];
+        if (!next.weights || next.cols != s.cols || next.offset != s.offset + (uint64_t)s.rows * s.cols) return NO;
+        s.rows += next.rows;
+    }
     if (!fits(input, inputOffset, (uint64_t)tokens * s.cols) || !fits(output, outputOffset, (uint64_t)tokens * s.rows)) return NO;
     NSArray<NSNumber *> *key = @[@(tokens), @(s.rows), @(s.cols)];
     MPSMatrixMultiplication *kernel = _kernels[key];

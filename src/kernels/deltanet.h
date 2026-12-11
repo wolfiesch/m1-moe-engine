@@ -10,6 +10,10 @@ typedef struct {
     q4_f32 rms_epsilon;
 } q4_deltanet_shape;
 
+/* Tokens per block of the wide-prefill convolution kernel (deltanet_conv_wide) and of the staged update kernel
+ * (deltanet_update_staged, one 32-lane row of q and k per token and thread), shared by the host and Metal. */
+enum { Q4_DELTANET_CONV_TOKENS = 16, Q4_DELTANET_UPDATE_TOKENS = 8 };
+
 #ifndef __METAL_VERSION__
 #import <Metal/Metal.h>
 @class Q4DenseAffine;
@@ -95,9 +99,11 @@ typedef NS_ENUM(NSUInteger, Q4DeltaNetStage) {
                 state:(id<MTLBuffer>)state
                  keep:(q4_u32)keep;
 
-/* Prefill variant for wide tiles: the same computation with qkv, z and out applied as GEMMs through dense,
- * so their sums are reassociated relative to encode:. Opens and closes its own encoders on the command
- * buffer; the caller has none open. */
+/* Prefill variant for wide tiles: the same computation with qkv, z and out (and, for 128-wide heads, beta and
+ * alpha stacked under qkv in one product) applied as GEMMs through dense, so their sums are reassociated relative
+ * to encode:. Opens and closes its own encoders on the command buffer; the caller has none open. The stage ranges
+ * of a wide call that stacks beta and alpha are not per-stage matrices: the QKV, BetaLogits and AlphaLogits
+ * ranges together hold one row of channels + 2 * value_heads floats per token. */
 - (BOOL)encodeWide:(id<MTLCommandBuffer>)commandBuffer dense:(Q4DenseAffine *)dense
            weights:(const q4_deltanet_weights *)weights
              input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset

@@ -46,7 +46,7 @@ enum {
     StreamPrefillSubTile = 32, StreamPrefillMaxExperts = 32, StreamPrefillMaxAssign = 1536,
     /* Dense attention projections: a chunk shorter than MinTokens does not repay one expansion per layer;
      * the wider sub-tile spreads the per-sub-tile encoder and GEMM dispatches over more tokens. */
-    StreamPrefillDenseMinTokens = 64, StreamPrefillDenseSubTile = 256,
+    StreamPrefillDenseMinTokens = 64, StreamPrefillDenseSubTile = 512,
     /* Dense Phase 1 HC mixes run over this many tokens at a time (a multiple of the sub-tile): each mix expands
      * its three weight matrices to FP32 once per group, so larger groups amortize that expansion. */
     StreamPrefillDenseMixGroup = 512,
@@ -511,6 +511,7 @@ typedef struct {
     q4_bitcache_sizes _cacheSize;
     size_t _activeSlots;            /* == _cacheSize.low.slots unless pressure adaptation resized the cache */
     Q4PressureController *_pressure;
+    id<MTLCommandBuffer> _wireCommand; /* startup blit over the cache slabs; teardown waits for it */
     q4_bitcache_command *_prediction;
     q4_xtrace *_xtrace; /* borrowed; opt-in expert access trace for exact recovery */
     Q4DenseAffine *_prefillDense; /* nil unless the host opted in */
@@ -821,8 +822,31 @@ typedef struct {
             if (!prewarm_lo2(_cache,seedFile,_cacheSlots,&_lo2SeedStartup,error)) return nil;
             _lo2Seeded = YES;
         }
+        [self wireCacheBuffers];
     }
     return self;
+}
+/* Metal makes a buffer resident when the first command buffer that binds it is scheduled. For the multi-GiB cache
+ * slabs that takes about 0.2 s, which would stall the first routed-expert batch of the first prefill. One blit that
+ * reads a word of each buffer, committed without waiting on its own queue, takes that cost off the prefill. */
+- (void)wireCacheBuffers {
+    id<MTLCommandBuffer> cb = [[_device newCommandQueue] commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    id<MTLBuffer> sink = [_device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    NSMutableSet<id<MTLBuffer>> *seen = [NSMutableSet set];
+    NSUInteger n = 0;
+    for (uint32_t l = 0; l < _layerCount; ++l) {
+        id<MTLBuffer> bufs[2] = {q4_bitcache_hi_buffer_for_layer(_cache, _cacheSlots[l]),
+                                 q4_bitcache_lo_buffer_for_layer(_cache, _cacheSlots[l])};
+        for (int i = 0; i < 2; ++i) {
+            if (!bufs[i] || [seen containsObject:bufs[i]]) continue;
+            [seen addObject:bufs[i]];
+            [blit copyFromBuffer:bufs[i] sourceOffset:0 toBuffer:sink destinationOffset:(n++ % 1024) * 4 size:4];
+        }
+    }
+    [blit endEncoding];
+    [cb commit];
+    _wireCommand = cb;
 }
 - (void)releaseDraftPrefetchCommands {
     for (uint32_t i = 0; i < Q4_SPARSE_ATTN_SPECULATION_MAX; ++i) {
@@ -836,6 +860,8 @@ typedef struct {
 }
 - (void)dealloc {
     [self releaseDraftPrefetchCommands];
+    [_wireCommand waitUntilCompleted]; /* its blit reads the cache mappings destroyed below */
+    [_edges dropStagedTiles];          /* their queued reads use the pack closed below */
     q4_bitcache_release(_draftSnapshot); _draftSnapshot = NULL;
     _pressure = nil; /* cancels the memory-pressure source before the cache it resizes goes away */
     q4_bitcache_release(_pinCmd); _pinCmd = NULL;
@@ -1118,7 +1144,7 @@ typedef struct {
         if (snapshot) {
             const int status = q4_bitcache_submit(cb,snapshot,NULL);
             if (status) return cache_error(error,@"Submitting split snapshot",status);
-        } else [cb commit];
+        } else if (cb.status < MTLCommandBufferStatusCommitted) [cb commit];
         waiting = [self profileClock];
         [cb waitUntilCompleted];
     }
@@ -2202,6 +2228,8 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 if (!m0) { streamOK = reject(&chunkError, @"Decoder layer 0 unavailable"); continue; }
                 const moe_shape moeShape = moe_get_shape(m0->moe);
                 const uint32_t Amax = MIN((uint32_t)StreamPrefillMaxAssign, M * Q4_ROUTER_K);
+                /* Batch rows: padding dense pieces adds at most a quarter. */
+                const uint32_t Astore = wideExperts ? (uint32_t)q4_dense_storage_rows(Amax) : Amax;
                 const uint32_t maxTiles = (Amax + MOE_GROUP_TILE_TOKENS - 1) / MOE_GROUP_TILE_TOKENS +
                                           StreamPrefillMaxExperts + 1;
 
@@ -2213,8 +2241,8 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 id<MTLBuffer> mlpInject = [_device newBufferWithLength:(NSUInteger)M * Q4_HC_STREAMS * sizeof(float) options:MTLResourceStorageModePrivate];
                 id<MTLBuffer> topkStream = [_device newBufferWithLength:(NSUInteger)M * sizeof(q4_router_topk) options:MTLResourceStorageModeShared];
                 id<MTLBuffer> tokenIDsBuf = [_device newBufferWithBytes:chunkIDs length:(NSUInteger)M * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-                id<MTLBuffer> actCompact = [_device newBufferWithLength:(NSUInteger)Amax * moeShape.intermediate * sizeof(float) options:MTLResourceStorageModePrivate];
-                id<MTLBuffer> downCompact = [_device newBufferWithLength:(NSUInteger)Amax * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> actCompact = [_device newBufferWithLength:(NSUInteger)Astore * moeShape.intermediate * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> downCompact = [_device newBufferWithLength:(NSUInteger)Astore * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
                 id<MTLBuffer> streamTaps = _taps.enabled
                     ? [_device newBufferWithLength:Q4_DFLASH2_TAP_COUNT * tap_stride(M, hidden) options:MTLResourceStorageModePrivate]
                     : nil;
@@ -2294,12 +2322,12 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
 
                 /* Double-buffered Phase 3 batch metadata buffers. */
                 const NSUInteger offAssignTok = 0;
-                const NSUInteger offAssignWt = align256(offAssignTok + (NSUInteger)Amax * sizeof(uint32_t));
-                const NSUInteger offTiles = align256(offAssignWt + (NSUInteger)Amax * sizeof(float));
+                const NSUInteger offAssignWt = align256(offAssignTok + (NSUInteger)Astore * sizeof(uint32_t));
+                const NSUInteger offTiles = align256(offAssignWt + (NSUInteger)Astore * sizeof(float));
                 const NSUInteger offTouchedTok = align256(offTiles + (NSUInteger)maxTiles * sizeof(moe_batch_tile));
                 const NSUInteger offTokOff = align256(offTouchedTok + (NSUInteger)Amax * sizeof(uint32_t));
                 const NSUInteger offTokAssign = align256(offTokOff + (NSUInteger)(Amax + 1) * sizeof(uint32_t));
-                const NSUInteger metaBytes = align256(offTokAssign + (NSUInteger)Amax * sizeof(uint32_t));
+                const NSUInteger metaBytes = align256(offTokAssign + (NSUInteger)Astore * sizeof(uint32_t));
                 id<MTLBuffer> metaBuf[2] = {
                     [_device newBufferWithLength:metaBytes options:MTLResourceStorageModeShared],
                     [_device newBufferWithLength:metaBytes options:MTLResourceStorageModeShared],
@@ -2386,6 +2414,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         q4_bitcache_cool_idle(_cache);
                         aheadCmd[0] = stream_issue_ahead(_cache, _cacheSlots[0], (size_t)2 * StreamPrefillMaxExperts);
                     }
+                    /* Engram rows of every sub-tile are planned and read while the first layers run, not when the layer
+                     * that needs them is encoded. */
+                    [_edges stageTilesForTokenIDs:chunkIDs count:M tile:B];
                     for (unsigned layer = 0; layer < _layerCount; ++layer) {
                         if (layer && _pressure && [_pressure poll]) _activeSlots = _pressure.activeSlots;
                         const q4_layer_model *model = [_layers modelAtLayer:layer];
@@ -2577,9 +2608,12 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         pleWork = nil;
                         if (!chunkOK) break;
                         [enc1 endEncoding];
+                        /* Phase 1 is committed before the tail batch is retired: the queue starts it the moment the batch
+                         * ends, so the GPU does not wait for the host to wake, release the batch and commit. */
+                        [cb1 commit];
                         {
                             NSString *tailErr = drainTail();
-                            if (tailErr) { chunkOK = reject(&chunkError, tailErr); break; }
+                            if (tailErr) { [cb1 waitUntilCompleted]; chunkOK = reject(&chunkError, tailErr); break; }
                             p1GPU = _profile.gpu_elapsed_ns;
                         }
                         if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:&chunkError]) {
@@ -2665,7 +2699,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                 const BOOL densePiece = wideExperts && MIN(rem, Amax) >= (uint32_t)StreamPrefillDenseExpertMinTokens;
                                 if (curBatch.expertCount > 0 &&
                                     (curBatch.expertCount >= maxG || curBatch.totalAssignments + rem > Amax ||
-                                     (densePiece && curBatch.denseCount >= Q4_DENSE_EXPERT_SLOTS))) {
+                                     (densePiece && curBatch.denseCount >= Q4_DENSE_BATCH_PIECES))) {
                                     batches[numBatches++] = curBatch;
                                     curBatch = (stream_batch_plan){0};
                                 }
@@ -2731,16 +2765,35 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                 uint32_t *tokAssign = (uint32_t *)(mbase + offTokAssign);
 
                                 uint32_t a = 0, tileCount = 0, touchedCount = 0, denseCount = 0;
-                                moe_batch_tile dense[Q4_DENSE_EXPERT_SLOTS];
+                                /* Dense pieces take the first rows of the batch, small ones padded to a common size so they
+                                 * run as batched products; the other experts follow as tiles. The padded rows read token 0
+                                 * and carry weight 0; no token's assignment list names them. */
+                                q4_dense_piece dense[Q4_DENSE_BATCH_PIECES], denseEncode[Q4_DENSE_BATCH_PIECES];
+                                int32_t pieceOf[StreamPrefillMaxExperts];
+                                uint32_t rowOf[StreamPrefillMaxExperts];
+                                for (uint32_t ei = 0; ei < bp->expertCount; ++ei) {
+                                    const uint32_t cnt = bp->assignCount[ei];
+                                    const BOOL isDense = wideExperts && cnt >= (uint32_t)StreamPrefillDenseExpertMinTokens;
+                                    pieceOf[ei] = isDense ? (int32_t)denseCount : -1;
+                                    if (isDense) dense[denseCount++] = (q4_dense_piece){bp->keys[ei].expert, 0, cnt, cnt};
+                                }
+                                a = (uint32_t)q4_dense_layout(dense, denseCount, denseEncode);
+                                for (uint32_t p = 0; p < denseCount; ++p) {
+                                    for (uint32_t r = dense[p].count; r < dense[p].rows; ++r) {
+                                        assignTok[dense[p].first + r] = 0;
+                                        assignWt[dense[p].first + r] = 0.0f;
+                                    }
+                                }
                                 for (uint32_t ei = 0; ei < bp->expertCount; ++ei) {
                                     const uint32_t e = bp->keys[ei].expert;
                                     const uint32_t start = bp->assignStart[ei];
                                     const uint32_t cnt = bp->assignCount[ei];
-                                    const uint32_t firstA = a;
+                                    const uint32_t firstA = pieceOf[ei] >= 0 ? dense[pieceOf[ei]].first : a;
+                                    rowOf[ei] = firstA;
                                     for (uint32_t j = 0; j < cnt; ++j) {
                                         const uint32_t tok = csrTok[start + j];
-                                        assignTok[a] = tok;
-                                        assignWt[a] = csrWt[start + j];
+                                        assignTok[firstA + j] = tok;
+                                        assignWt[firstA + j] = csrWt[start + j];
                                         int32_t u = tokToU[tok];
                                         if (u < 0) {
                                             u = (int32_t)touchedCount++;
@@ -2749,16 +2802,13 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                             tokDeg[u] = 0;
                                         }
                                         ++tokDeg[u];
-                                        ++a;
                                     }
-                                    if (wideExperts && cnt >= (uint32_t)StreamPrefillDenseExpertMinTokens) {
-                                        dense[denseCount++] = (moe_batch_tile){e, firstA, cnt};
-                                    } else {
-                                        for (uint32_t off = 0; off < cnt; off += MOE_GROUP_TILE_TOKENS) {
-                                            const uint32_t tc = MIN((uint32_t)MOE_GROUP_TILE_TOKENS, cnt - off);
-                                            tiles[tileCount++] = (moe_batch_tile){e, firstA + off, tc};
-                                        }
+                                    if (pieceOf[ei] >= 0) continue;
+                                    for (uint32_t off = 0; off < cnt; off += MOE_GROUP_TILE_TOKENS) {
+                                        const uint32_t tc = MIN((uint32_t)MOE_GROUP_TILE_TOKENS, cnt - off);
+                                        tiles[tileCount++] = (moe_batch_tile){e, firstA + off, tc};
                                     }
+                                    a += cnt;
                                 }
                                 uint32_t cursor = 0;
                                 for (uint32_t u = 0; u < touchedCount; ++u) {
@@ -2767,9 +2817,12 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                     cursor += tokDeg[u];
                                 }
                                 tokOff[touchedCount] = cursor;
-                                for (uint32_t idx = 0; idx < a; ++idx) {
-                                    const int32_t u = tokToU[assignTok[idx]];
-                                    tokAssign[tokWrite[u]++] = idx;
+                                /* Each token's assignments in expert order, the order its results are summed in. */
+                                for (uint32_t ei = 0; ei < bp->expertCount; ++ei) {
+                                    for (uint32_t j = 0; j < bp->assignCount[ei]; ++j) {
+                                        const int32_t u = tokToU[csrTok[bp->assignStart[ei] + j]];
+                                        tokAssign[tokWrite[u]++] = rowOf[ei] + j;
+                                    }
                                 }
                                 for (uint32_t u = 0; u < touchedCount; ++u) tokToU[touchedTok[u]] = -1;
 
@@ -2789,7 +2842,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                     .touched_count = touchedCount, .macro_tokens = M,
                                 };
                                 if (denseCount &&
-                                    ![wideExperts encodeRanges:dense count:denseCount moe:model->moe split:&split
+                                    ![wideExperts encodeRanges:denseEncode count:denseCount moe:model->moe split:&split
                                                          input:mlpIn inputOffset:0 batch:&sb commandBuffer:cb]) {
                                     chunkOK = reject(&chunkError, @"Encoding streaming dense MoE experts");
                                     break;

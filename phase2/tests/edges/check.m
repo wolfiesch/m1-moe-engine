@@ -294,6 +294,31 @@ static void real_edges(const char *path) {
         REQUIRE(!memcmp(piece.contents,(const float *)longFull.contents+start*width,piece.length));
         start += spans[i];
     }
+    /* Tiles staged ahead of time must give the rows of tiles planned when begun: in order, with a different tile
+     * begun first, with the right tokens but a changed token tail, and after a reset discarded them. */
+    REQUIRE([edges resetSequence]);
+    id<MTLBuffer> plain = real_tile(edges,extended,NULL,26,NULL,extendedHidden,0,YES,NO);
+    REQUIRE([edges resetSequence]);
+    [edges stageTilesForTokenIDs:extended count:26 tile:8];
+    for (size_t s = 0; s < 26; s += 8) {
+        id<MTLBuffer> piece = real_tile(edges,extended+s,NULL,MIN((size_t)8,26-s),NULL,extendedHidden,s,YES,NO);
+        REQUIRE(!memcmp(piece.contents,(const float *)plain.contents+s*width,piece.length));
+    }
+    REQUIRE([edges resetSequence]);
+    id<MTLBuffer> lateRef = real_tile(edges,extended+8,NULL,8,NULL,extendedHidden,8,YES,NO);
+    id<MTLBuffer> tailRef = real_tile(edges,extended,NULL,8,NULL,extendedHidden,0,YES,NO);
+    REQUIRE([edges resetSequence]);
+    [edges stageTilesForTokenIDs:extended count:26 tile:8];
+    id<MTLBuffer> lateGot = real_tile(edges,extended+8,NULL,8,NULL,extendedHidden,8,YES,NO);
+    id<MTLBuffer> tailGot = real_tile(edges,extended,NULL,8,NULL,extendedHidden,0,YES,NO);
+    REQUIRE(!memcmp(lateGot.contents,lateRef.contents,lateRef.length));
+    REQUIRE(!memcmp(tailGot.contents,tailRef.contents,tailRef.length));
+    REQUIRE([edges resetSequence]);
+    [edges stageTilesForTokenIDs:extended count:26 tile:8];
+    REQUIRE([edges resetSequence]);
+    id<MTLBuffer> fresh = real_tile(edges,extended+8,NULL,8,NULL,extendedHidden,8,YES,NO);
+    REQUIRE(!memcmp(fresh.contents,lateRef.contents,lateRef.length));
+    REQUIRE([edges resetSequence]);
     partial_tiles(edges,extended,mask,extendedHidden);
     REQUIRE(![edges beginChunkWithTokenIDs:(uint32_t[]){edges.vocabSize} count:1 validMask:NULL error:&error]);
     printf("L00 native embedding exact on all streams; L01 async prefetch/fusion vs packed maxabs %.9g; chunk/retry and EOS/pad boundaries exact\n",max);

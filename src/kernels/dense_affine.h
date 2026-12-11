@@ -2,7 +2,7 @@
 #define M1MOE_DENSE_AFFINE_H
 #import "affine.h"
 
-enum { Q4_DENSE_AFFINE_SLOTS = 4 };
+enum { Q4_DENSE_AFFINE_SLOTS = 5 };
 
 typedef struct { __unsafe_unretained id<MTLBuffer> weights; q4_affine_view view; } q4_dense_affine_source;
 
@@ -33,6 +33,12 @@ typedef struct {
 /* output[tokens, rows] = input[tokens, cols] . W^T for the matrix in slot, FP32 row-major. No encoder may be
  * open on commandBuffer. */
 - (BOOL)encodeMultiply:(id<MTLCommandBuffer>)commandBuffer slot:(NSUInteger)slot
+                 input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
+                output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset tokens:(NSUInteger)tokens;
+
+/* As above for `count` consecutive slots of equal cols read as one matrix whose rows are the slots' rows stacked
+ * in slot order: output[tokens, sum of rows]. */
+- (BOOL)encodeMultiply:(id<MTLCommandBuffer>)commandBuffer slot:(NSUInteger)slot count:(NSUInteger)count
                  input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
                 output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset tokens:(NSUInteger)tokens;
 

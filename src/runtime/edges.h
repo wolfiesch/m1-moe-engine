@@ -41,6 +41,12 @@ typedef NS_OPTIONS(uint32_t, Q4EdgeTailDispatches) {
 - (nullable Q4EdgeChunk *)beginChunkWithTokenIDs:(const uint32_t *)ids count:(uint32_t)count
                                      validMask:(const uint8_t * _Nullable)mask
                                   deferredRows:(BOOL)deferred error:(NSError **)error;
+/* Streaming prefill: starts planning and reading the Engram rows of the consecutive tiles of `tile` tokens (the last one
+ * shorter) that beginChunk will be asked for, so their joins find the rows ready. A staged tile is used only by a begin
+ * call with the same tokens, no mask, no deferral and the token tail it was planned against; any other call plans as usual. */
+- (void)stageTilesForTokenIDs:(const uint32_t *)ids count:(uint32_t)count tile:(uint32_t)tile;
+/* Waits for the reads of staged tiles that were never begun and forgets the tiles. Call before closing the pack. */
+- (void)dropStagedTiles;
 /* Opt in for a verification tile of width > 1 before encoding ingress/PLE. */
 - (BOOL)preparePrefixCommitForChunk:(Q4EdgeChunk *)chunk error:(NSError **)error;
 /* Register once after encoding. On success the row buffers are CPU-published;
