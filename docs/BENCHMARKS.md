@@ -29,6 +29,8 @@
 
 *`a4cce38` rows: M4 Pro `Mac16,8`, `8192 MiB` balloon, `parity-v2-5hz-ctypes`, `gen20` x 128 new tokens, cold page cache, `pack_combo_v2`, `9216` MiB budget, 3 interleaved repeats (spec, then plain), all 6 stable, 2026-12-11. TTFT is the median of three; memory columns are the worst of three. `10240` was not run: the pre-launch wired gate refused it (`11,372M` wired before launch + `10,240M` > `21,504M` ceiling). Min Avail `602`-`730M` at `9216` is above the `512M` kill line but thin, so the `88213a9` "high margin" label does not carry over. KL `0.03703` is the pack's measured value; the prefill change in `a4cce38` produced identical token IDs on 20 prompts and DFlash2 verification is exact, so it applies.*
 
+*Later TTFT A/B, not a replacement row: PR #20 (`b2dc93e`) against its parent (`988466e`, the `a4cce38` binary), plain decode at `9216`, 3 interleaved pairs on an idle machine: `long_ledger` TTFT median `5.23 s` to `4.95 s` (`1.06x`), tokens identical on 20 prompts, KL not re-scored, speculative arm not run. Receipt: `phase2/results/prefill-ttft-m4-pr20.md`.*
+
 ## `12 GB` Emulated Cap (`12288 MiB` Balloon, Move 2)
 
 | Engine / Arm | Best Stable Config / Outcome | Decode `tok/s` `[CI95]` | End-to-End `tok/s` | `long_ledger` TTFT | Peak Wired / Min Avail | Swap Δ / `p2` s | BF16 KL |
