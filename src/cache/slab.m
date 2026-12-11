@@ -476,6 +476,13 @@ bool slab_spec_fits_locked(q4_slab *s, size_t missing, size_t reserve) {
     return pool >= want;
 }
 
+void slab_cool_idle_locked(q4_slab *s) {
+    for (unsigned q = SLAB_QUEUE_SMALL; q <= SLAB_QUEUE_MAIN; ++q) {
+        for (uint32_t i = s->q_tail[q]; i != NONE; i = s->slots[i].prev)
+            if (!s->slots[i].pins && s->slots[i].state == SLOT_READY) s->slots[i].cold = 1;
+    }
+}
+
 void slab_touch_locked(q4_slab *s, struct expert_key key) {
     if (s->no_app_lru) return;
     uint32_t index = s->lookup[find_bucket(s, key)];

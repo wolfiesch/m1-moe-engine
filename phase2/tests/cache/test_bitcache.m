@@ -487,6 +487,23 @@ static void ahead_capacity_test(const char *base, const char *split, id<MTLDevic
     assert(demand(cache, ab, 2, &hits) == 0 && hits == 2);
     q4_bitcache_release_ahead(cmd, ab, (const bool[]){true, true}, 2);
     assert(!q4_bitcache_destroy(cache));
+
+    /* A cache filled by earlier requests has no cold slot. Cooling the idle residents lets a read-ahead replace
+     * them oldest first, and one a demand request has used since stays hot. */
+    cache = make_whole(base, split, dev, 2, false, false);
+    assert(demand(cache, cd, 2, NULL) == 2);
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(q4_bitcache_enqueue_ahead(cmd, &a, 1, 0) == EAGAIN);
+    q4_bitcache_release(cmd);
+    q4_bitcache_cool_idle(cache);
+    assert(demand(cache, &d, 1, &hits) == 0 && hits == 1);
+    cmd = ahead(cache, &a, 1, 1);                   /* replaces c */
+    assert(demand(cache, &d, 1, &hits) == 0 && hits == 1);
+    q4_bitcache_release_ahead(cmd, &a, (const bool[]){true}, 1);
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(q4_bitcache_enqueue_ahead(cmd, &b, 1, 0) == EAGAIN);     /* a and d are not cold */
+    q4_bitcache_release(cmd);
+    assert(!q4_bitcache_destroy(cache));
 }
 
 /* A failed read-ahead is not a cache error: a demand request owns every failure it depends on, and reads again a

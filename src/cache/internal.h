@@ -170,6 +170,9 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
 /* Requires slab->lock. Whether `missing` speculative fills fit: that many free or idle cold slots exist, and
  * after taking them demand still has `reserve` free or idle slots to evict, whatever their temperature. */
 bool slab_spec_fits_locked(q4_slab *s, size_t missing, size_t reserve);
+/* Requires slab->lock. Marks every idle resident slot cold, in place: a read-ahead may then take it, oldest
+ * first, until a demand request uses it again. Eviction order for demand requests does not change. */
+void slab_cool_idle_locked(q4_slab *s);
 int slab_wait_locked(q4_slab *s, uint32_t slot, bool wait_for_io);
 void slab_touch_locked(q4_slab *s, struct expert_key key);
 /* Queue a background fill for a predicted key unless it is already present,

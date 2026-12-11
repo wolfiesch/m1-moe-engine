@@ -975,6 +975,13 @@ void q4_bitcache_release_ahead(q4_bitcache_command *cmd, const q4_bitcache_key *
     q4_bitcache_release(cmd);
 }
 
+void q4_bitcache_cool_idle(q4_bitcache *cache) {
+    if (!cache) return;
+    lock_all_pools(cache);
+    for (unsigned p = 0; p < cache->pool_count; ++p) slab_cool_idle_locked(cache->slabs[p]);
+    unlock_all_pools(cache);
+}
+
 int q4_bitcache_seal_enqueued(q4_bitcache_command *cmd) {
     if (!cmd || !cmd->held || !cmd->enqueued || cmd->frozen) return EINVAL;
     q4_bitcache *cache = cmd->owner;

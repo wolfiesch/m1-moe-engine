@@ -177,6 +177,11 @@ int q4_bitcache_enqueue_ahead(q4_bitcache_command *command, const q4_bitcache_ke
                               size_t reserve);
 void q4_bitcache_release_ahead(q4_bitcache_command *command, const q4_bitcache_key *keys, const bool *promote,
                                size_t count);
+/* Call before the read-aheads of a prefill that will read every expert of every layer: the experts left idle by
+ * earlier requests become cold, so read-aheads may replace them, oldest first. An expert a demand request uses
+ * afterwards is hot again. Without it a cache filled by earlier requests has no cold slot and every read-ahead
+ * returns EAGAIN. Demand eviction order is unchanged. */
+void q4_bitcache_cool_idle(q4_bitcache *cache);
 
 /* Record externally known/returned routed IDs against this frozen command.
  * Repeat IDs count as individual routes; a match touches a still-resident
