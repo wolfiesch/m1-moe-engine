@@ -46,7 +46,7 @@ if ((timing)); then
     python3 phase2/tests/dflash2_decode/timing_sources.py "$repo" "$d/timed"
     driver_flags=(-DM1MOE_ORDERED_TIMING)
 fi
-sources=("${host[@]}" src/kernels/dense_{affine,experts}.m src/runtime/{cpu_assist,cpu_z,decoder,bind,edges,txn,mtp_decode,dflash2_decode,self_spec_decode}.m src/draft/dflash2.m src/draft/dflash2_weights.m src/draft/spec_{verify,state,loop}.c
+sources=("${host[@]}" src/kernels/dense_{affine,experts}.m src/kernels/moe_cpu_shared.m src/runtime/{cpu_assist,cpu_z,decoder,bind,edges,txn,mtp_decode,dflash2_decode,self_spec_decode}.m src/draft/dflash2.m src/draft/dflash2_weights.m src/draft/spec_{verify,state,loop}.c
          src/layer.m src/engram.c src/packfmt/{internal,packfmt,bitplanes}.c src/cache/{slab.m,bitcache.m,budget.c,pressure.m,pressure_policy.c,xtrace.c})
 objects=()
 for src in "${sources[@]}"; do

@@ -2080,6 +2080,12 @@ kernel void moe_stream_split_down(device const uchar *high [[buffer(0)]],
     }
 }
 
+/* Zeroes count4 float4 values: the compute form of a blit fill, for use inside an open compute encoder. */
+kernel void moe_zero_f32x4(device float4 *out [[buffer(0)]], constant uint &count4 [[buffer(1)]],
+                           uint i [[thread_position_in_grid]]) {
+    if (i < count4) out[i] = float4(0.0f);
+}
+
 kernel void moe_stream_scatter_add(device const float *down [[buffer(0)]],
                                    device const float *assign_wt [[buffer(1)]],
                                    device const uint *touched_tok [[buffer(2)]],

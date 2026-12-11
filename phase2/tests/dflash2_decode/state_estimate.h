@@ -13,6 +13,7 @@
 #ifndef M1MOE_STATE_ESTIMATE_H
 #define M1MOE_STATE_ESTIMATE_H
 #import <Foundation/Foundation.h>
+#import "../../../src/kernels/moe_cpu_shared.h"
 #import "../../../src/kernels/dense_experts.h"
 #import "../../../src/kernels/sparse_attn.h"
 #import "../../../src/runtime/decoder.h"
@@ -184,6 +185,9 @@ static inline state_estimate state_estimate_compute(state_model m, state_run r) 
              * rows and the z products of a DeltaNet layer in shared buffers for the CPU. */
             if (r.cpuZ && M >= Q4_DECODER_STREAM_CPU_Z_MIN_TOKENS)
                 state_add(&e, "stream_cpu_z", M * (m.hidden + m.linearValueHeads * m.linearValueDim + m.hcCount) * f);
+            /* The CPU shared expert: its output and sigmoid gate for every row, and the host scratch of one block. */
+            state_add(&e, "stream_cpu_shared_out", M * (m.hidden + 1) * f);
+            state_add(&e, "stream_cpu_shared_scratch", moe_cpu_shared_scratch_floats((q4_u32)m.sharedIntermediate) * f);
             /* Wide attention tiles: the stacked score matrix, whose rows reach the keys up to the end of the last
              * chunk, and the tile's packed queries and outputs. */
             state_add(&e, "dense_attention_scratch",
