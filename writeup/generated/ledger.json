@@ -1248,7 +1248,8 @@
         9.48,
         9.57
       ],
-      "phase3_dense_experts": 7.35
+      "phase3_dense_experts": 7.35,
+      "pipelined_streaming": 5.49
     },
     "ssd_read_gb": {
       "before": 198.7,
@@ -1316,11 +1317,134 @@
         ]
       }
     ],
+    "pipelined_ab": {
+      "commits": {
+        "main": "f6c17ee",
+        "merged": "a4cce38"
+      },
+      "convention": "mean of two repeats",
+      "main_mean_s": 7.68,
+      "merged_mean_s": 5.49,
+      "speedup": 1.4,
+      "main_repeats_s": [
+        7.983,
+        7.383
+      ],
+      "merged_repeats_s": [
+        5.738,
+        5.247
+      ],
+      "splash_long_ledger_ttft_s": 3.65,
+      "merged_vs_splash": 1.5,
+      "per_prompt": [
+        {
+          "prompt": "long_ledger",
+          "tokens": 2693,
+          "ttft_main_s": [
+            7.983,
+            7.383
+          ],
+          "ttft_merged_s": [
+            5.738,
+            5.247
+          ],
+          "demand_read_prefill_gib": [
+            8.83,
+            1.01
+          ],
+          "request_disk_read_gib": [
+            16.86,
+            19.61
+          ]
+        },
+        {
+          "prompt": "long_registry",
+          "tokens": 913,
+          "ttft_main_s": [
+            3.055,
+            2.998
+          ],
+          "ttft_merged_s": [
+            2.408,
+            2.379
+          ],
+          "demand_read_prefill_gib": [
+            7.53,
+            0.95
+          ],
+          "request_disk_read_gib": [
+            14.85,
+            19.69
+          ]
+        },
+        {
+          "prompt": "tool_event",
+          "tokens": 454,
+          "ttft_main_s": [
+            2.48,
+            2.241
+          ],
+          "ttft_merged_s": [
+            2.157,
+            2.142
+          ],
+          "demand_read_prefill_gib": [
+            7.57,
+            7.57
+          ],
+          "request_disk_read_gib": [
+            15.05,
+            15.06
+          ]
+        },
+        {
+          "prompt": "tool_roundtrip",
+          "tokens": 437,
+          "ttft_main_s": [
+            2.454,
+            2.199
+          ],
+          "ttft_merged_s": [
+            2.138,
+            2.075
+          ],
+          "demand_read_prefill_gib": [
+            7.06,
+            7.06
+          ],
+          "request_disk_read_gib": [
+            11.12,
+            11.11
+          ]
+        },
+        {
+          "prompt": "tool_weather",
+          "tokens": 424,
+          "ttft_main_s": [
+            2.497,
+            2.347
+          ],
+          "ttft_merged_s": [
+            2.156,
+            2.147
+          ],
+          "demand_read_prefill_gib": [
+            7.88,
+            7.88
+          ],
+          "request_disk_read_gib": [
+            11.83,
+            11.83
+          ]
+        }
+      ]
+    },
     "provenance": [
       "m4_prefill_dense/summary_p3d.json",
       "m4_prefill_dense/summary.json",
       "m4_prefill_dense/README.md",
-      "docs/BENCHMARKS.md"
+      "docs/BENCHMARKS.md",
+      "phase2/results/prefill-ttft-m4.json"
     ]
   },
   "m1_8gb": {
@@ -1686,7 +1810,7 @@
     }
   ],
   "validation": {
-    "checks_total": 218,
+    "checks_total": 236,
     "checks_failed": 0,
     "checks": [
       {
@@ -2366,6 +2490,96 @@
       },
       {
         "check": "prefill: dense footprint +0.30 GiB",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill A/B receipt: two repeats of each commit",
+        "ok": true,
+        "detail": "['main_r1', 'main_r2', 'merged_r1', 'merged_r2']"
+      },
+      {
+        "check": "prefill A/B receipt: commits are f6c17ee and a4cce38",
+        "ok": true,
+        "detail": "{'main': 'f6c17ee55eb82d361dc86aaba5185d12c8954e21', 'merged': 'a4cce38bff08f7fc11c196b9a4269eede375dd41'}"
+      },
+      {
+        "check": "prefill A/B receipt: 20 prompts per run",
+        "ok": true,
+        "detail": "{'main_r1': 20, 'merged_r1': 20, 'main_r2': 20, 'merged_r2': 20}"
+      },
+      {
+        "check": "prefill A/B receipt: output tokens identical on 20/20 prompts in all four runs",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill A/B receipt long_ledger: tokens in all four runs",
+        "ok": true,
+        "detail": "[2693, 2693, 2693, 2693]"
+      },
+      {
+        "check": "prefill A/B receipt long_ledger: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill A/B receipt long_registry: tokens in all four runs",
+        "ok": true,
+        "detail": "[913, 913, 913, 913]"
+      },
+      {
+        "check": "prefill A/B receipt long_registry: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill A/B receipt tool_event: tokens in all four runs",
+        "ok": true,
+        "detail": "[454, 454, 454, 454]"
+      },
+      {
+        "check": "prefill A/B receipt tool_event: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill A/B receipt tool_roundtrip: tokens in all four runs",
+        "ok": true,
+        "detail": "[437, 437, 437, 437]"
+      },
+      {
+        "check": "prefill A/B receipt tool_roundtrip: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill A/B receipt tool_weather: tokens in all four runs",
+        "ok": true,
+        "detail": "[424, 424, 424, 424]"
+      },
+      {
+        "check": "prefill A/B receipt tool_weather: demand reads agree across repeats",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill A/B receipt: headline means match the per-run records",
+        "ok": true,
+        "detail": "7.683 5.4925"
+      },
+      {
+        "check": "prefill A/B: merged long_ledger mean rounds to 5.49 s",
+        "ok": true,
+        "detail": "5.4925"
+      },
+      {
+        "check": "prefill A/B: main long_ledger mean rounds to 7.68 s",
+        "ok": true,
+        "detail": "7.683"
+      },
+      {
+        "check": "Splash v1.8.0 Q4_K_M 16 GB row is filled (long_ledger TTFT comparison)",
         "ok": true,
         "detail": ""
       },
