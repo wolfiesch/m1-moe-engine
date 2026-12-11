@@ -2263,6 +2263,15 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                         }
 
                         id<MTLBuffer> pleWork = nil;
+                        /* PROFILING ONLY (drop before landing): M1MOE_STREAM_P1_SPLIT commits Phase 1 per stage so
+                         * each stage's GPU time is attributable. It adds command-buffer waits; never time TTFT with it. */
+                        const BOOL p1Split = getenv("M1MOE_STREAM_P1_SPLIT") != NULL;
+                        uint64_t p1Stage[4] = {0};
+#define P1_CUT(stage) if (p1Split) { \
+                            [enc1 endEncoding]; const uint64_t g0 = _profile.gpu_elapsed_ns; \
+                            if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:&chunkError]) { chunkOK = NO; break; } \
+                            p1Stage[stage] += _profile.gpu_elapsed_ns - g0; p1Timing = [self beginEncodeTiming]; \
+                            cb1 = [_queue commandBuffer]; enc1 = [cb1 computeCommandEncoder]; }
                         for (uint32_t s = 0; s < M; s += B) {
                             const uint32_t b = MIN(B, M - s);
                             const hc_tile subTile = {b, hidden, eps};
@@ -2296,6 +2305,7 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                                                whole(preInject), whole(preHCWork))) {
                                 [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 attention HC mix"); break;
                             }
+                            P1_CUT(0)
                             if (model->delta) {
                                 BOOL deltaOK;
                                 if (wide) {
@@ -2336,6 +2346,7 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                                 }
                                 [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             }
+                            P1_CUT(1)
 
                             const hc_slice mlpInSlice = {mlpIn, (NSUInteger)s * hidden * sizeof(float)};
                             const hc_slice mlpInjSlice = {mlpInject, (NSUInteger)s * Q4_HC_STREAMS * sizeof(float)};
@@ -2351,6 +2362,7 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                             if (!mixFn(model->hc, enc1, subTile, &model->mlp_mix, hSlice, mlpInSlice, mlpInjSlice, whole(preHCWork))) {
                                 [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 MLP HC mix"); break;
                             }
+                            P1_CUT(2)
                             if (!moe_encode_router_and_shared_prefill(model->moe, enc1, model->moe_resident,
                                                                       mlpIn, mlpInSlice.offset,
                                                                       preMoEWork, 0,
@@ -2358,7 +2370,9 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                                                                       moeOut, (NSUInteger)s * hidden * sizeof(float), b)) {
                                 [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 router/shared MoE"); break;
                             }
+                            P1_CUT(3)
                         }
+#undef P1_CUT
                         pleWork = nil;
                         if (!chunkOK) break;
                         [enc1 endEncoding];
@@ -2370,6 +2384,10 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                             ++_profile.exact_recovery_layer_steps;
                             _profile.stream_phase1_gpu_ns += _profile.gpu_elapsed_ns - p1GPU;
                             _profile.stream_phase1_host_ns += p2Start - p1Start;
+                            if (p1Split)
+                                fprintf(stderr, "P1STAGE layer=%u kind=%s mix_ns=%llu attn_ns=%llu combine_mlpmix_ns=%llu router_shared_ns=%llu\n",
+                                        layer, model->delta ? "delta" : "sparse", (unsigned long long)p1Stage[0],
+                                        (unsigned long long)p1Stage[1], (unsigned long long)p1Stage[2], (unsigned long long)p1Stage[3]);
                         }
 
                         /* ---------- Phase 2: CPU Route Grouping + Hot-Expert Promotion ---------- */
