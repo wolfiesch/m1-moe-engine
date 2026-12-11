@@ -116,6 +116,24 @@ BOOL hc_encode_mix_from_norm(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, h
                              const hc_mix_weights *weights, hc_slice hidden, hc_slice mixed,
                              hc_slice injection, hc_slice workspace);
 
+/* Dense prefill mix: the same maths as hc_encode_mix, with the three projections as GEMMs over FP32 copies of
+ * the weights. Mixed, injection and every residual are FP32 as before; sums are reassociated by the GEMM. The
+ * caller supplies the GEMM (kept out of this file so kernel-only builds need no MPS):
+ *   y[t][r] = sum_c x[t][c] * w[r][c]   for t < tokens, r < rows, c < cols,
+ * with x rows ldx floats apart, w dense row-major [rows, cols], y rows ldy floats apart. It must end *enc,
+ * encode its work on the command buffer it owns, and leave *enc as a fresh encoder on that command buffer. */
+typedef BOOL (^hc_gemm_block)(id<MTLComputeCommandEncoder> __strong *enc, hc_slice x, NSUInteger ldx,
+                              hc_slice w, hc_slice y, NSUInteger ldy,
+                              NSUInteger tokens, NSUInteger rows, NSUInteger cols);
+/* YES when `weights` (Q4/Q8 down, up and inject, hidden 2048) and the library support the dense mix. */
+BOOL hc_dense_mix_supported(Q4HCMetal *gpu, hc_tile tile, const hc_mix_weights *weights);
+/* Workspace layout: norm [T,4H], gate [T,4H], rank+4 projections [T,rank+4], decoded weights. The norm sits
+ * first so hc_encode_combine_norm can feed norm_ready. */
+NSUInteger hc_dense_mix_workspace_bytes(hc_tile tile, q4_u32 rank);
+BOOL hc_encode_mix_dense(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> __strong *enc, hc_tile tile,
+                         const hc_mix_weights *weights, hc_slice hidden, hc_slice mixed, hc_slice injection,
+                         hc_slice workspace, BOOL norm_ready, hc_gemm_block gemm);
+
 /* Nil weights are an exact bypass returning `hidden` without consuming any
  * PLE inputs or encoding work. Otherwise returns io.hidden_out; nil buffer on
  * invalid inputs. A supplied row index must be less than the rows in weights.

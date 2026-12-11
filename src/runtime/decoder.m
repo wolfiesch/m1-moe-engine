@@ -6,6 +6,7 @@
 #import "../kernels/affine.h"
 #import "../kernels/dense_affine.h"
 #import "../kernels/dense_experts.h"
+#include "p1_dense.inc"
 #include <errno.h>
 #include <stdatomic.h>
 #include <mach/mach.h>
@@ -46,6 +47,9 @@ enum {
     /* Dense attention projections: a chunk shorter than MinTokens does not repay one expansion per layer;
      * the wider sub-tile spreads the per-sub-tile encoder and GEMM dispatches over more tokens. */
     StreamPrefillDenseMinTokens = 64, StreamPrefillDenseSubTile = 256,
+    /* Dense Phase 1 HC mixes run over this many tokens at a time (a multiple of the sub-tile): each mix expands
+     * its three weight matrices to FP32 once per group, so larger groups amortize that expansion. */
+    StreamPrefillDenseMixGroup = 512,
     /* Dense routed experts: below this many routed tokens in a batch, an expert's FP32 expansion and GEMM
      * dispatches cost more than its grouped tiles. */
     StreamPrefillDenseExpertMinTokens = 32,
@@ -495,6 +499,7 @@ typedef struct {
     q4_xtrace *_xtrace; /* borrowed; opt-in expert access trace for exact recovery */
     Q4DenseAffine *_prefillDense; /* nil unless the host opted in */
     Q4DenseExperts *_prefillDenseExperts;
+    Q4P1Gemm *_p1Gemm; /* FP32 GEMMs for the dense Phase 1 mixes; nil with _prefillDense */
     q4_bitcache_key _causalKeys[RouteKeysPerToken];
     BOOL _causalValid;
     id<MTLBuffer> _verdictBuffer, _highPresent;
@@ -1974,6 +1979,7 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 - (void)setPrefillDense:(Q4DenseAffine *)dense experts:(Q4DenseExperts *)experts {
     _prefillDense = dense;
     _prefillDenseExperts = dense ? experts : nil; /* experts run only on chunks that take the dense projections */
+    _p1Gemm = dense ? [[Q4P1Gemm alloc] initWithDevice:_device] : nil;
 }
 - (void)prefetchCommittedRoutes {
     if (!_cache || _options.forceExactSplit || !_trace.committed || !_trace.verdicts) return;
@@ -2190,6 +2196,17 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
 
                 /* Sub-tile Phase 1 scratch (sized to B <= 32, shared across all layers). */
                 const hc_tile maxSubTile = {B, hidden, eps};
+                /* Dense Phase 1 mixes take G tokens at a time (every other stage stays sub-tiled at B). */
+                uint32_t G = B;
+                if (wide && _p1Gemm) {
+                    long want = StreamPrefillDenseMixGroup;
+                    const char *groupEnv = getenv("M1MOE_STREAM_P1_GROUP");
+                    if (groupEnv && atol(groupEnv) > 0) want = atol(groupEnv);
+                    G = (uint32_t)MIN((long)M, (want + B - 1) / B * B);
+                }
+                const hc_tile groupTile = {G, hidden, eps};
+                BOOL layerDense[Q4_DECODER_LAYERS] = {NO};
+                BOOL anyDense = NO;
                 NSUInteger hcScratchBytes = 0;
                 NSUInteger moeScratchBytes = 0;
                 NSUInteger deltaScratchBytes = 0;
@@ -2197,8 +2214,14 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 for (unsigned l = 0; l < _layerCount; ++l) {
                     const q4_layer_model *ml = [_layers modelAtLayer:l];
                     if (!ml) continue;
-                    const NSUInteger hcAttn = hc_mix_workspace_bytes(maxSubTile, ml->attn_mix.rank);
-                    const NSUInteger hcMlp = hc_mix_workspace_bytes(maxSubTile, ml->mlp_mix.rank);
+                    layerDense[l] = wide && _p1Gemm &&
+                        hc_dense_mix_supported(ml->hc, groupTile, &ml->attn_mix) &&
+                        hc_dense_mix_supported(ml->hc, groupTile, &ml->mlp_mix);
+                    anyDense = anyDense || layerDense[l];
+                    const NSUInteger hcAttn = layerDense[l] ? hc_dense_mix_workspace_bytes(groupTile, ml->attn_mix.rank)
+                                                            : hc_mix_workspace_bytes(maxSubTile, ml->attn_mix.rank);
+                    const NSUInteger hcMlp = layerDense[l] ? hc_dense_mix_workspace_bytes(groupTile, ml->mlp_mix.rank)
+                                                           : hc_mix_workspace_bytes(maxSubTile, ml->mlp_mix.rank);
                     if (hcAttn > hcScratchBytes) hcScratchBytes = hcAttn;
                     if (hcMlp > hcScratchBytes) hcScratchBytes = hcMlp;
                     const NSUInteger ms = moe_stream_router_shared_workspace_bytes(ml->moe, B);
@@ -2209,9 +2232,10 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                     }
                     if (ml->sparse && !firstSparse) firstSparse = ml->sparse;
                 }
-                id<MTLBuffer> preMixed = [_device newBufferWithLength:(NSUInteger)B * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
-                id<MTLBuffer> preBlock = [_device newBufferWithLength:(NSUInteger)B * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
-                id<MTLBuffer> preInject = [_device newBufferWithLength:(NSUInteger)B * Q4_HC_STREAMS * sizeof(float) options:MTLResourceStorageModePrivate];
+                const uint32_t pre = anyDense ? G : B;
+                id<MTLBuffer> preMixed = [_device newBufferWithLength:(NSUInteger)pre * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> preBlock = [_device newBufferWithLength:(NSUInteger)pre * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> preInject = [_device newBufferWithLength:(NSUInteger)pre * Q4_HC_STREAMS * sizeof(float) options:MTLResourceStorageModePrivate];
                 id<MTLBuffer> preHCWork = hcScratchBytes ? [_device newBufferWithLength:hcScratchBytes options:MTLResourceStorageModePrivate] : nil;
                 id<MTLBuffer> preMoEWork = moeScratchBytes ? [_device newBufferWithLength:moeScratchBytes options:MTLResourceStorageModePrivate] : nil;
                 id<MTLBuffer> preDeltaWork = deltaScratchBytes ? [_device newBufferWithLength:deltaScratchBytes options:MTLResourceStorageModePrivate] : nil;
@@ -2354,108 +2378,139 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             p1GPU = _profile.gpu_elapsed_ns;
                         }
 #define P1_CUT(stage) if (p1Split) { \
-                            [enc1 endEncoding]; const uint64_t g0 = _profile.gpu_elapsed_ns; \
+                            [enc1 endEncoding]; const uint64_t gpuBefore = _profile.gpu_elapsed_ns; \
                             if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:&chunkError]) { chunkOK = NO; break; } \
-                            p1Stage[stage] += _profile.gpu_elapsed_ns - g0; p1Timing = [self beginEncodeTiming]; \
+                            p1Stage[stage] += _profile.gpu_elapsed_ns - gpuBefore; p1Timing = [self beginEncodeTiming]; \
                             cb1 = [_queue commandBuffer]; enc1 = [cb1 computeCommandEncoder]; }
-                        for (uint32_t s = 0; s < M; s += B) {
-                            const uint32_t b = MIN(B, M - s);
-                            const hc_tile subTile = {b, hidden, eps};
-                            const hc_slice hSlice = {hStream, (NSUInteger)s * hRowBytes};
+                        const BOOL denseMix = layerDense[layer];
+                        const uint32_t GG = denseMix ? G : B;
+                        for (uint32_t g0 = 0; g0 < M; g0 += GG) {
+                            const uint32_t g = MIN(GG, M - g0);
+                            const hc_tile subGroup = {g, hidden, eps};
+                            const hc_slice gSlice = {hStream, (NSUInteger)g0 * hRowBytes};
                             if (model->ple) {
-                                Q4EdgeChunk *pleChunk = [_edges beginChunkWithTokenIDs:chunkIDs + s count:b validMask:NULL
-                                                                          deferredRows:NO error:&chunkError];
-                                if (!pleChunk) { [enc1 endEncoding]; chunkOK = NO; break; }
-                                BOOL pleOK = [_edges markExternalIngressForChunk:pleChunk error:&chunkError] &&
-                                             [self waitForPLE:pleChunk error:&chunkError];
-                                if (pleOK) {
-                                    const NSUInteger pleBytes = [_edges pleWorkspaceBytesForChunk:pleChunk layer:layer];
-                                    if (!pleBytes || (pleWork.length < pleBytes &&
-                                        !(pleWork = [_device newBufferWithLength:pleBytes options:MTLResourceStorageModePrivate]))) {
-                                        pleOK = reject(&chunkError, @"Could not allocate streaming PLE workspace");
+                                for (uint32_t s = g0; s < g0 + g; s += B) {
+                                    const uint32_t b = MIN(B, g0 + g - s);
+                                    const hc_slice hSlice = {hStream, (NSUInteger)s * hRowBytes};
+                                    Q4EdgeChunk *pleChunk = [_edges beginChunkWithTokenIDs:chunkIDs + s count:b validMask:NULL
+                                                                              deferredRows:NO error:&chunkError];
+                                    if (!pleChunk) { [enc1 endEncoding]; chunkOK = NO; break; }
+                                    BOOL pleOK = [_edges markExternalIngressForChunk:pleChunk error:&chunkError] &&
+                                                 [self waitForPLE:pleChunk error:&chunkError];
+                                    if (pleOK) {
+                                        const NSUInteger pleBytes = [_edges pleWorkspaceBytesForChunk:pleChunk layer:layer];
+                                        if (!pleBytes || (pleWork.length < pleBytes &&
+                                            !(pleWork = [_device newBufferWithLength:pleBytes options:MTLResourceStorageModePrivate]))) {
+                                            pleOK = reject(&chunkError, @"Could not allocate streaming PLE workspace");
+                                        }
                                     }
+                                    if (pleOK) {
+                                        pleOK = [_edges encodePLE:enc1 chunk:pleChunk layer:layer hidden:hSlice
+                                                           output:hSlice workspace:whole(pleWork) error:&chunkError];
+                                    }
+                                    if (pleOK) pleOK = [_edges finishChunk:pleChunk success:YES error:&chunkError];
+                                    else [_edges finishChunk:pleChunk success:NO error:NULL];
+                                    if (!pleOK) { [enc1 endEncoding]; chunkOK = NO; break; }
                                 }
-                                if (pleOK) {
-                                    pleOK = [_edges encodePLE:enc1 chunk:pleChunk layer:layer hidden:hSlice
-                                                       output:hSlice workspace:whole(pleWork) error:&chunkError];
-                                }
-                                if (pleOK) pleOK = [_edges finishChunk:pleChunk success:YES error:&chunkError];
-                                else [_edges finishChunk:pleChunk success:NO error:NULL];
-                                if (!pleOK) { [enc1 endEncoding]; chunkOK = NO; break; }
+                                if (!chunkOK) break;
                             }
 
-                            const hc_slice attnRead = captureTap
-                                ? (hc_slice){streamTaps, tapLayerOffset + (NSUInteger)s * hidden * sizeof(float)}
+                            const hc_slice attnGroup = captureTap
+                                ? (hc_slice){streamTaps, tapLayerOffset + (NSUInteger)g0 * hidden * sizeof(float)}
                                 : whole(preMixed);
-                            if (!hc_encode_mix(model->hc, enc1, subTile, &model->attn_mix, hSlice, attnRead,
-                                               whole(preInject), whole(preHCWork))) {
+                            const BOOL attnMixOK = denseMix
+                                ? hc_encode_mix_dense(model->hc, &enc1, subGroup, &model->attn_mix, gSlice, attnGroup,
+                                                      whole(preInject), whole(preHCWork), NO,
+                                                      [_p1Gemm blockForCommandBuffer:cb1])
+                                : hc_encode_mix(model->hc, enc1, subGroup, &model->attn_mix, gSlice, attnGroup,
+                                                whole(preInject), whole(preHCWork));
+                            if (!attnMixOK) {
                                 [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 attention HC mix"); break;
                             }
                             P1_CUT(0)
-                            if (model->delta) {
-                                BOOL deltaOK;
-                                if (wide) {
-                                    [enc1 endEncoding];
-                                    deltaOK = [model->delta encodeWide:cb1 dense:wide weights:model->delta_weights
+                            for (uint32_t s = g0; s < g0 + g; s += B) {
+                                const uint32_t b = MIN(B, g0 + g - s);
+                                const NSUInteger rel = (NSUInteger)(s - g0) * hidden * sizeof(float);
+                                const hc_slice attnRead = {attnGroup.buffer, attnGroup.offset + rel};
+                                if (model->delta) {
+                                    BOOL deltaOK;
+                                    if (wide) {
+                                        [enc1 endEncoding];
+                                        deltaOK = [model->delta encodeWide:cb1 dense:wide weights:model->delta_weights
+                                                                     input:attnRead.buffer inputOffset:attnRead.offset
+                                                                    output:preBlock outputOffset:rel
+                                                                     state:frame.delta_state workspace:preDeltaWork tokens:b];
+                                        enc1 = [cb1 computeCommandEncoder];
+                                    } else {
+                                        deltaOK = [model->delta encode:enc1 weights:model->delta_weights
                                                                  input:attnRead.buffer inputOffset:attnRead.offset
-                                                                output:preBlock outputOffset:0
-                                                                 state:frame.delta_state workspace:preDeltaWork tokens:b];
-                                    enc1 = [cb1 computeCommandEncoder];
+                                                                output:preBlock outputOffset:rel
+                                                                 state:frame.delta_state workspace:preDeltaWork
+                                                             prefixLog:nil prefixOffset:0 tokens:b];
+                                    }
+                                    if (!deltaOK) {
+                                        [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 DeltaNet"); break;
+                                    }
                                 } else {
-                                    deltaOK = [model->delta encode:enc1 weights:model->delta_weights
-                                                             input:attnRead.buffer inputOffset:attnRead.offset
-                                                            output:preBlock outputOffset:0
-                                                             state:frame.delta_state workspace:preDeltaWork
-                                                         prefixLog:nil prefixOffset:0 tokens:b];
-                                }
-                                if (!deltaOK) {
-                                    [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 DeltaNet"); break;
-                                }
-                            } else {
-                                BOOL sparseOK;
-                                if (wide) {
-                                    [enc1 endEncoding];
-                                    sparseOK = q4_sparse_attn_encode_wide(model->sparse, frame.sparse_cache, preSparseScratch, wide,
-                                                                          cb1, chunkCursor + s, b,
-                                                                          attnRead.buffer, attnRead.offset,
-                                                                          preBlock, 0, &chunkError);
-                                    enc1 = [cb1 computeCommandEncoder];
-                                } else {
+                                    BOOL sparseOK;
+                                    if (wide) {
+                                        [enc1 endEncoding];
+                                        sparseOK = q4_sparse_attn_encode_wide(model->sparse, frame.sparse_cache, preSparseScratch, wide,
+                                                                              cb1, chunkCursor + s, b,
+                                                                              attnRead.buffer, attnRead.offset,
+                                                                              preBlock, rel, &chunkError);
+                                        enc1 = [cb1 computeCommandEncoder];
+                                    } else {
+                                        [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                        sparseOK = q4_sparse_attn_encode_with_scratch(model->sparse, frame.sparse_cache, preSparseScratch,
+                                                                                      cb1, enc1, chunkCursor + s, b,
+                                                                                      attnRead.buffer, attnRead.offset,
+                                                                                      preBlock, rel, &chunkError);
+                                    }
+                                    if (!sparseOK) {
+                                        [enc1 endEncoding]; chunkOK = NO; break;
+                                    }
                                     [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                                    sparseOK = q4_sparse_attn_encode_with_scratch(model->sparse, frame.sparse_cache, preSparseScratch,
-                                                                                  cb1, enc1, chunkCursor + s, b,
-                                                                                  attnRead.buffer, attnRead.offset,
-                                                                                  preBlock, 0, &chunkError);
                                 }
-                                if (!sparseOK) {
-                                    [enc1 endEncoding]; chunkOK = NO; break;
-                                }
-                                [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             }
+                            if (!chunkOK) break;
                             P1_CUT(1)
 
-                            const hc_slice mlpInSlice = {mlpIn, (NSUInteger)s * hidden * sizeof(float)};
-                            const hc_slice mlpInjSlice = {mlpInject, (NSUInteger)s * Q4_HC_STREAMS * sizeof(float)};
-                            const BOOL normReady = hc_encode_combine_norm(model->hc, enc1, subTile, hSlice, whole(preBlock),
-                                whole(preInject), hSlice, &model->mlp_mix, whole(preHCWork));
-                            if (!normReady && !hc_encode_combine(model->hc, enc1, subTile, hSlice, whole(preBlock),
-                                                                 whole(preInject), hSlice)) {
+                            const hc_slice mlpInSlice = {mlpIn, (NSUInteger)g0 * hidden * sizeof(float)};
+                            const hc_slice mlpInjSlice = {mlpInject, (NSUInteger)g0 * Q4_HC_STREAMS * sizeof(float)};
+                            const BOOL normReady = hc_encode_combine_norm(model->hc, enc1, subGroup, gSlice, whole(preBlock),
+                                whole(preInject), gSlice, &model->mlp_mix, whole(preHCWork));
+                            if (!normReady && !hc_encode_combine(model->hc, enc1, subGroup, gSlice, whole(preBlock),
+                                                                 whole(preInject), gSlice)) {
                                 [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 attention combine"); break;
                             }
-                            BOOL (*mixFn)(Q4HCMetal *, id<MTLComputeCommandEncoder>, hc_tile, const hc_mix_weights *,
-                                          hc_slice, hc_slice, hc_slice, hc_slice) =
-                                normReady ? hc_encode_mix_from_norm : hc_encode_mix;
-                            if (!mixFn(model->hc, enc1, subTile, &model->mlp_mix, hSlice, mlpInSlice, mlpInjSlice, whole(preHCWork))) {
+                            BOOL mlpMixOK;
+                            if (denseMix) {
+                                mlpMixOK = hc_encode_mix_dense(model->hc, &enc1, subGroup, &model->mlp_mix, gSlice,
+                                                               mlpInSlice, mlpInjSlice, whole(preHCWork), normReady,
+                                                               [_p1Gemm blockForCommandBuffer:cb1]);
+                            } else if (normReady) {
+                                mlpMixOK = hc_encode_mix_from_norm(model->hc, enc1, subGroup, &model->mlp_mix, gSlice,
+                                                                   mlpInSlice, mlpInjSlice, whole(preHCWork));
+                            } else {
+                                mlpMixOK = hc_encode_mix(model->hc, enc1, subGroup, &model->mlp_mix, gSlice,
+                                                         mlpInSlice, mlpInjSlice, whole(preHCWork));
+                            }
+                            if (!mlpMixOK) {
                                 [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 MLP HC mix"); break;
                             }
                             P1_CUT(2)
-                            if (!moe_encode_router_and_shared_prefill(model->moe, enc1, model->moe_resident,
-                                                                      mlpIn, mlpInSlice.offset,
-                                                                      preMoEWork, 0,
-                                                                      topkStream, (NSUInteger)s * sizeof(q4_router_topk),
-                                                                      moeOut, (NSUInteger)s * hidden * sizeof(float), b)) {
-                                [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 router/shared MoE"); break;
+                            for (uint32_t s = g0; s < g0 + g; s += B) {
+                                const uint32_t b = MIN(B, g0 + g - s);
+                                if (!moe_encode_router_and_shared_prefill(model->moe, enc1, model->moe_resident,
+                                                                          mlpIn, (NSUInteger)s * hidden * sizeof(float),
+                                                                          preMoEWork, 0,
+                                                                          topkStream, (NSUInteger)s * sizeof(q4_router_topk),
+                                                                          moeOut, (NSUInteger)s * hidden * sizeof(float), b)) {
+                                    [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 router/shared MoE"); break;
+                                }
                             }
+                            if (!chunkOK) break;
                             P1_CUT(3)
                         }
 #undef P1_CUT

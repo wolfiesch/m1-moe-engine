@@ -118,6 +118,19 @@ kernel void hc_rank_silu(device float *x [[buffer(0)]], constant uint &count [[b
     x[i] = silu(x[i]/float(Q4_HC_STREAMS));
 }
 
+/* Dense prefill: proj is [tokens, rank + 4] from one GEMM over [down; inject] rows. Columns below rank take
+ * the same silu(x/4) as hc_rank_silu in place; the last four become the compact injection 2*sigmoid(x/4). */
+kernel void hc_rank_silu_inject(device float *proj [[buffer(0)]], device float *inject [[buffer(1)]],
+                                constant uint &rank [[buffer(2)]], constant uint &tokens [[buffer(3)]],
+                                uint2 p [[thread_position_in_grid]]) {
+    const uint stride = rank + Q4_HC_STREAMS;
+    if (p.x >= stride || p.y >= tokens) return;
+    const ulong i = ulong(p.y)*stride + p.x;
+    const float v = proj[i]/float(Q4_HC_STREAMS);
+    if (p.x < rank) proj[i] = silu(v);
+    else inject[ulong(p.y)*Q4_HC_STREAMS + (p.x - rank)] = 2.0f*sigmoid(v);
+}
+
 kernel void hc_mix_out(device const float *x [[buffer(0)]], device const float *gate [[buffer(1)]],
                        device float *mixed [[buffer(2)]], device float *inject [[buffer(3)]],
                        constant hc_tile &tile [[buffer(4)]], constant uint &has_inject [[buffer(5)]],
