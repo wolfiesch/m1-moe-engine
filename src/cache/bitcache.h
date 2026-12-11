@@ -166,7 +166,8 @@ int q4_bitcache_seal_enqueued(q4_bitcache_command *command);
  * reads for the rest of keys[0..count-1], without waiting on IO, and without ever costing a demand request a
  * slot: it takes only free slots and idle slots already marked cold (demoted after use), never evicts a hot slot,
  * never waits, and starts nothing unless all its misses fit with `reserve` free or evictable slots still left
- * over for demand requests. Otherwise it returns EAGAIN with no pins left behind. A read-ahead earns no use
+ * over for demand requests and a quarter of the command records are idle (a released read-ahead keeps its
+ * record until its reads finish). Otherwise it returns EAGAIN with no pins left behind. A read-ahead earns no use
  * credit and does not refresh the recency of resident keys: a key's first demand request after the fill is still
  * its admission, and a demand request that arrives while a fill is queued moves it to the urgent lane. A
  * read-ahead fill that fails is not a cache error: it is dropped when released, and a demand request for the

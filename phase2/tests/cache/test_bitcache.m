@@ -488,6 +488,27 @@ static void ahead_capacity_test(const char *base, const char *split, id<MTLDevic
     q4_bitcache_release_ahead(cmd, ab, (const bool[]){true, true}, 2);
     assert(!q4_bitcache_destroy(cache));
 
+    /* Command records are kept for demand too: with the cache's other record in use, a read-ahead starts
+     * nothing, however many slots are free. */
+    cache = make_whole(base, split, dev, 4, false, false);
+    q4_bitcache_command *other;
+    assert(!q4_bitcache_begin(cache, &other) && !q4_bitcache_begin(cache, &cmd));
+    assert(q4_bitcache_enqueue_ahead(cmd, &a, 1, 0) == EAGAIN && !q4_bitcache_get_stats(cmd).queued);
+    q4_bitcache_release(other);
+    assert(!q4_bitcache_enqueue_ahead(cmd, &a, 1, 0) && q4_bitcache_get_stats(cmd).queued == 1);
+    q4_bitcache_release_ahead(cmd, &a, (const bool[]){true}, 1);
+    assert(!q4_bitcache_destroy(cache));
+
+    /* A key the sidecar does not hold fails the read-ahead before any read starts: no slot is left loading. */
+    cache = make_whole(base, split, dev, 2, false, false);
+    const q4_bitcache_key a_absent[] = {a, {0, 22}};
+    assert(!q4_bitcache_begin(cache, &cmd));
+    const int absent = q4_bitcache_enqueue_ahead(cmd, a_absent, 2, 0);
+    assert(absent && absent != EAGAIN && !q4_bitcache_get_stats(cmd).queued);
+    q4_bitcache_release(cmd);
+    assert(demand(cache, cd, 2, NULL) == 2);
+    assert(!q4_bitcache_destroy(cache));
+
     /* A cache filled by earlier requests has no cold slot. Cooling the idle residents lets a read-ahead replace
      * them oldest first, and one a demand request has used since stays hot. */
     cache = make_whole(base, split, dev, 2, false, false);

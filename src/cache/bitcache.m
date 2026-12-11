@@ -426,15 +426,20 @@ id<MTLBuffer> q4_bitcache_ready_buffer(q4_bitcache_command *cmd) {
     return cmd && cmd->held && cmd->frozen ? (__bridge id<MTLBuffer>)cmd->buffer : nil;
 }
 
+/* A released command keeps its record until the reads it queued have finished. Pool locks held. */
+static bool record_idle_locked(const q4_bitcache *cache, const q4_bitcache_command *cmd) {
+    if (cmd->held || cmd->running) return false;
+    for (unsigned p = 0; p < cache->pool_count; ++p) if (cmd->io[p].pending) return false;
+    return true;
+}
+
 int q4_bitcache_begin(q4_bitcache *cache, q4_bitcache_command **out) {
     if (!cache || !out) return EINVAL;
     *out = NULL;
     lock_all_pools(cache);
     for (unsigned i = 0; i < cache->commands; ++i) {
         q4_bitcache_command *cmd = &cache->records[i];
-        bool io_busy = false;
-        for (unsigned p = 0; p < cache->pool_count; ++p) io_busy |= cmd->io[p].pending != 0;
-        if (cmd->held || cmd->running || io_busy) continue;
+        if (!record_idle_locked(cache, cmd)) continue;
         memset(cmd->io, 0, sizeof cmd->io);
         cmd->stats = (q4_bitcache_stats){0};
         cmd->prepared = NULL;
@@ -884,9 +889,11 @@ int q4_bitcache_freeze_exact(q4_bitcache_command *cmd, const q4_bitcache_key *ke
 }
 
 /* Demand requests (exact) take whatever slot they need, evicting by the cache's own policy. A read-ahead must
- * never cost a demand request a slot: it pins what is resident, then starts only if, in every pool it asks,
- * its misses fit in free or cold idle slots with `reserve` more slots still left for demand, and otherwise
- * starts nothing (EAGAIN, no pins left behind). Its reads queue behind demand reads. */
+ * never cost a demand request a slot or a command record: it pins what is resident, then starts only if, in
+ * every pool it asks, its misses fit in free or cold idle slots with `reserve` more slots still left for demand,
+ * and a quarter of the records are idle (a released read-ahead holds its record until its reads finish, so
+ * slow background reads could otherwise use them all). Otherwise it starts nothing (EAGAIN, no pins left
+ * behind). Its reads queue behind demand reads. */
 static int enqueue_common(q4_bitcache_command *cmd, const q4_bitcache_key *keys,
                           const bool *promote, size_t count, bool demand, size_t reserve) {
     if (!cmd || !cmd->held || cmd->frozen || cmd->enqueued || !keys || !count) return EINVAL;
@@ -902,17 +909,24 @@ static int enqueue_common(q4_bitcache_command *cmd, const q4_bitcache_key *keys,
             const uint32_t counted = NONE - 1;
             size_t missing[BITCACHE_MAX_POOLS] = {0};
             bool asked[BITCACHE_MAX_POOLS] = {false};
-            for (size_t i = 0; i < count; ++i) {
+            /* Every miss must resolve before any read is queued: a refused read-ahead starts nothing. */
+            for (size_t i = 0; i < count && !err; ++i) {
                 const unsigned p = layer_pool_idx(cache, keys[i].layer);
                 uint32_t *entry = &cmd->table[key_at(cache, keys[i])];
                 asked[p] = true;
-                if (*entry == NONE) { *entry = counted; ++missing[p]; }
+                if (*entry != NONE) continue;
+                struct slab_source source, hi_source;
+                err = resolve_sources(cache, keys[i], &source, &hi_source);
+                if (!err) { *entry = counted; ++missing[p]; }
             }
             for (size_t i = 0; i < count; ++i) {
                 uint32_t *entry = &cmd->table[key_at(cache, keys[i])];
                 if (*entry == counted) *entry = NONE;
             }
-            bool fits = true;
+            if (err) break;
+            unsigned idle = 0;
+            for (unsigned i = 0; i < cache->commands; ++i) idle += record_idle_locked(cache, &cache->records[i]);
+            bool fits = (size_t)idle * 4 >= cache->commands;
             for (unsigned p = 0; fits && p < cache->pool_count; ++p)
                 fits = !asked[p] || slab_spec_fits_locked(cache->slabs[p], missing[p], reserve);
             if (!fits) {
