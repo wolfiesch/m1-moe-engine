@@ -1,6 +1,6 @@
 {
   "outcome": "failed",
   "cell": "**Not run**",
-  "reason": "Not run after the `12 GB` `Q4_K_M` host panic",
+  "reason": "Not run after the `12 GB` `Q4_K_M` attempts produced no stable run",
   "receipt": "out_splash_v180_nvme/cap12g_q4km_sweep_auto_host_panic.json"
 }

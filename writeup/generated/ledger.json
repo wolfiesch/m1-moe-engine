@@ -17,10 +17,82 @@
   "cap_16gb": {
     "rows": [
       {
+        "id": "ours_a4cce38_spec_9216",
+        "cap": "16GB",
+        "engine": "ours",
+        "label": "Wolf Inference `a4cce38` (`spec @ 9216`, thin margin)",
+        "decode_tok_s": {
+          "median": 27.08,
+          "min": 26.86,
+          "max": 27.78
+        },
+        "e2e_tok_s": {
+          "median": 20.11,
+          "min": 19.8,
+          "max": 20.49
+        },
+        "long_ledger_ttft_s": 6.7,
+        "long_ledger_ttft_repeats_s": [
+          6.7,
+          6.5,
+          8.0
+        ],
+        "long_ledger_prompt_tok_s": 401,
+        "peak_wired_mib": 21061,
+        "min_avail_mib": 622,
+        "swap_delta_mib": 143,
+        "p2_s": 116.4,
+        "repeats": "3, clean",
+        "kl": 0.03702884570418368,
+        "kl_ci95": [
+          0.02287,
+          0.05368
+        ],
+        "top1": 0.9531128928737751,
+        "kl_source": "m5_oq4e_mtp_kl_2442.json",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
+        "id": "ours_a4cce38_plain_9216",
+        "cap": "16GB",
+        "engine": "ours",
+        "label": "Wolf Inference `a4cce38` (`plain @ 9216`, thin margin)",
+        "decode_tok_s": {
+          "median": 24.02,
+          "min": 23.59,
+          "max": 24.56
+        },
+        "e2e_tok_s": {
+          "median": 18.76,
+          "min": 18.51,
+          "max": 19.43
+        },
+        "long_ledger_ttft_s": 5.3,
+        "long_ledger_ttft_repeats_s": [
+          5.3,
+          5.2,
+          5.4
+        ],
+        "long_ledger_prompt_tok_s": 512,
+        "peak_wired_mib": 20993,
+        "min_avail_mib": 602,
+        "swap_delta_mib": 231,
+        "p2_s": 70.0,
+        "repeats": "3, clean",
+        "kl": 0.03702884570418368,
+        "kl_ci95": [
+          0.02287,
+          0.05368
+        ],
+        "top1": 0.9531128928737751,
+        "kl_source": "m5_oq4e_mtp_kl_2442.json",
+        "row_source": "docs/BENCHMARKS.md"
+      },
+      {
         "id": "ours_move1_10240",
         "cap": "16GB",
         "engine": "ours",
-        "label": "Wolf Inference Move 1 (`plain @ 10240`)",
+        "label": "Wolf Inference Move 1 (`88213a9`, `plain @ 10240`)",
         "decode_tok_s": {
           "median": 25.93,
           "min": 25.9,
@@ -32,6 +104,7 @@
           "max": 18.63
         },
         "long_ledger_ttft_s": 11.4,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 236,
         "peak_wired_mib": 20798,
         "min_avail_mib": 1006,
@@ -51,7 +124,7 @@
         "id": "ours_move1_9216",
         "cap": "16GB",
         "engine": "ours",
-        "label": "Wolf Inference Move 1 (`plain @ 9216`, high margin)",
+        "label": "Wolf Inference Move 1 (`88213a9`, `plain @ 9216`, high margin)",
         "decode_tok_s": {
           "median": 23.8,
           "min": 22.64,
@@ -63,6 +136,7 @@
           "max": null
         },
         "long_ledger_ttft_s": 11.3,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 239,
         "peak_wired_mib": 19806,
         "min_avail_mib": 1565,
@@ -94,6 +168,7 @@
           "max": 6.78
         },
         "long_ledger_ttft_s": 132.8,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 20,
         "peak_wired_mib": 20765,
         "min_avail_mib": 1004,
@@ -125,6 +200,7 @@
           "max": null
         },
         "long_ledger_ttft_s": 9.76,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 276,
         "peak_wired_mib": 19738,
         "min_avail_mib": 1334,
@@ -156,6 +232,7 @@
           "max": 12.72
         },
         "long_ledger_ttft_s": 9.58,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 281,
         "peak_wired_mib": 19964,
         "min_avail_mib": 1338,
@@ -187,6 +264,7 @@
           "max": 5.87
         },
         "long_ledger_ttft_s": 40.78,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 66,
         "peak_wired_mib": 20944,
         "min_avail_mib": 780,
@@ -218,6 +296,7 @@
           "max": null
         },
         "long_ledger_ttft_s": 111.47,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": null,
         "peak_wired_mib": 16509,
         "min_avail_mib": 1566,
@@ -249,6 +328,7 @@
           "max": null
         },
         "long_ledger_ttft_s": 95.32,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": null,
         "peak_wired_mib": 16169,
         "min_avail_mib": 2093,
@@ -280,6 +360,7 @@
           "max": null
         },
         "long_ledger_ttft_s": 72.29,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": null,
         "peak_wired_mib": 18168,
         "min_avail_mib": 1258,
@@ -311,6 +392,7 @@
           "max": null
         },
         "long_ledger_ttft_s": 64.17,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": null,
         "peak_wired_mib": 17810,
         "min_avail_mib": 1372,
@@ -342,6 +424,7 @@
           "max": 7.88
         },
         "long_ledger_ttft_s": 49.12,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 55,
         "peak_wired_mib": 19450,
         "min_avail_mib": 902,
@@ -373,6 +456,7 @@
           "max": 15.11
         },
         "long_ledger_ttft_s": 31.41,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 84,
         "peak_wired_mib": 20504,
         "min_avail_mib": 688,
@@ -404,6 +488,7 @@
           "max": 17.8
         },
         "long_ledger_ttft_s": 3.65,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 737,
         "peak_wired_mib": 19776,
         "min_avail_mib": 1602,
@@ -435,6 +520,7 @@
           "max": 1.39
         },
         "long_ledger_ttft_s": 197.67,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 14,
         "peak_wired_mib": 15639,
         "min_avail_mib": 1971,
@@ -463,6 +549,7 @@
           "max": 2.31
         },
         "long_ledger_ttft_s": 197.25,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 14,
         "peak_wired_mib": 14855,
         "min_avail_mib": 2410,
@@ -520,24 +607,39 @@
     ],
     "frontier": {
       "point_estimate": {
-        "ours_move1_10240": [],
+        "ours_a4cce38_spec_9216": [],
+        "ours_a4cce38_plain_9216": [
+          "ours_a4cce38_spec_9216"
+        ],
+        "ours_move1_10240": [
+          "ours_a4cce38_spec_9216"
+        ],
         "ours_move1_9216": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240"
         ],
         "ours_baseline": [
+          "ours_a4cce38_spec_9216",
           "ours_move1_10240"
         ],
         "omlx_oq4e": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "splash_v180_q4km_16gb"
         ],
         "omlx_oq3e": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "splash_v180_q4km_16gb"
         ],
         "mlxvlm_oq3e": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
@@ -547,6 +649,8 @@
           "splash_v180_q4km_16gb"
         ],
         "llama_iq3xxs": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
@@ -554,6 +658,8 @@
           "splash_v180_q4km_16gb"
         ],
         "llama_q2kxl": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
@@ -561,6 +667,8 @@
           "splash_v180_q4km_16gb"
         ],
         "llama_iq2m": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
@@ -568,11 +676,15 @@
           "splash_v180_q4km_16gb"
         ],
         "llama_iq2s": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "splash_v180_q4km_16gb"
         ],
         "llama_iq2xs": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "omlx_oq3e",
@@ -590,22 +702,35 @@
         ]
       },
       "sensitivity_oq4e_kl_0p03357": {
-        "ours_move1_10240": [],
+        "ours_a4cce38_spec_9216": [],
+        "ours_a4cce38_plain_9216": [
+          "ours_a4cce38_spec_9216"
+        ],
+        "ours_move1_10240": [
+          "ours_a4cce38_spec_9216"
+        ],
         "ours_move1_9216": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240"
         ],
         "ours_baseline": [
+          "ours_a4cce38_spec_9216",
           "ours_move1_10240"
         ],
         "omlx_oq4e": [
           "splash_v180_q4km_16gb"
         ],
         "omlx_oq3e": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "splash_v180_q4km_16gb"
         ],
         "mlxvlm_oq3e": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
@@ -615,6 +740,8 @@
           "splash_v180_q4km_16gb"
         ],
         "llama_iq3xxs": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
@@ -622,6 +749,8 @@
           "splash_v180_q4km_16gb"
         ],
         "llama_q2kxl": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
@@ -629,6 +758,8 @@
           "splash_v180_q4km_16gb"
         ],
         "llama_iq2m": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
@@ -636,11 +767,15 @@
           "splash_v180_q4km_16gb"
         ],
         "llama_iq2s": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "splash_v180_q4km_16gb"
         ],
         "llama_iq2xs": [
+          "ours_a4cce38_spec_9216",
+          "ours_a4cce38_plain_9216",
           "ours_move1_10240",
           "ours_move1_9216",
           "omlx_oq3e",
@@ -679,6 +814,7 @@
           "max": null
         },
         "long_ledger_ttft_s": 11.34,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 238,
         "peak_wired_mib": 19805,
         "min_avail_mib": 1422,
@@ -710,6 +846,7 @@
           "max": null
         },
         "long_ledger_ttft_s": 12.37,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 218,
         "peak_wired_mib": 20668,
         "min_avail_mib": 785,
@@ -741,6 +878,7 @@
           "max": null
         },
         "long_ledger_ttft_s": 182.28,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": null,
         "peak_wired_mib": 15896,
         "min_avail_mib": 1681,
@@ -772,6 +910,7 @@
           "max": null
         },
         "long_ledger_ttft_s": 126.38,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": null,
         "peak_wired_mib": 15785,
         "min_avail_mib": 1724,
@@ -803,6 +942,7 @@
           "max": null
         },
         "long_ledger_ttft_s": 126.4,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": null,
         "peak_wired_mib": 15802,
         "min_avail_mib": 1713,
@@ -834,6 +974,7 @@
           "max": null
         },
         "long_ledger_ttft_s": 196.38,
+        "long_ledger_ttft_repeats_s": null,
         "long_ledger_prompt_tok_s": 14,
         "peak_wired_mib": 20878,
         "min_avail_mib": 564,
@@ -1249,7 +1390,8 @@
         9.57
       ],
       "phase3_dense_experts": 7.35,
-      "pipelined_streaming": 5.49
+      "pipelined_streaming": 5.49,
+      "a4cce38_plain_9216_default_path_median": 5.3
     },
     "ssd_read_gb": {
       "before": 198.7,
@@ -1704,18 +1846,46 @@
     "16gb_iq2xxs_decode_over_ours": 1.12,
     "16gb_move1_vs_oq4e_ttft_gap_s": 1.64,
     "m1_8gb_footprint_gib_4gib_cache": 3.4,
-    "16gb_vs_splash_v180_q4km_16gb_decode": 1.12,
-    "16gb_vs_splash_v180_q4km_16gb_e2e": 1.04,
-    "16gb_splash_v180_q4km_16gb_ttft_over_ours": 0.32,
-    "16gb_splash_v180_q4km_16gb_kl_gap_to_ours": 0.00359,
-    "16gb_vs_llamacpp_q4km_moecache_16gb_decode": 12.23,
-    "16gb_vs_llamacpp_q4km_moecache_16gb_e2e": 14.19,
-    "16gb_llamacpp_q4km_moecache_16gb_ttft_over_ours": 17.34,
-    "16gb_llamacpp_q4km_moecache_16gb_kl_gap_to_ours": 0.00027,
-    "16gb_vs_llamacpp_q4km_norepack_16gb_decode": 4.92,
-    "16gb_vs_llamacpp_q4km_norepack_16gb_e2e": 8.24,
-    "16gb_llamacpp_q4km_norepack_16gb_ttft_over_ours": 17.3,
-    "16gb_llamacpp_q4km_norepack_16gb_kl_gap_to_ours": 0.00027,
+    "16gb_a4cce38_spec_vs_oq4e_decode": 2.01,
+    "16gb_a4cce38_spec_vs_oq4e_e2e": 1.97,
+    "16gb_a4cce38_spec_vs_oq3e_decode": 1.6,
+    "16gb_a4cce38_spec_vs_oq3e_e2e": 1.64,
+    "16gb_a4cce38_spec_vs_mlxvlm_decode": 3.37,
+    "16gb_a4cce38_spec_vs_mlxvlm_e2e": 3.47,
+    "16gb_a4cce38_spec_vs_iq2xxs_decode": 0.93,
+    "16gb_a4cce38_spec_vs_iq2xxs_e2e": 1.47,
+    "16gb_a4cce38_iq2xxs_decode_over_spec": 1.08,
+    "16gb_a4cce38_iq2xxs_e2e_over_spec": 0.68,
+    "16gb_a4cce38_spec_vs_plain_decode": 1.13,
+    "16gb_a4cce38_spec_vs_plain_e2e": 1.07,
+    "16gb_a4cce38_plain_ttft_gain_vs_move1_9216": 2.13,
+    "prefill_baseline_to_a4cce38_plain_9216": 25.1,
+    "16gb_a4cce38_spec_9216_vs_splash_v180_q4km_16gb_decode": 1.17,
+    "16gb_a4cce38_spec_9216_vs_splash_v180_q4km_16gb_e2e": 1.14,
+    "16gb_a4cce38_spec_9216_splash_v180_q4km_16gb_ttft_over_ours": 0.54,
+    "16gb_a4cce38_spec_9216_splash_v180_q4km_16gb_kl_gap_to_ours": 0.00359,
+    "16gb_a4cce38_spec_9216_vs_llamacpp_q4km_moecache_16gb_decode": 12.77,
+    "16gb_a4cce38_spec_9216_vs_llamacpp_q4km_moecache_16gb_e2e": 15.47,
+    "16gb_a4cce38_spec_9216_llamacpp_q4km_moecache_16gb_ttft_over_ours": 29.5,
+    "16gb_a4cce38_spec_9216_llamacpp_q4km_moecache_16gb_kl_gap_to_ours": 0.00027,
+    "16gb_a4cce38_spec_9216_vs_llamacpp_q4km_norepack_16gb_decode": 5.14,
+    "16gb_a4cce38_spec_9216_vs_llamacpp_q4km_norepack_16gb_e2e": 8.98,
+    "16gb_a4cce38_spec_9216_llamacpp_q4km_norepack_16gb_ttft_over_ours": 29.44,
+    "16gb_a4cce38_spec_9216_llamacpp_q4km_norepack_16gb_kl_gap_to_ours": 0.00027,
+    "16gb_a4cce38_spec_ttft_over_splash": 1.84,
+    "16gb_a4cce38_plain_ttft_over_splash": 1.45,
+    "16gb_move1_10240_vs_splash_v180_q4km_16gb_decode": 1.12,
+    "16gb_move1_10240_vs_splash_v180_q4km_16gb_e2e": 1.04,
+    "16gb_move1_10240_splash_v180_q4km_16gb_ttft_over_ours": 0.32,
+    "16gb_move1_10240_splash_v180_q4km_16gb_kl_gap_to_ours": 0.00359,
+    "16gb_move1_10240_vs_llamacpp_q4km_moecache_16gb_decode": 12.23,
+    "16gb_move1_10240_vs_llamacpp_q4km_moecache_16gb_e2e": 14.19,
+    "16gb_move1_10240_llamacpp_q4km_moecache_16gb_ttft_over_ours": 17.34,
+    "16gb_move1_10240_llamacpp_q4km_moecache_16gb_kl_gap_to_ours": 0.00027,
+    "16gb_move1_10240_vs_llamacpp_q4km_norepack_16gb_decode": 4.92,
+    "16gb_move1_10240_vs_llamacpp_q4km_norepack_16gb_e2e": 8.24,
+    "16gb_move1_10240_llamacpp_q4km_norepack_16gb_ttft_over_ours": 17.3,
+    "16gb_move1_10240_llamacpp_q4km_norepack_16gb_kl_gap_to_ours": 0.00027,
     "12gb_vs_llamacpp_q4km_moecache_12gb_decode": 7.52,
     "12gb_vs_llamacpp_q4km_moecache_12gb_e2e": 8.79,
     "12gb_llamacpp_q4km_moecache_12gb_ttft_over_ours": 17.32,
@@ -1810,7 +1980,7 @@
     }
   ],
   "validation": {
-    "checks_total": 236,
+    "checks_total": 268,
     "checks_failed": 0,
     "checks": [
       {
@@ -1982,6 +2152,36 @@
         "check": "llama.cpp UD-IQ2_XXS clean receipt: repeat decode inside table range [27.39, 30.27]",
         "ok": true,
         "detail": "30.274"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: ours_a4cce38_spec_9216",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: ours_a4cce38_spec_9216",
+        "ok": true,
+        "detail": "6.7s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: ours_a4cce38_spec_9216",
+        "ok": true,
+        "detail": "0.03702884570418368"
+      },
+      {
+        "check": "BENCHMARKS.md matches transcribed row: ours_a4cce38_plain_9216",
+        "ok": true,
+        "detail": "not found in row: []"
+      },
+      {
+        "check": "BENCHMARKS.md TTFT matches: ours_a4cce38_plain_9216",
+        "ok": true,
+        "detail": "5.3s"
+      },
+      {
+        "check": "BENCHMARKS.md KL matches: ours_a4cce38_plain_9216",
+        "ok": true,
+        "detail": "0.03702884570418368"
       },
       {
         "check": "BENCHMARKS.md matches transcribed row: ours_move1_10240",
@@ -2294,6 +2494,116 @@
         "detail": ""
       },
       {
+        "check": "derived ratio 16gb_a4cce38_spec_vs_oq4e_decode matches the hand-computed figure",
+        "ok": true,
+        "detail": "2.01 vs 2.01"
+      },
+      {
+        "check": "derived ratio 16gb_a4cce38_spec_vs_oq4e_e2e matches the hand-computed figure",
+        "ok": true,
+        "detail": "1.97 vs 1.97"
+      },
+      {
+        "check": "derived ratio 16gb_a4cce38_spec_vs_oq3e_decode matches the hand-computed figure",
+        "ok": true,
+        "detail": "1.6 vs 1.6"
+      },
+      {
+        "check": "derived ratio 16gb_a4cce38_spec_vs_oq3e_e2e matches the hand-computed figure",
+        "ok": true,
+        "detail": "1.64 vs 1.64"
+      },
+      {
+        "check": "derived ratio 16gb_a4cce38_spec_vs_mlxvlm_decode matches the hand-computed figure",
+        "ok": true,
+        "detail": "3.37 vs 3.37"
+      },
+      {
+        "check": "derived ratio 16gb_a4cce38_spec_vs_mlxvlm_e2e matches the hand-computed figure",
+        "ok": true,
+        "detail": "3.47 vs 3.47"
+      },
+      {
+        "check": "derived ratio 16gb_a4cce38_spec_vs_iq2xxs_decode matches the hand-computed figure",
+        "ok": true,
+        "detail": "0.93 vs 0.93"
+      },
+      {
+        "check": "derived ratio 16gb_a4cce38_spec_vs_iq2xxs_e2e matches the hand-computed figure",
+        "ok": true,
+        "detail": "1.47 vs 1.47"
+      },
+      {
+        "check": "derived ratio 16gb_a4cce38_iq2xxs_decode_over_spec matches the hand-computed figure",
+        "ok": true,
+        "detail": "1.08 vs 1.08"
+      },
+      {
+        "check": "derived ratio 16gb_a4cce38_iq2xxs_e2e_over_spec matches the hand-computed figure",
+        "ok": true,
+        "detail": "0.68 vs 0.68"
+      },
+      {
+        "check": "derived ratio 16gb_a4cce38_spec_vs_plain_decode matches the hand-computed figure",
+        "ok": true,
+        "detail": "1.13 vs 1.13"
+      },
+      {
+        "check": "derived ratio 16gb_a4cce38_spec_vs_plain_e2e matches the hand-computed figure",
+        "ok": true,
+        "detail": "1.07 vs 1.07"
+      },
+      {
+        "check": "derived ratio 16gb_a4cce38_plain_ttft_gain_vs_move1_9216 matches the hand-computed figure",
+        "ok": true,
+        "detail": "2.13 vs 2.13"
+      },
+      {
+        "check": "derived ratio prefill_baseline_to_a4cce38_plain_9216 matches the hand-computed figure",
+        "ok": true,
+        "detail": "25.1 vs 25.1"
+      },
+      {
+        "check": "ours_a4cce38_spec_9216: decode median [min, max] recomputes from three repeats",
+        "ok": true,
+        "detail": "(26.86, 27.78, 27.08)"
+      },
+      {
+        "check": "ours_a4cce38_spec_9216: e2e median [min, max] recomputes from three repeats",
+        "ok": true,
+        "detail": "(19.8, 20.49, 20.11)"
+      },
+      {
+        "check": "ours_a4cce38_spec_9216: long_ledger TTFT median and prompt tok/s median recompute",
+        "ok": true,
+        "detail": "(6.7, 6.5, 8.0)"
+      },
+      {
+        "check": "ours_a4cce38_spec_9216: memory columns are worst of three",
+        "ok": true,
+        "detail": "{'dec': (26.86, 27.78, 27.08), 'e2e': (19.8, 20.49, 20.11), 'ttft': (6.7, 6.5, 8.0), 'ptps': (400.6, 416.2, 338.1), 'wired': (21061, 20999, 20975), 'avail': (622, 710, 730), 'swap': (143, 0, 0), 'p2': (116.4, 16.6, 6.6)}"
+      },
+      {
+        "check": "ours_a4cce38_plain_9216: decode median [min, max] recomputes from three repeats",
+        "ok": true,
+        "detail": "(24.56, 24.02, 23.59)"
+      },
+      {
+        "check": "ours_a4cce38_plain_9216: e2e median [min, max] recomputes from three repeats",
+        "ok": true,
+        "detail": "(19.43, 18.76, 18.51)"
+      },
+      {
+        "check": "ours_a4cce38_plain_9216: long_ledger TTFT median and prompt tok/s median recompute",
+        "ok": true,
+        "detail": "(5.3, 5.2, 5.4)"
+      },
+      {
+        "check": "ours_a4cce38_plain_9216: memory columns are worst of three",
+        "ok": true,
+        "detail": "{'dec': (24.56, 24.02, 23.59), 'e2e': (19.43, 18.76, 18.51), 'ttft': (5.3, 5.2, 5.4), 'ptps': (512.2, 514.2, 496.6), 'wired': (20974, 20968, 20993), 'avail': (657, 693, 602), 'swap': (0, 0, 231), 'p2': (17.4, 3.0, 70.0)}"
+      },
+      {
         "check": "derived ratio 16gb_vs_oq4e_decode matches the documented ledger figure",
         "ok": true,
         "detail": "1.92 vs 1.92"
@@ -2344,12 +2654,22 @@
         "detail": "2.67 vs 2.67"
       },
       {
-        "check": "16 GB sealed rows: Move 1 @ 10240 is non-dominated",
+        "check": "16 GB sealed rows: a4cce38 spec @ 9216 is non-dominated",
         "ok": true,
         "detail": ""
       },
       {
-        "check": "16 GB sealed rows: Move 1 @ 10240 dominates oQ4e at the sealed KL",
+        "check": "16 GB sealed rows: a4cce38 spec @ 9216 dominates oQ4e at the sealed KL",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "16 GB sealed rows: Move 1 @ 10240 still dominates oQ4e at the sealed KL",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "16 GB sealed rows: a4cce38 spec @ 9216 dominates a4cce38 plain @ 9216 and both Move 1 rows",
         "ok": true,
         "detail": ""
       },
@@ -2359,12 +2679,17 @@
         "detail": ""
       },
       {
-        "check": "16 GB sealed rows: frontier is Move 1 @ 10240 and UD-IQ2_XXS only",
+        "check": "16 GB sealed rows: frontier is a4cce38 spec @ 9216 and UD-IQ2_XXS only",
         "ok": true,
         "detail": ""
       },
       {
         "check": "12 GB sealed rows: frontier is Move 1 plain @ 5120 only",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "16 GB sealed rows plus the Splash Q4_K_M row: frontier is a4cce38 spec @ 9216, UD-IQ2_XXS, Splash Q4_K_M",
         "ok": true,
         "detail": ""
       },
@@ -2955,6 +3280,11 @@
       },
       {
         "check": "M5 host is a 64 GiB machine",
+        "ok": true,
+        "detail": ""
+      },
+      {
+        "check": "prefill: a4cce38 plain @ 9216 default-path TTFT row is the 3-repeat median",
         "ok": true,
         "detail": ""
       },
