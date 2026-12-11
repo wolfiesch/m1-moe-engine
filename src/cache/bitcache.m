@@ -426,15 +426,20 @@ id<MTLBuffer> q4_bitcache_ready_buffer(q4_bitcache_command *cmd) {
     return cmd && cmd->held && cmd->frozen ? (__bridge id<MTLBuffer>)cmd->buffer : nil;
 }
 
+/* A released command keeps its record until the reads it queued have finished. Pool locks held. */
+static bool record_idle_locked(const q4_bitcache *cache, const q4_bitcache_command *cmd) {
+    if (cmd->held || cmd->running) return false;
+    for (unsigned p = 0; p < cache->pool_count; ++p) if (cmd->io[p].pending) return false;
+    return true;
+}
+
 int q4_bitcache_begin(q4_bitcache *cache, q4_bitcache_command **out) {
     if (!cache || !out) return EINVAL;
     *out = NULL;
     lock_all_pools(cache);
     for (unsigned i = 0; i < cache->commands; ++i) {
         q4_bitcache_command *cmd = &cache->records[i];
-        bool io_busy = false;
-        for (unsigned p = 0; p < cache->pool_count; ++p) io_busy |= cmd->io[p].pending != 0;
-        if (cmd->held || cmd->running || io_busy) continue;
+        if (!record_idle_locked(cache, cmd)) continue;
         memset(cmd->io, 0, sizeof cmd->io);
         cmd->stats = (q4_bitcache_stats){0};
         cmd->prepared = NULL;
@@ -473,8 +478,8 @@ static int resolve_sources(const q4_bitcache *cache, q4_bitcache_key key,
     return 0;
 }
 
-static int request_locked(q4_bitcache_command *cmd, q4_bitcache_key key, bool pin, bool urgent, uint32_t *out,
-                          q4_cache_trace_note *note) {
+static int request_locked(q4_bitcache_command *cmd, q4_bitcache_key key, bool pin, bool urgent, bool demand,
+                          uint32_t *out, q4_cache_trace_note *note) {
     q4_bitcache *cache = cmd->owner;
     if (!valid_key(cache, key)) {
         ++cmd->stats.rejected;
@@ -488,7 +493,7 @@ static int request_locked(q4_bitcache_command *cmd, q4_bitcache_key key, bool pi
         enum slab_access access;
         struct expert_key victim;
         err = slab_acquire_locked(s, slab_key(key), source, s->hi_stride ? &hi_source : NULL,
-                                  pin, false, urgent, &cmd->io[p], &access, out, note ? &victim : NULL);
+                                  pin, false, urgent, demand, &cmd->io[p], &access, out, note ? &victim : NULL);
         if (!err) {
             if (access == SLAB_READY) ++cmd->stats.ready_hits;
             if (access == SLAB_PENDING || access == SLAB_PROMOTED) ++cmd->stats.dedup_pending;
@@ -602,7 +607,7 @@ int q4_bitcache_prefetch(q4_bitcache_command *cmd, const q4_bitcache_key *keys, 
     lock_all_pools(cache);
     for (size_t i = 0; i < count; ++i) {
         uint32_t index;
-        int rc = request_locked(cmd, keys[i], false, false, &index, NULL);
+        int rc = request_locked(cmd, keys[i], false, false, true, &index, NULL);
         if (rc && (!result || result == EAGAIN)) result = rc;
     }
     unlock_all_pools(cache);
@@ -813,7 +818,7 @@ int q4_bitcache_freeze_exact_traced(q4_bitcache_command *cmd, const q4_bitcache_
                 if (notes && notes[i].access == UNSEEN) notes[i] = (q4_cache_trace_note){.access = Q4_XTRACE_DUP};
                 continue;
             }
-            err = request_locked(cmd, keys[i], true, true, &cmd->table[at], notes ? &notes[i] : NULL);
+            err = request_locked(cmd, keys[i], true, true, true, &cmd->table[at], notes ? &notes[i] : NULL);
             if (err) break;
             if (cmd->touched_count < sizeof(cmd->touched_keys) / sizeof(cmd->touched_keys[0]) && at <= UINT32_MAX)
                 cmd->touched_keys[cmd->touched_count++] = (uint32_t)at;
@@ -883,8 +888,14 @@ int q4_bitcache_freeze_exact(q4_bitcache_command *cmd, const q4_bitcache_key *ke
     return q4_bitcache_freeze_exact_traced(cmd, keys, count, NULL);
 }
 
-int q4_bitcache_enqueue_exact(q4_bitcache_command *cmd, const q4_bitcache_key *keys,
-                              const bool *promote, size_t count) {
+/* Demand requests (exact) take whatever slot they need, evicting by the cache's own policy. A read-ahead must
+ * never cost a demand request a slot or a command record: it pins what is resident, then starts only if, in
+ * every pool it asks, its misses fit in free or cold idle slots with `reserve` more slots still left for demand,
+ * and a quarter of the records are idle (a released read-ahead holds its record until its reads finish, so
+ * slow background reads could otherwise use them all). Otherwise it starts nothing (EAGAIN, no pins left
+ * behind). Its reads queue behind demand reads. */
+static int enqueue_common(q4_bitcache_command *cmd, const q4_bitcache_key *keys,
+                          const bool *promote, size_t count, bool demand, size_t reserve) {
     if (!cmd || !cmd->held || cmd->frozen || cmd->enqueued || !keys || !count) return EINVAL;
     q4_bitcache *cache = cmd->owner;
     for (size_t i = 0; i < count; ++i) if (!valid_key(cache, keys[i])) return ENOENT;
@@ -893,7 +904,37 @@ int q4_bitcache_enqueue_exact(q4_bitcache_command *cmd, const q4_bitcache_key *k
     int err = 0;
     /* Resident experts first under per-layer LRU, as in freeze_exact; a revisited key repeats its own promote
      * decision, so the demote outcome matches the single pass. */
-    for (unsigned pass = cache->slabs[0]->layer ? 0 : 1; pass < 2 && !err; ++pass) {
+    for (unsigned pass = (cache->slabs[0]->layer || !demand) ? 0 : 1; pass < 2 && !err; ++pass) {
+        if (pass == 1 && !demand) {
+            const uint32_t counted = NONE - 1;
+            size_t missing[BITCACHE_MAX_POOLS] = {0};
+            bool asked[BITCACHE_MAX_POOLS] = {false};
+            /* Every miss must resolve before any read is queued: a refused read-ahead starts nothing. */
+            for (size_t i = 0; i < count && !err; ++i) {
+                const unsigned p = layer_pool_idx(cache, keys[i].layer);
+                uint32_t *entry = &cmd->table[key_at(cache, keys[i])];
+                asked[p] = true;
+                if (*entry != NONE) continue;
+                struct slab_source source, hi_source;
+                err = resolve_sources(cache, keys[i], &source, &hi_source);
+                if (!err) { *entry = counted; ++missing[p]; }
+            }
+            for (size_t i = 0; i < count; ++i) {
+                uint32_t *entry = &cmd->table[key_at(cache, keys[i])];
+                if (*entry == counted) *entry = NONE;
+            }
+            if (err) break;
+            unsigned idle = 0;
+            for (unsigned i = 0; i < cache->commands; ++i) idle += record_idle_locked(cache, &cache->records[i]);
+            bool fits = (size_t)idle * 4 >= cache->commands;
+            for (unsigned p = 0; fits && p < cache->pool_count; ++p)
+                fits = !asked[p] || slab_spec_fits_locked(cache->slabs[p], missing[p], reserve);
+            if (!fits) {
+                ++cmd->stats.backpressure;
+                err = EAGAIN;
+                break;
+            }
+        }
         for (size_t i = 0; i < count; ++i) {
             const size_t at = key_at(cache, keys[i]);
             q4_slab *s = slab_for(cache, keys[i].layer);
@@ -902,7 +943,7 @@ int q4_bitcache_enqueue_exact(q4_bitcache_command *cmd, const q4_bitcache_key *k
                 if (!promote || promote[i]) s->slots[cmd->table[at]].demote = 0;
                 continue;
             }
-            err = request_locked(cmd, keys[i], true, true, &cmd->table[at], NULL);
+            err = request_locked(cmd, keys[i], true, demand, demand, &cmd->table[at], NULL);
             if (err) break;
             if (promote && !promote[i] && s->slots[cmd->table[at]].pins == 1)
                 s->slots[cmd->table[at]].demote = 1;
@@ -920,6 +961,39 @@ int q4_bitcache_enqueue_exact(q4_bitcache_command *cmd, const q4_bitcache_key *k
     }
     unlock_all_pools(cache);
     return err;
+}
+
+int q4_bitcache_enqueue_exact(q4_bitcache_command *cmd, const q4_bitcache_key *keys,
+                              const bool *promote, size_t count) {
+    return enqueue_common(cmd, keys, promote, count, true, 0);
+}
+
+int q4_bitcache_enqueue_ahead(q4_bitcache_command *cmd, const q4_bitcache_key *keys, size_t count,
+                              size_t reserve) {
+    return enqueue_common(cmd, keys, NULL, count, false, reserve);
+}
+
+void q4_bitcache_release_ahead(q4_bitcache_command *cmd, const q4_bitcache_key *keys, const bool *promote,
+                               size_t count) {
+    if (cmd && cmd->held && cmd->enqueued && !cmd->frozen && !cmd->submitted && keys && promote) {
+        q4_bitcache *cache = cmd->owner;
+        lock_all_pools(cache);
+        for (size_t i = 0; i < count; ++i) {
+            if (!valid_key(cache, keys[i])) continue;
+            q4_slab *s = slab_for(cache, keys[i].layer);
+            const uint32_t index = cmd->table[key_at(cache, keys[i])];
+            if (index != NONE && !promote[i] && s->slots[index].pins == 1) s->slots[index].demote = 1;
+        }
+        unlock_all_pools(cache);
+    }
+    q4_bitcache_release(cmd);
+}
+
+void q4_bitcache_cool_idle(q4_bitcache *cache) {
+    if (!cache) return;
+    lock_all_pools(cache);
+    for (unsigned p = 0; p < cache->pool_count; ++p) slab_cool_idle_locked(cache->slabs[p]);
+    unlock_all_pools(cache);
 }
 
 int q4_bitcache_seal_enqueued(q4_bitcache_command *cmd) {

@@ -39,6 +39,9 @@ struct slot {
     uint8_t demote : 1;         /* move to its queue's tail on unpin (streaming prefill thrash guard) */
     uint8_t queue : 1;          /* enum slab_queue holding this slot */
     uint8_t used : 1;           /* demanded since fill; predictions alone never earn credit or a ghost */
+    uint8_t spec : 1;           /* filled for a read-ahead; no demand request has referenced it since */
+    uint8_t cold : 1;           /* demoted to its queue's tail and untouched since: a read-ahead may take it */
+    uint8_t reread : 1;         /* a demand request waits on a speculative read: if that read fails, read once more */
     uint8_t freq;               /* saturating hit counter, 0..SLAB_FREQ_MAX */
     uint64_t ready_value, pins;
     struct slab_io_account *io_account;
@@ -154,11 +157,22 @@ int slab_nocache(int fd);
 /* These three operations require slab->lock; wait may release it. An urgent
  * acquire queues a miss ahead of background reads and promotes a matching
  * background read that no worker has started. A non-NULL evicted receives the key a miss
- * displaced, or layer UINT32_MAX when it took a free slot or the key was already resident. */
+ * displaced, or layer UINT32_MAX when it took a free slot or the key was already resident.
+ * demand false is a speculative read-ahead: it earns no use credit (the key's first demand request is
+ * still its admission), leaves a resident slot's recency alone, never waits, and a miss takes only a free
+ * slot or an idle cold one, so it can never evict a slot that was hot. Its failed fill does not poison the
+ * cache (see slab_spec_fits_locked for the capacity rule); a demand request that finds the failed fill
+ * pinned reads it again. */
 int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source source,
                         const struct slab_source *hi_source,
-                        bool pin, bool wait_for_slot, bool urgent, struct slab_io_account *account,
+                        bool pin, bool wait_for_slot, bool urgent, bool demand, struct slab_io_account *account,
                         enum slab_access *access, uint32_t *out, struct expert_key *evicted);
+/* Requires slab->lock. Whether `missing` speculative fills fit: that many free or idle cold slots exist, and
+ * after taking them demand still has `reserve` free or idle slots to evict, whatever their temperature. */
+bool slab_spec_fits_locked(q4_slab *s, size_t missing, size_t reserve);
+/* Requires slab->lock. Marks every idle resident slot cold, in place: a read-ahead may then take it, oldest
+ * first, until a demand request uses it again. Eviction order for demand requests does not change. */
+void slab_cool_idle_locked(q4_slab *s);
 int slab_wait_locked(q4_slab *s, uint32_t slot, bool wait_for_io);
 void slab_touch_locked(q4_slab *s, struct expert_key key);
 /* Queue a background fill for a predicted key unless it is already present,

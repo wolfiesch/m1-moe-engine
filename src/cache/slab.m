@@ -99,6 +99,7 @@ static void demote_locked(q4_slab *s, uint32_t index) {
     struct slot *slot = &s->slots[index];
     const enum slab_queue queue = slot->queue;
     slot->demote = 0;
+    slot->cold = 1;
     slot->freq = 0;
     queue_remove(s, index);
     queue_back(s, index, queue);
@@ -268,6 +269,15 @@ static uint32_t io_pop(q4_slab *s) {
     return NONE;
 }
 
+static int read_slot(const q4_slab *s, uint32_t index, struct slab_io_account *account) {
+    int err = read_record(&s->slots[index].source, s->data + (size_t)index * s->sizes.slot_bytes,
+                          s->sizes.slot_bytes, account);
+    if (!err && s->hi_stride)
+        err = read_record(&s->hi_sources[index], s->hi_data + (size_t)index * s->hi_stride,
+                          s->hi_stride, account);
+    return err;
+}
+
 static void *io_worker(void *arg) {
     q4_slab *s = arg;
     pthread_mutex_lock(&s->lock);
@@ -279,14 +289,22 @@ static void *io_worker(void *arg) {
         pthread_mutex_unlock(&s->lock);
         struct slab_io_account io = {0};
         struct slab_io_account *account = slot->io_account ? &io : NULL;
-        int err = read_record(&slot->source, s->data + (size_t)index * s->sizes.slot_bytes,
-                              s->sizes.slot_bytes, account);
-        if (!err && s->hi_stride)
-            err = read_record(&s->hi_sources[index], s->hi_data + (size_t)index * s->hi_stride,
-                              s->hi_stride, account);
+        int err = read_slot(s, index, account);
         @autoreleasepool {
             pthread_mutex_lock(&s->lock);
-            if (err && !atomic_load_explicit(&s->first_io_error, memory_order_relaxed))
+            /* A demand request attached to a speculative read that failed: that request reads it again, once,
+             * and owns the outcome. The check and the publication below share one lock hold, so a request cannot
+             * attach in between. */
+            while (err && slot->reread) {
+                slot->reread = 0;
+                slot->spec = 0;
+                pthread_mutex_unlock(&s->lock);
+                err = read_slot(s, index, account);
+                pthread_mutex_lock(&s->lock);
+            }
+            /* Only a failure some demand request depends on poisons the cache; a read-ahead nobody asked for
+             * leaves a failed slot that its pin holder releases, and a later demand request reads it again. */
+            if (err && !slot->spec && !atomic_load_explicit(&s->first_io_error, memory_order_relaxed))
                 atomic_store_explicit(&s->first_io_error, err, memory_order_relaxed);
             if (!err && s->ready_value == UINT64_MAX) err = EOVERFLOW;
             if (slot->io_account) {
@@ -424,11 +442,53 @@ static uint32_t evict_slot_locked(q4_slab *s, bool protect) {
     return index != NONE ? index : evict_main_locked(s, protect);
 }
 
+/* Idle cold slots, tail first, Small before Main. Passing a pinned or loading slot is free, but the first idle slot
+ * that is not cold ends its queue's scan: everything behind it was used more recently. Counts up to limit; with
+ * take, unindexes the first one found (remembered in the ghost ring like any Small eviction) and returns it. */
+static size_t cold_idle_locked(q4_slab *s, size_t limit, uint32_t *take) {
+    size_t n = 0;
+    for (unsigned q = SLAB_QUEUE_SMALL; q <= SLAB_QUEUE_MAIN && n < limit; ++q) {
+        for (uint32_t i = s->q_tail[q]; i != NONE && n < limit; i = s->slots[i].prev) {
+            const struct slot *slot = &s->slots[i];
+            if (slot->pins || slot->state != SLOT_READY) continue;
+            if (!slot->cold) break;
+            if (take) {
+                if (q == SLAB_QUEUE_SMALL && slot->used) ghost_push(s, slot->key);
+                unindex(s, i);
+                *take = i;
+                return 1;
+            }
+            ++n;
+        }
+    }
+    return n;
+}
+
+bool slab_spec_fits_locked(q4_slab *s, size_t missing, size_t reserve) {
+    const size_t want = missing + reserve;
+    size_t pool = 0;
+    for (uint32_t i = s->free_slot; i != NONE && pool < want; i = s->slots[i].link) ++pool;
+    if (pool < missing && pool + cold_idle_locked(s, missing - pool, NULL) < missing) return false;
+    for (unsigned q = SLAB_QUEUE_SMALL; q <= SLAB_QUEUE_MAIN && pool < want; ++q) {
+        for (uint32_t i = s->q_tail[q]; i != NONE && pool < want; i = s->slots[i].prev)
+            if (!s->slots[i].pins && s->slots[i].state == SLOT_READY) ++pool;
+    }
+    return pool >= want;
+}
+
+void slab_cool_idle_locked(q4_slab *s) {
+    for (unsigned q = SLAB_QUEUE_SMALL; q <= SLAB_QUEUE_MAIN; ++q) {
+        for (uint32_t i = s->q_tail[q]; i != NONE; i = s->slots[i].prev)
+            if (!s->slots[i].pins && s->slots[i].state == SLOT_READY) s->slots[i].cold = 1;
+    }
+}
+
 void slab_touch_locked(q4_slab *s, struct expert_key key) {
     if (s->no_app_lru) return;
     uint32_t index = s->lookup[find_bucket(s, key)];
     if (index != NONE && s->slots[index].state == SLOT_READY) {
         s->slots[index].demote = 0;
+        s->slots[index].cold = 0;
         slot_demand_locked(s, index);
         if (s->touched) s->touched[index] = s->generation;
     }
@@ -436,22 +496,40 @@ void slab_touch_locked(q4_slab *s, struct expert_key key) {
 
 int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source source,
                         const struct slab_source *hi_source,
-                        bool pin, bool wait_for_slot, bool urgent, struct slab_io_account *account,
+                        bool pin, bool wait_for_slot, bool urgent, bool demand, struct slab_io_account *account,
                         enum slab_access *access, uint32_t *out, struct expert_key *evicted) {
+    const bool spec = !demand;
     if (evicted) *evicted = (struct expert_key){.layer = UINT32_MAX};
     for (;;) {
         uint32_t index = s->lookup[find_bucket(s, key)];
         if (index != NONE) {
             struct slot *slot = &s->slots[index];
-            if (slot->state == SLOT_FAILED) return slot->error;
-            if (pin && slot->pins == UINT64_MAX) return EOVERFLOW;
-            *access = slot->state == SLOT_READY ? SLAB_READY : SLAB_PENDING;
-            if (urgent && slot->state == SLOT_LOADING && slot->lane == LANE_BACKGROUND) {
-                io_unlink(s, index);
-                io_push(s, index, LANE_URGENT);
-                *access = SLAB_PROMOTED;
-                /* Idle workers may be parked on the background cap. */
+            if (slot->state == SLOT_FAILED) {
+                /* A read-ahead's failed fill, still pinned by the command that issued it: a demand request reads
+                 * it again, and owns the outcome. */
+                if (!demand || !slot->spec) return slot->error;
+                if (pin && slot->pins == UINT64_MAX) return EOVERFLOW;
+                slot->state = SLOT_LOADING;
+                slot->error = 0;
+                slot->spec = 0;
+                slot->source = source;
+                if (s->hi_stride) s->hi_sources[index] = *hi_source;
+                slot->io_account = account;
+                if (account) ++account->pending;
+                io_push(s, index, urgent ? LANE_URGENT : LANE_BACKGROUND);
+                ++s->io_pending;
+                *access = SLAB_QUEUED;
                 pthread_cond_signal(&s->io);
+            } else {
+                if (pin && slot->pins == UINT64_MAX) return EOVERFLOW;
+                *access = slot->state == SLOT_READY ? SLAB_READY : SLAB_PENDING;
+                if (urgent && slot->state == SLOT_LOADING && slot->lane == LANE_BACKGROUND) {
+                    io_unlink(s, index);
+                    io_push(s, index, LANE_URGENT);
+                    *access = SLAB_PROMOTED;
+                    /* Idle workers may be parked on the background cap. */
+                    pthread_cond_signal(&s->io);
+                }
             }
             if (urgent && slot->pf) {
                 slot->pf = 0;
@@ -459,12 +537,23 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
                 if (slot->state == SLOT_READY) ++s->pf_stats.useful_ready;
                 else ++s->pf_stats.useful_late;
             }
-            if (s->touched) s->touched[index] = s->generation;
-            slot->demote = 0;
-            /* Pinned or urgent requests are demand; the rest are predictions. */
-            if (!s->no_app_lru) {
-                if (pin || urgent) slot_demand_locked(s, index);
-                else slot_predict_locked(s, index);
+            /* A read-ahead that finds its key resident only pins it: recency, credit and cold marks stay as the
+             * demand history left them. */
+            if (!spec) {
+                if (s->touched) s->touched[index] = s->generation;
+                slot->demote = 0;
+                slot->cold = 0;
+                if (slot->spec) {
+                    /* First demand reference to a read-ahead fill. If the read is still running and fails, this
+                     * request reads it again rather than inherit the speculative failure. */
+                    slot->spec = 0;
+                    if (slot->state == SLOT_LOADING) slot->reread = 1;
+                }
+                /* Pinned or urgent requests are demand; the rest are predictions. */
+                if (!s->no_app_lru) {
+                    if (pin || urgent) slot_demand_locked(s, index);
+                    else slot_predict_locked(s, index);
+                }
             }
         } else {
             const bool admit_main = !s->no_app_lru && ghost_peek(s, key);
@@ -473,14 +562,18 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
                 s->free_slot = s->slots[index].link;
             } else {
                 if (s->no_app_lru) return EAGAIN;
-                if (s->layer) {
+                index = NONE;
+                if (spec) {
+                    /* Never a hot slot, and never wait for one: the caller proved capacity or does without. */
+                    cold_idle_locked(s, 1, &index);
+                } else if (s->layer) {
                     index = layer_victim(s, key.layer);
                     if (index != NONE) unindex(s, index);
                 } else {
                     index = evict_slot_locked(s, false);
                 }
                 if (index == NONE) {
-                    if (!wait_for_slot) return EAGAIN;
+                    if (spec || !wait_for_slot) return EAGAIN;
                     pthread_cond_wait(&s->changed, &s->lock);
                     continue;
                 }
@@ -493,7 +586,7 @@ int slab_acquire_locked(q4_slab *s, struct expert_key key, struct slab_source so
             }
             if (admit_main) ghost_take(s, key);
             s->slots[index] = (struct slot){.key = key, .state = SLOT_LOADING, .source = source,
-                                           .io_account = account, .used = pin || urgent};
+                                           .io_account = account, .used = demand && (pin || urgent), .spec = spec};
             if (s->hi_stride) s->hi_sources[index] = *hi_source;
             if (account) ++account->pending;
             s->lookup[find_bucket(s, key)] = index;
@@ -648,7 +741,7 @@ int q4_slab_acquire(q4_slab *s, uint32_t layer, bool mtp, uint32_t expert,
     ++s->cpu_pins;
     uint32_t index;
     enum slab_access access;
-    err = slab_acquire_locked(s, key, source, NULL, true, wait_for_slot, false, NULL, &access, &index, NULL);
+    err = slab_acquire_locked(s, key, source, NULL, true, wait_for_slot, false, true, NULL, &access, &index, NULL);
     if (err) --s->cpu_pins;
     pthread_mutex_unlock(&s->lock);
     if (err) return err;

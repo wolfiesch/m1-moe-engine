@@ -373,6 +373,208 @@ static void layer_lru_test(const char *base, const char *split, id<MTLDevice> de
     assert(!q4_bitcache_destroy(cache));
 }
 
+/* Streaming-prefill batch: exact request through enqueue/seal. Returns the reads it queued. */
+static uint64_t demand(q4_bitcache *cache, const q4_bitcache_key *keys, size_t count, uint64_t *hits) {
+    q4_bitcache_command *cmd;
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(!q4_bitcache_enqueue_exact(cmd, keys, NULL, count));
+    assert(!q4_bitcache_seal_enqueued(cmd));
+    const q4_bitcache_stats st = q4_bitcache_get_stats(cmd);
+    if (hits) *hits = st.ready_hits;
+    q4_bitcache_release(cmd);
+    return st.queued;
+}
+
+static q4_bitcache_command *ahead_reserving(q4_bitcache *cache, const q4_bitcache_key *keys, size_t count,
+                                            uint64_t queued, size_t reserve) {
+    q4_bitcache_command *cmd;
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(!q4_bitcache_enqueue_ahead(cmd, keys, count, reserve));
+    assert(q4_bitcache_get_stats(cmd).queued == queued);
+    assert(!q4_bitcache_wait_io_idle(cache));
+    return cmd;
+}
+
+static q4_bitcache_command *ahead(q4_bitcache *cache, const q4_bitcache_key *keys, size_t count, uint64_t queued) {
+    return ahead_reserving(cache, keys, count, queued, 0);
+}
+
+static void read_ahead_test(const char *base, const char *split, id<MTLDevice> dev) {
+    uint64_t hits;
+    const q4_bitcache_key ab[] = {a, b};
+    const bool keep_b[] = {false, true};
+
+    /* A read-ahead fill is not a use: the first demand after it is still the admission, so a key read
+     * ahead and then used once is evicted like one read on demand, not promoted to Main. */
+    q4_bitcache *cache = make_whole(base, split, dev, 2, false, false);
+    q4_bitcache_command *cmd = ahead(cache, &a, 1, 1);
+    assert(demand(cache, &b, 1, &hits) == 1 && !hits);
+    assert(demand(cache, &a, 1, &hits) == 0 && hits == 1);
+    q4_bitcache_release_ahead(cmd, &a, (const bool[]){true}, 1);
+    assert(demand(cache, &c, 1, NULL) == 1);        /* evicts a, the oldest, which earned no re-reference */
+    assert(demand(cache, &b, 1, &hits) == 0 && hits == 1);
+    assert(demand(cache, &a, 1, NULL) == 1);
+    assert(!q4_bitcache_destroy(cache));
+
+    /* Read-ahead pins: experts it holds survive demand for other experts, and are served without reads. */
+    cache = make_whole(base, split, dev, 4, false, false);
+    assert(demand(cache, &c, 1, NULL) == 1 && demand(cache, &d, 1, NULL) == 1);
+    cmd = ahead(cache, ab, 2, 2);
+    assert(demand(cache, &e, 1, NULL) == 1);        /* takes the slot of c or d, never a pinned one */
+    assert(demand(cache, ab, 2, &hits) == 0 && hits == 2);
+    /* Released with b promoted and a not: a is the next victim although c and d are older. */
+    q4_bitcache_release_ahead(cmd, ab, keep_b, 2);
+    assert(demand(cache, &f, 1, NULL) == 1);
+    assert(demand(cache, &b, 1, &hits) == 0 && hits == 1);
+    assert(demand(cache, &a, 1, NULL) == 1);
+    assert(!q4_bitcache_destroy(cache));
+}
+
+/* Exact request with per-key promote marks (false: demote to cold when unpinned). */
+static void demand_marked(q4_bitcache *cache, const q4_bitcache_key *keys, const bool *promote, size_t count) {
+    q4_bitcache_command *cmd;
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(!q4_bitcache_enqueue_exact(cmd, keys, promote, count));
+    assert(!q4_bitcache_seal_enqueued(cmd));
+    q4_bitcache_release(cmd);
+}
+
+/* A read-ahead never costs demand a slot: it takes only free and cold idle slots, and only when `reserve` more
+ * stay available. When it cannot, it starts nothing and pins nothing. */
+static void ahead_capacity_test(const char *base, const char *split, id<MTLDevice> dev) {
+    uint64_t hits;
+    q4_bitcache_command *cmd;
+    const q4_bitcache_key ab[] = {a, b}, cd[] = {c, d}, ca[] = {c, a};
+    const bool cold_hot[] = {false, true};
+
+    /* No free or cold slot: hot residents are not displaced, and nothing is left pinned. */
+    q4_bitcache *cache = make_whole(base, split, dev, 2, false, false);
+    assert(demand(cache, cd, 2, NULL) == 2);
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(q4_bitcache_enqueue_ahead(cmd, &a, 1, 0) == EAGAIN);
+    assert(!q4_bitcache_get_stats(cmd).queued && q4_bitcache_get_stats(cmd).backpressure == 1);
+    q4_bitcache_release(cmd);
+    assert(demand(cache, cd, 2, &hits) == 0 && hits == 2);
+    assert(!q4_bitcache_destroy(cache));
+
+    /* One cold slot (c) and one hot (d): a read-ahead of one key takes the cold one and leaves d alone. */
+    cache = make_whole(base, split, dev, 2, false, false);
+    demand_marked(cache, cd, cold_hot, 2);
+    cmd = ahead(cache, &a, 1, 1);
+    assert(demand(cache, &d, 1, &hits) == 0 && hits == 1);
+    q4_bitcache_release_ahead(cmd, &a, (const bool[]){true}, 1);
+    assert(demand(cache, &c, 1, NULL) == 1);
+    assert(!q4_bitcache_destroy(cache));
+
+    /* Misses that do not all fit are refused as a whole, including pins taken on resident keys. */
+    cache = make_whole(base, split, dev, 2, false, false);
+    demand_marked(cache, cd, cold_hot, 2);
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(q4_bitcache_enqueue_ahead(cmd, ab, 2, 0) == EAGAIN && !q4_bitcache_get_stats(cmd).queued);
+    assert(q4_bitcache_enqueue_ahead(cmd, ca, 2, 0) == EAGAIN && !q4_bitcache_get_stats(cmd).queued);
+    q4_bitcache_release(cmd);
+    assert(demand(cache, ab, 2, NULL) == 2);        /* both slots are free to take: no pin was left behind */
+    assert(!q4_bitcache_destroy(cache));
+
+    /* The reserve is kept: a read-ahead that does not leave it free starts nothing, and one that does leaves
+     * demand requests for that many new keys able to run while the read-ahead is still pinned. */
+    cache = make_whole(base, split, dev, 4, false, false);
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(q4_bitcache_enqueue_ahead(cmd, ab, 2, 3) == EAGAIN && !q4_bitcache_get_stats(cmd).queued);
+    q4_bitcache_release(cmd);
+    cmd = ahead_reserving(cache, ab, 2, 2, 2);
+    assert(demand(cache, cd, 2, NULL) == 2);
+    assert(demand(cache, ab, 2, &hits) == 0 && hits == 2);
+    q4_bitcache_release_ahead(cmd, ab, (const bool[]){true, true}, 2);
+    assert(!q4_bitcache_destroy(cache));
+
+    /* Command records are kept for demand too: with the cache's other record in use, a read-ahead starts
+     * nothing, however many slots are free. */
+    cache = make_whole(base, split, dev, 4, false, false);
+    q4_bitcache_command *other;
+    assert(!q4_bitcache_begin(cache, &other) && !q4_bitcache_begin(cache, &cmd));
+    assert(q4_bitcache_enqueue_ahead(cmd, &a, 1, 0) == EAGAIN && !q4_bitcache_get_stats(cmd).queued);
+    q4_bitcache_release(other);
+    assert(!q4_bitcache_enqueue_ahead(cmd, &a, 1, 0) && q4_bitcache_get_stats(cmd).queued == 1);
+    q4_bitcache_release_ahead(cmd, &a, (const bool[]){true}, 1);
+    assert(!q4_bitcache_destroy(cache));
+
+    /* A key the sidecar does not hold fails the read-ahead before any read starts: no slot is left loading. */
+    cache = make_whole(base, split, dev, 2, false, false);
+    const q4_bitcache_key a_absent[] = {a, {0, 22}};
+    assert(!q4_bitcache_begin(cache, &cmd));
+    const int absent = q4_bitcache_enqueue_ahead(cmd, a_absent, 2, 0);
+    assert(absent && absent != EAGAIN && !q4_bitcache_get_stats(cmd).queued);
+    q4_bitcache_release(cmd);
+    assert(demand(cache, cd, 2, NULL) == 2);
+    assert(!q4_bitcache_destroy(cache));
+
+    /* A cache filled by earlier requests has no cold slot. Cooling the idle residents lets a read-ahead replace
+     * them oldest first, and one a demand request has used since stays hot. */
+    cache = make_whole(base, split, dev, 2, false, false);
+    assert(demand(cache, cd, 2, NULL) == 2);
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(q4_bitcache_enqueue_ahead(cmd, &a, 1, 0) == EAGAIN);
+    q4_bitcache_release(cmd);
+    q4_bitcache_cool_idle(cache);
+    assert(demand(cache, &d, 1, &hits) == 0 && hits == 1);
+    cmd = ahead(cache, &a, 1, 1);                   /* replaces c */
+    assert(demand(cache, &d, 1, &hits) == 0 && hits == 1);
+    q4_bitcache_release_ahead(cmd, &a, (const bool[]){true}, 1);
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(q4_bitcache_enqueue_ahead(cmd, &b, 1, 0) == EAGAIN);     /* a and d are not cold */
+    q4_bitcache_release(cmd);
+    assert(!q4_bitcache_destroy(cache));
+}
+
+/* A failed read-ahead is not a cache error: a demand request owns every failure it depends on, and reads again a
+ * key whose read-ahead failed. */
+static void ahead_failure_test(const char *base_dir, const char *split_dir, id<MTLDevice> dev) {
+    uint64_t hits;
+    q4bp *sidecar;
+    assert(!q4bp_open(split_dir, base_dir, &sidecar, NULL, 0));
+    q4bp_expert_view view;
+    assert(!q4bp_expert(sidecar, a.layer, a.expert, &view));
+    int fd = open_plane(split_dir, "lo", view.layer);
+    const off_t offset = (off_t)view.lo_blob.offset;
+    const bool keep[] = {true};
+    q4_bitcache_command *cmd, *dem;
+
+    /* The read-ahead fails alone, so nothing is poisoned; once the file is good again, demand reads it. */
+    q4_bitcache *cache = make_whole(base_dir, split_dir, dev, 2, false, false);
+    flip_byte(fd, offset);
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(!q4_bitcache_enqueue_ahead(cmd, &a, 1, 0));
+    assert(!q4_bitcache_wait_io_idle(cache) && !q4_bitcache_io_error(cache));
+    flip_byte(fd, offset);
+    assert(!q4_bitcache_begin(cache, &dem));
+    assert(!q4_bitcache_enqueue_exact(dem, &a, NULL, 1));
+    assert(!q4_bitcache_seal_enqueued(dem));
+    assert(q4_bitcache_get_stats(dem).queued == 1 && !q4_bitcache_io_error(cache));
+    q4_bitcache_release(dem);
+    q4_bitcache_release_ahead(cmd, &a, keep, 1);
+    assert(!q4_bitcache_wait_io_idle(cache));
+    assert(demand(cache, &a, 1, &hits) == 0 && hits == 1);
+    assert(!q4_bitcache_destroy(cache));
+
+    /* A demand request that depends on a damaged read-ahead owns the failure, whether the read-ahead was still
+     * running or had already failed when the request arrived. */
+    cache = make_whole(base_dir, split_dir, dev, 2, false, false);
+    flip_byte(fd, offset);
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert(!q4_bitcache_enqueue_ahead(cmd, &a, 1, 0));
+    assert(!q4_bitcache_begin(cache, &dem));
+    assert(!q4_bitcache_enqueue_exact(dem, &a, NULL, 1));
+    assert(q4_bitcache_seal_enqueued(dem) == EBADMSG);
+    assert(q4_bitcache_io_error(cache) == EBADMSG);
+    q4_bitcache_release(dem);
+    q4_bitcache_release_ahead(cmd, &a, keep, 1);
+    flip_byte(fd, offset);
+    close(fd);
+    q4bp_close(sidecar);
+    assert(!q4_bitcache_destroy(cache));
+}
+
 static void v4_hybrid_test(const char *base_dir, const char *v4_dir, packfmt *base, id<MTLDevice> dev) {
     const uint64_t v3_lo = 524288, v1_lo = 786432;
     /* 1. Split mode: two distinct lo pools (L0=v3 524288 B, L1=v1 786432 B). */
@@ -495,6 +697,9 @@ int main(int argc, char **argv) {
         assert(!make_cache(argv[1], argv[2], dev, 0));
         snapshot_test(argv[1], argv[2], base, dev);
         layer_lru_test(argv[1], argv[2], dev);   /* before the tests that damage the staged planes */
+        read_ahead_test(argv[1], argv[2], dev);
+        ahead_capacity_test(argv[1], argv[2], dev);
+        ahead_failure_test(argv[1], argv[2], dev);
         deferred_high_crc_test(argv[1], argv[2], dev);
         failure_test(argv[1], argv[2], dev);
         if (argc == 4) v4_hybrid_test(argv[1], argv[3], base, dev);

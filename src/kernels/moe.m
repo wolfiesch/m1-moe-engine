@@ -18,7 +18,7 @@ _Static_assert(sizeof(moe_batch_tile) == 12, "MoE tile ABI");
     /* moe_router_shared_gate_up's per-token last-router-row counters; zero between dispatches. */
     id<MTLBuffer> router_done;
     id<MTLComputePipelineState> split_classify, split_gate_up, split_down, split_combine;
-    id<MTLComputePipelineState> stream_shared_gate_up, stream_shared_down;
+    id<MTLComputePipelineState> stream_shared_gate_up, stream_shared_down, stream_dense_shared_act, router_project_block;
     id<MTLComputePipelineState> stream_split_gate_up, stream_split_down, stream_scatter_add;
     id<MTLComputePipelineState> group_split_route, group_split_classify_route, group_split_gate_up, group_split_down;
     id<MTLComputePipelineState> group_router_shared_gate_up, group_topk_shared_down, group_route, group_gate_up, group_down;
@@ -154,6 +154,10 @@ M1MoE *moe_create_split(id<MTLDevice> device, id<MTLLibrary> library,
     if (!moe->stream_shared_gate_up) return nil;
     moe->stream_shared_down = pipeline(device, library, @"moe_stream_shared_down", error);
     if (!moe->stream_shared_down) return nil;
+    moe->stream_dense_shared_act = pipeline(device, library, @"moe_stream_dense_shared_act", error);
+    if (!moe->stream_dense_shared_act) return nil;
+    moe->router_project_block = pipeline(device, library, @"moe_router_project_block", error);
+    if (!moe->router_project_block) return nil;
     moe->stream_split_gate_up = pipeline(device, library, @"moe_stream_split_gate_up", error);
     if (!moe->stream_split_gate_up) return nil;
     moe->stream_split_down = pipeline(device, library, @"moe_stream_split_down", error);
@@ -162,6 +166,10 @@ M1MoE *moe_create_split(id<MTLDevice> device, id<MTLLibrary> library,
     if (!moe->stream_scatter_add) return nil;
     if (moe->split_gate_up.threadExecutionWidth != 32 || moe->split_down.threadExecutionWidth != 32 ||
         moe->stream_shared_gate_up.threadExecutionWidth != 32 || moe->stream_shared_down.threadExecutionWidth != 32 ||
+        moe->stream_dense_shared_act.threadExecutionWidth != 32 ||
+        moe->stream_dense_shared_act.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
+        moe->router_project_block.threadExecutionWidth != 32 ||
+        moe->router_project_block.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
         moe->stream_split_gate_up.threadExecutionWidth != 32 || moe->stream_split_down.threadExecutionWidth != 32 ||
         moe->split_classify.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
         moe->split_gate_up.maxTotalThreadsPerThreadgroup < moe->simd_threads ||
@@ -1110,6 +1118,125 @@ BOOL moe_encode_router_and_shared_prefill(M1MoE *moe, id<MTLComputeCommandEncode
     [e dispatchThreadgroups:MTLSizeMake(down_groups, tok_tiles, 1)
       threadsPerThreadgroup:MTLSizeMake(moe->simd_threads, 1, 1)];
     return YES;
+}
+
+/* Dense shared-expert layout. The router logits keep the streaming kernels' exact accumulation order (a reassociated
+ * router flips routes and, through them, tokens); only the shared expert, which has no discrete decision, runs as
+ * GEMMs. Decoded weights: [shared gate; shared up] as one [2S, hidden] matrix, then shared down [hidden, S].
+ * Workspace: the streaming router/shared layout (logits, shared logit, shared gate, shared activation) followed by
+ * the gate/up projections [tokens, ld]. */
+typedef struct {
+    stream_router_shared_layout stream;
+    NSUInteger rows, ld, proj, bytes, down_weights, weight_bytes;
+} dense_shared_layout;
+
+static BOOL dense_shared_layout_compute(M1MoE *moe, q4_u32 tokens, dense_shared_layout *out) {
+    if (!moe || !out || !stream_router_shared_layout_compute(moe, tokens, &out->stream)) return NO;
+    const moe_shape s = moe->shape;
+    out->rows = 2 * (NSUInteger)s.shared_intermediate;
+    out->ld = (out->rows + 15) & ~(NSUInteger)15; /* 64-byte rows keep the GEMM output aligned */
+    out->down_weights = out->rows * s.hidden * sizeof(float);
+    out->weight_bytes = out->down_weights + (NSUInteger)s.hidden * s.shared_intermediate * sizeof(float);
+    NSUInteger cursor = out->stream.bytes;
+    if (!append(&cursor, &out->proj, tokens, out->ld * sizeof(float))) return NO;
+    out->bytes = cursor;
+    return YES;
+}
+
+static BOOL dense_view_shape(q4_affine_view v, q4_u32 rows, q4_u32 cols) {
+    return v.rows == rows && v.cols == cols && v.group == Q4_GROUP_SIZE && (v.bits == 4 || v.bits == 8) && !(cols & 7);
+}
+
+BOOL moe_dense_shared_supported(M1MoE *moe) {
+    if (!moe || !moe->stream_dense_shared_act || !moe->router_project_tokens || !moe->router_project ||
+        !moe->router_topk) return NO;
+    const moe_shape s = moe->shape;
+    const moe_resident_views *v = &moe->views;
+    return dense_view_shape(v->shared_gate, s.shared_intermediate, s.hidden) &&
+           dense_view_shape(v->shared_up, s.shared_intermediate, s.hidden) &&
+           dense_view_shape(v->shared_down, s.hidden, s.shared_intermediate);
+}
+
+NSUInteger moe_dense_shared_weight_bytes(M1MoE *moe) {
+    dense_shared_layout l;
+    return dense_shared_layout_compute(moe, 1, &l) ? l.weight_bytes : 0;
+}
+
+NSUInteger moe_dense_shared_workspace_bytes(M1MoE *moe, q4_u32 tokens) {
+    dense_shared_layout l;
+    return tokens && dense_shared_layout_compute(moe, tokens, &l) ? l.bytes : 0;
+}
+
+BOOL moe_encode_shared_decode(M1MoE *moe, id<MTLComputeCommandEncoder> e, id<MTLBuffer> resident,
+                              id<MTLBuffer> weights, NSUInteger weights_offset, moe_decode_block decode) {
+    dense_shared_layout l;
+    if (!e || !resident || !weights || !decode || !moe_dense_shared_supported(moe) ||
+        !dense_shared_layout_compute(moe, 1, &l) || resident.length < moe->resident_bytes ||
+        weights_offset % sizeof(float) || !contains(weights.length, weights_offset, l.weight_bytes)) return NO;
+    const q4_affine_view parts[] = {moe->views.shared_gate, moe->views.shared_up, moe->views.shared_down};
+    NSUInteger at = weights_offset;
+    for (NSUInteger i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i) {
+        if (!decode(e, resident, parts[i], weights, at)) return NO;
+        at += (NSUInteger)parts[i].rows * parts[i].cols * sizeof(float);
+    }
+    return YES;
+}
+
+BOOL moe_encode_router_and_shared_prefill_dense(M1MoE *moe, id<MTLComputeCommandEncoder> __strong *encp,
+                                                id<MTLBuffer> resident,
+                                                id<MTLBuffer> input, NSUInteger input_offset,
+                                                id<MTLBuffer> weights, NSUInteger weights_offset,
+                                                id<MTLBuffer> workspace, NSUInteger workspace_offset,
+                                                id<MTLBuffer> topk_out, NSUInteger topk_out_offset,
+                                                id<MTLBuffer> moe_out, NSUInteger moe_out_offset,
+                                                q4_u32 tokens, moe_gemm_block gemm) {
+    dense_shared_layout l;
+    if (!encp || !*encp || !gemm || !resident || !input || !weights || !workspace || !topk_out || !moe_out || !tokens ||
+        !moe_dense_shared_supported(moe) || !dense_shared_layout_compute(moe, tokens, &l)) return NO;
+    const moe_shape s = moe->shape;
+    const NSUInteger io_bytes = (NSUInteger)tokens * s.hidden * sizeof(float);
+    if (resident.length < moe->resident_bytes || input_offset % sizeof(float) || weights_offset % sizeof(float) ||
+        workspace_offset % 256 || topk_out_offset % 4 || moe_out_offset % sizeof(float) ||
+        !contains(input.length, input_offset, io_bytes) ||
+        !contains(weights.length, weights_offset, l.weight_bytes) ||
+        !contains(workspace.length, workspace_offset, l.bytes) ||
+        !contains(topk_out.length, topk_out_offset, (NSUInteger)tokens * sizeof(q4_router_topk)) ||
+        !contains(moe_out.length, moe_out_offset, io_bytes)) return NO;
+
+    id<MTLComputeCommandEncoder> e = *encp;
+    [e setComputePipelineState:moe->router_project_block];
+    [e setBuffer:resident offset:0 atIndex:0];
+    [e setBuffer:input offset:input_offset atIndex:1];
+    [e setBuffer:workspace offset:workspace_offset + l.stream.logits atIndex:2];
+    [e setBuffer:workspace offset:workspace_offset + l.stream.shared_logit atIndex:3];
+    [e setBytes:&moe->views length:sizeof(moe->views) atIndex:4];
+    [e setBuffer:workspace offset:workspace_offset + l.stream.shared_gate atIndex:5];
+    [e setBytes:&tokens length:sizeof(tokens) atIndex:6];
+    rows(e, moe->simd_threads, ((NSUInteger)s.experts + MOE_ROUTER_BLOCK_ROWS) / MOE_ROUTER_BLOCK_ROWS,
+         (tokens + MOE_ROUTER_BLOCK_TOKENS - 1) / MOE_ROUTER_BLOCK_TOKENS, 1);
+    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [e setComputePipelineState:moe->router_topk];
+    [e setBuffer:workspace offset:workspace_offset + l.stream.logits atIndex:0];
+    [e setBuffer:topk_out offset:topk_out_offset atIndex:1];
+    [e setBytes:&s.experts length:sizeof(s.experts) atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(tokens, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+    if (!gemm(encp, (moe_slice){input, input_offset}, s.hidden, (moe_slice){weights, weights_offset},
+              (moe_slice){workspace, workspace_offset + l.proj}, l.ld, tokens, l.rows, s.hidden)) return NO;
+    e = *encp;
+    const q4_u32 simds = (q4_u32)moe->simd_threads / 32, ld = (q4_u32)l.ld;
+    [e setComputePipelineState:moe->stream_dense_shared_act];
+    [e setBuffer:workspace offset:workspace_offset + l.proj atIndex:0];
+    [e setBuffer:workspace offset:workspace_offset + l.stream.shared_gate atIndex:1];
+    [e setBuffer:workspace offset:workspace_offset + l.stream.shared_act atIndex:2];
+    [e setBytes:&s length:sizeof(s) atIndex:3];
+    [e setBytes:&ld length:sizeof(ld) atIndex:4];
+    [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
+    [e dispatchThreadgroups:MTLSizeMake((tokens + simds - 1) / simds, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(moe->simd_threads, 1, 1)];
+    return gemm(encp, (moe_slice){workspace, workspace_offset + l.stream.shared_act}, s.shared_intermediate,
+                (moe_slice){weights, weights_offset + l.down_weights}, (moe_slice){moe_out, moe_out_offset},
+                s.hidden, tokens, s.hidden, s.shared_intermediate);
 }
 
 BOOL moe_stream_split_valid(M1MoE *moe, const moe_split_buffers *split) {

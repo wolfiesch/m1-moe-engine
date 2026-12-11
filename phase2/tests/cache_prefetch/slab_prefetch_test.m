@@ -35,7 +35,7 @@ static void prefetch(q4_slab *s, uint32_t e) {
 static uint32_t demand(q4_slab *s, uint32_t e, enum slab_access *access) {
     const struct slab_source hi = hi_source(e);
     uint32_t slot = NONE;
-    int err = slab_acquire_locked(s, key(e), lo_source(e), &hi, false, false, true, NULL, access, &slot, NULL);
+    int err = slab_acquire_locked(s, key(e), lo_source(e), &hi, false, false, true, true, NULL, access, &slot, NULL);
     CHECK(!err);
     return slot;
 }
@@ -44,7 +44,7 @@ static void predict(q4_slab *s, uint32_t e) {
     const struct slab_source hi = hi_source(e);
     enum slab_access access;
     uint32_t slot = NONE;
-    CHECK(!slab_acquire_locked(s, key(e), lo_source(e), &hi, false, false, false, NULL, &access, &slot, NULL));
+    CHECK(!slab_acquire_locked(s, key(e), lo_source(e), &hi, false, false, false, true, NULL, &access, &slot, NULL));
 }
 static void wait_idle(q4_slab *s) {
     pthread_mutex_lock(&s->lock);

@@ -6,6 +6,7 @@
 #import "../kernels/affine.h"
 #import "../kernels/dense_affine.h"
 #import "../kernels/dense_experts.h"
+#include "p1_dense.inc"
 #include <errno.h>
 #include <stdatomic.h>
 #include <mach/mach.h>
@@ -46,9 +47,15 @@ enum {
     /* Dense attention projections: a chunk shorter than MinTokens does not repay one expansion per layer;
      * the wider sub-tile spreads the per-sub-tile encoder and GEMM dispatches over more tokens. */
     StreamPrefillDenseMinTokens = 64, StreamPrefillDenseSubTile = 256,
+    /* Dense Phase 1 HC mixes run over this many tokens at a time (a multiple of the sub-tile): each mix expands
+     * its three weight matrices to FP32 once per group, so larger groups amortize that expansion. */
+    StreamPrefillDenseMixGroup = 512,
     /* Dense routed experts: below this many routed tokens in a batch, an expert's FP32 expansion and GEMM
      * dispatches cost more than its grouped tiles. */
-    StreamPrefillDenseExpertMinTokens = 32
+    StreamPrefillDenseExpertMinTokens = 32,
+    /* Streaming prefill reads layer L+1's experts from SSD while layer L's last batches and layer L+1's
+     * attention run. A shorter chunk routes to too few experts for one layer's whole set to be worth reading. */
+    StreamPrefillReadAheadMinTokens = 512
 };
 _Static_assert(Q4_ROUTER_K == 8, "Heavy exact policy is defined on eight routes");
 
@@ -322,6 +329,7 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     SUB(exact_recovery_tiles); SUB(exact_recovery_layer_steps); SUB(exact_prefix_replay_tiles);
     SUB(stream_prefill_chunks); SUB(stream_prefill_tokens); SUB(stream_prefill_batches);
     SUB(stream_phase1_gpu_ns); SUB(stream_phase1_host_ns); SUB(stream_route_host_ns); SUB(stream_batch_host_ns);
+    SUB(stream_phase3_gpu_ns);
     for (unsigned i = 0; i < Q4_ROUTER_K; ++i) {
         SUB(split_rank_routes[i]); SUB(split_rank_misses[i]); SUB(split_rank_midpoints[i]);
     }
@@ -507,6 +515,7 @@ typedef struct {
     q4_xtrace *_xtrace; /* borrowed; opt-in expert access trace for exact recovery */
     Q4DenseAffine *_prefillDense; /* nil unless the host opted in */
     Q4DenseExperts *_prefillDenseExperts;
+    Q4P1Gemm *_p1Gemm; /* FP32 GEMMs for the dense Phase 1 mixes; nil with _prefillDense */
     q4_bitcache_key _causalKeys[RouteKeysPerToken];
     BOOL _causalValid;
     id<MTLBuffer> _verdictBuffer, _highPresent;
@@ -1999,6 +2008,7 @@ static uint64_t wp_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 - (void)setPrefillDense:(Q4DenseAffine *)dense experts:(Q4DenseExperts *)experts {
     _prefillDense = dense;
     _prefillDenseExperts = dense ? experts : nil; /* experts run only on chunks that take the dense projections */
+    _p1Gemm = dense ? [[Q4P1Gemm alloc] initWithDevice:_device] : nil;
 }
 - (void)prefetchCommittedRoutes {
     if (!_cache || _options.forceExactSplit || !_trace.committed || !_trace.verdicts) return;
@@ -2130,6 +2140,29 @@ static int compare_stream_freq(const void *a, const void *b) {
 
 static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u; }
 
+/* Starts reading every expert of one layer into the cache, pinned, ahead of the layer's first batch. The reads
+ * run behind every demand read, take only free or cold idle slots, and start only if `reserve` more slots remain
+ * free or evictable for demand requests. NULL when the cache cannot take the layer on those terms right now; the
+ * layer then loads through its batches as usual. */
+static q4_bitcache_command *stream_issue_ahead(q4_bitcache *cache, uint32_t cacheLayer, size_t reserve) {
+    q4_bitcache_key keys[ExpertCount];
+    for (uint32_t e = 0; e < ExpertCount; ++e) keys[e] = (q4_bitcache_key){cacheLayer, e};
+    q4_bitcache_command *cmd = NULL;
+    if (q4_bitcache_begin(cache, &cmd) || !cmd) return NULL;
+    if (q4_bitcache_enqueue_ahead(cmd, keys, ExpertCount, reserve)) {
+        q4_bitcache_release(cmd);
+        return NULL;
+    }
+    return cmd;
+}
+
+static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, const bool *keep) {
+    if (!cmd) return;
+    q4_bitcache_key keys[ExpertCount];
+    for (uint32_t e = 0; e < ExpertCount; ++e) keys[e] = (q4_bitcache_key){cacheLayer, e};
+    q4_bitcache_release_ahead(cmd, keys, keep, ExpertCount);
+}
+
 - (BOOL)appendStreaming:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits
                  greedy:(uint32_t *)greedy error:(NSError **)error {
     _trace.verdicts = NULL; _trace.committed = NO;
@@ -2193,36 +2226,68 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
 
                 /* Sub-tile Phase 1 scratch (sized to B <= 32, shared across all layers). */
                 const hc_tile maxSubTile = {B, hidden, eps};
-                NSUInteger hcScratchBytes = 0;
+                /* Dense Phase 1 mixes take G tokens at a time (every other stage stays sub-tiled at B). */
+                uint32_t G = B;
+                if (wide && _p1Gemm) {
+                    G = (uint32_t)MIN((long)M, ((long)StreamPrefillDenseMixGroup + B - 1) / B * B);
+                }
+                const hc_tile groupTile = {G, hidden, eps};
+                BOOL layerDense[Q4_DECODER_LAYERS] = {NO}, layerMoeDense[Q4_DECODER_LAYERS] = {NO};
+                BOOL anyDense = NO;
+                NSUInteger hcScratchBytes = 0, hcWeightBytes = 0, moeDenseWeightBytes = 0;
                 NSUInteger moeScratchBytes = 0;
                 NSUInteger deltaScratchBytes = 0;
                 Q4SparseAttention *firstSparse = nil;
                 for (unsigned l = 0; l < _layerCount; ++l) {
                     const q4_layer_model *ml = [_layers modelAtLayer:l];
                     if (!ml) continue;
-                    const NSUInteger hcAttn = hc_mix_workspace_bytes(maxSubTile, ml->attn_mix.rank);
-                    const NSUInteger hcMlp = hc_mix_workspace_bytes(maxSubTile, ml->mlp_mix.rank);
+                    layerDense[l] = wide && _p1Gemm &&
+                        hc_dense_mix_supported(ml->hc, groupTile, &ml->attn_mix) &&
+                        hc_dense_mix_supported(ml->hc, groupTile, &ml->mlp_mix);
+                    anyDense = anyDense || layerDense[l];
+                    layerMoeDense[l] = layerDense[l] && moe_dense_shared_supported(ml->moe);
+                    const NSUInteger hcAttn = layerDense[l] ? hc_dense_mix_workspace_bytes(groupTile, ml->attn_mix.rank)
+                                                            : hc_mix_workspace_bytes(maxSubTile, ml->attn_mix.rank);
+                    const NSUInteger hcMlp = layerDense[l] ? hc_dense_mix_workspace_bytes(groupTile, ml->mlp_mix.rank)
+                                                           : hc_mix_workspace_bytes(maxSubTile, ml->mlp_mix.rank);
                     if (hcAttn > hcScratchBytes) hcScratchBytes = hcAttn;
                     if (hcMlp > hcScratchBytes) hcScratchBytes = hcMlp;
-                    const NSUInteger ms = moe_stream_router_shared_workspace_bytes(ml->moe, B);
+                    if (layerDense[l]) {
+                        const NSUInteger wa = hc_dense_mix_weight_bytes(hidden, ml->attn_mix.rank);
+                        const NSUInteger wm = hc_dense_mix_weight_bytes(hidden, ml->mlp_mix.rank);
+                        if (wa > hcWeightBytes) hcWeightBytes = wa;
+                        if (wm > hcWeightBytes) hcWeightBytes = wm;
+                    }
+                    const NSUInteger ms = layerMoeDense[l] ? moe_dense_shared_workspace_bytes(ml->moe, G)
+                                                           : moe_stream_router_shared_workspace_bytes(ml->moe, B);
                     if (ms > moeScratchBytes) moeScratchBytes = ms;
+                    if (layerMoeDense[l]) {
+                        const NSUInteger wb = moe_dense_shared_weight_bytes(ml->moe);
+                        if (wb > moeDenseWeightBytes) moeDenseWeightBytes = wb;
+                    }
                     if (ml->delta) {
                         const NSUInteger ds = [ml->delta workspaceBytesForTokens:B];
                         if (ds > deltaScratchBytes) deltaScratchBytes = ds;
                     }
                     if (ml->sparse && !firstSparse) firstSparse = ml->sparse;
                 }
-                id<MTLBuffer> preMixed = [_device newBufferWithLength:(NSUInteger)B * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
-                id<MTLBuffer> preBlock = [_device newBufferWithLength:(NSUInteger)B * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
-                id<MTLBuffer> preInject = [_device newBufferWithLength:(NSUInteger)B * Q4_HC_STREAMS * sizeof(float) options:MTLResourceStorageModePrivate];
+                const uint32_t pre = anyDense ? G : B;
+                id<MTLBuffer> preMixed = [_device newBufferWithLength:(NSUInteger)pre * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> preBlock = [_device newBufferWithLength:(NSUInteger)pre * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
+                id<MTLBuffer> preInject = [_device newBufferWithLength:(NSUInteger)pre * Q4_HC_STREAMS * sizeof(float) options:MTLResourceStorageModePrivate];
                 id<MTLBuffer> preHCWork = hcScratchBytes ? [_device newBufferWithLength:hcScratchBytes options:MTLResourceStorageModePrivate] : nil;
+                /* Decoded FP32 mix weights of one layer, attention mix then MLP mix, shared by every token group. */
+                id<MTLBuffer> preHCWeights = hcWeightBytes
+                    ? [_device newBufferWithLength:2 * hcWeightBytes options:MTLResourceStorageModePrivate] : nil;
                 id<MTLBuffer> preMoEWork = moeScratchBytes ? [_device newBufferWithLength:moeScratchBytes options:MTLResourceStorageModePrivate] : nil;
                 id<MTLBuffer> preDeltaWork = deltaScratchBytes ? [_device newBufferWithLength:deltaScratchBytes options:MTLResourceStorageModePrivate] : nil;
                 Q4SparseAttentionScratch *preSparseScratch = firstSparse
                     ? q4_sparse_attn_scratch_create(firstSparse, chunkCursor + M, B, &chunkError) : nil;
                 if (firstSparse && !preSparseScratch) { streamOK = NO; continue; }
-                if (!preMixed || !preBlock || !preInject || !preHCWork || !preMoEWork ||
-                    (deltaScratchBytes && !preDeltaWork)) {
+                id<MTLBuffer> preMoEWeights = moeDenseWeightBytes
+                    ? [_device newBufferWithLength:moeDenseWeightBytes options:MTLResourceStorageModePrivate] : nil;
+                if (!preMixed || !preBlock || !preInject || !preHCWork || !preMoEWork || (hcWeightBytes && !preHCWeights) ||
+                    (moeDenseWeightBytes && !preMoEWeights) || (deltaScratchBytes && !preDeltaWork)) {
                     streamOK = reject(&chunkError, @"Could not allocate streaming prefill Phase 1 scratch");
                     continue;
                 }
@@ -2262,7 +2327,65 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                 unsigned tapSlot = 0;
                 BOOL chunkOK = YES;
                 if (_profileEnabled) ++_profile.exact_recovery_tiles;
+                /* Read-ahead: aheadCmd[l & 1] pins layer l's experts while their reads run behind the previous layer's. */
+                q4_bitcache_command *aheadCmd[2] = {NULL, NULL};
+                const size_t aheadPinned = (size_t)_pinLayerCount * ExpertCount;
+                const BOOL readAhead = wideExperts && _cache && !_pressure && M >= (uint32_t)StreamPrefillReadAheadMinTokens &&
+                                       _activeSlots >= aheadPinned + (size_t)4 * ExpertCount;
+                /* Waits for a submitted batch, releases its pins and books its GPU time.
+                 * Returns an error text, or nil when the batch completed. */
+                NSString *(^retireBatch)(id<MTLCommandBuffer>, q4_bitcache_command *) =
+                ^NSString *(id<MTLCommandBuffer> doneCB, q4_bitcache_command *doneCmd) {
+                    const uint64_t w0 = [self profileClock];
+                    [doneCB waitUntilCompleted];
+                    if (doneCmd) {
+                        q4_bitcache_wait_retired(doneCmd);
+                        q4_bitcache_release(doneCmd);
+                    }
+                    if (_profileEnabled) {
+                        ++_profile.command_buffers;
+                        ++_profile.exact_recovery_buffers;
+                        ++_profile.gpu_host_waits;
+                        _profile.gpu_host_wait_ns += [self profileClock] - w0;
+                        if (doneCB.status == MTLCommandBufferStatusCompleted) {
+                            const uint64_t g0 = _profile.gpu_elapsed_ns;
+                            [self collectGPU:doneCB ranges:0];
+                            _profile.stream_phase3_gpu_ns += _profile.gpu_elapsed_ns - g0;
+                        }
+                    }
+                    if (doneCB.status == MTLCommandBufferStatusCompleted) return nil;
+                    return doneCB.error.localizedDescription ?: @"Streaming MoE batch failed";
+                };
+                /* The last batch of a layer retires only once the next layer's Phase 1 is encoded, so that encode overlaps the
+                 * batch's GPU time. The tail holds the batch, the layer's read-ahead pin and the experts read-ahead keeps. */
+                __block id<MTLCommandBuffer> tailCB = nil;
+                __block q4_bitcache_command *tailCmd = NULL, *tailAhead = NULL;
+                __block uint32_t tailLayer = 0;
+                __block uint64_t tailHostNs = 0;
+                bool tailKeepStorage[ExpertCount];
+                bool *const tailKeep = tailKeepStorage;
+                NSString *(^drainTail)(void) = ^NSString *{
+                    if (!tailCB && !tailAhead) return nil;
+                    const uint64_t t0 = [self profileClock];
+                    NSString *err = tailCB ? retireBatch(tailCB, tailCmd) : nil;
+                    tailCB = nil;
+                    tailCmd = NULL;
+                    if (tailAhead) {
+                        stream_release_ahead(tailAhead, tailLayer, tailKeep);
+                        tailAhead = NULL;
+                    }
+                    if (t0) {
+                        const uint64_t spent = [self profileClock] - t0;
+                        tailHostNs += spent;
+                        _profile.stream_batch_host_ns += spent;
+                    }
+                    return err;
+                };
                 @try {
+                    if (readAhead) {
+                        q4_bitcache_cool_idle(_cache);
+                        aheadCmd[0] = stream_issue_ahead(_cache, _cacheSlots[0], (size_t)2 * StreamPrefillMaxExperts);
+                    }
                     for (unsigned layer = 0; layer < _layerCount; ++layer) {
                         if (layer && _pressure && [_pressure poll]) _activeSlots = _pressure.activeSlots;
                         const q4_layer_model *model = [_layers modelAtLayer:layer];
@@ -2277,7 +2400,8 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                         if (captureTap) ++tapSlot;
 
                         /* ---------- Phase 1: Attention + HC Mix + Router + Shared Expert (sub-tiled at B) ---------- */
-                        const uint64_t p1Start = [self profileClock], p1GPU = _profile.gpu_elapsed_ns;
+                        const uint64_t p1Start = [self profileClock];
+                        uint64_t p1GPU = _profile.gpu_elapsed_ns;
                         step_encode_timing p1Timing = [self beginEncodeTiming];
                         id<MTLCommandBuffer> cb1 = [_queue commandBuffer];
                         if (!cb1) { chunkOK = reject(&chunkError, @"Could not create Phase 1 command buffer"); break; }
@@ -2292,105 +2416,172 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                         }
 
                         id<MTLBuffer> pleWork = nil;
-                        for (uint32_t s = 0; s < M; s += B) {
-                            const uint32_t b = MIN(B, M - s);
-                            const hc_tile subTile = {b, hidden, eps};
-                            const hc_slice hSlice = {hStream, (NSUInteger)s * hRowBytes};
+                        const BOOL denseMix = layerDense[layer];
+                        const BOOL moeDense = layerMoeDense[layer];
+                        const uint32_t GG = denseMix ? G : B;
+                        for (uint32_t g0 = 0; g0 < M; g0 += GG) {
+                            const uint32_t g = MIN(GG, M - g0);
+                            const hc_tile subGroup = {g, hidden, eps};
+                            const hc_slice gSlice = {hStream, (NSUInteger)g0 * hRowBytes};
                             if (model->ple) {
-                                Q4EdgeChunk *pleChunk = [_edges beginChunkWithTokenIDs:chunkIDs + s count:b validMask:NULL
-                                                                          deferredRows:NO error:&chunkError];
-                                if (!pleChunk) { [enc1 endEncoding]; chunkOK = NO; break; }
-                                BOOL pleOK = [_edges markExternalIngressForChunk:pleChunk error:&chunkError] &&
-                                             [self waitForPLE:pleChunk error:&chunkError];
-                                if (pleOK) {
-                                    const NSUInteger pleBytes = [_edges pleWorkspaceBytesForChunk:pleChunk layer:layer];
-                                    if (!pleBytes || (pleWork.length < pleBytes &&
-                                        !(pleWork = [_device newBufferWithLength:pleBytes options:MTLResourceStorageModePrivate]))) {
-                                        pleOK = reject(&chunkError, @"Could not allocate streaming PLE workspace");
+                                for (uint32_t s = g0; s < g0 + g; s += B) {
+                                    const uint32_t b = MIN(B, g0 + g - s);
+                                    const hc_slice hSlice = {hStream, (NSUInteger)s * hRowBytes};
+                                    Q4EdgeChunk *pleChunk = [_edges beginChunkWithTokenIDs:chunkIDs + s count:b validMask:NULL
+                                                                              deferredRows:NO error:&chunkError];
+                                    if (!pleChunk) { [enc1 endEncoding]; chunkOK = NO; break; }
+                                    BOOL pleOK = [_edges markExternalIngressForChunk:pleChunk error:&chunkError] &&
+                                                 [self waitForPLE:pleChunk error:&chunkError];
+                                    if (pleOK) {
+                                        const NSUInteger pleBytes = [_edges pleWorkspaceBytesForChunk:pleChunk layer:layer];
+                                        if (!pleBytes || (pleWork.length < pleBytes &&
+                                            !(pleWork = [_device newBufferWithLength:pleBytes options:MTLResourceStorageModePrivate]))) {
+                                            pleOK = reject(&chunkError, @"Could not allocate streaming PLE workspace");
+                                        }
                                     }
+                                    if (pleOK) {
+                                        pleOK = [_edges encodePLE:enc1 chunk:pleChunk layer:layer hidden:hSlice
+                                                           output:hSlice workspace:whole(pleWork) error:&chunkError];
+                                    }
+                                    if (pleOK) pleOK = [_edges finishChunk:pleChunk success:YES error:&chunkError];
+                                    else [_edges finishChunk:pleChunk success:NO error:NULL];
+                                    if (!pleOK) { [enc1 endEncoding]; chunkOK = NO; break; }
                                 }
-                                if (pleOK) {
-                                    pleOK = [_edges encodePLE:enc1 chunk:pleChunk layer:layer hidden:hSlice
-                                                       output:hSlice workspace:whole(pleWork) error:&chunkError];
-                                }
-                                if (pleOK) pleOK = [_edges finishChunk:pleChunk success:YES error:&chunkError];
-                                else [_edges finishChunk:pleChunk success:NO error:NULL];
-                                if (!pleOK) { [enc1 endEncoding]; chunkOK = NO; break; }
+                                if (!chunkOK) break;
                             }
 
-                            const hc_slice attnRead = captureTap
-                                ? (hc_slice){streamTaps, tapLayerOffset + (NSUInteger)s * hidden * sizeof(float)}
+                            const hc_slice attnGroup = captureTap
+                                ? (hc_slice){streamTaps, tapLayerOffset + (NSUInteger)g0 * hidden * sizeof(float)}
                                 : whole(preMixed);
-                            if (!hc_encode_mix(model->hc, enc1, subTile, &model->attn_mix, hSlice, attnRead,
-                                               whole(preInject), whole(preHCWork))) {
+                            const hc_slice attnMixWeights = whole(preHCWeights);
+                            const hc_slice mlpMixWeights = {preHCWeights, hcWeightBytes};
+                            if (denseMix && g0 == 0 &&
+                                !(hc_encode_mix_dense_decode(model->hc, enc1, subGroup, &model->attn_mix, attnMixWeights) &&
+                                  hc_encode_mix_dense_decode(model->hc, enc1, subGroup, &model->mlp_mix, mlpMixWeights))) {
+                                [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 HC mix weight decode"); break;
+                            }
+                            const BOOL attnMixOK = denseMix
+                                ? hc_encode_mix_dense(model->hc, &enc1, subGroup, &model->attn_mix, gSlice, attnGroup,
+                                                      whole(preInject), whole(preHCWork), attnMixWeights, NO,
+                                                      [_p1Gemm blockForCommandBuffer:cb1])
+                                : hc_encode_mix(model->hc, enc1, subGroup, &model->attn_mix, gSlice, attnGroup,
+                                                whole(preInject), whole(preHCWork));
+                            if (!attnMixOK) {
                                 [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 attention HC mix"); break;
                             }
-                            if (model->delta) {
-                                BOOL deltaOK;
-                                if (wide) {
-                                    [enc1 endEncoding];
-                                    deltaOK = [model->delta encodeWide:cb1 dense:wide weights:model->delta_weights
+                            for (uint32_t s = g0; s < g0 + g; s += B) {
+                                const uint32_t b = MIN(B, g0 + g - s);
+                                const NSUInteger rel = (NSUInteger)(s - g0) * hidden * sizeof(float);
+                                const hc_slice attnRead = {attnGroup.buffer, attnGroup.offset + rel};
+                                if (model->delta) {
+                                    BOOL deltaOK;
+                                    if (wide) {
+                                        [enc1 endEncoding];
+                                        deltaOK = [model->delta encodeWide:cb1 dense:wide weights:model->delta_weights
+                                                                     input:attnRead.buffer inputOffset:attnRead.offset
+                                                                    output:preBlock outputOffset:rel
+                                                                     state:frame.delta_state workspace:preDeltaWork tokens:b];
+                                        enc1 = [cb1 computeCommandEncoder];
+                                    } else {
+                                        deltaOK = [model->delta encode:enc1 weights:model->delta_weights
                                                                  input:attnRead.buffer inputOffset:attnRead.offset
-                                                                output:preBlock outputOffset:0
-                                                                 state:frame.delta_state workspace:preDeltaWork tokens:b];
-                                    enc1 = [cb1 computeCommandEncoder];
+                                                                output:preBlock outputOffset:rel
+                                                                 state:frame.delta_state workspace:preDeltaWork
+                                                             prefixLog:nil prefixOffset:0 tokens:b];
+                                    }
+                                    if (!deltaOK) {
+                                        [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 DeltaNet"); break;
+                                    }
                                 } else {
-                                    deltaOK = [model->delta encode:enc1 weights:model->delta_weights
-                                                             input:attnRead.buffer inputOffset:attnRead.offset
-                                                            output:preBlock outputOffset:0
-                                                             state:frame.delta_state workspace:preDeltaWork
-                                                         prefixLog:nil prefixOffset:0 tokens:b];
-                                }
-                                if (!deltaOK) {
-                                    [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 DeltaNet"); break;
-                                }
-                            } else {
-                                BOOL sparseOK;
-                                if (wide) {
-                                    [enc1 endEncoding];
-                                    sparseOK = q4_sparse_attn_encode_wide(model->sparse, frame.sparse_cache, preSparseScratch, wide,
-                                                                          cb1, chunkCursor + s, b,
-                                                                          attnRead.buffer, attnRead.offset,
-                                                                          preBlock, 0, &chunkError);
-                                    enc1 = [cb1 computeCommandEncoder];
-                                } else {
+                                    BOOL sparseOK;
+                                    if (wide) {
+                                        [enc1 endEncoding];
+                                        sparseOK = q4_sparse_attn_encode_wide(model->sparse, frame.sparse_cache, preSparseScratch, wide,
+                                                                              cb1, chunkCursor + s, b,
+                                                                              attnRead.buffer, attnRead.offset,
+                                                                              preBlock, rel, &chunkError);
+                                        enc1 = [cb1 computeCommandEncoder];
+                                    } else {
+                                        [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                        sparseOK = q4_sparse_attn_encode_with_scratch(model->sparse, frame.sparse_cache, preSparseScratch,
+                                                                                      cb1, enc1, chunkCursor + s, b,
+                                                                                      attnRead.buffer, attnRead.offset,
+                                                                                      preBlock, rel, &chunkError);
+                                    }
+                                    if (!sparseOK) {
+                                        [enc1 endEncoding]; chunkOK = NO; break;
+                                    }
                                     [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                                    sparseOK = q4_sparse_attn_encode_with_scratch(model->sparse, frame.sparse_cache, preSparseScratch,
-                                                                                  cb1, enc1, chunkCursor + s, b,
-                                                                                  attnRead.buffer, attnRead.offset,
-                                                                                  preBlock, 0, &chunkError);
                                 }
-                                if (!sparseOK) {
-                                    [enc1 endEncoding]; chunkOK = NO; break;
-                                }
-                                [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             }
+                            if (!chunkOK) break;
 
-                            const hc_slice mlpInSlice = {mlpIn, (NSUInteger)s * hidden * sizeof(float)};
-                            const hc_slice mlpInjSlice = {mlpInject, (NSUInteger)s * Q4_HC_STREAMS * sizeof(float)};
-                            const BOOL normReady = hc_encode_combine_norm(model->hc, enc1, subTile, hSlice, whole(preBlock),
-                                whole(preInject), hSlice, &model->mlp_mix, whole(preHCWork));
-                            if (!normReady && !hc_encode_combine(model->hc, enc1, subTile, hSlice, whole(preBlock),
-                                                                 whole(preInject), hSlice)) {
+                            const hc_slice mlpInSlice = {mlpIn, (NSUInteger)g0 * hidden * sizeof(float)};
+                            const hc_slice mlpInjSlice = {mlpInject, (NSUInteger)g0 * Q4_HC_STREAMS * sizeof(float)};
+                            const BOOL normReady = hc_encode_combine_norm(model->hc, enc1, subGroup, gSlice, whole(preBlock),
+                                whole(preInject), gSlice, &model->mlp_mix, whole(preHCWork));
+                            if (!normReady && !hc_encode_combine(model->hc, enc1, subGroup, gSlice, whole(preBlock),
+                                                                 whole(preInject), gSlice)) {
                                 [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 attention combine"); break;
                             }
-                            BOOL (*mixFn)(Q4HCMetal *, id<MTLComputeCommandEncoder>, hc_tile, const hc_mix_weights *,
-                                          hc_slice, hc_slice, hc_slice, hc_slice) =
-                                normReady ? hc_encode_mix_from_norm : hc_encode_mix;
-                            if (!mixFn(model->hc, enc1, subTile, &model->mlp_mix, hSlice, mlpInSlice, mlpInjSlice, whole(preHCWork))) {
+                            BOOL mlpMixOK;
+                            if (denseMix) {
+                                mlpMixOK = hc_encode_mix_dense(model->hc, &enc1, subGroup, &model->mlp_mix, gSlice,
+                                                               mlpInSlice, mlpInjSlice, whole(preHCWork), mlpMixWeights, normReady,
+                                                               [_p1Gemm blockForCommandBuffer:cb1]);
+                            } else if (normReady) {
+                                mlpMixOK = hc_encode_mix_from_norm(model->hc, enc1, subGroup, &model->mlp_mix, gSlice,
+                                                                   mlpInSlice, mlpInjSlice, whole(preHCWork));
+                            } else {
+                                mlpMixOK = hc_encode_mix(model->hc, enc1, subGroup, &model->mlp_mix, gSlice,
+                                                         mlpInSlice, mlpInjSlice, whole(preHCWork));
+                            }
+                            if (!mlpMixOK) {
                                 [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 MLP HC mix"); break;
                             }
-                            if (!moe_encode_router_and_shared_prefill(model->moe, enc1, model->moe_resident,
-                                                                      mlpIn, mlpInSlice.offset,
-                                                                      preMoEWork, 0,
-                                                                      topkStream, (NSUInteger)s * sizeof(q4_router_topk),
-                                                                      moeOut, (NSUInteger)s * hidden * sizeof(float), b)) {
-                                [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 router/shared MoE"); break;
+                            if (moeDense) {
+                                if (g0 == 0) {
+                                    Q4HCMetal *hcGPU = model->hc;
+                                    moe_decode_block decode = ^BOOL(id<MTLComputeCommandEncoder> e, id<MTLBuffer> w,
+                                                                    q4_affine_view v, id<MTLBuffer> out, NSUInteger off) {
+                                        return hc_encode_decode_f32(hcGPU, e, w, v, out, off);
+                                    };
+                                    if (!moe_encode_shared_decode(model->moe, enc1, model->moe_resident,
+                                                                         preMoEWeights, 0, decode)) {
+                                        [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 router weight decode"); break;
+                                    }
+                                    [enc1 memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                }
+                                if (!moe_encode_router_and_shared_prefill_dense(model->moe, &enc1, model->moe_resident,
+                                                                                mlpIn, (NSUInteger)g0 * hidden * sizeof(float),
+                                                                                preMoEWeights, 0, preMoEWork, 0,
+                                                                                topkStream, (NSUInteger)g0 * sizeof(q4_router_topk),
+                                                                                moeOut, (NSUInteger)g0 * hidden * sizeof(float), g,
+                                                                                [_p1Gemm moeBlockForCommandBuffer:cb1])) {
+                                    [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 dense router/shared MoE"); break;
+                                }
+                            } else {
+                                for (uint32_t s = g0; s < g0 + g; s += B) {
+                                    const uint32_t b = MIN(B, g0 + g - s);
+                                    if (!moe_encode_router_and_shared_prefill(model->moe, enc1, model->moe_resident,
+                                                                              mlpIn, (NSUInteger)s * hidden * sizeof(float),
+                                                                              preMoEWork, 0,
+                                                                              topkStream, (NSUInteger)s * sizeof(q4_router_topk),
+                                                                              moeOut, (NSUInteger)s * hidden * sizeof(float), b)) {
+                                        [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 router/shared MoE"); break;
+                                    }
+                                }
                             }
+                            if (!chunkOK) break;
                         }
                         pleWork = nil;
                         if (!chunkOK) break;
                         [enc1 endEncoding];
+                        {
+                            NSString *tailErr = drainTail();
+                            if (tailErr) { chunkOK = reject(&chunkError, tailErr); break; }
+                            p1GPU = _profile.gpu_elapsed_ns;
+                        }
                         if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:&chunkError]) {
                             chunkOK = NO; break;
                         }
@@ -2398,7 +2589,8 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                         if (_profileEnabled) {
                             ++_profile.exact_recovery_layer_steps;
                             _profile.stream_phase1_gpu_ns += _profile.gpu_elapsed_ns - p1GPU;
-                            _profile.stream_phase1_host_ns += p2Start - p1Start;
+                            _profile.stream_phase1_host_ns += p2Start - p1Start - tailHostNs;
+                            tailHostNs = 0;
                         }
 
                         /* ---------- Phase 2: CPU Route Grouping + Hot-Expert Promotion ---------- */
@@ -2498,8 +2690,9 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                         /* ---------- Phase 3: Double-Buffered Streaming MoE ---------- */
                         const uint64_t p3Start = [self profileClock];
                         _profile.stream_route_host_ns += p3Start - p2Start;
-                        q4_bitcache_command *curCmd = NULL, *nextCmd = NULL, *prevCmd = NULL;
-                        id<MTLCommandBuffer> prevCB = nil;
+                        q4_bitcache_command *curCmd = NULL, *prevCmd = NULL, *olderCmd = NULL;
+                        id<MTLCommandBuffer> prevCB = nil, olderCB = nil;
+                        const BOOL aheadNext = readAhead && layer + 1 < _layerCount;
                         @try {
                             int status = q4_bitcache_begin(_cache, &curCmd);
                             if (!status) status = q4_bitcache_enqueue_exact(curCmd, batches[0].keys, batches[0].promote,
@@ -2507,6 +2700,8 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                             if (status) {
                                 chunkOK = cache_error(&chunkError, @"Enqueuing streaming MoE batch 0", status);
                             }
+                            if (aheadNext && numBatches == 1 && chunkOK)
+                                aheadCmd[(layer + 1) & 1] = stream_issue_ahead(_cache, _cacheSlots[layer + 1], workSlots);
                             for (uint32_t bi = 0; chunkOK && bi < numBatches; ++bi) {
                                 const stream_batch_plan *bp = &batches[bi];
                                 const uint64_t joining = [self profileClock];
@@ -2524,42 +2719,6 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                                     chunkOK = cache_error(&chunkError, @"Sealing streaming MoE batch", status);
                                     break;
                                 }
-                                /* Retire previous batch before enqueuing bi+1 so its pins are released. */
-                                if (prevCB) {
-                                    const uint64_t w0 = [self profileClock];
-                                    [prevCB waitUntilCompleted];
-                                    if (prevCmd) {
-                                        q4_bitcache_wait_retired(prevCmd);
-                                        q4_bitcache_release(prevCmd);
-                                        prevCmd = NULL;
-                                    }
-                                    if (_profileEnabled) {
-                                        ++_profile.command_buffers;
-                                        ++_profile.exact_recovery_buffers;
-                                        ++_profile.gpu_host_waits;
-                                        _profile.gpu_host_wait_ns += [self profileClock] - w0;
-                                        if (prevCB.status == MTLCommandBufferStatusCompleted)
-                                            [self collectGPU:prevCB ranges:0];
-                                    }
-                                    if (prevCB.status != MTLCommandBufferStatusCompleted) {
-                                        chunkOK = reject(&chunkError, prevCB.error.localizedDescription ?: @"Streaming MoE batch failed");
-                                        prevCB = nil;
-                                        break;
-                                    }
-                                    prevCB = nil;
-                                }
-                                /* Overlap batch bi+1 SSD preads with batch bi GPU compute! */
-                                if (doubleBuffer && bi + 1 < numBatches) {
-                                    status = q4_bitcache_begin(_cache, &nextCmd);
-                                    if (!status) status = q4_bitcache_enqueue_exact(nextCmd, batches[bi + 1].keys,
-                                                                                    batches[bi + 1].promote,
-                                                                                    batches[bi + 1].expertCount);
-                                    if (status) {
-                                        chunkOK = cache_error(&chunkError, @"Enqueuing next streaming MoE batch", status);
-                                        break;
-                                    }
-                                }
-
                                 /* Populate batch bi metadata in ping-pong shared buffer. */
                                 const uint64_t encStart = [self profileClock];
                                 id<MTLBuffer> mb = metaBuf[bi & 1];
@@ -2657,31 +2816,28 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                                 status = q4_bitcache_submit(cb, curCmd, NULL);
                                 if (status) { chunkOK = cache_error(&chunkError, @"Submitting streaming MoE batch", status); break; }
                                 if (_profileEnabled) ++_profile.stream_prefill_batches;
+                                /* The batch just queued runs behind its predecessor on the GPU. Only now wait for the
+                                 * predecessor, so the GPU never idles while the CPU encodes the next batch. */
+                                olderCB = prevCB;
+                                olderCmd = prevCmd;
                                 prevCB = cb;
                                 prevCmd = curCmd;
-                                curCmd = nextCmd;
-                                nextCmd = NULL;
+                                curCmd = NULL;
+                                if (olderCB) {
+                                    NSString *err = retireBatch(olderCB, olderCmd);
+                                    olderCB = nil;
+                                    olderCmd = NULL;
+                                    if (err) { chunkOK = reject(&chunkError, err); break; }
+                                }
                                 if (!doubleBuffer && bi + 1 < numBatches) {
                                     /* Single-buffered fallback when activeSlots < 2: retire before next enqueue. */
-                                    const uint64_t w0 = [self profileClock];
-                                    [prevCB waitUntilCompleted];
-                                    q4_bitcache_wait_retired(prevCmd);
-                                    q4_bitcache_release(prevCmd);
-                                    prevCmd = NULL;
-                                    if (_profileEnabled) {
-                                        ++_profile.command_buffers;
-                                        ++_profile.exact_recovery_buffers;
-                                        ++_profile.gpu_host_waits;
-                                        _profile.gpu_host_wait_ns += [self profileClock] - w0;
-                                        if (prevCB.status == MTLCommandBufferStatusCompleted)
-                                            [self collectGPU:prevCB ranges:0];
-                                    }
-                                    if (prevCB.status != MTLCommandBufferStatusCompleted) {
-                                        chunkOK = reject(&chunkError, prevCB.error.localizedDescription ?: @"Streaming MoE batch failed");
-                                        prevCB = nil;
-                                        break;
-                                    }
+                                    NSString *err = retireBatch(prevCB, prevCmd);
                                     prevCB = nil;
+                                    prevCmd = NULL;
+                                    if (err) { chunkOK = reject(&chunkError, err); break; }
+                                }
+                                /* Overlap batch bi+1 SSD preads with batch bi GPU compute. */
+                                if (bi + 1 < numBatches) {
                                     status = q4_bitcache_begin(_cache, &curCmd);
                                     if (!status) status = q4_bitcache_enqueue_exact(curCmd, batches[bi + 1].keys,
                                                                                     batches[bi + 1].promote,
@@ -2690,38 +2846,37 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                                         chunkOK = cache_error(&chunkError, @"Enqueuing next streaming MoE batch", status);
                                         break;
                                     }
+                                    /* Every read of this layer is queued: the next layer's reads may follow them. */
+                                    if (aheadNext && bi + 2 == numBatches)
+                                        aheadCmd[(layer + 1) & 1] = stream_issue_ahead(_cache, _cacheSlots[layer + 1], workSlots);
                                 }
                             }
-                            /* Wait for final batch CB of this layer before advancing to layer + 1. */
+                            /* The tail retires this batch after the next layer's Phase 1 is encoded. */
                             if (prevCB) {
-                                const uint64_t w0 = [self profileClock];
-                                [prevCB waitUntilCompleted];
-                                if (prevCmd) {
-                                    q4_bitcache_wait_retired(prevCmd);
-                                    q4_bitcache_release(prevCmd);
-                                    prevCmd = NULL;
-                                }
-                                if (_profileEnabled) {
-                                    ++_profile.command_buffers;
-                                    ++_profile.exact_recovery_buffers;
-                                    ++_profile.gpu_host_waits;
-                                    _profile.gpu_host_wait_ns += [self profileClock] - w0;
-                                    if (prevCB.status == MTLCommandBufferStatusCompleted)
-                                        [self collectGPU:prevCB ranges:0];
-                                }
-                                if (chunkOK && prevCB.status != MTLCommandBufferStatusCompleted) {
-                                    chunkOK = reject(&chunkError, prevCB.error.localizedDescription ?: @"Streaming MoE final batch failed");
-                                }
+                                tailCB = prevCB;
+                                tailCmd = prevCmd;
                                 prevCB = nil;
+                                prevCmd = NULL;
                             }
                         } @finally {
+                            if (olderCB) [olderCB waitUntilCompleted];
+                            if (olderCmd) { q4_bitcache_wait_retired(olderCmd); q4_bitcache_release(olderCmd); }
                             if (prevCB) [prevCB waitUntilCompleted];
                             if (prevCmd) { q4_bitcache_wait_retired(prevCmd); q4_bitcache_release(prevCmd); }
                             q4_bitcache_release(curCmd);
-                            q4_bitcache_release(nextCmd);
+                        }
+                        if (aheadCmd[layer & 1]) {
+                            tailAhead = aheadCmd[layer & 1];
+                            tailLayer = _cacheSlots[layer];
+                            memcpy(tailKeep, keepExpert, ExpertCount * sizeof(bool));
+                            aheadCmd[layer & 1] = NULL;
                         }
                         _profile.stream_batch_host_ns += [self profileClock] - p3Start;
                         if (!chunkOK) break;
+                    }
+                    {
+                        NSString *tailErr = drainTail();
+                        if (tailErr && chunkOK) chunkOK = reject(&chunkError, tailErr);
                     }
 
                     if (chunkOK) {
@@ -2753,6 +2908,9 @@ static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u
                     }
                 } @finally {
                     free(csrTok); free(csrWt); free(batches); free(tokToU); free(tokDeg); free(tokWrite);
+                    q4_bitcache_release(aheadCmd[0]);
+                    q4_bitcache_release(aheadCmd[1]);
+                    drainTail();
                 }
                 if (!chunkOK) {
                     streamOK = NO;

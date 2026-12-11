@@ -29,35 +29,42 @@ static inline float code_midpoint() {
 }
 
 #ifdef M1MOE_MOE_CHAIN_SCALAR_CONTROL
+// The eight codes of one Q4 word as FP32, in activation order: a holds codes 0-3, b codes 4-7.
 template <DecodeMode Mode = Exact>
-static inline float code_dot_4_word(uint q, float4 x, float4 y) {
-    float4 a(q & 15u, (q >> 4) & 15u, (q >> 8) & 15u, (q >> 12) & 15u);
-    float4 b((q >> 16) & 15u, (q >> 20) & 15u, (q >> 24) & 15u, q >> 28);
+static inline void code_unpack_4_word(uint q, thread float4 &a, thread float4 &b) {
+    a = float4(q & 15u, (q >> 4) & 15u, (q >> 8) & 15u, (q >> 12) & 15u);
+    b = float4((q >> 16) & 15u, (q >> 20) & 15u, (q >> 24) & 15u, q >> 28);
     if (Mode != Exact) {
         a += code_midpoint<Mode>();
         b += code_midpoint<Mode>();
     }
-    return dot(a, x) + dot(b, y);
 }
 #else
 // The binary16 ULP at 1024 is 1 and at 64 it is 1/16. Inserting a
 // nibble into the mantissa at bit 0 or 4 respectively yields base + code
 // exactly. The subtraction and FP32 widening are exact; the dot stays FP32.
 template <DecodeMode Mode = Exact>
-static inline float code_dot_4_word(uint q, float4 x, float4 y) {
+static inline void code_unpack_4_word(uint q, thread float4 &a, thread float4 &b) {
     uint q8 = q >> 8;
     half2 n04 = as_type<half2>((q  & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
     half2 n15 = as_type<half2>((q  & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
     half2 n26 = as_type<half2>((q8 & 0x000f000fu) | 0x64006400u) - half2(1024.0h);
     half2 n37 = as_type<half2>((q8 & 0x00f000f0u) | 0x54005400u) - half2(64.0h);
-    float4 a(n04.x, n15.x, n26.x, n37.x), b(n04.y, n15.y, n26.y, n37.y);
+    a = float4(n04.x, n15.x, n26.x, n37.x);
+    b = float4(n04.y, n15.y, n26.y, n37.y);
     if (Mode != Exact) {
         a += code_midpoint<Mode>();
         b += code_midpoint<Mode>();
     }
-    return dot(a, x) + dot(b, y);
 }
 #endif
+
+template <DecodeMode Mode = Exact>
+static inline float code_dot_4_word(uint q, float4 x, float4 y) {
+    float4 a, b;
+    code_unpack_4_word<Mode>(q, a, b);
+    return dot(a, x) + dot(b, y);
+}
 
 static inline float code_dot_4(device const uchar *codes, uint word, float4 x, float4 y) {
     return code_dot_4_word(reinterpret_cast<device const uint *>(codes)[word], x, y);
@@ -227,6 +234,92 @@ kernel void moe_router_project_tokens(device const uchar *resident [[buffer(0)]]
     if (row > views.router.rows) return;
     router_rows(resident, input, logits, shared_logit, views, shared_gate, row, first,
                 min(uint(MOE_ROUTER_TOKENS), tokens - first), lane);
+}
+
+// Dense prefill router: MOE_ROUTER_BLOCK_ROWS router rows x MOE_ROUTER_BLOCK_TOKENS tokens per SIMD. Each row's
+// codes are unpacked once and every token's activations are loaded once per block, so the projection is
+// bitwise moe_router_project's: per (row, token) the lane partial follows affine_partial's order exactly.
+// Grid x covers row blocks, grid y token blocks. Row `experts` (the shared router) and non-Q4 rows take the
+// per-row path.
+kernel void moe_router_project_block(device const uchar *resident [[buffer(0)]],
+                                     device const float *input [[buffer(1)]],
+                                     device float *logits [[buffer(2)]],
+                                     device float *shared_logit [[buffer(3)]],
+                                     constant moe_resident_views &views [[buffer(4)]],
+                                     device float *shared_gate [[buffer(5)]],
+                                     constant uint &tokens [[buffer(6)]],
+                                     uint3 group [[threadgroup_position_in_grid]],
+                                     uint3 threads [[threads_per_threadgroup]],
+                                     uint simd [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint R = MOE_ROUTER_BLOCK_ROWS, T = MOE_ROUTER_BLOCK_TOKENS;
+    const uint experts = views.router.rows, cols = views.router.cols;
+    const uint row0 = output_row(group.x, simd, threads.x) * R, first = group.y * T;
+    if (row0 > experts) return;
+    const uint n = min(T, tokens - first);
+    if (row0 + R > experts || views.router.bits != 4) {
+        for (uint r = 0; r < R && row0 + r <= experts; ++r) {
+            for (uint t = 0; t < n; t += MOE_ROUTER_TOKENS) {
+                router_rows(resident, input, logits, shared_logit, views, shared_gate, row0 + r, first + t,
+                            min(uint(MOE_ROUTER_TOKENS), n - t), lane);
+            }
+        }
+        return;
+    }
+    const uint groups = cols / Q4_GROUP_SIZE;
+    device const uint *words[R];
+    device const half *scales[R], *biases[R];
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        AffineRow a = affine_row(resident, views.router, row0 + r);
+        words[r] = reinterpret_cast<device const uint *>(a.codes);
+        scales[r] = a.scale;
+        biases[r] = a.bias;
+    }
+    device const float4 *vectors[T];
+    #pragma unroll
+    for (uint t = 0; t < T; ++t) {
+        vectors[t] = reinterpret_cast<device const float4 *>(input + ulong(first + min(t, n - 1)) * cols);
+    }
+    float sum[R][T];
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        #pragma unroll
+        for (uint t = 0; t < T; ++t) sum[r][t] = 0.0f;
+    }
+    uint g = lane >> 3;
+    for (uint base = 0; base < groups; base += 4, g += 4) {
+        if (g < groups) {
+            const uint word = g * 8 + (lane & 7);
+            float4 x[T], y[T];
+            float xs[T];
+            #pragma unroll
+            for (uint t = 0; t < T; ++t) {
+                x[t] = vectors[t][2 * word];
+                y[t] = vectors[t][2 * word + 1];
+                xs[t] = dot(x[t] + y[t], float4(1.0f));
+            }
+            #pragma unroll
+            for (uint r = 0; r < R; ++r) {
+                float4 a, b;
+                code_unpack_4_word(words[r][word], a, b);
+                const float scale = float(scales[r][g]), bias = float(biases[r][g]);
+                #pragma unroll
+                for (uint t = 0; t < T; ++t) {
+                    const float q = dot(a, x[t]) + dot(b, y[t]);
+                    sum[r][t] = fma(scale, q, fma(bias, xs[t], sum[r][t]));
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0; r < R; ++r) {
+        #pragma unroll
+        for (uint t = 0; t < T; ++t) {
+            const float out = simd_sum(sum[r][t]);
+            if (lane == 0 && t < n) logits[ulong(first + t) * experts + row0 + r] = out;
+        }
+    }
 }
 
 // One SIMD32 per token. The whole router distribution is normalized in FP32
@@ -1852,6 +1945,30 @@ kernel void moe_stream_shared_down(device const uchar *resident [[buffer(0)]],
                 if (pair + p < total) reinterpret_cast<device float2 *>(out + 2 * (pair + p))[0] = v;
             }
         }
+    }
+}
+
+// Epilogue of the dense shared-expert gate/up GEMM. `projected` rows hold [shared gate (S), shared up (S)] ld floats
+// apart; one SIMD per token computes act = silu(gate) * up * sigmoid(shared router logit).
+kernel void moe_stream_dense_shared_act(device const float *projected [[buffer(0)]],
+                                        device const float *shared_gate [[buffer(1)]],
+                                        device float *shared_act [[buffer(2)]],
+                                        constant moe_shape &shape [[buffer(3)]],
+                                        constant uint &ld [[buffer(4)]],
+                                        constant uint &tokens [[buffer(5)]],
+                                        uint group [[threadgroup_position_in_grid]],
+                                        uint simd [[simdgroup_index_in_threadgroup]],
+                                        uint simds [[simdgroups_per_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    const uint token = group * simds + simd;
+    if (token >= tokens) return;
+    const float gate = shared_gate[token];
+    device const float *gate_rows = projected + ulong(token) * ld;
+    device const float *up_rows = gate_rows + shape.shared_intermediate;
+    device float *act = shared_act + ulong(token) * shape.shared_intermediate;
+    for (uint j = lane; j < shape.shared_intermediate; j += 32) {
+        const float vg = gate_rows[j];
+        act[j] = ((vg * sigmoid(vg)) * up_rows[j]) * gate;
     }
 }
 

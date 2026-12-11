@@ -6,6 +6,13 @@ enum { Q4_DENSE_AFFINE_SLOTS = 4 };
 
 typedef struct { __unsafe_unretained id<MTLBuffer> weights; q4_affine_view view; } q4_dense_affine_source;
 
+/* FP32 row-major matrices at `offset` into `buffer`: matrix i starts at offset + i * matrix_bytes, row r of a
+ * matrix at + r * row_bytes. matrix_bytes 0 repeats the first matrix for every i. */
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> buffer;
+    NSUInteger offset, row_bytes, matrix_bytes;
+} q4_dense_operand;
+
 /* Dense FP32 copies of one layer's wide native affine matrices, applied to a prefill tile as one GEMM each.
  * The GEMM sums each row in a different order than the tile kernels, so results match them to rounding, not
  * bitwise. Storage is private GPU memory sized for the largest layer expanded so far (rows * cols * 4 bytes
@@ -28,6 +35,14 @@ typedef struct { __unsafe_unretained id<MTLBuffer> weights; q4_affine_view view;
 - (BOOL)encodeMultiply:(id<MTLCommandBuffer>)commandBuffer slot:(NSUInteger)slot
                  input:(id<MTLBuffer>)input inputOffset:(NSUInteger)inputOffset
                 output:(id<MTLBuffer>)output outputOffset:(NSUInteger)outputOffset tokens:(NSUInteger)tokens;
+
+/* result[i] = left[i] . right[i] (right[i]^T when transposeRight) for i < matrices, FP32, one batched GEMM.
+ * left is [rows, interior], right is [columns, interior] when transposed and [interior, columns] otherwise, result
+ * is [rows, columns]. No encoder may be open on commandBuffer. */
+- (BOOL)encodeBatchedProduct:(id<MTLCommandBuffer>)commandBuffer
+                        left:(q4_dense_operand)left right:(q4_dense_operand)right result:(q4_dense_operand)result
+                        rows:(NSUInteger)rows columns:(NSUInteger)columns interior:(NSUInteger)interior
+                    matrices:(NSUInteger)matrices transposeRight:(BOOL)transposeRight;
 
 - (void)invalidate;
 /* Drops the expanded FP32 scratch buffer and clears slots so idle decode does not hold prefill GPU memory. */

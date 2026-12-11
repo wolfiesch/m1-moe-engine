@@ -21,8 +21,10 @@ typedef struct {
 
 enum { MOE_BATCH_MAX_TOKENS = 512, MOE_BATCH_TILE_TOKENS = 4 };
 /* Multi-token router projection: one SIMD per router row and block of up to
- * MOE_ROUTER_TOKENS tokens. */
-enum { MOE_MAX_EXPERTS = 256, MOE_DOWN_ROWS_PER_SIMD = 2, MOE_DOWN_COMBINE_ROWS = 8, MOE_ROUTER_TOKENS = 2 };
+ * MOE_ROUTER_TOKENS tokens; the dense prefill's blocked form takes MOE_ROUTER_BLOCK_ROWS rows and up to
+ * MOE_ROUTER_BLOCK_TOKENS tokens per SIMD. */
+enum { MOE_MAX_EXPERTS = 256, MOE_DOWN_ROWS_PER_SIMD = 2, MOE_DOWN_COMBINE_ROWS = 8, MOE_ROUTER_TOKENS = 2,
+       MOE_ROUTER_BLOCK_ROWS = 4, MOE_ROUTER_BLOCK_TOKENS = 4 };
 /* Grouped native Q4 reads each routed expert's weights once per tile of up
  * to MOE_GROUP_TILE_TOKENS rows of that expert, and the shared expert's once
  * per tile of rows. Per-token sums keep the scalar path's FP32 order. Each
@@ -238,6 +240,39 @@ BOOL moe_encode_router_and_shared_prefill(M1MoE *moe, id<MTLComputeCommandEncode
                                           id<MTLBuffer> topk_out, NSUInteger topk_out_offset,
                                           id<MTLBuffer> moe_out, NSUInteger moe_out_offset,
                                           q4_u32 tokens);
+/* Dense form of the same stage for chunks large enough to amortize a weight decode. The router logits and top-k are
+ * the streaming kernels unchanged (a reassociated router flips routes and tokens); the shared gate and up rows are
+ * decoded to FP32 once per layer (moe_encode_shared_decode) and applied as one GEMM, the shared activation is
+ * silu(gate) * up * sigmoid(shared router logit), and the shared down GEMM lands directly in moe_out. Only the
+ * shared expert's dot products reassociate.
+ * The caller supplies the GEMM (kept out of this file so kernel-only builds need no MPS) and the weight decode:
+ *   y[t][r] = sum_c x[t][c] * w[r][c], x rows ldx floats apart, w dense row-major [rows, cols], y rows ldy apart.
+ * The GEMM block must end *enc, encode on the command buffer it owns and leave *enc a fresh encoder on it. */
+typedef struct {
+    __unsafe_unretained id<MTLBuffer> buffer;
+    NSUInteger offset;
+} moe_slice;
+typedef BOOL (^moe_gemm_block)(id<MTLComputeCommandEncoder> __strong *enc, moe_slice x, NSUInteger ldx,
+                               moe_slice w, moe_slice y, NSUInteger ldy,
+                               NSUInteger tokens, NSUInteger rows, NSUInteger cols);
+/* Writes the dense FP32 [rows, cols] copy of a native affine matrix to out at offset. */
+typedef BOOL (^moe_decode_block)(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> weights, q4_affine_view view,
+                                 id<MTLBuffer> out, NSUInteger offset);
+/* YES when the shared expert has the Q4/Q8 geometry the dense form assumes and its kernels exist. */
+BOOL moe_dense_shared_supported(M1MoE *moe);
+/* Bytes of decoded weights (shared by all tokens) and of per-call workspace for `tokens` rows. */
+NSUInteger moe_dense_shared_weight_bytes(M1MoE *moe);
+NSUInteger moe_dense_shared_workspace_bytes(M1MoE *moe, q4_u32 tokens);
+BOOL moe_encode_shared_decode(M1MoE *moe, id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> resident,
+                              id<MTLBuffer> weights, NSUInteger weights_offset, moe_decode_block decode);
+BOOL moe_encode_router_and_shared_prefill_dense(M1MoE *moe, id<MTLComputeCommandEncoder> __strong *encoder,
+                                                id<MTLBuffer> resident,
+                                                id<MTLBuffer> input, NSUInteger input_offset,
+                                                id<MTLBuffer> weights, NSUInteger weights_offset,
+                                                id<MTLBuffer> workspace, NSUInteger workspace_offset,
+                                                id<MTLBuffer> topk_out, NSUInteger topk_out_offset,
+                                                id<MTLBuffer> moe_out, NSUInteger moe_out_offset,
+                                                q4_u32 tokens, moe_gemm_block gemm);
 /* Streaming prefill Phase 3: compact split gate/up -> down -> race-free scatter-add into moe_out.
  * All experts referenced by batch->tiles must be pinned and READY in split->ready (verdicts unused).
  * Assignments no tile covers must already hold their rows in batch->down (tile_count may be 0). */
