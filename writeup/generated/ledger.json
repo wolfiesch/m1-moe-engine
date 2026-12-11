@@ -410,10 +410,13 @@
         "swap_delta_mib": 0,
         "p2_s": 0.0,
         "repeats": "3",
-        "kl": null,
-        "kl_ci95": null,
-        "top1": null,
-        "kl_source": null,
+        "kl": 0.03344,
+        "kl_ci95": [
+          0.02005,
+          0.05068
+        ],
+        "top1": 0.95112,
+        "kl_source": "out_pending_q4km/kl/splash180-nvme-q4km-receipt.json (expert_memory=3G ple_memory=512M; DFlash2 not in the logits path)",
         "row_source": "out_splash_v180_nvme/cap16g_q4km_gen20_e3072_p512_r{1,2,3}_receipt.json (Splash 1.8.0, clean NVMe)"
       },
       {
@@ -498,11 +501,13 @@
         ],
         "omlx_oq4e": [
           "ours_move1_10240",
-          "ours_move1_9216"
+          "ours_move1_9216",
+          "splash_v180_q4km_16gb"
         ],
         "omlx_oq3e": [
           "ours_move1_10240",
-          "ours_move1_9216"
+          "ours_move1_9216",
+          "splash_v180_q4km_16gb"
         ],
         "mlxvlm_oq3e": [
           "ours_move1_10240",
@@ -510,38 +515,47 @@
           "ours_baseline",
           "omlx_oq4e",
           "omlx_oq3e",
-          "llama_iq2m"
+          "llama_iq2m",
+          "splash_v180_q4km_16gb"
         ],
         "llama_iq3xxs": [
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
-          "omlx_oq4e"
+          "omlx_oq4e",
+          "splash_v180_q4km_16gb"
         ],
         "llama_q2kxl": [
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
-          "omlx_oq4e"
+          "omlx_oq4e",
+          "splash_v180_q4km_16gb"
         ],
         "llama_iq2m": [
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
-          "omlx_oq4e"
+          "omlx_oq4e",
+          "splash_v180_q4km_16gb"
         ],
         "llama_iq2s": [
           "ours_move1_10240",
-          "ours_move1_9216"
+          "ours_move1_9216",
+          "splash_v180_q4km_16gb"
         ],
         "llama_iq2xs": [
           "ours_move1_10240",
           "ours_move1_9216",
           "omlx_oq3e",
-          "llama_iq2s"
+          "llama_iq2s",
+          "splash_v180_q4km_16gb"
         ],
         "llama_iq2xxs": [],
-        "llamacpp_q4km_moecache_16gb": []
+        "splash_v180_q4km_16gb": [],
+        "llamacpp_q4km_moecache_16gb": [
+          "splash_v180_q4km_16gb"
+        ]
       },
       "sensitivity_oq4e_kl_0p03357": {
         "ours_move1_10240": [],
@@ -551,10 +565,13 @@
         "ours_baseline": [
           "ours_move1_10240"
         ],
-        "omlx_oq4e": [],
+        "omlx_oq4e": [
+          "splash_v180_q4km_16gb"
+        ],
         "omlx_oq3e": [
           "ours_move1_10240",
-          "ours_move1_9216"
+          "ours_move1_9216",
+          "splash_v180_q4km_16gb"
         ],
         "mlxvlm_oq3e": [
           "ours_move1_10240",
@@ -562,39 +579,47 @@
           "ours_baseline",
           "omlx_oq4e",
           "omlx_oq3e",
-          "llama_iq2m"
+          "llama_iq2m",
+          "splash_v180_q4km_16gb"
         ],
         "llama_iq3xxs": [
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
-          "omlx_oq4e"
+          "omlx_oq4e",
+          "splash_v180_q4km_16gb"
         ],
         "llama_q2kxl": [
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
-          "omlx_oq4e"
+          "omlx_oq4e",
+          "splash_v180_q4km_16gb"
         ],
         "llama_iq2m": [
           "ours_move1_10240",
           "ours_move1_9216",
           "ours_baseline",
-          "omlx_oq4e"
+          "omlx_oq4e",
+          "splash_v180_q4km_16gb"
         ],
         "llama_iq2s": [
           "ours_move1_10240",
-          "ours_move1_9216"
+          "ours_move1_9216",
+          "splash_v180_q4km_16gb"
         ],
         "llama_iq2xs": [
           "ours_move1_10240",
           "ours_move1_9216",
           "omlx_oq3e",
-          "llama_iq2s"
+          "llama_iq2s",
+          "splash_v180_q4km_16gb"
         ],
         "llama_iq2xxs": [],
+        "splash_v180_q4km_16gb": [],
         "llamacpp_q4km_moecache_16gb": [
-          "omlx_oq4e"
+          "omlx_oq4e",
+          "splash_v180_q4km_16gb"
         ]
       }
     }
@@ -849,6 +874,28 @@
     }
   },
   "kl_2442": [
+    {
+      "id": "splash_v180_q4km_16gb",
+      "label": "`incoai/splash` `v1.8.0` `Q4_K_M` (DFlash2 speculative), clean NVMe",
+      "engine": "splash",
+      "kl": 0.03344,
+      "ci95": [
+        0.02005,
+        0.05068
+      ],
+      "top1": 0.95112,
+      "top1_ci95": null,
+      "gate_pass": true,
+      "source": "out_pending_q4km/kl/splash180-nvme-q4km-receipt.json (expert_memory=3G ple_memory=512M; DFlash2 not in the logits path)",
+      "source_kind": "receipt",
+      "paired_vs_ours": {
+        "delta": -0.00359,
+        "ci": [
+          -0.0102,
+          0.00285
+        ]
+      }
+    },
     {
       "id": "q4km",
       "label": "`llama.cpp` / `ik_llama.cpp` `Q4_K_M`",
@@ -1499,6 +1546,7 @@
     "16gb_vs_splash_v180_q4km_16gb_decode": 1.12,
     "16gb_vs_splash_v180_q4km_16gb_e2e": 1.04,
     "16gb_splash_v180_q4km_16gb_ttft_over_ours": 0.32,
+    "16gb_splash_v180_q4km_16gb_kl_gap_to_ours": 0.00359,
     "16gb_vs_llamacpp_q4km_moecache_16gb_decode": 12.23,
     "16gb_vs_llamacpp_q4km_moecache_16gb_e2e": 14.19,
     "16gb_llamacpp_q4km_moecache_16gb_ttft_over_ours": 17.34,
@@ -1597,7 +1645,7 @@
     }
   ],
   "validation": {
-    "checks_total": 217,
+    "checks_total": 216,
     "checks_failed": 0,
     "checks": [
       {
@@ -2044,11 +2092,6 @@
         "check": "pending drop-in splash_v180_q4km_16gb.json: required fields present",
         "ok": true,
         "detail": "missing []"
-      },
-      {
-        "check": "pending drop-in splash_v180_q4km_16gb.json: KL present or explicitly pending with a reason",
-        "ok": true,
-        "detail": "kl missing"
       },
       {
         "check": "pending drop-in splash_v180_iq2_16gb.json: failed arm has a receipt name",

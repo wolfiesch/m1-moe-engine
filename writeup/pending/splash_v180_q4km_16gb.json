@@ -7,12 +7,25 @@
   "decode_tok_s_max": 23.33,
   "e2e_tok_s": 17.66,
   "e2e_tok_s_min": 16.69,
-  "e2e_tok_s_max": 17.80,
+  "e2e_tok_s_max": 17.8,
   "long_ledger_ttft_s": 3.65,
   "long_ledger_ptps": 737,
   "peak_wired_mib": 19776,
   "min_avail_mib": 1602,
   "swap_delta_mib": 0,
   "p2_s": 0.0,
-  "kl_pending": "Q4_K_M KL run killed by the memory watchdog; rerun pending on an idle M4"
+  "kl_receipt": "out_pending_q4km/kl/splash180-nvme-q4km-receipt.json (expert_memory=3G ple_memory=512M; DFlash2 not in the logits path)",
+  "kl": 0.03344,
+  "kl_ci95": [
+    0.02005,
+    0.05068
+  ],
+  "top1": 0.95112,
+  "paired_vs_ours": {
+    "delta": -0.00359,
+    "ci": [
+      -0.0102,
+      0.00285
+    ]
+  }
 }
