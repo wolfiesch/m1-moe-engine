@@ -395,8 +395,14 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
     return chunk;
 }
 
-- (void)stageTilesForTokenIDs:(const uint32_t *)input count:(uint32_t)count tile:(uint32_t)tile {
+/* Staged tiles that will not be used. Their queued reads borrow the pack, so they finish before the tiles go. */
+- (void)dropStagedTiles {
+    for (Q4EdgeChunk *chunk in _staged) if (chunk->io) dispatch_group_wait(chunk->io,DISPATCH_TIME_FOREVER);
     [_staged removeAllObjects];
+}
+
+- (void)stageTilesForTokenIDs:(const uint32_t *)input count:(uint32_t)count tile:(uint32_t)tile {
+    [self dropStagedTiles];
     if (!_ple.count || !input || !tile) return;
     if (!_staged) _staged = [NSMutableArray array];
     NSData *tail = _tail;
@@ -672,7 +678,7 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
 - (BOOL)resetSequence {
     if (_active) return NO;
     _tail = nil;
-    [_staged removeAllObjects];
+    [self dropStagedTiles];
     _draftSavedTail = nil;
     _inDraftSpec = NO;
     for (Q4EdgePLE *p in _ple.objectEnumerator) { p->hasHistory = NO; p->draftSavedHasHistory = NO; }

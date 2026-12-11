@@ -511,6 +511,7 @@ typedef struct {
     q4_bitcache_sizes _cacheSize;
     size_t _activeSlots;            /* == _cacheSize.low.slots unless pressure adaptation resized the cache */
     Q4PressureController *_pressure;
+    id<MTLCommandBuffer> _wireCommand; /* startup blit over the cache slabs; teardown waits for it */
     q4_bitcache_command *_prediction;
     q4_xtrace *_xtrace; /* borrowed; opt-in expert access trace for exact recovery */
     Q4DenseAffine *_prefillDense; /* nil unless the host opted in */
@@ -845,6 +846,7 @@ typedef struct {
     }
     [blit endEncoding];
     [cb commit];
+    _wireCommand = cb;
 }
 - (void)releaseDraftPrefetchCommands {
     for (uint32_t i = 0; i < Q4_SPARSE_ATTN_SPECULATION_MAX; ++i) {
@@ -858,6 +860,8 @@ typedef struct {
 }
 - (void)dealloc {
     [self releaseDraftPrefetchCommands];
+    [_wireCommand waitUntilCompleted]; /* its blit reads the cache mappings destroyed below */
+    [_edges dropStagedTiles];          /* their queued reads use the pack closed below */
     q4_bitcache_release(_draftSnapshot); _draftSnapshot = NULL;
     _pressure = nil; /* cancels the memory-pressure source before the cache it resizes goes away */
     q4_bitcache_release(_pinCmd); _pinCmd = NULL;
