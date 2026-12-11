@@ -2042,6 +2042,41 @@ BOOL q4_decoder_stream_cpu_z_enabled(void) {
     const char *v = getenv("M1MOE_STREAM_CPU_Z");
     return !(v && !strcmp(v, "0"));
 }
+/* Profiling only (M1MOE_STREAM_CPU_Z_CHECK=1): after a layer's phase 1, runs the same z product on the GPU into a scratch
+ * buffer and prints how far the CPU result is from it. */
+static BOOL cpu_z_check_enabled(void) {
+    const char *v = getenv("M1MOE_STREAM_CPU_Z_CHECK");
+    return v && *v && strcmp(v, "0");
+}
+static void cpu_z_check(id<MTLDevice> device, id<MTLCommandQueue> queue, Q4DenseAffine *dense, NSUInteger slot, unsigned layer,
+                        id<MTLBuffer> input, id<MTLBuffer> cpuZ, uint32_t tokens, uint32_t tile, NSUInteger hidden, NSUInteger zWidth) {
+    id<MTLBuffer> ref = [device newBufferWithLength:(NSUInteger)tokens * zWidth * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = ref ? [queue commandBuffer] : nil;
+    BOOL ok = cb != nil;
+    for (uint32_t s = 0; ok && s < tokens; s += tile) {
+        ok = [dense encodeMultiply:cb slot:slot input:input inputOffset:(NSUInteger)s * hidden * sizeof(float)
+                            output:ref outputOffset:(NSUInteger)s * zWidth * sizeof(float) tokens:MIN(tile, tokens - s)];
+    }
+    if (ok) { [cb commit]; [cb waitUntilCompleted]; }
+    if (!ok || cb.status != MTLCommandBufferStatusCompleted) {
+        fprintf(stderr, "cpu_z_check layer=%u failed\n", layer);
+        return;
+    }
+    const float *a = cpuZ.contents, *b = ref.contents;
+    const size_t n = (size_t)tokens * zWidth;
+    double peak = 0, worst = 0, sumRef = 0, sumDiff = 0;
+    size_t differ = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double d = (double)a[i] - b[i];
+        peak = fmax(peak, fabs((double)b[i]));
+        worst = fmax(worst, fabs(d));
+        sumRef += (double)b[i] * b[i];
+        sumDiff += d * d;
+        differ += a[i] != b[i];
+    }
+    fprintf(stderr, "cpu_z_check layer=%u tokens=%u max_rel=%.3e rms_rel=%.3e differing=%zu of %zu\n", layer, tokens,
+            peak > 0 ? worst / peak : 0.0, sumRef > 0 ? sqrt(sumDiff / sumRef) : 0.0, differ, n);
+}
 - (void)setPrefillDense:(Q4DenseAffine *)dense experts:(Q4DenseExperts *)experts {
     _prefillDense = dense;
     _prefillDenseExperts = dense ? experts : nil; /* experts run only on chunks that take the dense projections */
@@ -2745,6 +2780,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         }
                         zPendingN = 0;
                         if (!chunkOK) break;
+                        if (cpuZ && cpu_z_check_enabled()) {
+                            cpu_z_check(_device, _queue, wide, model->delta.wideZSlot, layer, attnAll, zAll, M, B, hidden, layerZ);
+                        }
                         if (cpuZ) {
                             const uint64_t busy = atomic_exchange_explicit(&_cpuZBusyNs, 0, memory_order_relaxed);
                             if (_profileEnabled) {
