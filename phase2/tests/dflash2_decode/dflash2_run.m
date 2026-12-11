@@ -956,14 +956,22 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         const BOOL streamEligible = targetOptions.expertMode == Q4DecoderExpertSplitExact &&
                                     targetOptions.forceExactSplit && !targetOptions.noStreamPrefill && !expertTracePath;
         const BOOL runsUntapped = !loadDraft || !arm || [arm isEqualToString:@"plain"] || adaptivePlain;
-        const uint64_t chunkCap = runsUntapped ? 3072ull : 1536ull;
-        const uint64_t streamM = (streamEligible && maxPrompt > targetOptions.tileLimit) ? MIN(maxPrompt, chunkCap) : 0;
-        const BOOL denseActive = densePrefill && streamM >= 64;
         state_model model;
         if (!state_model_from_config(cfg, &model)) return die(@"config.json text_config lacks a dimension the state estimate needs");
-        const state_estimate estimate = state_estimate_compute(model, (state_run){
-            .cap = cap, .maxPrompt = maxPrompt, .streamM = streamM, .dense = denseActive,
-            .tileLimit = targetOptions.tileLimit, .heavyExact = targetOptions.heavyExact, .taps = !runsUntapped});
+        /* A prefill without tap capture streams chunks of up to 3,072 tokens; one with it (only the draft's runner turns
+         * capture on) streams 1,536 and keeps the taps. A run can hold both, one after the other: reserve the larger. */
+        state_estimate estimate = {0};
+        BOOL denseActive = NO;
+        for (int tapped = 0; tapped < 2; ++tapped) {
+            if (tapped ? !loadDraft : !runsUntapped) continue;
+            const uint64_t streamM = (streamEligible && maxPrompt > targetOptions.tileLimit) ?
+                MIN(maxPrompt, tapped ? 1536ull : 3072ull) : 0;
+            const BOOL dense = densePrefill && streamM >= 64;
+            const state_estimate e = state_estimate_compute(model, (state_run){
+                .cap = cap, .maxPrompt = maxPrompt, .streamM = streamM, .dense = dense,
+                .tileLimit = targetOptions.tileLimit, .heavyExact = targetOptions.heavyExact, .taps = tapped != 0});
+            if (e.totalBytes > estimate.totalBytes) { estimate = e; denseActive = dense; }
+        }
         const uint64_t autoMiB = estimate.totalBytes >> 20;
         estimatedStateBytes = estimate.totalBytes;
         NSMutableDictionary *terms = [NSMutableDictionary new];
