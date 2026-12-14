@@ -8,6 +8,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -17,12 +18,19 @@ typedef enum { Q4_PRESSURE_NORMAL = 0, Q4_PRESSURE_WARN = 1, Q4_PRESSURE_CRITICA
 
 const char *q4_pressure_level_name(q4_pressure_level level);
 
+/* Startup ceiling for the entire split target, before state, resident and draft
+ * charges. available_bytes is free + inactive; wired memory is not available. */
+uint64_t q4_auto_budget_bytes(uint64_t available_bytes, uint64_t metal_limit_bytes);
+
 typedef struct {
-    size_t capacity_slots;     /* configured whole-expert slots (the regrow ceiling) */
+    size_t capacity_slots;     /* hard backing limit */
+    size_t startup_slots;      /* initial working set; zero means full capacity */
     size_t floor_slots;        /* never shrink below this: one full forward at the tile limit */
-    double warn_fraction;      /* WARN gives up this fraction of capacity, in (0, 1) */
-    double regrow_step;        /* NORMAL regrows by this fraction of capacity per interval, in (0, 1] */
+    double warn_fraction;      /* WARN releases any extra slots and this fraction of the initial set */
+    double regrow_step;        /* fraction of the initial set per interval, in (0, 1] */
     double regrow_interval_s;  /* seconds between regrow steps; > 0 */
+    bool background_growth;
+    uint32_t growth_tile, growth_slots; /* single controlled approval; zero uses live sampling */
 } q4_pressure_config;
 
 /* 0, or a message in error when the configuration cannot be honoured. */
@@ -33,16 +41,19 @@ typedef struct {
     q4_pressure_level level;   /* last level seen */
     double level_since_s;      /* when the policy entered it */
     double last_regrow_s;      /* last regrow, or entry into NORMAL */
+    double next_sample_s;
+    size_t previous_spare, growth_slots;
 } q4_pressure_policy;
 
 void q4_pressure_policy_init(q4_pressure_policy *policy, const q4_pressure_config *cfg, double now_s);
 
-/* Slot count the cache should have at now_s. *transition reports a change of
- * level since the previous call. WARN = min(active, capacity*(1-warn_fraction)),
- * CRITICAL = floor, both clamped to [floor, capacity]; they are idempotent, so a
- * resize that had to be deferred is simply asked for again. NORMAL holds the
- * current size, then grows one regrow_step per regrow_interval_s up to capacity.
- * The caller reports a regrow it applied by leaving active at the returned value. */
+/* At a normal-pressure safe point above or at startup size, offer a sample
+ * before computing the target. Zero available bytes inhibits expansion. */
+#define Q4_GROWTH_RESERVE_BYTES (2ull << 30)
+void q4_pressure_sample(q4_pressure_policy *policy, double now_s, uint64_t available_bytes, size_t slot_bytes);
+
+/* WARN and CRITICAL targets are idempotent. NORMAL restores the initial
+ * working set in steps. Only sustained headroom permits a step beyond it. */
 size_t q4_pressure_policy_target(q4_pressure_policy *policy, q4_pressure_level observed, double now_s,
                                  size_t active, bool *transition);
 

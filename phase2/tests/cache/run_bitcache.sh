@@ -35,6 +35,7 @@ uv run --offline --with numpy python3 "$repo/phase1/pack/split.py" convert \
     --gate-up-fit "$tmp/fit" --fit-layers 1 --min-free-gib 0
 xcrun clang -std=c11 -Wall -Wextra -Werror -O2 -fobjc-arc \
     "$here/test_bitcache.m" "$repo/src/cache/bitcache.m" "$repo/src/cache/slab.m" "$repo/src/cache/budget.c" \
+    "$repo/src/cache/pressure.m" "$repo/src/cache/pressure_policy.c" \
     "$repo/src/packfmt/bitplanes.c" "$repo/src/packfmt/packfmt.c" "$repo/src/packfmt/internal.c" \
     -framework Foundation -framework Metal -lz -o "$tmp/test_bitcache"
 MTL_DEBUG_LAYER=1 "$tmp/test_bitcache" "$tmp/base" "$tmp/split" "$tmp/split_v4"

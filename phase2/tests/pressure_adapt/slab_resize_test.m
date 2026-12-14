@@ -198,7 +198,14 @@ int main(void) {
         check(s, &m);
 
         /* 2) Grow back: the new slots are usable, survivors untouched, reclaimed pages restored. */
+        int rc = slab_prepare_growth_locked(s, COUNT, false);
+        assert(rc == EINPROGRESS || !rc);
+        assert(!slab_reclaim_due_ns_locked(s));
+        check(s, &m);
+        assert(!slab_prepare_growth_locked(s, COUNT, true));
+        id<MTLBuffer> prepared = (__bridge id<MTLBuffer>)s->adapt.next_lo;
         assert(slab_resize_locked(s, COUNT, NULL, NULL, &r) == 0);
+        assert((__bridge id<MTLBuffer>)s->buffer == prepared);
         assert(r.evicted == 0 && r.relocated == 0 && s->adapt.madvised_from == COUNT);
         check(s, &m);
         for (unsigned i = 0; i < 30; ++i) assert(insert(s, &m, (struct expert_key){7, next_expert++, false}));

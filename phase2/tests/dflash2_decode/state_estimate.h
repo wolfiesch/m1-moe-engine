@@ -72,9 +72,10 @@ typedef struct {
     uint64_t streamM;   /* tokens per streaming-prefill chunk; 0 without streaming prefill */
     BOOL dense;         /* dense (wide) streaming prefill is active */
     uint64_t tileLimit; /* --target-tile-limit */
-    BOOL heavyExact;    /* the 30 DeltaNet rollback snapshots exist */
+    BOOL rollback;      /* one shared native transaction snapshot, independent of prefix checkpoints */
     BOOL taps;          /* the draft's target taps are captured during prefill */
     BOOL cpuZ;          /* the DeltaNet z product of long chunks runs on the CPU (q4_decoder_stream_cpu_z_enabled) */
+    BOOL cpuRouted;    /* largest routed experts share the CPU worker with the shared expert */
 } state_run;
 
 /* ---- Measured constants. Each is exact bytes (or MiB) read off the allocation trace of the long_ledger run
@@ -125,16 +126,28 @@ static inline void state_add(state_estimate *e, const char *name, uint64_t bytes
 
 static inline uint64_t state_mib(double mib) { return (uint64_t)(mib * 1048576.0 + 0.5); }
 
-static inline state_estimate state_estimate_compute(state_model m, state_run r) {
-    state_estimate e = {0};
+/* Q4Decoder opens a transaction for batched verification and for guarded split
+ * appends. Heavy recovery shares the same arena. Causal drafts only append. */
+static inline BOOL state_needs_rollback(const q4_decoder_options *options, BOOL speculative) {
+    return options->heavyExact || (speculative && !options->commitOnlyLo2) ||
+           (options->expertMode == Q4DecoderExpertSplitExact && !options->forceExactSplit);
+}
+
+static inline void state_add_deltanet(state_estimate *e, state_model m, BOOL rollback) {
     const uint64_t f = sizeof(float);
     /* DeltaNet: one recurrent matrix and one conv window per non-full-attention layer (+ the rollback copies). */
     const uint64_t deltaLayerBytes = (m.linearValueHeads * m.linearKeyDim * m.linearValueDim +
                                       (2 * m.linearKeyHeads * m.linearKeyDim + m.linearValueHeads * m.linearValueDim) *
                                           (m.convKernel - 1)) * f;
     const uint64_t deltaLayers = m.layers - m.fullAttentionLayers;
-    state_add(&e, "deltanet_state", deltaLayers * deltaLayerBytes);
-    if (r.heavyExact) state_add(&e, "deltanet_rollback_snapshots", deltaLayers * deltaLayerBytes);
+    state_add(e, "deltanet_state", deltaLayers * deltaLayerBytes);
+    if (rollback) state_add(e, "deltanet_rollback_snapshots", deltaLayers * deltaLayerBytes);
+}
+
+static inline state_estimate state_estimate_compute(state_model m, state_run r) {
+    state_estimate e = {0};
+    const uint64_t f = sizeof(float);
+    state_add_deltanet(&e, m, r.rollback);
     state_add(&e, "small_buffers", StateSmallBuffersBytes);
 
     /* Sparse-attention caches, one per full-attention layer, sized for `cap` tokens and a tile of tileLimit rows:
@@ -188,6 +201,8 @@ static inline state_estimate state_estimate_compute(state_model m, state_run r) 
             /* The CPU shared expert: its output and sigmoid gate for every row, and the host scratch of one block. */
             state_add(&e, "stream_cpu_shared_out", M * (m.hidden + 1) * f);
             state_add(&e, "stream_cpu_shared_scratch", moe_cpu_shared_scratch_floats((q4_u32)m.sharedIntermediate) * f);
+            if (r.cpuRouted)
+                state_add(&e, "stream_cpu_routed", moe_cpu_routed_floats(M, m.hidden, m.expertIntermediate) * f);
             /* Wide attention tiles: the stacked score matrix, whose rows reach the keys up to the end of the last
              * chunk, and the tile's packed queries and outputs. */
             state_add(&e, "dense_attention_scratch",

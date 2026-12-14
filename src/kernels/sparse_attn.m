@@ -7,7 +7,8 @@
 @public
     id<MTLDevice> device;
     id<MTLBuffer> weights, frequencies;
-    id<MTLComputePipelineState> project, batch_project, norm, norm_pack, pool, save_tail, score, topk, attend, indices;
+    id<MTLComputePipelineState> project, batch_project, norm, norm_pack, pool, save_tail, capture_tail, score, topk, attend,
+        indices;
     id<MTLComputePipelineState> dense_project[2];
     id<MTLComputePipelineState> attend_gqa, attend_d256, dense_softmax, dense_gate;
     BOOL fuses_encoder;
@@ -151,6 +152,7 @@ Q4SparseAttention *q4_sparse_attn_create(id<MTLDevice> device, id<MTLLibrary> li
     if (!(a->norm = make_pipeline(device, lib, @"qsa_norm_rope", YES, error)) ||
         !(a->pool = make_pipeline(device, lib, @"qsa_pool", YES, error)) ||
         !(a->save_tail = make_pipeline(device, lib, @"qsa_save_tail", NO, error)) ||
+        !(a->capture_tail = make_pipeline(device, lib, @"qsa_capture_tail", NO, error)) ||
         !(a->score = make_pipeline(device, lib, @"qsa_score", YES, error)) ||
         !(a->topk = make_pipeline(device, lib, @"qsa_topk", YES, error)) ||
         a->topk.maxTotalThreadsPerThreadgroup < 256 ||
@@ -393,6 +395,72 @@ void q4_sparse_attn_rewind_unexecuted(Q4SparseAttentionCache *s, q4_u32 first_to
     if (s->prefix_begin) s->prefix_write = nil;
 }
 
+NSUInteger q4_sparse_attn_session_bytes(Q4SparseAttention *a) {
+    if (!a) return 0;
+    const q4_sparse_attn_config c = a->config;
+    return (NSUInteger)(c.compress_ratio - 1) * c.index_dim * sizeof(q4_f32);
+}
+
+/* The rolling tail holds the partial block's index rows at slot position % compress_ratio. */
+static BOOL session_span(Q4SparseAttentionCache *s, id<MTLCommandBuffer> command, id<MTLBuffer> buffer,
+                         NSUInteger offset, q4_u32 position, NSUInteger *bytes, NSError **error) {
+    if (!s || !command || command.device != s->owner->device || command.status != MTLCommandBufferStatusNotEnqueued ||
+        !buffer || buffer.device != s->owner->device)
+        return qsa_error(error, @"Invalid sparse-attention session checkpoint command or buffer");
+    if (s->speculation_end || s->prefix_begin)
+        return qsa_error(error, @"Sparse-attention session checkpoint requires no active speculation");
+    const q4_sparse_attn_config c = s->owner->config;
+    *bytes = (NSUInteger)(position % c.compress_ratio) * c.index_dim * sizeof(q4_f32);
+    if (offset > buffer.length || buffer.length - offset < q4_sparse_attn_session_bytes(s->owner))
+        return qsa_error(error, @"Sparse-attention session checkpoint buffer is too small");
+    return YES;
+}
+
+BOOL q4_sparse_attn_session_save(Q4SparseAttentionCache *s, id<MTLCommandBuffer> command,
+                                 id<MTLBuffer> buffer, NSUInteger offset, q4_u32 *position, NSError **error) {
+    NSUInteger bytes = 0;
+    if (!position || !session_span(s, command, buffer, offset, s ? s->next_token : 0, &bytes, error)) return NO;
+    if (bytes) {
+        id<MTLBlitCommandEncoder> blit = command.blitCommandEncoder;
+        if (!blit) return qsa_error(error, @"Could not encode sparse-attention session checkpoint");
+        blit.label = @"Save sparse session index tail";
+        [blit copyFromBuffer:s->tail sourceOffset:0 toBuffer:buffer destinationOffset:offset size:bytes];
+        [blit endEncoding];
+    }
+    *position = s->next_token;
+    return YES;
+}
+
+BOOL q4_sparse_attn_session_restore(Q4SparseAttentionCache *s, id<MTLCommandBuffer> command,
+                                    id<MTLBuffer> buffer, NSUInteger offset, q4_u32 position, NSError **error) {
+    NSUInteger bytes = 0;
+    if (!session_span(s, command, buffer, offset, position, &bytes, error)) return NO;
+    if (!position || position > s->next_token || position > s->capacity)
+        return qsa_error(error, @"Sparse-attention session checkpoint is not a prefix of the cached sequence");
+    if (bytes) {
+        id<MTLBlitCommandEncoder> blit = command.blitCommandEncoder;
+        if (!blit) return qsa_error(error, @"Could not encode sparse-attention session restore");
+        blit.label = @"Restore sparse session index tail";
+        [blit copyFromBuffer:buffer sourceOffset:offset toBuffer:s->tail destinationOffset:0 size:bytes];
+        [blit endEncoding];
+    }
+    /* K/V rows and completed pools below the position are append-only; later entries become invisible
+     * and are rewritten by the next append before any read reaches them. */
+    s->next_token = position;
+    return YES;
+}
+
+/* Armed by the caller around one encode on its own thread; unretained, so the caller keeps the buffer alive. */
+static _Thread_local __unsafe_unretained id<MTLBuffer> capture_buffer;
+static _Thread_local NSUInteger capture_offset;
+static _Thread_local q4_u32 capture_keep;
+
+void q4_sparse_attn_set_session_capture(id<MTLBuffer> buffer, NSUInteger offset, uint32_t keep) {
+    capture_buffer = buffer;
+    capture_offset = offset;
+    capture_keep = keep;
+}
+
 static void simd_grid(id<MTLComputeCommandEncoder> e, NSUInteger x, NSUInteger y) {
     [e dispatchThreadgroups:MTLSizeMake(x, y, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
@@ -565,6 +633,13 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
         (first != s->speculation_start || end != s->speculation_end || !retained_encoding(command) ||
          command.commandQueue != s->prefix_begin.commandQueue))
         return qsa_error(error, @"Sparse prefix checkpoints require one whole tile on the original retained queue");
+    id<MTLBuffer> capture = capture_buffer;
+    const q4_u32 capture_position = first + capture_keep;
+    if (capture && (!capture_keep || capture_keep > tokens || capture == a->weights || capture == s->tail ||
+                    (!restart && (s->speculation_end || s->prefix_begin)) ||
+                    !region(capture, a->device, capture_offset,
+                            (q4_u64)(c.compress_ratio - 1) * c.index_dim)))
+        return qsa_error(error, @"Invalid sparse-attention session capture for this append");
     const q4_u32 blocks = end / c.compress_ratio;
     const q4_u32 start_blocks = first / c.compress_ratio;
     const q4_u32 tail_start = MAX(first, end - end % c.compress_ratio);
@@ -634,6 +709,17 @@ static BOOL encode_append(Q4SparseAttention *a, Q4SparseAttentionCache *s, Q4Spa
                 (qsa_norm_layout){c.head_dim, c.head_dim, c.kv_heads, first}, tokens);
     if (sparse_rows) encode_norm(e, a, b_index_q, 0, w.index_q_norm,
                                 (qsa_norm_layout){c.index_dim, c.index_dim, c.index_heads, first + dense_rows}, sparse_rows);
+    if (capture && capture_position % c.compress_ratio) {
+        /* Reads the old tail rows before the barrier that orders qsa_save_tail's overwrite. */
+        [e setComputePipelineState:a->capture_tail];
+        [e setBuffer:b_raw offset:0 atIndex:0];
+        [e setBuffer:s->tail offset:0 atIndex:1];
+        [e setBuffer:capture offset:capture_offset atIndex:2];
+        [e setBytes:&c length:sizeof c atIndex:3];
+        [e setBytes:&b length:sizeof b atIndex:4];
+        [e setBytes:&capture_position length:sizeof capture_position atIndex:5];
+        thread_grid(e, a->capture_tail, c.index_dim, capture_position % c.compress_ratio);
+    }
     if (blocks != start_blocks) {
         [e setComputePipelineState:a->pool];
         [e setBuffer:b_raw offset:0 atIndex:0];

@@ -110,6 +110,9 @@ typedef struct {
     /* Optional (adaptive_k only): returns the completed round's expert cache miss ratio in [0, 1],
      * or a negative value when unavailable (resident mode). */
     double (*round_miss_ratio)(void *target_ctx);
+    /* After successful resolution, deliver only the newly accepted output.
+     * The caller already has first_token. Nonzero cancels between rounds. */
+    int (*emit)(void *target_ctx, const int32_t *tokens, uint32_t count);
 } sd_decode_args;
 
 /* Checks that the draft artifact names this target and carries a digest;

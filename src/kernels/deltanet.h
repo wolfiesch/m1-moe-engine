@@ -11,8 +11,10 @@ typedef struct {
 } q4_deltanet_shape;
 
 /* Tokens per block of the wide-prefill convolution kernel (deltanet_conv_wide) and of the staged update kernel
- * (deltanet_update_staged, one 32-lane row of q and k per token and thread), shared by the host and Metal. */
-enum { Q4_DELTANET_CONV_TOKENS = 16, Q4_DELTANET_UPDATE_TOKENS = 8 };
+ * (deltanet_update_staged, one 32-lane row of q and k per token and thread), and the threads of one threadgroup of
+ * the staged update (four simdgroups, each owning four columns of both halves of the value row), shared by the
+ * host and Metal. */
+enum { Q4_DELTANET_CONV_TOKENS = 16, Q4_DELTANET_UPDATE_TOKENS = 8, Q4_DELTANET_UPDATE_THREADS = 128 };
 
 #ifndef __METAL_VERSION__
 #import <Metal/Metal.h>
@@ -135,6 +137,18 @@ typedef NS_ENUM(NSUInteger, Q4DeltaNetStage) {
 - (BOOL)encodeWideExpand:(id<MTLCommandBuffer>)commandBuffer dense:(Q4DenseAffine *)dense
                  weights:(const q4_deltanet_weights *)weights zOnly:(BOOL)zOnly;
 @end
+
+/* Session checkpoint at an interior position of one append. While armed on the calling thread, the next encode,
+ * encodeWide or externalZ encodeWide also stores the layer's state as it stands after the first keep tokens of that
+ * call (1 <= keep <= tokens) to buffer at offset, in the stateBytes layout: recurrent state, then convolution
+ * history. The stores happen inside the ordinary convolution and update dispatches; the call's arithmetic, launch
+ * geometry, output and final state are unchanged. The first armed encode specializes the capture kernels once.
+ * Arm immediately before the matching encode and disarm with (nil, 0, 0) immediately after it; the scope is not
+ * retained, so the buffer must outlive the arming. The buffer must be on the layer's device, separate from that
+ * call's state, workspace, I/O, prefix log, z and weight buffers, with offset % 4 == 0 and stateBytes past offset;
+ * an encode rejects (returns NO without encoding) an armed capture that does not fit, and an offset or keep
+ * without a buffer. encodeRestore ignores the scope. */
+void q4_deltanet_set_session_capture(id<MTLBuffer> _Nullable buffer, NSUInteger offset, uint32_t keep);
 
 NS_ASSUME_NONNULL_END
 #endif

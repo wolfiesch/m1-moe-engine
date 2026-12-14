@@ -454,6 +454,157 @@ static void check_selected_prefixes(id<MTLCommandQueue> queue, Q4SparseAttention
     puts("Sparse prefix selection: all four starting alignments and seven partial keeps match the clean GPU sequence bitwise.");
 }
 
+static void check_session(id<MTLCommandQueue> queue, Q4SparseAttention *a, Q4SparseAttentionCache *cache,
+                          id<MTLBuffer> input, id<MTLBuffer> output, id<MTLBuffer> indices,
+                          const float x[T][H]) {
+    const char *out_data = (const char *)output.contents + 32;
+    const char *ix_data = (const char *)indices.contents + 64;
+    float clean[T][H], draft[T][H];
+    int32_t clean_picks[T][W];
+    memcpy(clean, out_data, sizeof clean);
+    memcpy(clean_picks, ix_data, sizeof clean_picks);
+    id<MTLBuffer> draft_input = input_buffer(queue.device, &x[0][0], T * H);
+    const NSUInteger offset = 16, bytes = q4_sparse_attn_session_bytes(a);
+    need(bytes == (G - 1) * ID * sizeof(float), @"Unexpected sparse session checkpoint size");
+    id<MTLBuffer> saved = [queue.device newBufferWithLength:offset + bytes options:MTLResourceStorageModeShared];
+    need(saved != nil, @"Could not allocate sparse session checkpoint");
+    const q4_u32 starts[] = {3, 16, 17, 18, 19};
+    for (size_t s = 0; s < sizeof starts / sizeof starts[0]; ++s) {
+        const q4_u32 start = starts[s];
+        memcpy(draft, x, sizeof draft);
+        for (q4_u32 t = start; t < T; ++t)
+            for (unsigned j = 0; j < H; ++j) draft[t][j] = -1.75f * x[t][j] + (float)(j % 3) - 1;
+        memcpy((char *)draft_input.contents + 16, draft, sizeof draft);
+
+        NSError *error = nil;
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        append_chunk(cmd, a, cache, H, W, input, output, indices, 0, start);
+        q4_u32 position = 0;
+        need(q4_sparse_attn_session_save(cache, cmd, saved, offset, &position, &error) && position == start,
+             error.localizedDescription ?: @"Could not save sparse session prefix");
+        complete(cmd);
+        cmd = [queue commandBuffer];
+        need(!q4_sparse_attn_session_restore(cache, cmd, saved, offset, start + 1, &error),
+             @"Sparse session restore accepted a position past the cache");
+        need(!q4_sparse_attn_session_save(cache, cmd, saved, offset + 4, &position, &error),
+             @"Sparse session save accepted a buffer that is too small");
+        need(q4_sparse_attn_speculation_begin(cache, cmd, 2, &error), @"Could not begin sparse speculation");
+        need(!q4_sparse_attn_session_save(cache, cmd, saved, offset, &position, &error) &&
+             !q4_sparse_attn_session_restore(cache, cmd, saved, offset, start, &error),
+             @"Sparse session checkpoint accepted an active speculation");
+        need(q4_sparse_attn_speculation_commit(cache, &error), @"Could not end sparse speculation");
+        // A different suffix overwrites the rolling tail, later pools and K/V before the prefix is restored.
+        append_chunk(cmd, a, cache, H, W, draft_input, output, indices, start, 5);
+        append_chunk(cmd, a, cache, H, W, draft_input, output, indices, start + 5, T - start - 5);
+        complete(cmd);
+        need(memcmp(out_data + start * sizeof clean[0], clean[start], (T - start) * sizeof clean[0]) != 0,
+             @"Draft session suffix must differ from the clean sequence");
+        for (unsigned round = 0; round < 2; ++round) {
+            cmd = [queue commandBuffer];
+            need(q4_sparse_attn_session_restore(cache, cmd, saved, offset, start, &error),
+                 error.localizedDescription ?: @"Could not restore sparse session prefix");
+            if (round) {
+                append_chunk(cmd, a, cache, H, W, input, output, indices, start, T - start);
+            } else {
+                append_chunk(cmd, a, cache, H, W, input, output, indices, start, 2);
+                append_chunk(cmd, a, cache, H, W, input, output, indices, start + 2, T - start - 2);
+            }
+            complete(cmd);
+            need(memcmp(out_data, clean, sizeof clean) == 0 && memcmp(ix_data, clean_picks, sizeof clean_picks) == 0,
+                 [NSString stringWithFormat:@"Sparse session restore differs from clean GPU sequence at start %u round %u",
+                                            start, round]);
+        }
+    }
+    puts("Sparse session prefix: restores after an overwritten suffix match the clean GPU sequence bitwise, repeatably.");
+}
+
+/* A session checkpoint captured inside one unsplit append, at every interior position of tiles that start mid-block
+ * and span partial compress groups, equals session_save at that position and rewinds an overwritten suffix to the
+ * clean sequence; the armed append itself stays bitwise identical. */
+static void check_session_capture(id<MTLCommandQueue> queue, Q4SparseAttention *a, Q4SparseAttentionCache *cache,
+                                  id<MTLBuffer> input, id<MTLBuffer> output, id<MTLBuffer> indices,
+                                  const float x[T][H]) {
+    const char *out_data = (const char *)output.contents + 32;
+    const char *ix_data = (const char *)indices.contents + 64;
+    float clean[T][H], mixed[T][H];
+    int32_t clean_picks[T][W];
+    memcpy(clean, out_data, sizeof clean);
+    memcpy(clean_picks, ix_data, sizeof clean_picks);
+    id<MTLBuffer> mixed_input = input_buffer(queue.device, &x[0][0], T * H);
+    const NSUInteger offset = 16, bytes = q4_sparse_attn_session_bytes(a);
+    id<MTLBuffer> captured = [queue.device newBufferWithLength:offset + bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> reference = [queue.device newBufferWithLength:offset + bytes options:MTLResourceStorageModeShared];
+    need(captured && reference, @"Could not allocate sparse session captures");
+    const char *captured_tail = (const char *)captured.contents + offset;
+    const char *reference_tail = (const char *)reference.contents + offset;
+    NSError *error = nil;
+
+    // Rejected captures leave the cursor and the append untouched.
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    append_chunk(cmd, a, cache, H, W, input, output, indices, 0, 17);
+    const NSUInteger act = 17 * H * sizeof(float);
+    const struct { NSUInteger offset; q4_u32 keep; } rejected[] = {{offset, 0}, {offset, 6}, {offset + 4, 2}, {offset + 2, 2}};
+    for (size_t i = 0; i < sizeof rejected / sizeof rejected[0]; ++i) {
+        q4_sparse_attn_set_session_capture(captured, rejected[i].offset, rejected[i].keep);
+        need(!q4_sparse_attn_encode(a, cache, cmd, 17, 5, input, 16 + act, output, 32 + act, nil, 0, &error),
+             @"Sparse session capture accepted an invalid keep or buffer");
+        q4_sparse_attn_set_session_capture(nil, 0, 0);
+    }
+    need(q4_sparse_attn_speculation_begin(cache, cmd, 2, &error), @"Could not begin sparse speculation");
+    q4_sparse_attn_set_session_capture(captured, offset, 1);
+    need(!q4_sparse_attn_encode(a, cache, cmd, 17, 2, input, 16 + act, output, 32 + act, nil, 0, &error),
+         @"Sparse session capture accepted an active speculation");
+    q4_sparse_attn_set_session_capture(nil, 0, 0);
+    need(q4_sparse_attn_speculation_rollback(cache, cmd, &error), @"Could not roll back sparse speculation");
+    append_chunk(cmd, a, cache, H, W, input, output, indices, 17, T - 17);
+    complete(cmd);
+    need(memcmp(out_data, clean, sizeof clean) == 0, @"Rejected sparse session captures changed the sequence");
+
+    const q4_u32 firsts[] = {0, 5, 17, 18}, tokens = 9;
+    for (size_t f = 0; f < sizeof firsts / sizeof firsts[0]; ++f) for (q4_u32 keep = 1; keep <= tokens; ++keep) {
+        const q4_u32 first = firsts[f], end = first + tokens, position = first + keep;
+        const NSUInteger tail_bytes = (NSUInteger)(position % G) * ID * sizeof(float);
+        memcpy(mixed, x, sizeof mixed);
+        for (q4_u32 t = position; t < T; ++t)
+            for (unsigned j = 0; j < H; ++j) mixed[t][j] = -1.75f * x[t][j] + (float)(j % 3) - 1;
+        memcpy((char *)mixed_input.contents + 16, mixed, sizeof mixed);
+        memset(captured.contents, 0x7f, captured.length);
+
+        cmd = [queue commandBuffer];
+        append_chunk(cmd, a, cache, H, W, input, output, indices, 0, position);
+        q4_u32 saved_position = 0;
+        need(q4_sparse_attn_session_save(cache, cmd, reference, offset, &saved_position, &error) &&
+             saved_position == position, error.localizedDescription ?: @"Could not save the reference sparse tail");
+        complete(cmd);
+
+        // One unsplit sequence whose suffix after the captured position differs from the clean one.
+        cmd = [queue commandBuffer];
+        if (first) append_chunk(cmd, a, cache, H, W, mixed_input, output, indices, 0, first);
+        q4_sparse_attn_set_session_capture(captured, offset, keep);
+        append_chunk(cmd, a, cache, H, W, mixed_input, output, indices, first, tokens);
+        q4_sparse_attn_set_session_capture(nil, 0, 0);
+        append_chunk(cmd, a, cache, H, W, mixed_input, output, indices, end, T - end);
+        complete(cmd);
+        need(memcmp(captured_tail, reference_tail, tail_bytes) == 0,
+             [NSString stringWithFormat:@"Sparse session capture differs from session_save at first %u keep %u", first, keep]);
+        need(memcmp(out_data, clean, position * sizeof clean[0]) == 0 &&
+             memcmp(ix_data, clean_picks, position * sizeof clean_picks[0]) == 0,
+             [NSString stringWithFormat:@"Armed sparse append changed its prefix at first %u keep %u", first, keep]);
+        need(memcmp(out_data + position * sizeof clean[0], clean[position], (T - position) * sizeof clean[0]) != 0,
+             @"Captured session suffix must differ from the clean sequence");
+
+        cmd = [queue commandBuffer];
+        need(q4_sparse_attn_session_restore(cache, cmd, captured, offset, position, &error),
+             error.localizedDescription ?: @"Could not restore a captured sparse session");
+        append_chunk(cmd, a, cache, H, W, input, output, indices, position, T - position);
+        complete(cmd);
+        need(memcmp(out_data, clean, sizeof clean) == 0 && memcmp(ix_data, clean_picks, sizeof clean_picks) == 0,
+             [NSString stringWithFormat:@"Captured sparse session rewind differs from clean at first %u keep %u",
+                                        first, keep]);
+    }
+    puts("Sparse session capture: interior tails of unsplit appends match session_save and rewind to the clean sequence.");
+}
+
 static void check_sparse(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     const id<MTLDevice> device = queue.device;
     const q4_sparse_attn_config c = {H, QH, KV, D, IH, ID, R, G, B, 1e-6f, 1e7f};
@@ -508,6 +659,8 @@ static void check_sparse(id<MTLCommandQueue> queue, id<MTLLibrary> library) {
     puts("Over-budget sparse path: exact causal block picks, tie order, budget padding and tail.");
     check_speculation(queue, a, cache, in, out, ix, x);
     check_selected_prefixes(queue, a, cache, in, out, ix, x);
+    check_session(queue, a, cache, in, out, ix, x);
+    check_session_capture(queue, a, cache, in, out, ix, x);
 }
 
 int main(int argc, char **argv) {

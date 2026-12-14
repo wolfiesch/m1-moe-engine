@@ -3,6 +3,7 @@
 #import "txn.h"
 #import "cpu_assist.h"
 #import "cpu_z.h"
+#import "stream_selective.h"
 #import "../cache/bitcache.h"
 #import "../cache/pressure.h"
 #import "../kernels/affine.h"
@@ -46,7 +47,6 @@ static BOOL validate_sidecar(NSString *base, NSString *split, BOOL requireExact,
 enum {
     ExpertCount = 256, SeedKeyCount = Q4_DECODER_LAYERS*ExpertCount,
     RouteKeysPerToken = Q4_DECODER_LAYERS*Q4_ROUTER_K, HeavyMisses = 3,
-    StreamPrefillPlainMax = 3072, StreamPrefillTapMax = 1536,
     StreamPrefillSubTile = 32, StreamPrefillMaxExperts = 32, StreamPrefillMaxAssign = 1536,
     /* Dense attention projections: a chunk shorter than MinTokens does not repay one expansion per layer;
      * the wider sub-tile spreads the per-sub-tile encoder and GEMM dispatches over more tokens. */
@@ -57,6 +57,8 @@ enum {
     /* Dense routed experts: below this many routed tokens in a batch, an expert's FP16 expansion and GEMM
      * dispatches cost more than its grouped tiles. */
     StreamPrefillDenseExpertMinTokens = 32,
+    /* Reserve half of the first dense tile for a continuation. */
+    StreamPrefillPrefixDenseMinTokens = StreamPrefillDenseExpertMinTokens / 2,
     /* The shared expert of a streaming prefill chunk runs on the CPU, beside the GPU's routed experts, from this many
      * tokens. Shorter chunks wait on the SSD reads of the routed experts rather than on GPU time, so the GPU time the
      * move frees does not shorten them and the CPU job only adds contention. */
@@ -344,6 +346,8 @@ static q4_decoder_profile profile_diff(const q4_decoder_profile *total, const q4
     SUB(heavy_layer_steps); SUB(heavy_token_layer_steps); SUB(heavy_candidate_tiles); SUB(heavy_replay_tiles);
     SUB(exact_recovery_tiles); SUB(exact_recovery_layer_steps); SUB(exact_prefix_replay_tiles);
     SUB(stream_prefill_chunks); SUB(stream_prefill_tokens); SUB(stream_prefill_batches);
+    SUB(stream_ahead_layers); SUB(stream_ahead_reads); SUB(stream_early_layers); SUB(stream_early_refused); SUB(stream_join_ns);
+    SUB(stream_early_reads);
     SUB(stream_phase1_gpu_ns); SUB(stream_phase1_host_ns); SUB(stream_route_host_ns); SUB(stream_batch_host_ns);
     SUB(stream_cpu_z_busy_ns); SUB(stream_cpu_z_layers);
     SUB(stream_phase3_gpu_ns);
@@ -552,6 +556,13 @@ typedef struct {
     Q4EdgeChunk *_pendingRestoreChunk;
     uint32_t _pendingRestoreKeep;
     NSError *_restoreFailure; /* sticky until reported by a drain that can return it */
+    /* Streaming prefill writes the checkpoint as each layer crosses the
+     * requested boundary. Publish only after the whole append succeeds. */
+    id<MTLBuffer> _session;
+    NSMutableData *_sessionRoutes; /* Per-layer prefix counts saturated at the dense threshold. */
+    NSUInteger _sessionAt[Q4_DECODER_LAYERS + 1];
+    uint32_t _sessionLength, _sessionCapacity;
+    BOOL _sessionValid;
     BOOL _calibratedMidpoint;
     q4_decoder_route_trace _trace;
     BOOL _profileEnabled, _hasPrefillProfile;
@@ -627,6 +638,10 @@ typedef struct {
     if (options.forceExactSplit && !exact) {
         reject(error,@"Lockstep exact fetch requires split-exact mode"); return nil;
     }
+    if ((options.pressureGrow && (!options.pressureAdapt || !options.splitMemoryBudgetBytes)) ||
+        (!options.pressureGrow && (options.growthTile || options.growthSlots || options.backgroundGrowth))) {
+        reject(error,@"Growth requires pressure adaptation and a startup budget"); return nil;
+    }
     if (options.pressureAdapt && !options.wholeExpertLRU) {
         reject(error,@"Pressure adaptation requires the whole-expert LRU cache"); return nil;
     }
@@ -634,6 +649,11 @@ typedef struct {
         (!exact || !options.forceExactSplit || seedFile || options.enableSelfSpecDraft ||
          (options.noAppLRU && options.wholeExpertLRU))) {
         reject(error,@"Choose one demand cache control with an unseeded lockstep exact target and no self-draft"); return nil;
+    }
+    if (options.streamWindow && (options.streamWindow < 2 || options.streamWindow > 3 ||
+        !options.wholeExpertLRU || options.noStreamPrefill)) {
+        reject(error,@"A streaming window of 2 or 3 requires whole-expert streaming prefill");
+        return nil;
     }
     if (options.perLayerLRU && !options.wholeExpertLRU) {
         reject(error,@"Per-layer LRU requires whole-expert LRU"); return nil;
@@ -757,7 +777,9 @@ typedef struct {
             (specAbortBytes ? (specAbortBytes + pageBytes - 1) / pageBytes * pageBytes : 0) +
             (specRouteBytes ? (specRouteBytes + pageBytes - 1) / pageBytes * pageBytes : 0);
         const q4_bitcache_options cacheOptions = {.slab = {
-            .mem_budget_bytes = options.splitMemoryBudgetBytes, .resident_bytes = _layers.residentBuffer.length,
+            .mem_budget_bytes = options.pressureGrow ? device.recommendedMaxWorkingSetSize : options.splitMemoryBudgetBytes,
+            .initial_budget_bytes = options.pressureGrow ? options.splitMemoryBudgetBytes : 0,
+            .resident_bytes = _layers.residentBuffer.length,
             .state_bytes = options.splitStateReserveBytes + prefixBytes,
             .scratch_bytes = scratchBytes, .io_workers = options.splitIoWorkers,
             .pressure_adapt = (bool)options.pressureAdapt,
@@ -802,17 +824,22 @@ typedef struct {
         _activeSlots = (size_t)_cacheSize.low.slots;
         _options.pressureScript = NULL; /* borrowed for init only */
         if (options.pressureAdapt) {
+            q4_slab_capacity_stats capacity;
+            q4_bitcache_capacity_stats(_cache, &capacity);
+            _activeSlots = capacity.active_slots;
             const uint32_t oneForward = _configuredTileLimit*Q4_ROUTER_K;
             /* Proportional resize must keep at least oneForward slots in the smallest pool. */
-            const size_t minFloor = minPoolSlots
-                ? (size_t)(((uint64_t)oneForward*_activeSlots + minPoolSlots - 1)/minPoolSlots)
+            const size_t minFloor = capacity.min_pool_capacity
+                ? (size_t)(((uint64_t)oneForward*capacity.capacity_slots + capacity.min_pool_capacity - 1)/capacity.min_pool_capacity)
                 : _activeSlots + 1;
             const size_t floorSlots = options.pressureFloorSlots ? (size_t)options.pressureFloorSlots : minFloor;
             if (floorSlots < minFloor || floorSlots > _activeSlots) {
                 reject(error,@"Pressure floor is below the experts one tile needs per pool"); return nil;
             }
             const q4_pressure_config pressure = {
-                .capacity_slots = _activeSlots, .floor_slots = floorSlots,
+                .capacity_slots = capacity.capacity_slots, .startup_slots = _activeSlots, .floor_slots = floorSlots,
+                .background_growth = options.backgroundGrowth,
+                .growth_tile = options.growthTile, .growth_slots = options.growthSlots,
                 .warn_fraction = options.pressureWarnFraction > 0 ? options.pressureWarnFraction : 0.25,
                 .regrow_step = options.pressureRegrowStep > 0 ? options.pressureRegrowStep : 0.10,
                 .regrow_interval_s = options.pressureRegrowIntervalS > 0 ? options.pressureRegrowIntervalS : 2.0,
@@ -1003,9 +1030,19 @@ typedef struct {
         .process_phys_footprint_available = valid,
         .split_high_bytes = _cacheSize.hi_bytes,
         .split_low_bytes = _cacheSize.low.slab_bytes, .split_low_slots = _cacheSize.low.slots,
+        .split_slot_capacity = _cacheSize.low.slots,
         .split_cache_charged_bytes = _cacheSize.low.reserved_bytes + _cacheSize.low.metadata_bytes + _cacheSize.low.slab_bytes,
     };
     if (_cache) {
+        if (_options.pressureGrow) {
+            q4_slab_capacity_stats st;
+            q4_bitcache_capacity_stats(_cache, &st);
+            out->split_low_slots = st.active_slots;
+            out->split_high_bytes = st.active_high_bytes;
+            out->split_low_bytes = st.active_low_bytes;
+            out->split_cache_charged_bytes = _cacheSize.low.reserved_bytes - _cacheSize.hi_bytes +
+                _cacheSize.low.metadata_bytes + st.active_high_bytes + st.active_low_bytes;
+        }
         const q4_bitcache_layer_lru layers = q4_bitcache_get_layer_lru(_cache);
         out->split_layer_quota = layers.quota;
         out->split_layer_evictions[0] = layers.own;
@@ -1021,7 +1058,10 @@ typedef struct {
     return YES;
 }
 - (void)resetPressureClock { [_pressure resetClock]; }
-- (void)flushPressure { [_pressure flush]; }
+- (void)flushPressure {
+    [_pressure flush];
+    if (_pressure) _activeSlots = _pressure.activeSlots;
+}
 - (NSDictionary *)pressureReport { return [_pressure report]; }
 - (BOOL)usesCalibratedMidpointGain { return _calibratedMidpoint; }
 - (BOOL)selfSpecDraftEnabled {
@@ -1036,8 +1076,12 @@ typedef struct {
     return _options.expertMode == Q4DecoderExpertSplitExact && _options.forceExactSplit &&
            !_options.noStreamPrefill && !_xtrace;
 }
-- (uint32_t)streamPrefillLimit { return [self streamPrefillEligible] ? StreamPrefillPlainMax : 0; }
-- (uint32_t)streamPrefillTapLimit { return [self streamPrefillEligible] ? StreamPrefillTapMax : 0; }
+- (uint32_t)streamPrefillLimit {
+    return [self streamPrefillEligible] ? q4_stream_prefill_limit(NO, _prefillDense != nil) : 0;
+}
+- (uint32_t)streamPrefillTapLimit {
+    return [self streamPrefillEligible] ? q4_stream_prefill_limit(YES, _options.streamBase && _prefillDense != nil) : 0;
+}
 - (void)releaseTransientPrefillTaps { tap_release_transient(&_taps); }
 - (BOOL)getLo2SeedStartup:(q4_decoder_seed_startup *)out {
     if (!out) return NO;
@@ -1235,6 +1279,7 @@ typedef struct {
 - (BOOL)resetWithCapacity:(uint32_t)capacity error:(NSError **)error {
     (void)[self drainPendingRestore:NULL];
     _restoreFailure = nil;
+    [self discardSessionPrefix]; /* the new sequence rewrites the KV the checkpoint depends on */
     _capacity = 0;
     _inSelfSpecDraft = NO;
     _draftBeginPending = NO;
@@ -2119,12 +2164,12 @@ static BOOL cpu_z_check_enabled(void) {
     return v && *v && strcmp(v, "0");
 }
 static void cpu_z_check(id<MTLDevice> device, id<MTLCommandQueue> queue, Q4DenseAffine *dense, NSUInteger slot, unsigned layer,
-                        id<MTLBuffer> input, id<MTLBuffer> cpuZ, uint32_t tokens, uint32_t tile, NSUInteger hidden, NSUInteger zWidth) {
+                        hc_slice input, id<MTLBuffer> cpuZ, uint32_t tokens, uint32_t tile, NSUInteger hidden, NSUInteger zWidth) {
     id<MTLBuffer> ref = [device newBufferWithLength:(NSUInteger)tokens * zWidth * sizeof(float) options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = ref ? [queue commandBuffer] : nil;
     BOOL ok = cb != nil;
     for (uint32_t s = 0; ok && s < tokens; s += tile) {
-        ok = [dense encodeMultiply:cb slot:slot input:input inputOffset:(NSUInteger)s * hidden * sizeof(float)
+        ok = [dense encodeMultiply:cb slot:slot input:input.buffer inputOffset:input.offset + (NSUInteger)s * hidden * sizeof(float)
                             output:ref outputOffset:(NSUInteger)s * zWidth * sizeof(float) tokens:MIN(tile, tokens - s)];
     }
     if (ok) { [cb commit]; [cb waitUntilCompleted]; }
@@ -2270,7 +2315,9 @@ static void cpu_z_check(id<MTLDevice> device, id<MTLCommandQueue> queue, Q4Dense
     }
 }
 typedef struct {
-    uint32_t expertCount, totalAssignments, denseCount;
+    uint32_t expertCount, pieceCount, totalAssignments, denseCount;
+    uint8_t expert[StreamPrefillMaxExperts];
+    bool dense[StreamPrefillMaxExperts];
     q4_bitcache_key keys[StreamPrefillMaxExperts];
     bool promote[StreamPrefillMaxExperts];
     uint32_t assignStart[StreamPrefillMaxExperts], assignCount[StreamPrefillMaxExperts];
@@ -2286,13 +2333,20 @@ static int compare_stream_freq(const void *a, const void *b) {
     return x->expert < y->expert ? -1 : (x->expert > y->expert ? 1 : 0);
 }
 
+enum { StreamCpuMaxExperts = 10 };
+typedef struct {
+    uint32_t count;
+    struct { uint32_t expert, first, rows; } pieces[StreamCpuMaxExperts];
+} stream_cpu_plan;
+
 static NSUInteger align256(NSUInteger x) { return (x + 255u) & ~(NSUInteger)255u; }
 
 /* Starts reading every expert of one layer into the cache, pinned, ahead of the layer's first batch. The reads
  * run behind every demand read, take only free or cold idle slots, and start only if `reserve` more slots remain
  * free or evictable for demand requests. NULL when the cache cannot take the layer on those terms right now; the
  * layer then loads through its batches as usual. */
-static q4_bitcache_command *stream_issue_ahead(q4_bitcache *cache, uint32_t cacheLayer, size_t reserve) {
+static q4_bitcache_command *stream_issue_ahead(q4_bitcache *cache, uint32_t cacheLayer, size_t reserve,
+                                               q4_decoder_profile *profile) {
     q4_bitcache_key keys[ExpertCount];
     for (uint32_t e = 0; e < ExpertCount; ++e) keys[e] = (q4_bitcache_key){cacheLayer, e};
     q4_bitcache_command *cmd = NULL;
@@ -2300,6 +2354,10 @@ static q4_bitcache_command *stream_issue_ahead(q4_bitcache *cache, uint32_t cach
     if (q4_bitcache_enqueue_ahead(cmd, keys, ExpertCount, reserve)) {
         q4_bitcache_release(cmd);
         return NULL;
+    }
+    if (profile) {
+        ++profile->stream_ahead_layers;
+        profile->stream_ahead_reads += q4_bitcache_get_stats(cmd).queued;
     }
     return cmd;
 }
@@ -2309,6 +2367,44 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
     q4_bitcache_key keys[ExpertCount];
     for (uint32_t e = 0; e < ExpertCount; ++e) keys[e] = (q4_bitcache_key){cacheLayer, e};
     q4_bitcache_release_ahead(cmd, keys, keep, ExpertCount);
+}
+
+static uint32_t stream_plan_keys(const void *plan, uint32_t batch, const q4_bitcache_key **keys) {
+    const stream_batch_plan *bp = (const stream_batch_plan *)plan + batch;
+    *keys = bp->keys;
+    return bp->expertCount;
+}
+
+/* Selective read-ahead windows: issued like a whole-layer read-ahead, and counted with its reads. */
+typedef struct {
+    q4_bitcache *cache;
+    q4_decoder_profile *profile;
+} stream_selective_issuer;
+
+static q4_bitcache_command *stream_selective_issue(void *ctx, const q4_bitcache_key *keys, size_t count,
+                                                   size_t reserve) {
+    const stream_selective_issuer *issuer = ctx;
+    q4_bitcache_command *cmd = NULL;
+    if (q4_bitcache_begin(issuer->cache, &cmd) || !cmd) return NULL;
+    if (q4_bitcache_enqueue_ahead(cmd, keys, count, reserve)) {
+        q4_bitcache_release(cmd);
+        return NULL;
+    }
+    if (issuer->profile) issuer->profile->stream_ahead_reads += q4_bitcache_get_stats(cmd).queued;
+    return cmd;
+}
+
+/* Unpins one window once its layer's batches have retired, demoting what the layer does not keep; without
+ * `keep` (an abandoned chunk), only releases it. */
+typedef struct {
+    uint32_t cacheLayer;
+    const bool *keep;
+} stream_selective_unpin;
+
+static void stream_selective_drop(void *ctx, q4_bitcache_command *cmd) {
+    const stream_selective_unpin *unpin = ctx;
+    if (unpin && unpin->keep) stream_release_ahead(cmd, unpin->cacheLayer, unpin->keep);
+    else q4_bitcache_release(cmd);
 }
 
 - (BOOL)appendStreaming:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits
@@ -2328,7 +2424,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
     }
     const uint32_t hidden = _edges.hiddenSize;
     const float eps = _edges.rmsEpsilon;
-    const uint32_t macroMax = _taps.enabled ? StreamPrefillTapMax : StreamPrefillPlainMax;
+    const uint32_t macroMax = q4_stream_prefill_limit(_taps.enabled, _options.streamBase && _prefillDense != nil);
     const BOOL previousBatch = q4_affine_set_batch_enabled(_options.batchedAffine);
     const BOOL previousDense = q4_affine_set_dense_mma_enabled(NO);
     const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope(NULL);
@@ -2342,13 +2438,21 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 const uint32_t M = MIN(macroMax, n - chunkStart);
                 const BOOL lastChunk = (chunkStart + M == n);
                 const uint32_t chunkCursor = _cursor;
+                const uint32_t capture = _session && !_sessionValid ? _sessionLength - chunkCursor : 0;
                 const uint32_t *chunkIDs = ids + chunkStart;
-                Q4DenseAffine *wide = M >= (uint32_t)StreamPrefillDenseMinTokens ? _prefillDense : nil;
+                /* The shape and arithmetic of the shared rows must not depend on
+                 * the edited suffix. A restored suffix uses the same policy. */
+                const uint32_t boundary = _taps.enabled ? self.streamPrefixBoundary : 0;
+                const BOOL replay = boundary && chunkCursor == boundary && _sessionValid;
+                const uint32_t head = boundary > chunkCursor && boundary - chunkCursor < M
+                    ? boundary - chunkCursor : 0;
+                const uint32_t width = head ? head : replay ? (boundary - 1) % macroMax + 1 : M;
+                Q4DenseAffine *wide = width >= (uint32_t)StreamPrefillDenseMinTokens ? _prefillDense : nil;
                 Q4DenseExperts *wideExperts = wide ? _prefillDenseExperts : nil;
                 /* The shared expert on the CPU (M1MOE_STREAM_CPU_SHARED=0 keeps it on the GPU): its input, decoded
                  * weights and output are then host-visible. */
                 const char *cpuSharedEnv = getenv("M1MOE_STREAM_CPU_SHARED");
-                const BOOL cpuSharedWanted = wide && _p1Gemm && M >= (uint32_t)StreamPrefillCpuSharedMinTokens &&
+                const BOOL cpuSharedWanted = wide && _p1Gemm && width >= (uint32_t)StreamPrefillCpuSharedMinTokens &&
                                              !(cpuSharedEnv && !strcmp(cpuSharedEnv, "0"));
                 const MTLResourceOptions hostVisible = cpuSharedWanted ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
                 [wide invalidate]; /* nothing from an earlier chunk, committed or dropped, is assumed present */
@@ -2372,11 +2476,8 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 id<MTLBuffer> tokenIDsBuf = [_device newBufferWithBytes:chunkIDs length:(NSUInteger)M * sizeof(uint32_t) options:MTLResourceStorageModeShared];
                 id<MTLBuffer> actCompact = [_device newBufferWithLength:(NSUInteger)Astore * moeShape.intermediate * sizeof(float) options:MTLResourceStorageModePrivate];
                 id<MTLBuffer> downCompact = [_device newBufferWithLength:(NSUInteger)Astore * hidden * sizeof(float) options:MTLResourceStorageModePrivate];
-                id<MTLBuffer> streamTaps = _taps.enabled
-                    ? [_device newBufferWithLength:Q4_DFLASH2_TAP_COUNT * tap_stride(M, hidden) options:MTLResourceStorageModePrivate]
-                    : nil;
                 if (!hStream || !mlpIn || !moeOut || !mlpInject || !topkStream || !tokenIDsBuf ||
-                    !actCompact || !downCompact || (_taps.enabled && !streamTaps)) {
+                    !actCompact || !downCompact) {
                     streamOK = reject(&chunkError, @"Could not allocate streaming prefill macro buffers");
                     continue;
                 }
@@ -2468,8 +2569,14 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 /* DeltaNet z on the CPU (every wide DeltaNet layer of the chunk): a layer's attention mixes are written
                  * for all token groups first, into shared storage the CPU reads, then the layer's z products run there
                  * while the GPU goes on with the rest of the layer. The groups are single tiles, one CPU job each. */
-                const BOOL cpuZChunk = _cpuZ && wide && zWidth && M >= (uint32_t)Q4_DECODER_STREAM_CPU_Z_MIN_TOKENS &&
-                                       G == B && (M + B - 1) / B <= StreamPrefillCpuZMaxTiles;
+                const BOOL cpuZChunk = _cpuZ && wide && zWidth && width >= (uint32_t)Q4_DECODER_STREAM_CPU_Z_MIN_TOKENS &&
+                                       G == B && (head + B - 1) / B + (M - head + B - 1) / B <= StreamPrefillCpuZMaxTiles;
+                /* Captured layers write the mix straight into the tap slice. Share that same slice with
+                 * the z worker, which reads it after the group's command buffer completes. */
+                id<MTLBuffer> streamTaps = _taps.enabled
+                    ? [_device newBufferWithLength:Q4_DFLASH2_TAP_COUNT * tap_stride(M, hidden)
+                                           options:cpuZChunk ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate]
+                    : nil;
                 id<MTLBuffer> attnAll = cpuZChunk ? [_device newBufferWithLength:(NSUInteger)M * hidden * sizeof(float)
                                                                          options:MTLResourceStorageModeShared] : nil;
                 id<MTLBuffer> injAll = cpuZChunk ? [_device newBufferWithLength:(NSUInteger)M * Q4_HC_STREAMS * sizeof(float)
@@ -2478,6 +2585,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                                                       options:MTLResourceStorageModeShared] : nil;
                 if (!preMixed || !preBlock || !preInject || !preHCWork || !preMoEWork || (hcWeightBytes && !preHCWeights) ||
                     (moeDenseWeightBytes && !preMoEWeights) || (deltaScratchBytes && !preDeltaWork) ||
+                    (_taps.enabled && !streamTaps) ||
                     (cpuZChunk && !(attnAll && injAll && zAll)) ||
                     (anyCpuShared && (!sharedOut || !sharedGate || !_cpuAssist))) {
                     streamOK = reject(&chunkError, @"Could not allocate streaming prefill Phase 1 scratch");
@@ -2502,8 +2610,13 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 }
 
                 const size_t totalRoutes = (size_t)M * Q4_ROUTER_K;
-                const size_t maxBatches = (size_t)ExpertCount + totalRoutes / Amax + 2;
+                const size_t maxBatches = (size_t)ExpertCount * (head ? 2 : 1) + totalRoutes / Amax + 2;
                 float *cpuScratch = anyCpuShared ? malloc(cpuScratchFloats * sizeof(float)) : NULL;
+                const BOOL routeCPU = !head && !replay && _options.streamBase && anyCpuShared && wideExperts &&
+                    q4_stream_cpu_routed(_device, M, _options.wholeExpertLRU);
+                const size_t routeFloats = routeCPU ? moe_cpu_routed_floats(M, hidden, moeShape.intermediate) : 0;
+                float *routeWork = routeFloats ? malloc(routeFloats * sizeof(float)) : NULL;
+                __block _Atomic uint32_t cpuOverflow = UINT32_MAX;
                 uint64_t cpuTicket = 0; /* the previous layer's shared-expert job: its inputs are overwritten by this layer */
                 /* Profiling: per layer, the job's run time, its start delay and its end, and the last batch of the layer. */
                 uint64_t cpuBusyNs[Q4_DECODER_LAYERS] = {0}, cpuStartNs[Q4_DECODER_LAYERS] = {0}, cpuEndNs[Q4_DECODER_LAYERS] = {0};
@@ -2523,7 +2636,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 int32_t *tokToU = malloc((size_t)M * sizeof(int32_t));
                 uint32_t *tokDeg = malloc((size_t)Amax * sizeof(uint32_t));
                 uint32_t *tokWrite = malloc((size_t)Amax * sizeof(uint32_t));
-                if (!csrTok || !csrWt || !batches || !tokToU || !tokDeg || !tokWrite || (anyCpuShared && !cpuScratch)) {
+                if (!csrTok || !csrWt || !batches || !tokToU || !tokDeg || !tokWrite || (anyCpuShared && !cpuScratch) ||
+                    (routeFloats && !routeWork)) {
+                    free(routeWork);
                     free(csrTok); free(csrWt); free(batches); free(tokToU); free(tokDeg); free(tokWrite); free(cpuScratch);
                     streamOK = reject(&chunkError, @"Could not allocate streaming prefill CPU route buffers");
                     continue;
@@ -2533,11 +2648,22 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 unsigned tapSlot = 0;
                 BOOL chunkOK = YES;
                 if (_profileEnabled) ++_profile.exact_recovery_tiles;
-                /* Read-ahead: aheadCmd[l & 1] pins layer l's experts while their reads run behind the previous layer's. */
-                q4_bitcache_command *aheadCmd[2] = {NULL, NULL};
+                /* A command belongs to one layer until its last batch hands it to drainTail. */
+                q4_bitcache_command *aheadCmd[Q4_DECODER_LAYERS] = {0};
+                q4_decoder_profile *const profile = _profileEnabled ? &_profile : NULL;
+                const size_t aheadReserve = (size_t)2 * StreamPrefillMaxExperts;
                 const size_t aheadPinned = (size_t)_pinLayerCount * ExpertCount;
-                const BOOL readAhead = wideExperts && _cache && !_pressure && M >= (uint32_t)StreamPrefillReadAheadMinTokens &&
-                                       _activeSlots >= aheadPinned + (size_t)4 * ExpertCount;
+                BOOL readAhead = wideExperts && _cache && M >= (uint32_t)StreamPrefillReadAheadMinTokens &&
+                                 _activeSlots >= aheadPinned + (size_t)4 * ExpertCount &&
+                                 (!_pressure || ((_options.streamBase || _options.streamWindow || _options.pressureGrow) &&
+                                                 [_pressure allowsReadAhead]));
+                /* A chunk too short for whole-layer read-ahead reads each layer's later batches ahead instead: exactly
+                 * the experts they name, into free or cold slots only, so retained hot experts stay and a full cache
+                 * leaves the batches to read on demand as before. Windows are released with the layer's tail. */
+                const BOOL selective = _options.selectivePrefill && _options.wholeExpertLRU && _cache && !readAhead &&
+                                       M < (uint32_t)StreamPrefillReadAheadMinTokens;
+                stream_selective sel = {0};
+                stream_selective_issuer selIssuer = {_cache, profile};
                 /* Waits for a submitted batch, releases its pins and books its GPU time.
                  * Returns an error text, or nil when the batch completed. */
                 NSString *(^retireBatch)(id<MTLCommandBuffer>, q4_bitcache_command *) =
@@ -2565,6 +2691,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                      * of a chunk is retired, the last through drainTail, before the head that produces its logits is
                      * encoded, so no token comes out of a chunk that rounded a value outside the FP16 range. */
                     uint32_t overflowLayer;
+                    overflowLayer = atomic_load_explicit(&cpuOverflow, memory_order_relaxed);
+                    if (overflowLayer != UINT32_MAX)
+                        return [NSString stringWithFormat:@"CPU expert input outside the FP16 range of 65,504 at layer %u", overflowLayer];
                     if ([wideExperts overflowedAtLayer:&overflowLayer])
                         return [NSString stringWithFormat:@"Dense expert value outside the FP16 range of 65,504 at layer %u",
                                                           overflowLayer];
@@ -2581,8 +2710,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 unsigned zPendingN = 0;
                 bool tailKeepStorage[ExpertCount];
                 bool *const tailKeep = tailKeepStorage;
+                __block stream_selective tailSel = {0};
                 NSString *(^drainTail)(void) = ^NSString *{
-                    if (!tailCB && !tailAhead) return nil;
+                    if (!tailCB && !tailAhead && !tailSel.windows) return nil;
                     const uint64_t t0 = [self profileClock];
                     NSString *err = tailCB ? retireBatch(tailCB, tailCmd) : nil;
                     tailCB = nil;
@@ -2591,6 +2721,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         stream_release_ahead(tailAhead, tailLayer, tailKeep);
                         tailAhead = NULL;
                     }
+                    /* Every batch of the layer has retired: its windows' pins are the last on their keys. */
+                    stream_selective_unpin unpin = {tailLayer, tailKeep};
+                    stream_selective_release(&tailSel, stream_selective_drop, &unpin);
                     if (t0) {
                         const uint64_t spent = [self profileClock] - t0;
                         tailHostNs += spent;
@@ -2601,13 +2734,12 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 @try {
                     if (readAhead) {
                         q4_bitcache_cool_idle(_cache);
-                        aheadCmd[0] = stream_issue_ahead(_cache, _cacheSlots[0], (size_t)2 * StreamPrefillMaxExperts);
+                        aheadCmd[0] = stream_issue_ahead(_cache, _cacheSlots[0], aheadReserve, profile);
                     }
                     /* Engram rows of every sub-tile are planned and read while the first layers run, not when the layer
                      * that needs them is encoded. */
                     [_edges stageTilesForTokenIDs:chunkIDs count:M tile:B];
                     for (unsigned layer = 0; layer < _layerCount; ++layer) {
-                        if (layer && _pressure && [_pressure poll]) _activeSlots = _pressure.activeSlots;
                         const q4_layer_model *model = [_layers modelAtLayer:layer];
                         if (!model) { chunkOK = reject(&chunkError, @"Decoder layer unavailable"); break; }
                         q4_layer_frame frame = {0};
@@ -2652,14 +2784,21 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                          * attention mixes (and expands the weights, in the first group) and starts one CPU job per group
                          * as soon as that group's mix has run; the second pass does the rest of the layer, and each
                          * group waits for its own job just before the first kernel that reads z. */
-                        const BOOL cpuZ = cpuZChunk && model->delta && [model->delta wideProjectsZ] && !captureTap && GG == B;
+                        const BOOL cpuZ = cpuZChunk && model->delta && [model->delta wideProjectsZ] &&
+                                          (_options.streamBase || !captureTap) && GG == B;
+                        const hc_slice attnLayer = captureTap ? (hc_slice){streamTaps, tapLayerOffset}
+                                                              : whole(cpuZ ? attnAll : preMixed);
                         const NSUInteger layerZ = cpuZ ? model->delta_weights->z.view.rows : 0;
                         M1CpuAssist *const zAssist = _cpuZ;
                         uint64_t zTickets[StreamPrefillCpuZMaxTiles] = {0};
-                        const uint32_t groups = (M + GG - 1) / GG;
+                        /* Restart the projection grid at the system boundary. MPS
+                         * can change its reduction order with the row count. */
+                        const uint32_t prefixGroups = (head + GG - 1) / GG;
+                        const uint32_t groups = prefixGroups + (M - head + GG - 1) / GG;
                         for (uint32_t step = 0; step < groups * (cpuZ ? 2u : 1u); ++step) {
-                            const uint32_t pass = step / groups, g0 = (step % groups) * GG;
-                            const uint32_t g = MIN(GG, M - g0);
+                            const uint32_t pass = step / groups, group = step % groups;
+                            const uint32_t g0 = group < prefixGroups ? group * GG : head + (group - prefixGroups) * GG;
+                            const uint32_t g = MIN(GG, (group < prefixGroups ? head : M) - g0);
                             const hc_tile subGroup = {g, hidden, eps};
                             const hc_slice gSlice = {hStream, (NSUInteger)g0 * hRowBytes};
                             if (model->ple && pass == 0) {
@@ -2681,6 +2820,10 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                     if (pleOK) {
                                         pleOK = [_edges encodePLE:enc1 chunk:pleChunk layer:layer hidden:hSlice
                                                            output:hSlice workspace:whole(pleWork) error:&chunkError];
+                                        if (pleOK && capture > s && capture <= s + b)
+                                            pleOK = [_edges captureSessionCheckpointForChunk:pleChunk layer:layer
+                                                keep:capture - s encoder:enc1 buffer:_session offset:_sessionAt[_layerCount]
+                                                error:&chunkError];
                                     }
                                     if (pleOK) pleOK = [_edges finishChunk:pleChunk success:YES error:&chunkError];
                                     else [_edges finishChunk:pleChunk success:NO error:NULL];
@@ -2689,9 +2832,8 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                 if (!chunkOK) break;
                             }
 
-                            const hc_slice attnGroup = captureTap
-                                ? (hc_slice){streamTaps, tapLayerOffset + (NSUInteger)g0 * hidden * sizeof(float)}
-                                : cpuZ ? (hc_slice){attnAll, (NSUInteger)g0 * hidden * sizeof(float)} : whole(preMixed);
+                            hc_slice attnGroup = attnLayer;
+                            if (captureTap || cpuZ) attnGroup.offset += (NSUInteger)g0 * hidden * sizeof(float);
                             const hc_slice injGroup = cpuZ ? (hc_slice){injAll, (NSUInteger)g0 * Q4_HC_STREAMS * sizeof(float)}
                                                            : whole(preInject);
                             const hc_slice attnMixWeights = whole(preHCWeights);
@@ -2731,7 +2873,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                     chunkOK = reject(&chunkError, @"Streaming Phase 1 DeltaNet z weights are not readable by the CPU");
                                     break;
                                 }
-                                zTickets[g0 / B] = m1_cpu_z_submit(zAssist, cb1, attnAll, (NSUInteger)g0 * hidden * sizeof(float),
+                                zTickets[group] = m1_cpu_z_submit(zAssist, cb1, attnGroup.buffer, attnGroup.offset,
                                                                    zWeights, zWeightsOffset, zAll,
                                                                    (NSUInteger)g0 * layerZ * sizeof(float), g, zRows, zCols,
                                                                    &_cpuZBusyNs);
@@ -2742,7 +2884,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                 cb1 = [_queue commandBuffer];
                                 if (!cb1) { chunkOK = reject(&chunkError, @"Could not create Phase 1 command buffer"); break; }
                                 /* The other weights expand after the last group's job is started, so the jobs do not wait for them. */
-                                if (g0 + GG >= M && ![model->delta encodeWideExpand:cb1 dense:wide weights:model->delta_weights zOnly:NO]) {
+                                if (g0 + g == M && ![model->delta encodeWideExpand:cb1 dense:wide weights:model->delta_weights zOnly:NO]) {
                                     chunkOK = reject(&chunkError, @"Streaming Phase 1 DeltaNet weight expansion"); break;
                                 }
                                 enc1 = [cb1 computeCommandEncoder];
@@ -2753,12 +2895,14 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                 const uint32_t b = MIN(B, g0 + g - s);
                                 const NSUInteger rel = (NSUInteger)(s - g0) * hidden * sizeof(float);
                                 const hc_slice attnRead = {attnGroup.buffer, attnGroup.offset + rel};
+                                const uint32_t keep = capture > s && capture <= s + b ? capture - s : 0;
                                 if (model->delta) {
                                     BOOL deltaOK;
+                                    if (keep) q4_deltanet_set_session_capture(_session, _sessionAt[layer], keep);
                                     if (wide) {
                                         [enc1 endEncoding];
                                         if (cpuZ) {
-                                            const uint64_t ticket = zTickets[s / B];
+                                            const uint64_t ticket = zTickets[group];
                                             deltaOK = [model->delta encodeWide:cb1 dense:wide weights:model->delta_weights
                                                                          input:attnRead.buffer inputOffset:attnRead.offset
                                                                         output:preBlock outputOffset:rel
@@ -2781,11 +2925,13 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                                                  state:frame.delta_state workspace:preDeltaWork
                                                              prefixLog:nil prefixOffset:0 tokens:b];
                                     }
+                                    if (keep) q4_deltanet_set_session_capture(nil, 0, 0);
                                     if (!deltaOK) {
                                         [enc1 endEncoding]; chunkOK = reject(&chunkError, @"Streaming Phase 1 DeltaNet"); break;
                                     }
                                 } else {
                                     BOOL sparseOK;
+                                    if (keep) q4_sparse_attn_set_session_capture(_session, _sessionAt[layer], keep);
                                     if (wide) {
                                         [enc1 endEncoding];
                                         sparseOK = q4_sparse_attn_encode_wide(model->sparse, frame.sparse_cache, preSparseScratch, wide,
@@ -2800,6 +2946,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                                                                       attnRead.buffer, attnRead.offset,
                                                                                       preBlock, rel, &chunkError);
                                     }
+                                    if (keep) q4_sparse_attn_set_session_capture(nil, 0, 0);
                                     if (!sparseOK) {
                                         [enc1 endEncoding]; chunkOK = NO; break;
                                     }
@@ -2888,8 +3035,42 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             }
                             p1GPU = _profile.gpu_elapsed_ns;
                         }
+                        /* If both layers did not fit while the tail was pinned, try again with its
+                         * cold slots back. The current layer's projections are already on the GPU. */
+                        if (readAhead && _pressure && ![_pressure allowsReadAhead]) readAhead = NO;
+                        if (_options.streamBase && readAhead && layer && !aheadCmd[layer] && layer + 1 < _layerCount)
+                            aheadCmd[layer] = stream_issue_ahead(_cache, _cacheSlots[layer], aheadReserve, profile);
+                        /* Only run ahead of a fully pinned layer. Queue in consumption order,
+                         * leaving two demand batches free. The last layer only needs the final
+                         * token's routes, so never issue a whole-layer read for it. */
+                        if (readAhead && aheadCmd[layer] && _options.streamWindow) {
+                            const unsigned end = MIN(layer + _options.streamWindow, _layerCount - 1);
+                            for (unsigned next = layer + 1; next < end; ++next) {
+                                if (aheadCmd[next]) continue;
+                                if (_pressure && ![_pressure allowsReadAhead]) { readAhead = NO; break; }
+                                aheadCmd[next] = stream_issue_ahead(_cache, _cacheSlots[next], aheadReserve, profile);
+                                if (!aheadCmd[next]) {
+                                    if (profile) ++profile->stream_early_refused;
+                                    break;
+                                }
+                                if (profile) {
+                                    ++profile->stream_early_layers;
+                                    profile->stream_early_reads += q4_bitcache_get_stats(aheadCmd[next]).queued;
+                                }
+                            }
+                        }
                         if (![self finishRecoveryCommand:cb1 snapshot:NULL timing:p1Timing error:&chunkError]) {
                             chunkOK = NO; break;
+                        }
+                        /* The GPU tail has retired and Phase 1 joined its CPU worker. Release
+                         * future reads before shrinking, never a pin still owned by the GPU. */
+                        if (_pressure && (!readAhead || ![_pressure allowsReadAhead])) {
+                            readAhead = NO;
+                            for (unsigned next = layer; next < _layerCount; ++next) {
+                                if (aheadCmd[next]) q4_bitcache_release(aheadCmd[next]);
+                                aheadCmd[next] = NULL;
+                            }
+                            if (layer && [_pressure poll]) _activeSlots = _pressure.activeSlots;
                         }
                         /* The buffers ahead of the last one completed before it did. */
                         for (unsigned zi = 0; zi < zPendingN && chunkOK; ++zi) {
@@ -2905,7 +3086,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         zPendingN = 0;
                         if (!chunkOK) break;
                         if (cpuZ && cpu_z_check_enabled()) {
-                            cpu_z_check(_device, _queue, wide, model->delta.wideZSlot, layer, attnAll, zAll, M, B, hidden, layerZ);
+                            cpu_z_check(_device, _queue, wide, model->delta.wideZSlot, layer, attnLayer, zAll, M, B, hidden, layerZ);
                         }
                         if (cpuZ) {
                             const uint64_t busy = atomic_exchange_explicit(&_cpuZBusyNs, 0, memory_order_relaxed);
@@ -2927,7 +3108,18 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             uint64_t *busyNs = &cpuBusyNs[layer], *startNs = &cpuStartNs[layer], *endNs = &cpuEndNs[layer];
                             cpuTicket = [_cpuAssist submit:^{
                                 const uint64_t t0 = submitNs ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
-                                moe_cpu_shared_expert(&job);
+                                /* Keep Accelerate's block grid identical to replay. A
+                                 * one-row SGEMM tail uses a different reduction. */
+                                moe_cpu_shared_job rows = job;
+                                if (head) {
+                                    rows.tokens = head;
+                                    moe_cpu_shared_expert(&rows);
+                                    rows.input += (size_t)head * rows.hidden;
+                                    rows.gate += head;
+                                    rows.output += (size_t)head * rows.hidden;
+                                    rows.tokens = job.tokens - head;
+                                }
+                                moe_cpu_shared_expert(&rows);
                                 if (submitNs) {
                                     const uint64_t t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                                     *startNs = t0 - submitNs; *busyNs = t1 - t0; *endNs = t1;
@@ -2974,6 +3166,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         /* ---------- Phase 2: CPU Route Grouping + Hot-Expert Promotion ---------- */
                         const q4_router_topk *routes = topkStream.contents;
                         uint32_t freq[ExpertCount] = {0};
+                        uint32_t prefixFreq[ExpertCount] = {0};
                         for (uint32_t t = 0; t < M; ++t) {
                             for (uint32_t k = 0; k < Q4_ROUTER_K; ++k) {
                                 const uint32_t e = routes[t].ids[k];
@@ -2982,10 +3175,16 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                     break;
                                 }
                                 ++freq[e];
+                                if (t < head) ++prefixFreq[e];
                             }
                             if (!chunkOK) break;
                         }
                         if (!chunkOK) break;
+                        uint8_t *prior = _sessionRoutes ? (uint8_t *)_sessionRoutes.mutableBytes + layer * ExpertCount : NULL;
+                        if (capture && head && prior) {
+                            for (uint32_t e = 0; e < ExpertCount; ++e)
+                                prior[e] = (uint8_t)MIN(prefixFreq[e], (uint32_t)StreamPrefillPrefixDenseMinTokens);
+                        }
 
                         uint32_t csrOff[ExpertCount + 1];
                         uint32_t csrPos[ExpertCount];
@@ -3024,7 +3223,10 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             if (freq[e]) activeFreq[activeCount++] = (stream_expert_freq){e, freq[e]};
                         }
                         const size_t workSlots = doubleBuffer ? (size_t)2 * maxG : (size_t)maxG;
-                        const size_t keepBudget = availSlots > workSlots ? availSlots - workSlots : availSlots;
+                        /* Leave room for one full layer after the previous layer retires. Otherwise
+                         * the last few layers lose read-ahead entirely as hot slots accumulate. */
+                        const size_t reserve = _options.streamBase && readAhead && availSlots >= 4 * ExpertCount ? ExpertCount : workSlots;
+                        const size_t keepBudget = availSlots > reserve ? availSlots - reserve : availSlots;
                         const uint32_t poolLayers = q4_bitcache_pool_layers_for_layer(_cache, layerSlot);
                         const size_t kKeep = poolLayers ? keepBudget / poolLayers : 0;
                         if (kKeep >= activeCount) {
@@ -3033,31 +3235,130 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             for (size_t i = 0; i < kKeep; ++i) keepExpert[activeFreq[i].expert] = true;
                         }
 
+                        /* Only the last residual leaves a streaming chunk. Attention and the router
+                         * still see every row. Keep the original piece size and row order for each
+                         * contributing expert so its dense/tiled arithmetic stays the same. */
+                        const BOOL finalLayer = _options.streamBase && wideExperts && layer + 1 == _layerCount;
+                        bool contributes[ExpertCount] = {false};
+                        if (finalLayer) {
+                            for (uint32_t k = 0; k < Q4_ROUTER_K; ++k)
+                                contributes[routes[M - 1].ids[k]] = true;
+                        }
+                        bool onCPU[ExpertCount] = {false};
+#if defined(__aarch64__)
+                        /* Select by frequency, never by which reads happened to finish first. The CPU
+                         * takes up to a quarter of the eight routes per row, leaving at least one GPU
+                         * batch to join it. Only ordinary FP16-metadata, exact 2+2 splits qualify. */
+                        const q4bp_geometry *geom = q4_bitcache_layer_geometry(_cache, layerSlot);
+                        if (routeWork && cpuShared && !finalLayer && availSlots >= 4 * ExpertCount &&
+                            geom->lo_bits == 2 && geom->group == 64 && geom->inter == moeShape.shared_intermediate) {
+                            if (!kKeep || kKeep >= activeCount)
+                                qsort(activeFreq, activeCount, sizeof(stream_expert_freq), compare_stream_freq);
+                            stream_cpu_plan plan = {0};
+                            q4_bitcache_key keys[StreamCpuMaxExperts];
+                            uint32_t rows = 0;
+                            for (uint32_t i = 0; i + 1 < activeCount && i < StreamCpuMaxExperts; ++i) {
+                                const uint32_t e = activeFreq[i].expert;
+                                if (freq[e] < 384 || rows + freq[e] > 2 * M) break;
+                                rows += freq[e];
+                                keys[i] = (q4_bitcache_key){layerSlot, e};
+                                plan.pieces[i].expert = e;
+                                plan.pieces[i].first = csrOff[e];
+                                plan.pieces[i].rows = freq[e];
+                                ++plan.count;
+                                onCPU[e] = true;
+                            }
+                            if (plan.count) {
+                                q4_bitcache_command *pin = NULL;
+                                int rc = q4_bitcache_begin(_cache, &pin);
+                                if (!rc) rc = q4_bitcache_enqueue_exact(pin, keys, NULL, plan.count);
+                                const uint64_t joining = [self profileClock];
+                                if (!rc) rc = q4_bitcache_seal_enqueued(pin);
+                                if (rc) {
+                                    q4_bitcache_release(pin);
+                                    chunkOK = cache_error(&chunkError, @"Pinning CPU routed experts", rc);
+                                    break;
+                                }
+                                if (joining) {
+                                    const uint64_t elapsed = [self profileClock] - joining;
+                                    _profile.cache_join_ns += elapsed;
+                                    _profile.stream_join_ns += elapsed;
+                                    const q4_bitcache_stats st = q4_bitcache_get_stats(pin);
+                                    _profile.exact_pread_calls += st.pread_calls;
+                                    _profile.exact_ready_hits += st.ready_hits;
+                                    _profile.exact_demand_fills += st.reads_completed;
+                                    _profile.exact_pread_bytes += st.pread_bytes;
+                                    _profile.exact_promoted += st.promoted;
+                                }
+                                const moe_split_buffers split = [self splitAtLayer:layer ready:q4_bitcache_ready_buffer(pin)];
+                                const uint32_t *ready = (const uint32_t *)((const char *)split.ready.contents + split.ready_offset);
+                                const uint8_t *hi = split.high.contents, *lo = split.low.contents;
+                                /* The serial worker owns the shared output and scratch until this ticket.
+                                 * The GPU join also precedes the next host rewrite of the route arrays. */
+                                cpuTicket = [_cpuAssist submit:^{
+                                    for (uint32_t i = 0; i < plan.count; ++i) {
+                                        const uint32_t slot = ready[plan.pieces[i].expert], first = plan.pieces[i].first;
+                                        if (!moe_cpu_routed_add(geom, hi + slot * geom->hi_stride, lo + slot * geom->lo_stride,
+                                                               mlpIn.contents, sharedOut.contents, csrTok + first, csrWt + first,
+                                                               plan.pieces[i].rows, routeWork, cpuScratch)) {
+                                            atomic_store_explicit(&cpuOverflow, layer, memory_order_relaxed);
+                                            break;
+                                        }
+                                    }
+                                    q4_bitcache_release(pin);
+                                }];
+                            }
+                        }
+#endif
                         uint32_t numBatches = 0;
                         stream_batch_plan curBatch = {0};
                         for (uint32_t e = 0; e < ExpertCount; ++e) {
+                            if (onCPU[e]) continue;
                             uint32_t rem = freq[e];
                             uint32_t off = csrOff[e];
+                            if (finalLayer) {
+                                if (!contributes[e]) continue;
+                                const uint32_t skip = prefixFreq[e] + ((rem - prefixFreq[e] - 1) / Amax) * Amax;
+                                off += skip;
+                                rem -= skip;
+                            }
                             while (rem > 0) {
-                                /* take below is MIN(rem, Amax) whether or not this piece opens a new batch. */
-                                const BOOL densePiece = wideExperts && MIN(rem, Amax) >= (uint32_t)StreamPrefillDenseExpertMinTokens;
+                                /* Keep one precision for every expert already used by
+                                 * the prefix. A suffix cannot retroactively promote it.
+                                 * New experts use the ordinary whole-suffix threshold. */
+                                const uint32_t count = replay && prior ? prior[e] : prefixFreq[e];
+                                const uint32_t threshold = StreamPrefillDenseExpertMinTokens;
+                                const BOOL densePiece = wideExperts && (count
+                                    ? count >= StreamPrefillPrefixDenseMinTokens
+                                    : (head || replay ? freq[e] : MIN(rem, Amax)) >= threshold);
+                                uint32_t piece = rem;
+                                const uint32_t end = csrOff[e] + prefixFreq[e];
+                                if (rem > Amax && off < end && end - off < rem) piece = end - off;
+                                /* Reserve a normal dense tile even for one restored
+                                 * assignment. No padding row contributes to scatter. */
+                                const uint32_t rows = densePiece ? MAX(piece, threshold) : piece;
                                 if (curBatch.expertCount > 0 &&
-                                    (curBatch.expertCount >= maxG || curBatch.totalAssignments + rem > Amax ||
+                                    (curBatch.pieceCount >= maxG || curBatch.totalAssignments + rows > Amax ||
                                      (densePiece && curBatch.denseCount >= Q4_DENSE_BATCH_PIECES))) {
                                     batches[numBatches++] = curBatch;
                                     curBatch = (stream_batch_plan){0};
                                 }
-                                const uint32_t take = MIN(rem, Amax - curBatch.totalAssignments);
-                                const uint32_t idx = curBatch.expertCount++;
-                                curBatch.keys[idx] = (q4_bitcache_key){_cacheSlots[layer], e};
-                                curBatch.promote[idx] = keepExpert[e];
+                                const uint32_t take = MIN(piece, Amax - curBatch.totalAssignments);
+                                const uint32_t idx = curBatch.pieceCount++;
+                                curBatch.expert[idx] = (uint8_t)e;
+                                if (!idx || curBatch.expert[idx - 1] != e) {
+                                    const uint32_t key = curBatch.expertCount++;
+                                    curBatch.keys[key] = (q4_bitcache_key){_cacheSlots[layer], e};
+                                    curBatch.promote[key] = keepExpert[e];
+                                }
                                 curBatch.assignStart[idx] = off;
                                 curBatch.assignCount[idx] = take;
-                                curBatch.totalAssignments += take;
+                                curBatch.dense[idx] = densePiece;
+                                curBatch.totalAssignments += densePiece ? MAX(take, threshold) : take;
                                 curBatch.denseCount += densePiece;
                                 off += take;
                                 rem -= take;
-                                if (curBatch.totalAssignments == Amax || curBatch.expertCount == maxG) {
+                                if (curBatch.totalAssignments == Amax || curBatch.pieceCount == maxG) {
                                     batches[numBatches++] = curBatch;
                                     curBatch = (stream_batch_plan){0};
                                 }
@@ -3070,7 +3371,8 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                         _profile.stream_route_host_ns += p3Start - p2Start;
                         q4_bitcache_command *curCmd = NULL, *prevCmd = NULL, *olderCmd = NULL;
                         id<MTLCommandBuffer> prevCB = nil, olderCB = nil;
-                        const BOOL aheadNext = readAhead && layer + 1 < _layerCount;
+                        const BOOL aheadNext = readAhead && layer + 1 < _layerCount && !aheadCmd[layer + 1] &&
+                            ((!_options.streamBase && !_options.streamWindow) || layer + 2 < _layerCount);
                         @try {
                             int status = q4_bitcache_begin(_cache, &curCmd);
                             if (!status) status = q4_bitcache_enqueue_exact(curCmd, batches[0].keys, batches[0].promote,
@@ -3078,14 +3380,27 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             if (status) {
                                 chunkOK = cache_error(&chunkError, @"Enqueuing streaming MoE batch 0", status);
                             }
-                            if (aheadNext && numBatches == 1 && chunkOK)
-                                aheadCmd[(layer + 1) & 1] = stream_issue_ahead(_cache, _cacheSlots[layer + 1], workSlots);
+                            /* When this layer is pinned, every batch already has a slot. Start
+                             * the next layer's reads behind its reads, not behind its products. */
+                            const BOOL covered = _options.streamBase && aheadCmd[layer] != NULL;
+                            if (chunkOK && aheadNext && (covered || numBatches == 1) && (!_pressure || [_pressure allowsReadAhead]))
+                                aheadCmd[layer + 1] = stream_issue_ahead(_cache, _cacheSlots[layer + 1], workSlots, profile);
+                            /* Batch 0 is queued: read the later batches' experts behind it, while it reads and runs. */
+                            const BOOL selLayer = selective && chunkOK && doubleBuffer && numBatches > 1;
+                            if (selLayer) {
+                                stream_selective_begin(&sel, numBatches, 1);
+                                if (!_pressure || [_pressure allowsReadAhead])
+                                    stream_selective_fill(&sel, batches, stream_plan_keys, stream_selective_issue,
+                                                          &selIssuer, workSlots);
+                            }
                             for (uint32_t bi = 0; chunkOK && bi < numBatches; ++bi) {
                                 const stream_batch_plan *bp = &batches[bi];
                                 const uint64_t joining = [self profileClock];
                                 status = q4_bitcache_seal_enqueued(curCmd);
                                 if (joining) {
-                                    _profile.cache_join_ns += [self profileClock] - joining;
+                                    const uint64_t elapsed = [self profileClock] - joining;
+                                    _profile.cache_join_ns += elapsed;
+                                    _profile.stream_join_ns += elapsed;
                                     const q4_bitcache_stats st = q4_bitcache_get_stats(curCmd);
                                     _profile.exact_pread_calls += st.pread_calls;
                                     _profile.exact_ready_hits += st.ready_hits;
@@ -3115,21 +3430,24 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                 q4_dense_piece dense[Q4_DENSE_BATCH_PIECES], denseEncode[Q4_DENSE_BATCH_PIECES];
                                 int32_t pieceOf[StreamPrefillMaxExperts];
                                 uint32_t rowOf[StreamPrefillMaxExperts];
-                                for (uint32_t ei = 0; ei < bp->expertCount; ++ei) {
+                                for (uint32_t ei = 0; ei < bp->pieceCount; ++ei) {
                                     const uint32_t cnt = bp->assignCount[ei];
-                                    const BOOL isDense = wideExperts && cnt >= (uint32_t)StreamPrefillDenseExpertMinTokens;
-                                    pieceOf[ei] = isDense ? (int32_t)denseCount : -1;
-                                    if (isDense) dense[denseCount++] = (q4_dense_piece){bp->keys[ei].expert, 0, cnt, cnt};
-                                }
-                                a = (uint32_t)q4_dense_layout(dense, denseCount, denseEncode);
-                                for (uint32_t p = 0; p < denseCount; ++p) {
-                                    for (uint32_t r = dense[p].count; r < dense[p].rows; ++r) {
-                                        assignTok[dense[p].first + r] = 0;
-                                        assignWt[dense[p].first + r] = 0.0f;
+                                    pieceOf[ei] = bp->dense[ei] ? (int32_t)denseCount : -1;
+                                    if (bp->dense[ei]) {
+                                        const uint32_t rows = MAX(cnt, (uint32_t)StreamPrefillDenseExpertMinTokens);
+                                        dense[denseCount++] = (q4_dense_piece){bp->expert[ei], 0, rows, rows};
                                     }
                                 }
-                                for (uint32_t ei = 0; ei < bp->expertCount; ++ei) {
-                                    const uint32_t e = bp->keys[ei].expert;
+                                a = (uint32_t)q4_dense_layout(dense, denseCount, denseEncode);
+                                for (uint32_t ei = 0; ei < bp->pieceCount; ++ei) {
+                                    const uint32_t e = bp->expert[ei];
+                                    if (pieceOf[ei] >= 0) {
+                                        const q4_dense_piece p = dense[pieceOf[ei]];
+                                        for (uint32_t r = bp->assignCount[ei]; r < p.rows; ++r) {
+                                            assignTok[p.first + r] = 0;
+                                            assignWt[p.first + r] = 0.0f;
+                                        }
+                                    }
                                     const uint32_t start = bp->assignStart[ei];
                                     const uint32_t cnt = bp->assignCount[ei];
                                     const uint32_t firstA = pieceOf[ei] >= 0 ? dense[pieceOf[ei]].first : a;
@@ -3162,7 +3480,7 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                 }
                                 tokOff[touchedCount] = cursor;
                                 /* Each token's assignments in expert order, the order its results are summed in. */
-                                for (uint32_t ei = 0; ei < bp->expertCount; ++ei) {
+                                for (uint32_t ei = 0; ei < bp->pieceCount; ++ei) {
                                     for (uint32_t j = 0; j < bp->assignCount[ei]; ++j) {
                                         const int32_t u = tokToU[csrTok[bp->assignStart[ei] + j]];
                                         tokAssign[tokWrite[u]++] = rowOf[ei] + j;
@@ -3257,8 +3575,16 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                                         break;
                                     }
                                     /* Every read of this layer is queued: the next layer's reads may follow them. */
-                                    if (aheadNext && bi + 2 == numBatches)
-                                        aheadCmd[(layer + 1) & 1] = stream_issue_ahead(_cache, _cacheSlots[layer + 1], workSlots);
+                                    if (aheadNext && !covered && bi + 2 == numBatches && (!_pressure || [_pressure allowsReadAhead]))
+                                        aheadCmd[layer + 1] = stream_issue_ahead(_cache, _cacheSlots[layer + 1], workSlots, profile);
+                                    /* A retired batch may have freed slots: read further ahead from the first batch
+                                     * not yet named, never one a demand request already holds. */
+                                    if (selLayer) {
+                                        stream_selective_advance(&sel, bi + 2);
+                                        if (sel.next < sel.batches && (!_pressure || [_pressure allowsReadAhead]))
+                                            stream_selective_fill(&sel, batches, stream_plan_keys, stream_selective_issue,
+                                                                  &selIssuer, workSlots);
+                                    }
                                 }
                             }
                             /* The tail retires this batch after the next layer's Phase 1 is encoded. */
@@ -3275,11 +3601,17 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             if (prevCmd) { q4_bitcache_wait_retired(prevCmd); q4_bitcache_release(prevCmd); }
                             q4_bitcache_release(curCmd);
                         }
-                        if (aheadCmd[layer & 1]) {
-                            tailAhead = aheadCmd[layer & 1];
+                        if (aheadCmd[layer]) {
+                            tailAhead = aheadCmd[layer];
                             tailLayer = _cacheSlots[layer];
                             memcpy(tailKeep, keepExpert, ExpertCount * sizeof(bool));
-                            aheadCmd[layer & 1] = NULL;
+                            aheadCmd[layer] = NULL;
+                        }
+                        if (sel.windows) {
+                            tailSel = sel;
+                            sel.windows = 0;
+                            tailLayer = _cacheSlots[layer];
+                            memcpy(tailKeep, keepExpert, ExpertCount * sizeof(bool));
                         }
                         _profile.stream_batch_host_ns += [self profileClock] - p3Start;
                         if (!chunkOK) break;
@@ -3300,6 +3632,9 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                             else {
                                 [blit copyFromBuffer:hStream sourceOffset:(NSUInteger)(M - 1) * hRowBytes
                                             toBuffer:_residual[0] destinationOffset:0 size:hRowBytes];
+                                if (capture)
+                                    [blit copyFromBuffer:hStream sourceOffset:(NSUInteger)(capture - 1) * hRowBytes
+                                                toBuffer:_session destinationOffset:0 size:hRowBytes];
                                 [blit endEncoding];
                             }
                             tile_result headResult = {.residual = 0};
@@ -3319,11 +3654,13 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
                 } @finally {
                     [_cpuAssist drain]; /* a job reads buffers released when this chunk's pool drains */
                     free(cpuScratch);
+                    free(routeWork);
                     free(csrTok); free(csrWt); free(batches); free(tokToU); free(tokDeg); free(tokWrite);
                     [_cpuZ drain]; /* before anything a CPU job reads or writes is released */
                     for (unsigned zi = 0; zi < zPendingN; ++zi) [zPending[zi] waitUntilCompleted];
-                    q4_bitcache_release(aheadCmd[0]);
-                    q4_bitcache_release(aheadCmd[1]);
+                    for (unsigned l = 0; l < _layerCount; ++l)
+                        if (aheadCmd[l]) q4_bitcache_release(aheadCmd[l]);
+                    stream_selective_release(&sel, stream_selective_drop, NULL); /* windows an exception kept from the tail */
                     drainTail();
                     if (_profileEnabled) {
                         for (unsigned l = 0; l < Q4_DECODER_LAYERS; ++l) {
@@ -3493,6 +3830,133 @@ static void stream_release_ahead(q4_bitcache_command *cmd, uint32_t cacheLayer, 
     @finally { if (begin) _profile.host_wall_ns += [self profileClock]-begin; }
 }
 - (BOOL)finishPendingWork:(NSError **)error { return [self drainPendingRestore:error]; }
+
+/* Session prefix checkpoint. DeltaNet recurrent and convolution states, the sparse rolling index tails, the
+ * PLE histories and the final hidden row are copied. Sparse K/V rows and completed index pools below the
+ * prefix are append-only while the cursor stays at or past it, so they are reused in place; the arena size
+ * does not depend on the prefix length. Layout: the row, then each layer in order, then the PLE histories. */
+- (NSUInteger)sessionLayout:(NSUInteger *)offsets {
+    NSUInteger bytes = (NSUInteger)_edges.hiddenSize*4*sizeof(float);
+    for (uint32_t l = 0; l < _layerCount; ++l) {
+        const q4_layer_model *m = [_layers modelAtLayer:l];
+        if (!m) return 0;
+        if (offsets) offsets[l] = bytes;
+        bytes += m->delta ? m->delta.stateBytes : q4_sparse_attn_session_bytes(m->sparse);
+    }
+    if (offsets) offsets[_layerCount] = bytes;
+    return bytes + _edges.sessionCheckpointBytes;
+}
+- (NSUInteger)sessionRouteBytes {
+    return _layerCount * ExpertCount * sizeof(uint8_t);
+}
+- (NSUInteger)sessionPrefixBytes {
+    const NSUInteger bytes = [self sessionLayout:NULL], page = (NSUInteger)getpagesize();
+    return (bytes + page - 1) / page * page;
+}
+- (BOOL)encodeSessionRestore:(id<MTLCommandBuffer>)cb error:(NSError **)error {
+    const NSUInteger rowBytes = (NSUInteger)_edges.hiddenSize*4*sizeof(float);
+    Q4SparseAttentionCache *sparse[Q4_DECODER_LAYERS] = {nil};
+    id<MTLBlitCommandEncoder> blit = cb.blitCommandEncoder;
+    if (!blit) return reject(error,@"Could not encode session prefix copy");
+    blit.label = @"Restore session prefix";
+    [blit copyFromBuffer:_session sourceOffset:0 toBuffer:_priorRow destinationOffset:0 size:rowBytes];
+    for (uint32_t l = 0; l < _layerCount; ++l) {
+        q4_layer_frame frame = {0};
+        if (![_layers prepareFrame:&frame layer:l tokens:1 capacity:_capacity error:error]) {
+            [blit endEncoding];
+            return NO;
+        }
+        if (frame.sparse_cache) sparse[l] = frame.sparse_cache;
+        else {
+            const NSUInteger bytes = _sessionAt[l+1] - _sessionAt[l];
+            if (frame.delta_state.length < bytes) {
+                [blit endEncoding];
+                return reject(error,@"Session prefix DeltaNet state unavailable");
+            }
+            [blit copyFromBuffer:_session sourceOffset:_sessionAt[l] toBuffer:frame.delta_state destinationOffset:0 size:bytes];
+        }
+    }
+    [blit endEncoding];
+    for (uint32_t l = 0; l < _layerCount; ++l)
+        if (sparse[l] && !q4_sparse_attn_session_restore(sparse[l], cb, _session, _sessionAt[l], _sessionLength, error)) return NO;
+    return [_edges restoreSessionCheckpointOnCommand:cb buffer:_session offset:_sessionAt[_layerCount] error:error];
+}
+- (BOOL)append:(const uint32_t *)ids count:(uint32_t)n capturingPrefix:(uint32_t)length
+        greedy:(uint32_t *)greedy error:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
+    if (!_capacity || length <= _cursor || length - _cursor > n || _pending || _inSelfSpecDraft ||
+        _draftBeginPending || _pendingHeavyReplay || !_taps.enabled || n <= _tileLimit || n > self.streamPrefillTapLimit)
+        return reject(error,@"Session prefix must lie inside a streaming prefill chunk");
+    [self discardSessionPrefix];
+    const NSUInteger bytes = [self sessionLayout:_sessionAt];
+    if (!bytes) return reject(error,@"Session prefix layout unavailable");
+    /* During capture use the rollback reservation. Verification allocates
+     * the transaction again only after the streaming scratch has gone. */
+    _txn = nil;
+    _session = [_device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+    if (!_session) return reject(error,@"Could not allocate the session prefix checkpoint");
+    _session.label = @"Session prefix checkpoint";
+    if (self.streamPrefixBoundary) {
+        _sessionRoutes = [NSMutableData dataWithLength:self.sessionRouteBytes];
+        if (!_sessionRoutes) {
+            [self discardSessionPrefix];
+            return reject(error,@"Could not allocate the session route counts");
+        }
+    }
+    _sessionLength = length;
+    _sessionCapacity = _capacity;
+    if (![self append:ids count:n logits:NULL greedy:greedy error:error]) {
+        [self discardSessionPrefix];
+        return NO;
+    }
+    _sessionValid = YES;
+    return YES;
+}
+- (BOOL)restoreSessionPrefix:(uint32_t)length error:(NSError **)error {
+    if (![self drainPendingRestore:error]) return NO;
+    if (!_sessionValid || length != _sessionLength) return reject(error,@"No session prefix checkpoint at this length");
+    if (!_capacity || _capacity != _sessionCapacity || _cursor < length || _pending || _inSelfSpecDraft ||
+        _draftBeginPending)
+        return reject(error,@"Session prefix restore requires the idle committed sequence that saved it");
+    const NSUInteger rowBytes = (NSUInteger)_edges.hiddenSize*4*sizeof(float);
+    if (!_priorRow) _priorRow = [_device newBufferWithLength:rowBytes options:MTLResourceStorageModePrivate];
+    if (!_priorRow) return reject(error,@"Could not allocate the restored hidden row");
+    id<MTLCommandBuffer> cb = [_queue commandBuffer];
+    if (!cb) return reject(error,@"Could not create session prefix command buffer");
+    /* The sparse caches and Engram tail move on the host as the copies are encoded: any failure from here on
+     * leaves a sequence that must be reset. */
+    uint64_t waiting = 0;
+    BOOL ok = [self encodeSessionRestore:cb error:error];
+    if (ok) {
+        [cb commit];
+        waiting = [self profileClock];
+        [cb waitUntilCompleted];
+        ok = cb.status == MTLCommandBufferStatusCompleted ||
+            reject(error,cb.error.localizedDescription ?: @"Session prefix restore did not complete");
+    }
+    if (!ok) { [_txn invalidate]; _capacity = 0; return NO; }
+    if (_profileEnabled) {
+        ++_profile.command_buffers;
+        ++_profile.gpu_host_waits;
+        _profile.gpu_host_wait_ns += [self profileClock]-waiting;
+        [self collectGPU:cb ranges:0];
+    }
+    _cursor = length;
+    _lastBuffer = _priorRow; _lastTileCount = 1;
+    tap_clear(&_taps);
+    _trace.verdicts = NULL; _trace.committed = NO;
+    _causalValid = NO;
+    q4_bitcache_release(_prediction); _prediction = NULL;
+    return YES;
+}
+- (void)discardSessionPrefix {
+    if (!_session) return;
+    _sessionValid = NO;
+    _sessionLength = _sessionCapacity = 0;
+    _session = nil;
+    _sessionRoutes = nil;
+    [_edges discardSessionCheckpoint];
+}
 
 - (BOOL)pinLayersExact:(uint32_t)firstLayer count:(uint32_t)count error:(NSError **)error {
     if (![self drainPendingRestore:error]) return NO;

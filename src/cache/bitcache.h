@@ -112,6 +112,11 @@ void q4_bitcache_prefetch_clear_stats(q4_bitcache *cache);
  * and returns whether a pass ran. Neither changes what any lookup returns for
  * resident slots, only which experts stay resident. */
 int q4_bitcache_resize(q4_bitcache *cache, size_t target_slots, q4_slab_resize_report *report);
+/* Optional first phase for growth. Keep using the old capacity while this
+ * returns EINPROGRESS; poll with the same target, then resize to publish.
+ * Cancel before changing targets or abandoning a refused publication. */
+int q4_bitcache_prepare_growth(q4_bitcache *cache, size_t target_slots, bool wait);
+void q4_bitcache_cancel_growth(q4_bitcache *cache);
 bool q4_bitcache_reclaim(q4_bitcache *cache, bool wait, q4_slab_reclaim_report *report);
 void q4_bitcache_capacity_stats(q4_bitcache *cache, q4_slab_capacity_stats *out);
 

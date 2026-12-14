@@ -27,7 +27,7 @@
         q4_decoder_memory m;
         [self getMemoryFootprint:&m];
         _logits = [NSMutableData dataWithLength:(NSUInteger)self.vocabSize*sizeof(float)];
-        _lowKeys = [NSMutableData dataWithLength:(NSUInteger)m.split_low_slots*sizeof(uint32_t)];
+        _lowKeys = [NSMutableData dataWithLength:(NSUInteger)m.split_slot_capacity*sizeof(uint32_t)];
     }
     float *destination = capture && !logits ? _logits.mutableBytes : logits;
     if (![super append:ids count:n logits:destination greedy:greedy error:error]) return NO;

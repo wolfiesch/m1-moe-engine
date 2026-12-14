@@ -61,3 +61,74 @@ void moe_cpu_shared_expert(const moe_cpu_shared_job *job) {
         shared_expert_rows(job, first, last, job->scratch + k * perThread);
     });
 }
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+
+/* Interleave the two 2-bit planes into 64 codes. Match split_expand's single
+ * rounding to half after the FP32 affine transform, then widen for SGEMM. */
+static void expand_group(const uint8_t *hi, const uint8_t *lo, float scale, float bias, float *dst) {
+    const uint8x16_t h = vld1q_u8(hi), l = vld1q_u8(lo);
+    const uint8x16_t mask = vdupq_n_u8(0x33), nibble = vdupq_n_u8(15);
+    const uint8x16_t even = vorrq_u8(vshlq_n_u8(vandq_u8(h, mask), 2), vandq_u8(l, mask));
+    const uint8x16_t odd = vorrq_u8(vbicq_u8(h, mask), vshrq_n_u8(vbicq_u8(l, mask), 2));
+    const uint8x16x4_t fields = {{vandq_u8(even, nibble), vandq_u8(odd, nibble),
+                                   vshrq_n_u8(even, 4), vshrq_n_u8(odd, 4)}};
+    uint8_t codes[64];
+    vst4q_u8(codes, fields);
+    for (unsigned i = 0; i < 64; i += 8) {
+        const float16x8_t v = vcvtq_f16_u16(vmovl_u8(vld1_u8(codes + i)));
+        const float32x4_t a = vfmaq_n_f32(vdupq_n_f32(bias), vcvt_f32_f16(vget_low_f16(v)), scale);
+        const float32x4_t b = vfmaq_n_f32(vdupq_n_f32(bias), vcvt_f32_f16(vget_high_f16(v)), scale);
+        vst1q_f32(dst + i, vcvt_f32_f16(vcvt_f16_f32(a)));
+        vst1q_f32(dst + i + 4, vcvt_f32_f16(vcvt_f16_f32(b)));
+    }
+}
+
+bool moe_cpu_routed_add(const q4bp_geometry *g, const uint8_t *hi, const uint8_t *lo,
+                        const float *input, float *shared_out, const uint32_t *tokens, const float *weights,
+                        uint32_t count, float *work, float *scratch) {
+    const size_t h = g->hidden, s = g->inter;
+    float *down = work + 2 * h * s, *rows = down + h * s, *ones = rows + count * h;
+    /* Gate and up alternate on disk, but the CPU epilogue takes two contiguous halves.
+     * The gate/up plane has twice the work of the down plane. */
+    dispatch_apply(6, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t part) {
+        const bool gu = part < 4;
+        const q4bp_matrix m = gu ? g->gate_up : g->down;
+        const size_t shard = gu ? part : part - 4, n = gu ? 4 : 2;
+        const __fp16 *scale = (const __fp16 *)(hi + m.scale.offset);
+        const __fp16 *bias = (const __fp16 *)(hi + m.bias.offset);
+        for (size_t r = shard * m.rows / n; r < (shard + 1) * m.rows / n; ++r) {
+            float *w = gu ? work + (r / 2 + (r & 1) * s) * h : down + r * s;
+            for (size_t c = 0; c < m.cols; c += 64) {
+                const size_t i = r * m.cols + c;
+                expand_group(hi + m.hi.offset + i / 4, lo + m.lo.offset + i / 4, scale[i / 64], bias[i / 64], w + c);
+            }
+        }
+    });
+    uint32x4_t peak = vdupq_n_u32(0);
+    for (uint32_t r = 0; r < count; ++r) {
+        const float *src = input + h * tokens[r];
+        ones[r] = 1;
+        for (size_t i = 0; i < h; i += 4) {
+            const float32x4_t v = vld1q_f32(src + i);
+            peak = vmaxq_u32(peak, vreinterpretq_u32_f32(vabsq_f32(v)));
+            vst1q_f32(rows + h * r + i, vcvt_f32_f16(vcvt_f16_f32(v)));
+        }
+    }
+    if (vmaxvq_u32(peak) > 0x477fe000u) return false; /* abs > 65504, including NaN and infinity */
+    /* Each block finishes reading its input before writing those same rows.
+     * Keep the intermediate activation in FP32, as in the shared CPU expert. */
+    const moe_cpu_shared_job job = {
+        .input = rows, .gate_up = work, .down = down, .gate = ones, .output = rows,
+        .scratch = scratch, .tokens = count, .hidden = g->hidden, .shared = g->inter,
+    };
+    moe_cpu_shared_expert(&job);
+    for (uint32_t r = 0; r < count; ++r) {
+        float *dst = shared_out + h * tokens[r];
+        for (size_t i = 0; i < h; i += 4)
+            vst1q_f32(dst + i, vfmaq_n_f32(vld1q_f32(dst + i), vld1q_f32(rows + h * r + i), weights[r]));
+    }
+    return true;
+}
+#endif

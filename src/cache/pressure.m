@@ -18,6 +18,18 @@ typedef struct {
 
 static uint64_t uptime_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
+uint64_t q4_available_memory_bytes(void) {
+    vm_statistics64_data_t vm = {0};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    mach_port_t host = mach_host_self();
+    kern_return_t rc = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    /* Older kernels can return shorter structs. Both counters are in rev 0,
+     * and free_count already includes speculative pages. */
+    if (rc != KERN_SUCCESS || count < HOST_VM_INFO64_REV0_COUNT) return 0;
+    return ((uint64_t)vm.free_count + vm.inactive_count) * vm_page_size;
+}
+
 /* kern.memorystatus_vm_pressure_level: 1 normal, 2 warn, 4 critical. -1 if unreadable. */
 static int os_level_now(void) {
     int v = 0;
@@ -50,7 +62,7 @@ static double mib(uint64_t bytes) { return (double)bytes / 1048576.0; }
     dispatch_source_t _source;
     uint64_t _t0;
     unsigned long long _tiles;
-    size_t _active, _minActive;
+    size_t _active, _minActive, _maxActive;
     q4_pressure_level _level;
     double _levelSeconds[3], _levelSince;
     int _osLevelAtStart;
@@ -59,7 +71,9 @@ static double mib(uint64_t bytes) { return (double)bytes / 1048576.0; }
     uint64_t _polls, _shrinks, _grows, _refused, _refusedLogged, _resizeNs, _maxResizeNs, _reclaimNs, _maxReclaimNs;
     int _lastRefusedErrno;
     size_t _lastRefusedTarget;
-    uint64_t _slotPairBytes;
+    uint64_t _slotPairBytes, _availableBytes;
+    size_t _pendingSlots;
+    uint64_t _approvalTile, _prepareNs;
 }
 
 - (instancetype)initWithCache:(q4_bitcache *)cache config:(q4_pressure_config)config
@@ -81,8 +95,8 @@ static double mib(uint64_t bytes) { return (double)bytes / 1048576.0; }
         _scriptText = @(script);
     }
     _cache = cache;
-    _active = _minActive = config.capacity_slots;
     q4_pressure_policy_init(&_policy, &config, 0);
+    _active = _minActive = _maxActive = _policy.cfg.startup_slots;
     _events = [NSMutableArray array];
     _timeline = [NSMutableArray array];
     _osLevelAtStart = os_level_now();
@@ -122,6 +136,7 @@ static double mib(uint64_t bytes) { return (double)bytes / 1048576.0; }
 
 - (void)resetClock {
     _t0 = uptime_ns();
+    if (_pendingSlots) [self cancelGrowth];
     _tiles = 0;
     _levelSince = 0;
     [_timeline removeAllObjects];
@@ -129,6 +144,8 @@ static double mib(uint64_t bytes) { return (double)bytes / 1048576.0; }
     _eventsDropped = _timelineDropped = 0;
     memset(_levelSeconds, 0, sizeof _levelSeconds);
     _policy.level_since_s = _policy.last_regrow_s = 0;
+    _policy.next_sample_s = 0;
+    _policy.previous_spare = _policy.growth_slots = 0;
     _script.next = 0;
     [self timelinePoint:@"clock_reset"];
 }
@@ -147,6 +164,32 @@ static double mib(uint64_t bytes) { return (double)bytes / 1048576.0; }
     [_events addObject:e];
 }
 
+- (void)cancelGrowth {
+    q4_bitcache_cancel_growth(_cache);
+    [self addEvent:[@{@"kind": @"growth_cancelled", @"to_slots": @(_pendingSlots),
+                      @"approval_tile": @(_approvalTile)} mutableCopy]];
+    _pendingSlots = 0;
+}
+
+- (BOOL)allowsReadAhead {
+    if (_level != Q4_PRESSURE_NORMAL || (_os && atomic_load(&_os->level) != Q4_PRESSURE_NORMAL))
+        return NO;
+    if (_scripted && _script.next < _script.count) {
+        const q4_pressure_step step = _script.steps[_script.next];
+        if (step.level != Q4_PRESSURE_NORMAL && (step.by_tile ? _tiles + 1 : [self elapsed]) >= step.at)
+            return NO;
+    }
+    return os_level_now() == Q4_PRESSURE_NORMAL;
+}
+
+- (BOOL)canGrowTo:(size_t)target {
+    q4_slab_capacity_stats st;
+    q4_bitcache_capacity_stats(_cache, &st);
+    _availableBytes = os_level_now() == Q4_PRESSURE_NORMAL ? q4_available_memory_bytes() : 0;
+    return st.max_slot_bytes && _availableBytes >= Q4_GROWTH_RESERVE_BYTES &&
+        target - _active <= (_availableBytes - Q4_GROWTH_RESERVE_BYTES) / st.max_slot_bytes;
+}
+
 - (BOOL)poll {
     ++_polls; ++_tiles;
     const double now = [self elapsed];
@@ -158,6 +201,24 @@ static double mib(uint64_t bytes) { return (double)bytes / 1048576.0; }
         source = @"script";
     } else {
         observed = (q4_pressure_level)atomic_load(&_os->level);
+    }
+    const q4_pressure_config *cfg = &_policy.cfg;
+    if (_pendingSlots) {
+        if (observed == Q4_PRESSURE_NORMAL && os_level_now() == Q4_PRESSURE_NORMAL &&
+            (cfg->background_growth ? q4_available_memory_bytes() >= Q4_GROWTH_RESERVE_BYTES
+                                    : [self canGrowTo:_pendingSlots]))
+            return [self resizeTo:_pendingSlots wait:cfg->growth_tile != 0];
+        [self cancelGrowth];
+    }
+    if (!cfg->growth_tile && observed == Q4_PRESSURE_NORMAL && _active >= cfg->startup_slots &&
+        _active < _policy.cfg.capacity_slots && now >= _policy.next_sample_s) {
+        q4_slab_capacity_stats st;
+        q4_bitcache_capacity_stats(_cache, &st);
+        /* Grow only under demand. Use the largest pair in a mixed pool, and
+         * check the live OS level even if a scripted or delayed event says normal. */
+        _availableBytes = st.live_slots == _active && os_level_now() == Q4_PRESSURE_NORMAL
+            ? q4_available_memory_bytes() : 0;
+        q4_pressure_sample(&_policy, now, _availableBytes, st.max_slot_bytes);
     }
     bool transition = false;
     const size_t target = q4_pressure_policy_target(&_policy, observed, now, _active, &transition);
@@ -173,18 +234,51 @@ static double mib(uint64_t bytes) { return (double)bytes / 1048576.0; }
         [self timelinePoint:@"level"];
     }
     BOOL changed = NO;
-    if (target != _active) changed = [self resizeTo:target];
+    if (cfg->growth_tile && _tiles == cfg->growth_tile) {
+        if (observed == Q4_PRESSURE_NORMAL && _active == cfg->startup_slots && [self canGrowTo:cfg->growth_slots]) {
+            /* Both modes expose exactly the same capacity on the next poll.
+             * Only background mode starts wiring before that safe point. */
+            _approvalTile = _tiles;
+            _pendingSlots = cfg->growth_slots;
+            _prepareNs = 0;
+            if (cfg->background_growth) changed = [self resizeTo:_pendingSlots wait:NO];
+        } else {
+            ++_refused;
+            ++_refusedLogged;
+            [self addEvent:[@{@"kind": @"growth_refused", @"from_slots": @(_active),
+                              @"to_slots": @(cfg->growth_slots), @"growth_available_bytes": @(_availableBytes),
+                              @"level": @(q4_pressure_level_name(observed))} mutableCopy]];
+        }
+    }
+    if (target != _active) changed = [self resizeTo:target wait:NO];
     [self reclaim:NO];
     return changed;
 }
 
-- (BOOL)resizeTo:(size_t)target {
+- (BOOL)resizeTo:(size_t)target wait:(BOOL)wait {
     const id before = footprint_mib();
     q4_slab_resize_report rep = {0};
     const uint64_t begin = uptime_ns();
-    const int rc = q4_bitcache_resize(_cache, target, &rep);
-    const uint64_t ns = uptime_ns() - begin;
+    int rc = 0;
+    const BOOL expanding = target > _active && _active >= _policy.cfg.startup_slots;
+    if (expanding) {
+        if (!_pendingSlots) {
+            _approvalTile = _tiles;
+            _prepareNs = 0;
+            _pendingSlots = target;
+        }
+        if (_policy.cfg.background_growth)
+            rc = q4_bitcache_prepare_growth(_cache, target, wait);
+        if (rc == EINPROGRESS || (!rc && _policy.cfg.growth_tile && !wait)) {
+            _prepareNs += uptime_ns() - begin;
+            return NO;
+        }
+        _pendingSlots = 0;
+    }
+    if (!rc) rc = q4_bitcache_resize(_cache, target, &rep);
+    const uint64_t ns = uptime_ns() - begin + (expanding ? _prepareNs : 0);
     if (rc) {
+        if (expanding) q4_bitcache_cancel_growth(_cache);
         ++_refused;
         if (rc == _lastRefusedErrno && target == _lastRefusedTarget) return NO; /* same refusal again: counted, not logged */
         _lastRefusedErrno = rc; _lastRefusedTarget = target; ++_refusedLogged;
@@ -195,17 +289,21 @@ static double mib(uint64_t bytes) { return (double)bytes / 1048576.0; }
     _lastRefusedErrno = 0;
     _active = rep.to_slots;
     if (_active < _minActive) _minActive = _active;
+    if (_active > _maxActive) _maxActive = _active;
     if (rep.to_slots < rep.from_slots) ++_shrinks; else ++_grows;
     _resizeNs += ns;
     if (ns > _maxResizeNs) _maxResizeNs = ns;
     [self addEvent:[@{@"kind": @"resize", @"direction": rep.to_slots < rep.from_slots ? @"shrink" : @"grow",
+                      @"background": @(expanding && _policy.cfg.background_growth),
                       @"level": @(q4_pressure_level_name(_level)),
+                      @"approval_tile": @(expanding ? _approvalTile : _tiles),
                       @"from_slots": @(rep.from_slots), @"to_slots": @(rep.to_slots),
                       @"evicted_slots": @(rep.evicted), @"relocated_slots": @(rep.relocated),
                       @"relocated_mib": @(mib(rep.relocated_bytes)), @"relocate_ms": @((double)rep.relocate_ns / 1e6),
                       @"resize_ms": @((double)ns / 1e6),
                       @"slots_delta_mib": @(mib((uint64_t)(rep.to_slots > rep.from_slots ? rep.to_slots - rep.from_slots
                                                                                           : rep.from_slots - rep.to_slots) * _slotPairBytes)),
+                      @"growth_available_bytes": @(rep.to_slots > _policy.cfg.startup_slots && rep.to_slots > rep.from_slots ? _availableBytes : 0),
                       @"phys_footprint_mib_before": before, @"phys_footprint_mib_after": footprint_mib()} mutableCopy]];
     [self timelinePoint:@"resize"];
     return YES;
@@ -226,6 +324,14 @@ static double mib(uint64_t bytes) { return (double)bytes / 1048576.0; }
 }
 
 - (void)flush {
+    if (_pendingSlots) {
+        if (!_policy.cfg.growth_tile && os_level_now() == Q4_PRESSURE_NORMAL &&
+            (!_os || atomic_load(&_os->level) == Q4_PRESSURE_NORMAL) &&
+            (_policy.cfg.background_growth ? q4_available_memory_bytes() >= Q4_GROWTH_RESERVE_BYTES
+                                          : [self canGrowTo:_pendingSlots]))
+            [self resizeTo:_pendingSlots wait:YES];
+        else [self cancelGrowth];
+    }
     [self reclaim:YES];
     [self timelinePoint:@"flush"];
 }
@@ -243,6 +349,8 @@ static double mib(uint64_t bytes) { return (double)bytes / 1048576.0; }
         @"os_level_at_start": os_level_json(_osLevelAtStart),
         @"os_level_at_end": os_level_json(os_level_now()),
         @"config": @{@"capacity_slots": @(c->capacity_slots), @"floor_slots": @(c->floor_slots),
+                     @"growth_tile": @(c->growth_tile), @"growth_slots": @(c->growth_slots),
+                     @"startup_slots": @(c->startup_slots), @"growth_reserve_bytes": @(Q4_GROWTH_RESERVE_BYTES),
                      @"warn_fraction": @(c->warn_fraction), @"regrow_step": @(c->regrow_step),
                      @"regrow_interval_s": @(c->regrow_interval_s), @"slot_pair_bytes": @(_slotPairBytes)},
         @"events": _events, @"timeline": _timeline,
@@ -251,6 +359,7 @@ static double mib(uint64_t bytes) { return (double)bytes / 1048576.0; }
             @"elapsed_s": @(now), @"polls": @(_polls), @"level": @(q4_pressure_level_name(_level)),
             @"seconds_normal": @(seconds[0]), @"seconds_warn": @(seconds[1]), @"seconds_critical": @(seconds[2]),
             @"active_slots": @(st.active_slots), @"capacity_slots": @(st.capacity_slots), @"min_active_slots": @(_minActive),
+            @"max_active_slots": @(_maxActive), @"active_expert_bytes": @(st.active_low_bytes + st.active_high_bytes),
             @"live_slots": @(st.live_slots),
             @"shrinks": @(_shrinks), @"grows": @(_grows), @"resizes_refused": @(_refused), @"resizes_refused_logged": @(_refusedLogged),
             @"resize_total_ms": @((double)_resizeNs / 1e6), @"resize_max_ms": @((double)_maxResizeNs / 1e6),

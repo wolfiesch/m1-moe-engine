@@ -84,7 +84,7 @@ static NSData *read_int64(const packfmt *pack, const char *name, NSUInteger coun
     engram_hash_spec hash;
     NSData *mult, *sizes, *offsets;
     id<MTLBuffer> history, nextHistory, prefixHistory, draftSavedHistory;
-    BOOL hasHistory, draftSavedHasHistory;
+    BOOL hasHistory, draftSavedHasHistory, sessionHasHistory;
 }
 @end
 @implementation Q4EdgePLE
@@ -92,11 +92,12 @@ static NSData *read_int64(const packfmt *pack, const char *name, NSUInteger coun
 
 @interface Q4EdgeTilePLE : NSObject {
 @package
-    id<MTLBuffer> rows, indices, evictedHistory;
+    id<MTLBuffer> rows, indices, evictedHistory, workspace;
+    NSUInteger workspaceOffset;  /* the hc_encode_ple workspace of the last encode, for an interior capture */
     hc_weight_layout layout;
     NSData *orderedIDs;
     uint32_t unique;
-    BOOL encoded;
+    BOOL encoded, captured;
 }
 @end
 @implementation Q4EdgeTilePLE
@@ -114,6 +115,8 @@ static NSData *read_int64(const packfmt *pack, const char *name, NSUInteger coun
     uint32_t prefixKeep;
     id<MTLCommandBuffer> prefixCommand;
     NSData *plannedTail;  /* a staged tile: the token tail its rows were planned against */
+    uint32_t captureKeep;  /* nonzero once a session capture is encoded inside this tile */
+    NSData *captureTail;   /* the token tail after its first captureKeep tokens */
 }
 @end
 
@@ -247,15 +250,15 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
     id<MTLBuffer> _resident;
     Q4HCMetal *_hc;
     id<MTLComputePipelineState> _embed, _select, _affine, _affineBatch, _argmaxPartial, _argmaxFinish;
-    id<MTLComputePipelineState> _finalHCUpMMA, _lmHeadMMA;
+    id<MTLComputePipelineState> _finalHCUpMMA, _lmHeadMMA, _pleState;
     hc_weight _embedding, _head;
     hc_mix_weights _mixer;
     NSDictionary<NSNumber *,Q4EdgePLE *> *_ple;
     dispatch_queue_t _prefetchQueue;
     Q4EdgeChunk *_active;
     NSMutableArray<Q4EdgeChunk *> *_staged;
-    NSData *_tail, *_draftSavedTail;
-    BOOL _inDraftSpec;
+    NSData *_tail, *_draftSavedTail, *_sessionTail;
+    BOOL _inDraftSpec, _sessionSaved;
     uint32_t _tailCapacity, _eos;
     id<MTLBuffer> _mixScratch, _mixWorkScratch, _argmaxPartialScratch, _logitsScratch, _selectedScratch;
 }
@@ -314,7 +317,10 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
             _tailCapacity = p->hash.ngram_size-1;
         }
         _ple = pts;
-        _prefetchQueue = dispatch_queue_create("m1moe.engram.prefetch",DISPATCH_QUEUE_SERIAL);
+        /* Staged tiles have independent row buffers and immutable input tails. Their reads can
+         * overlap; each consumer still waits on its own group and commits in token order. */
+        _prefetchQueue = dispatch_queue_create("m1moe.engram.prefetch",DISPATCH_QUEUE_CONCURRENT);
+        if (!(_pleState = pipeline(device,library,@"hc_ple_state",error))) return nil;
     }
     return self;
 }
@@ -524,14 +530,65 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
     const hc_tile tile = {chunk.tokenCount,_hiddenSize,_rmsEpsilon};
     if (!hc_encode_ple(_hc,enc,tile,&weights,hidden,io,workspace).buffer)
         return failure(error,PACKFMT_INVALID,@"Invalid PLE tensor, workspace or slice");
+    d->workspace = workspace.buffer;
+    d->workspaceOffset = workspace.offset;
     d->encoded = YES;
+    return YES;
+}
+
+/* The normalized rows hc_encode_ple leaves in its workspace: its key slice, which follows the embedding slice
+ * (kernels/hc_engram.m hc_encode_ple: take embedding, then key; `normalized = key`, 16-byte aligned takes). */
+- (hc_slice)normalizedRowsOfChunk:(Q4EdgeChunk *)chunk layer:(Q4EdgePLE *)p tile:(Q4EdgeTilePLE *)d {
+    const NSUInteger embedding = (NSUInteger)chunk.tokenCount*p->weights.heads*p->weights.row_width*sizeof(float);
+    return (hc_slice){d->workspace,d->workspaceOffset+((embedding+15u)&~(NSUInteger)15u)};
+}
+
+- (BOOL)captureSessionCheckpointForChunk:(Q4EdgeChunk *)chunk layer:(uint32_t)layer keep:(uint32_t)keep
+                                 encoder:(id<MTLComputeCommandEncoder>)enc buffer:(id<MTLBuffer>)buffer
+                                  offset:(NSUInteger)offset error:(NSError **)error {
+    Q4EdgePLE *p = _ple[@(layer)];
+    Q4EdgeTilePLE *d = chunk ? chunk->ple[@(layer)] : nil;
+    const NSUInteger bytes = [self sessionCheckpointBytes];
+    if (!enc || !chunk || chunk != _active || _inDraftSpec || !p || !d || !d->encoded || d->captured || !keep ||
+        keep > chunk.tokenCount || (chunk->captureKeep && keep != chunk->captureKeep) || !buffer ||
+        buffer.device != _device || offset % sizeof(float) || offset > buffer.length || buffer.length-offset < bytes)
+        return failure(error,PACKFMT_INVALID,
+                       @"Expected one capture per encoded PLE layer of the active tile at a single keep and a large enough buffer");
+    if (!chunk->captureKeep) {
+        /* This command overwrites the checkpoint region; the new checkpoint is published when the tile commits. */
+        [self discardSessionCheckpoint];
+        chunk->captureTail = _tailCapacity ? next_tail(_tail,_tailCapacity,chunk->ids.contents,chunk->mask.contents,
+                                                       _eos,keep) : nil;
+        chunk->captureKeep = keep;
+    }
+    if (p->historyCount) {
+        NSUInteger at = offset;
+        for (Q4EdgePLE *q in [self sessionLayers]) {
+            if (q == p) break;
+            at += q->history.length;
+        }
+        /* The history after the first `keep` rows: the last historyCount rows of old history ++ normalized[0,keep),
+         * zero before the sequence start, exactly as hc_encode_ple forms next_history after a whole tile. */
+        const hc_slice normalized = [self normalizedRowsOfChunk:chunk layer:p tile:d];
+        const uint32_t width = _hiddenSize*Q4_HC_STREAMS, previous = p->hasHistory ? p->historyCount : 0;
+        const uint32_t args[] = {width,previous,keep,p->historyCount};
+        [enc setComputePipelineState:_pleState];
+        [enc setBuffer:normalized.buffer offset:normalized.offset atIndex:0];
+        if (previous) [enc setBuffer:p->history offset:0 atIndex:1];
+        else [enc setBuffer:normalized.buffer offset:normalized.offset atIndex:1];
+        [enc setBuffer:buffer offset:at atIndex:2];
+        [enc setBytes:args length:sizeof args atIndex:3];
+        [enc dispatchThreads:MTLSizeMake(width,p->historyCount,1)
+            threadsPerThreadgroup:MTLSizeMake(_pleState.threadExecutionWidth,1,1)];
+    }
+    d->captured = YES;
     return YES;
 }
 
 - (void)resetUnencodedPLEForChunk:(Q4EdgeChunk *)chunk fromLayer:(uint32_t)layer {
     if (!chunk || chunk != _active) return;
     for (NSNumber *key in chunk->ple)
-        if (key.unsignedIntValue >= layer) chunk->ple[key]->encoded = NO;
+        if (key.unsignedIntValue >= layer) { chunk->ple[key]->encoded = NO; chunk->ple[key]->captured = NO; }
 }
 
 - (BOOL)canCommitChunk:(Q4EdgeChunk *)chunk error:(NSError **)error {
@@ -603,6 +660,7 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
         }
         p->hasHistory = p->historyCount != 0;
     }
+    if (chunk->captureKeep && keep >= chunk->captureKeep) [self publishSessionCaptureOfChunk:chunk];
     chunk->prefixCommand = nil;
     _active = nil;
     return YES;
@@ -681,8 +739,65 @@ static id<MTLBuffer> ensure_private(id<MTLDevice> device, id<MTLBuffer> __strong
     [self dropStagedTiles];
     _draftSavedTail = nil;
     _inDraftSpec = NO;
+    [self discardSessionCheckpoint];
     for (Q4EdgePLE *p in _ple.objectEnumerator) { p->hasHistory = NO; p->draftSavedHasHistory = NO; }
     return YES;
+}
+
+/* Session histories are laid out by ascending PLE layer, each at its full history length. */
+- (NSArray<Q4EdgePLE *> *)sessionLayers {
+    NSMutableArray<Q4EdgePLE *> *layers = [NSMutableArray array];
+    for (NSNumber *key in [_ple.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        Q4EdgePLE *p = _ple[key];
+        if (p->historyCount && p->history) [layers addObject:p];
+    }
+    return layers;
+}
+
+- (NSUInteger)sessionCheckpointBytes {
+    NSUInteger bytes = 0;
+    for (Q4EdgePLE *p in [self sessionLayers]) bytes += p->history.length;
+    return bytes;
+}
+
+- (BOOL)restoreSessionCheckpointOnCommand:(id<MTLCommandBuffer>)cb buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset
+                                    error:(NSError **)error {
+    /* Without PLE layers the Engram state is empty, so every point is a checkpoint. */
+    if (!_sessionSaved && _ple.count) return failure(error,PACKFMT_INVALID,@"No saved edge session checkpoint");
+    const NSUInteger bytes = [self sessionCheckpointBytes];
+    if (_active || _inDraftSpec || !cb || cb.status != MTLCommandBufferStatusNotEnqueued || !buffer ||
+        buffer.device != _device || offset > buffer.length || buffer.length - offset < bytes)
+        return failure(error,PACKFMT_INVALID,@"Session checkpoint requires an idle edge sequence and a large enough buffer");
+    id<MTLBlitCommandEncoder> blit = nil;
+    NSUInteger at = offset;
+    for (Q4EdgePLE *p in [self sessionLayers]) {
+        if (p->sessionHasHistory) {
+            if (!blit) blit = cb.blitCommandEncoder;
+            if (!blit) return failure(error,PACKFMT_INVALID,@"Cannot encode PLE session history restore");
+            [blit copyFromBuffer:buffer sourceOffset:at toBuffer:p->history destinationOffset:0 size:p->history.length];
+        }
+        at += p->history.length;
+    }
+    if (blit) [blit endEncoding];
+    [self dropStagedTiles]; /* planned against the abandoned token tail */
+    _tail = _sessionTail;
+    for (Q4EdgePLE *p in _ple.objectEnumerator) p->hasHistory = p->sessionHasHistory;
+    return YES;
+}
+
+- (void)discardSessionCheckpoint {
+    _sessionTail = nil;
+    _sessionSaved = NO;
+    for (Q4EdgePLE *p in _ple.objectEnumerator) p->sessionHasHistory = NO;
+}
+
+/* A committed tile that kept its captured prefix: the checkpoint is the state after that prefix once every PLE layer
+ * was captured after its latest encode. Otherwise the overwritten checkpoint stays discarded. */
+- (void)publishSessionCaptureOfChunk:(Q4EdgeChunk *)chunk {
+    for (Q4EdgeTilePLE *d in chunk->ple.objectEnumerator) if (!d->captured) return;
+    _sessionTail = chunk->captureTail;
+    for (Q4EdgePLE *p in _ple.objectEnumerator) p->sessionHasHistory = p->historyCount != 0;
+    _sessionSaved = YES;
 }
 
 - (BOOL)embeddingBuffer:(id<MTLBuffer> *)buffer view:(q4_affine_view *)view {

@@ -232,6 +232,21 @@ static void run_scenario(Q4DFlash2 *d, NSDictionary *sc, NSString *dataDir) {
     };
     [[NSJSONSerialization dataWithJSONObject:meta options:NSJSONWritingPrettyPrinted error:nil]
         writeToFile:[dir stringByAppendingPathComponent:@"meta.json"] atomically:NO];
+
+    if (T > d.ringCapacity && [sc[@"appends"] count] > 1) {
+        /* The wrapped fixture also exercises a single streaming macro-chunk.
+         * Compare every K/V byte and the proposal with the multi-append oracle. */
+        const uint64_t ref = ring_hash(d);
+        CHECK([d resetWithError:&err], "reset before single append");
+        NSArray *all = tap_buffers(feats.bytes, T, 0, T);
+        q4_dflash2_target_taps taps = make_taps(all, first, T);
+        uint32_t got = 0, single[8] = {0};
+        CHECK([d appendContext:&taps appended:&got error:&err] && got == T &&
+              d.contextLength == first + T && d.contextStart == first, "single append lost logical context");
+        CHECK(ring_hash(d) == ref, "single append changed wrapped K/V");
+        CHECK([d proposeAnchor:anchor count:count tokens:single error:&err] &&
+              !memcmp(single, tokens, count * sizeof *tokens), "single append changed proposal");
+    }
 }
 
 /* ---------------------------------------------------------------- host-contract checks (no oracle) */

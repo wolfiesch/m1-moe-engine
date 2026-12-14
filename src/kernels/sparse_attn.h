@@ -144,6 +144,26 @@ BOOL q4_sparse_attn_speculation_begin_prefix(Q4SparseAttentionCache *cache, id<M
 BOOL q4_sparse_attn_speculation_restore_prefix(Q4SparseAttentionCache *cache, id<MTLCommandBuffer> command,
                                                q4_u32 keep, NSError **error);
 
+/* Session prefix checkpoint (no active speculation). K/V rows and completed index pools below the
+ * cache position are append-only, so a prefix needs only the rolling index-tail rows of its partial
+ * block: at most q4_sparse_attn_session_bytes, written at the buffer offset by save, which reports the
+ * position. Restore needs a position in (0, current position]; it encodes the tail copy and makes the
+ * cache continue from that position. Both encode blits on an unenqueued command and never wait. */
+NSUInteger q4_sparse_attn_session_bytes(Q4SparseAttention *attn);
+BOOL q4_sparse_attn_session_save(Q4SparseAttentionCache *cache, id<MTLCommandBuffer> command,
+                                 id<MTLBuffer> buffer, NSUInteger offset, q4_u32 *position, NSError **error);
+BOOL q4_sparse_attn_session_restore(Q4SparseAttentionCache *cache, id<MTLCommandBuffer> command,
+                                    id<MTLBuffer> buffer, NSUInteger offset, q4_u32 position, NSError **error);
+/* Session checkpoint at an interior position of one append. While armed on the calling thread, each sparse encode
+ * also writes the rolling index tail of position first_token + keep (1 <= keep <= tokens of that encode) to buffer at
+ * offset, in the q4_sparse_attn_session_save layout, so q4_sparse_attn_session_restore can return to that position.
+ * The append's math, dispatch geometry and cursor are unchanged: K/V rows and completed pools below the position are
+ * written in place as usual. Arm immediately before the matching encode and disarm with (nil, 0, 0) immediately
+ * after it; the scope is not retained, so the buffer must outlive the arming. The buffer needs offset % 4 == 0 and
+ * q4_sparse_attn_session_bytes past offset; an encode rejects an armed capture that does not fit it, the append,
+ * or an active speculation. */
+void q4_sparse_attn_set_session_capture(id<MTLBuffer> buffer, NSUInteger offset, uint32_t keep);
+
 #ifdef __cplusplus
 }
 #endif

@@ -8,6 +8,22 @@ enum {
     Q4_DFLASH2_FEATURE_HC_MIXED_ATTN_READ = 1
 };
 
+/* Keep the low-memory tapped path small. Dense prefill budgets the five extra
+ * tap planes so it can stream the same expert set once for plain and draft. */
+static inline uint32_t q4_stream_prefill_limit(BOOL taps, BOOL dense) {
+    return taps && !dense ? 1536u : 3072u;
+}
+
+/* Only enable routed CPU work where the shared expert leaves enough CPU time
+ * beside the GPU. On Apple10, the FP16 GPU products are much faster. */
+static inline BOOL q4_stream_cpu_routed(id<MTLDevice> device, NSUInteger rows, BOOL wholeExpertLRU) {
+#if defined(__aarch64__)
+    return wholeExpertLRU && rows >= 2048 && [device.name isEqualToString:@"Apple M4 Pro"];
+#else
+    return NO;
+#endif
+}
+
 /* Published target_layer_ids = [19,23,27,31,35]; gufo's Qwen4 checkpoint
  * convention uses config ID + 1 as the zero-based attention layer. Each
  * FP32 [tokenCount,hiddenSize] slice is its actual HC mixed read. */
@@ -91,6 +107,9 @@ typedef struct {
      * tiles. Zero fields select: warn fraction 0.25, floor tileLimit*8 slots, regrow step 0.10 of capacity
      * per 2.0 s. pressureScript (borrowed during init) replaces the OS source; see pressure_policy.h. */
     BOOL pressureAdapt;
+    BOOL pressureGrow;              /* opt in to growth beyond the startup budget */
+    BOOL backgroundGrowth;
+    uint32_t growthTile, growthSlots;
     float pressureWarnFraction;
     uint32_t pressureFloorSlots;
     float pressureRegrowStep;
@@ -113,6 +132,12 @@ typedef struct {
     uint32_t gateWarmDepth;      /* warm buffers in flight, 1..8 (2) */
     BOOL fusedVerifyLayers;         /* opt in outside the resident batched-affine route, which enables this automatically */
     BOOL noStreamPrefill;           /* disable layer-major streaming prefill on lockstep split-exact (enabled by default) */
+    BOOL streamBase;                /* dense tapped chunks and routed CPU prefill */
+    uint32_t streamWindow;           /* 2 or 3 layers including the current one; 0 keeps batch-time read-ahead */
+    /* Streaming prefill chunks without whole-layer read-ahead (short chunks, pressure, few slots): read each layer's
+     * later routed batches ahead, exactly the experts those batches name, into free or cold slots while earlier
+     * batches run. Changes only when expert reads start, never which weights a batch reads or the demand slot budget. */
+    BOOL selectivePrefill;
     uint32_t specIndirectChunkLayers; /* 0 = off, 1–40 = fixed layers/chunk, Q4_DECODER_SPEC_INDIRECT_AUTO = adaptive */
 } q4_decoder_options;
 enum { Q4_DECODER_SPEC_INDIRECT_AUTO = 0xffffffffu };
@@ -175,6 +200,10 @@ typedef struct {
     uint64_t heavy_layer_steps, heavy_token_layer_steps, heavy_candidate_tiles, heavy_replay_tiles;
     uint64_t exact_recovery_tiles, exact_recovery_layer_steps, exact_prefix_replay_tiles;
     uint64_t stream_prefill_chunks, stream_prefill_tokens, stream_prefill_batches;
+    uint64_t stream_ahead_layers, stream_ahead_reads; /* admitted whole layers and newly queued expert reads */
+    uint64_t stream_early_layers, stream_early_refused; /* next-layer admissions and refusals during attention */
+    uint64_t stream_early_reads;      /* newly queued reads from early admissions */
+    uint64_t stream_join_ns;          /* streaming expert seal waits only, included in cache_join_ns */
     uint64_t stream_phase1_gpu_ns, stream_phase1_host_ns; /* attention + router + shared expert, one buffer per layer */
     uint64_t stream_route_host_ns, stream_batch_host_ns;  /* CPU route grouping; routed expert batches incl. their reads */
     uint64_t stream_phase3_gpu_ns;                        /* GPU time of the routed expert batches (command buffer wall) */
@@ -190,6 +219,7 @@ typedef struct {
 typedef struct {
     uint64_t metal_allocated_bytes, process_phys_footprint_bytes;
     uint64_t split_high_bytes, split_low_bytes, split_cache_charged_bytes, split_low_slots;
+    uint64_t split_slot_capacity; /* backing limit, including inactive slots */
     uint64_t split_layer_quota, split_layer_evictions[3]; /* perLayerLRU: quota; own, reclaimed, borrowed evictions */
     uint64_t prefix_checkpoint_bytes;
     uint64_t heavy_rollback_bytes;  /* Delta rollback arena covered by the base state reserve */
@@ -265,11 +295,24 @@ typedef struct {
  * trace is tentative until keep-all; keep-zero invalidates a pending trace. */
 - (BOOL)getSplitRouteTrace:(q4_decoder_route_trace *)out;
 /* Proof-only committed-cache readback; waits for queued committed reads
- * and copies all READY keys in MRU-first order. Capacity >= split_low_slots. */
+ * and copies all READY keys in MRU-first order. Capacity >= split_slot_capacity. */
 - (BOOL)copyCommittedLowLRU:(uint32_t *)keys capacity:(size_t)capacity count:(size_t *)count error:(NSError **)error;
 @property(nonatomic, readonly) uint32_t vocabSize;
 @property(nonatomic, readonly) BOOL finalTailMMAAvailable; /* requested and both selected PSOs available */
 - (BOOL)resetWithCapacity:(uint32_t)capacity error:(NSError **)error;
+/* Optional absolute chat boundary for tapped streaming prefill. Use the same
+ * boundary on fresh and checkpointed turns, independently of cache policy. */
+@property(nonatomic) uint32_t streamPrefixBoundary;
+/* Extra host storage for stable-prefix expert dispatch, beyond sessionPrefixBytes. */
+@property(nonatomic, readonly) NSUInteger sessionRouteBytes;
+/* Capture a boundary inside a single streaming append (absolute position
+ * after the last retained token). Reserve sessionPrefixBytes until discard
+ * or reset; no target tile is split at the boundary. */
+@property(nonatomic, readonly) NSUInteger sessionPrefixBytes;
+- (BOOL)append:(const uint32_t *)ids count:(uint32_t)count capturingPrefix:(uint32_t)length
+        greedy:(uint32_t *)lastID error:(NSError **)error;
+- (BOOL)restoreSessionPrefix:(uint32_t)length error:(NSError **)error;
+- (void)discardSessionPrefix;
 /* Append real IDs to the current sequence. Return only the last position's
  * requested outputs. On error, reset before using the decoder again. */
 - (BOOL)append:(const uint32_t *)ids count:(uint32_t)count logits:(float *)lastLogits
