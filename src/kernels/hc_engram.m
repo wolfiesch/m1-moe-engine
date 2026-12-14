@@ -126,7 +126,10 @@ id<MTLComputePipelineState> hc_b1_fusion_pipeline(id<MTLDevice> device, id<MTLLi
 }
 
 static id<MTLComputePipelineState> b1_pipeline(hc_tile tile, unsigned fusion) {
-    return tile.tokens == 1 && tile.hidden == 2048 && b1_fusions ? b1_fusions->pipeline[fusion] : nil;
+    // Only combine/norm supports a token grid. For multi-row projections
+    // use the ordered affine tile and the separate activation kernels.
+    if (tile.tokens != 1 && fusion != HC_B1_COMBINE_NORM) return nil;
+    return tile.hidden == HC_VERIFY_HIDDEN && b1_fusions ? b1_fusions->pipeline[fusion] : nil;
 }
 
 static void count_b1_fusion(unsigned fusion) {
@@ -336,7 +339,7 @@ static BOOL encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile
     // The final mixer owns a separate, explicit tail choice and fallback.
     id<MTLComputePipelineState> const __strong *dense = trunk ? dense_projectors(gpu, tile.tokens) : NULL;
     if (!norm_ready) encode_norm(gpu, enc, tile, w, hidden, norm);
-    if (q4_affine_batch_enabled() && !dense && !upMMA && tile.tokens >= 2 &&
+    if (!b1_fusions && q4_affine_batch_enabled() && !dense && !upMMA && tile.tokens >= 2 &&
         gpu->q8DownInject && gpu->q8UpMix &&
         w->down.layout.affine.bits == 8 && w->up.layout.affine.bits == 8 &&
         (!has_inject || w->inject.layout.affine.bits == 8)) {
@@ -348,7 +351,7 @@ static BOOL encode_mix(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc_tile
         if (usedMMA) *usedMMA = NO;
         return YES;
     }
-    if (gpu->verify[HC_VERIFY_DOWN_INJECT_RANK] && verify_mix_shape(tile,w)) {
+    if (!b1_fusions && gpu->verify[HC_VERIFY_DOWN_INJECT_RANK] && verify_mix_shape(tile,w)) {
         encode_verify_mix(gpu,enc,tile,w,norm,lo,mixed,injection);
         if (usedMMA) *usedMMA = NO;
         return YES;
@@ -534,7 +537,7 @@ BOOL hc_encode_combine_norm(Q4HCMetal *gpu, id<MTLComputeCommandEncoder> enc, hc
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         if (verify_path) count_verify_fusion(gpu, HC_VERIFY_COMBINE_NORM);
     } else {
-        groups(enc,p,Q4_HC_STREAMS,1);
+        groups(enc,p,Q4_HC_STREAMS,tile.tokens);
         count_b1_fusion(HC_B1_COMBINE_NORM);
     }
     return YES;

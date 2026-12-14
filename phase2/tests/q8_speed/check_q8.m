@@ -354,6 +354,49 @@ static void test_parity(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLLibrary>
         double rlMF = rel_l2((const float *)mRef.contents, (const float *)mGot.contents, (uint64_t)B * 2048, &ma);
         CHECK(rlO < 1e-6 && rlN < 1e-6 && rlMF < 1e-6, "hc_combine_norm rlO=%.2e rlN=%.2e rlMF=%.2e", rlO, rlN, rlMF);
         printf("hc_combine_norm: B=5 out_rel_l2=%.2e norm_rel_l2=%.2e mix_rel_l2=%.2e\n", rlO, rlN, rlMF);
+
+        // Compare every verification row with the same hidden state decoded
+        // alone. A small relative error can still change a later greedy ID.
+        // Both scopes borrow their pipelines until the last encode.
+        __attribute__((objc_precise_lifetime)) NSMutableArray *pipelines = [NSMutableArray arrayWithObject:pB1];
+        const q4_affine_b1_scope b1 = {pB1, NULL};
+        hc_b1_fusion_scope fusion = {0};
+        for (unsigned i = 0; i < HC_B1_FUSION_COUNT; ++i) {
+            id<MTLComputePipelineState> p = hc_b1_fusion_pipeline(dev, lib, i, &err);
+            CHECK(p, "B1 HC pipeline %u", i);
+            if (!p) return;
+            [pipelines addObject:p];
+            fusion.pipeline[i] = p;
+        }
+        const q4_affine_b1_scope *prevB1 = q4_affine_set_b1_scope(&b1);
+        const hc_b1_fusion_scope *prevHC = hc_set_b1_fusion_scope(&fusion);
+        id<MTLBuffer> scales = [dev newBufferWithLength:iGot.length options:MTLResourceStorageModeShared];
+        fill_f32(scales.contents, B * Q4_HC_STREAMS, 0x95u, 0.5f);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        for (uint32_t t = 0; t < B; ++t) {
+            const hc_tile one = {1, tile.hidden, tile.epsilon};
+            const NSUInteger off = t * tile.hidden * sizeof(float), wide = off * Q4_HC_STREAMS;
+            const NSUInteger inj = t * Q4_HC_STREAMS * sizeof(float);
+            CHECK(hc_encode_combine_norm(hc, enc, one, (hc_slice){hid,wide}, (hc_slice){blk,off},
+                  (hc_slice){scales,inj}, (hc_slice){outRef,wide}, &mw, (hc_slice){wkRef,0}), "B1 norm");
+            CHECK(hc_encode_mix_from_norm(hc, enc, one, &mw, (hc_slice){outRef,wide}, (hc_slice){mRef,off},
+                  (hc_slice){iRef,inj}, (hc_slice){wkRef,0}), "B1 mix");
+        }
+        for (uint32_t n = 2; n <= B; ++n) {
+            const hc_tile verify = {n, tile.hidden, tile.epsilon};
+            CHECK(hc_encode_combine_norm(hc, enc, verify, (hc_slice){hid,0}, (hc_slice){blk,0},
+                  (hc_slice){scales,0}, (hc_slice){outGot,0}, &mw, (hc_slice){wkGot,0}), "verify norm");
+            CHECK(hc_encode_mix_from_norm(hc, enc, verify, &mw, (hc_slice){outGot,0}, (hc_slice){mGot,0},
+                  (hc_slice){iGot,0}, (hc_slice){wkGot,0}), "verify mix");
+            [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            CHECK(cb.status == MTLCommandBufferStatusCompleted, "verify command: %s", cb.error.description.UTF8String);
+            CHECK(!memcmp(mGot.contents, mRef.contents, n * tile.hidden * sizeof(float)), "B%u mix differs from B1", n);
+            CHECK(!memcmp(iGot.contents, iRef.contents, n * Q4_HC_STREAMS * sizeof(float)), "B%u injection differs from B1", n);
+            if (n < B) { cb = [q commandBuffer]; enc = [cb computeCommandEncoder]; }
+        }
+        hc_set_b1_fusion_scope(prevHC);
+        q4_affine_set_b1_scope(prevB1);
     }
 
     // Q8 fused gate_up_silu Split-K MMA vs unfused scalar gate + up + silu

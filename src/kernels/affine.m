@@ -210,7 +210,7 @@ static BOOL view_valid(NSUInteger total, q4_affine_view v) {
     return span(total, v.q, count / 8 * v.bits) && span(total, v.scale, sb) && span(total, v.bias, sb) &&
            !((v.scale.offset | v.bias.offset) & 1);
 }
-typedef enum { BaselineDispatch, BatchDispatch, B1Dispatch, TailMMADispatch, DenseMMADispatch } AffineDispatch;
+typedef enum { BaselineDispatch, BatchDispatch, OrderedTileDispatch, B1Dispatch, TailMMADispatch, DenseMMADispatch } AffineDispatch;
 
 static BOOL encode_fast(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> p,
                         id<MTLBuffer> weights, q4_affine_view v,
@@ -303,8 +303,9 @@ static BOOL encode(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState>
     [enc setComputePipelineState:p];
     [enc setBuffer:weights offset:0 atIndex:0]; [enc setBuffer:input offset:0 atIndex:1]; [enc setBuffer:output offset:0 atIndex:2];
     [enc setBytes:&v length:sizeof v atIndex:3]; [enc setBytes:offsets length:sizeof offsets atIndex:4];
-    if (dispatch == BaselineDispatch || dispatch == BatchDispatch) [enc setBytes:types length:sizeof types atIndex:5];
-    if (dispatch == BatchDispatch) {
+    const BOOL tile = dispatch == BatchDispatch || dispatch == OrderedTileDispatch;
+    if (dispatch == BaselineDispatch || tile) [enc setBytes:types length:sizeof types atIndex:5];
+    if (tile) {
         [enc setBytes:&tokens length:sizeof tokens atIndex:6];
         const NSUInteger rows = ((NSUInteger)v.rows + Q4_AFFINE_BATCH_ROWS - 1) / Q4_AFFINE_BATCH_ROWS;
         const NSUInteger tiles = ((NSUInteger)tokens + Q4_AFFINE_BATCH_TOKENS - 1) / Q4_AFFINE_BATCH_TOKENS;
@@ -352,6 +353,13 @@ BOOL q4_affine_encode_batched(id<MTLComputeCommandEncoder> enc,
             !q4_affine_encode_b1_f32(enc, b1_scope->pipeline, weights, v, input, inputOffset, output, outputOffset)) return NO;
         if (b1_scope->dispatches) ++*b1_scope->dispatches;
         return YES;
+    }
+    // The tile kernel shares B1's lane assignment and accumulation order. Split-K
+    // reassociates the dot product, including when the input is already FP32.
+    if (b1_scope && batch_enabled && tokens > 1 && inputDtype == Q4_DTYPE_F32 && outputDtype == Q4_DTYPE_F32) {
+        if (!batch || batch.threadExecutionWidth != b1_scope->pipeline.threadExecutionWidth) return NO;
+        return encode(enc, batch, OrderedTileDispatch, weights, v, input, inputOffset, output, outputOffset,
+                      tokens, inputDtype, outputDtype);
     }
     const BOOL smallFast = batch_enabled && tokens >= 2 && tokens < 4 &&
                            inputDtype == Q4_DTYPE_F32 && outputDtype == Q4_DTYPE_F32 &&

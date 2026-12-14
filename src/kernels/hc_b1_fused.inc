@@ -74,15 +74,16 @@ kernel void b1_hc_combine_norm(device const float *hidden [[buffer(0)]], device 
                               device const float *inject [[buffer(2)]], device const uchar *weight [[buffer(3)]],
                               constant q4_tensor_view &view [[buffer(4)]], constant hc_tile &tile [[buffer(5)]],
                               device float *out [[buffer(6)]], device float *norm [[buffer(7)]],
-                              uint c [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    const uint off = c * HC_H;
-    const float scale = inject[c];
+                              uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    const uint c = group.x, token = group.y;
+    const uint off = token * HC_W + c * HC_H;
+    const float scale = inject[token * Q4_HC_STREAMS + c];
     float values[HC_H / 32];
     float ss = 0.0f;
     #pragma unroll
     for (uint j = 0; j < HC_H / 32; ++j) {
         const uint i = lane + 32 * j;
-        const float x = hidden[off + i] + block[i] * scale;
+        const float x = hidden[off + i] + block[token * HC_H + i] * scale;
         values[j] = x;
         out[off + i] = x;
         ss = fma(x, x, ss);
@@ -91,6 +92,6 @@ kernel void b1_hc_combine_norm(device const float *hidden [[buffer(0)]], device 
     #pragma unroll
     for (uint j = 0; j < HC_H / 32; ++j) {
         const uint i = lane + 32 * j;
-        norm[off + i] = values[j] * inv * (1.0f + hc_gamma(weight, view, off + i));
+        norm[off + i] = values[j] * inv * (1.0f + hc_gamma(weight, view, c * HC_H + i));
     }
 }
