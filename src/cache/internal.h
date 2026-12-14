@@ -60,6 +60,7 @@ struct slab_adapt {
     bool enabled;
     void *device;                       /* retained id<MTLDevice> */
     void *lo_anchor, *hi_anchor;        /* retained, own the munmap */
+    void *next_lo, *next_hi, *wire;      /* retained until publication or cancellation */
     unsigned char *lo_region, *hi_region;
     size_t dropped_from;                /* slots >= this were handed back and verified; [active, this) is pending */
     size_t madvised_from;               /* slots >= this may be marked reusable; grow must MADV_FREE_REUSE them */
@@ -195,6 +196,8 @@ void slab_unpin_locked(q4_slab *s, uint32_t slot);
  * and fails with EBUSY, changing nothing, if any slot is pinned or loading.
  * quiesce returns 0 when the owner holds no GPU work, EAGAIN to keep waiting,
  * or an errno to give up. reclaim runs one madvise pass when one is due. */
+int slab_prepare_growth_locked(q4_slab *s, size_t target, bool wait);
+void slab_cancel_growth_locked(q4_slab *s);
 int slab_resize_locked(q4_slab *s, size_t target_slots, int (*quiesce)(void *), void *ctx,
                        q4_slab_resize_report *report);
 bool slab_reclaim_locked(q4_slab *s, uint64_t now_ns, q4_slab_reclaim_report *report);

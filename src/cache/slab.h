@@ -19,6 +19,7 @@ typedef struct {
     unsigned io_workers;   /* 0 selects 4; maximum 32 */
     uint32_t gpu_pins;      /* total outstanding submitted leases; 0 selects 128 */
     bool pressure_adapt;    /* paired whole-expert slots only: active slot count may be changed at safe points */
+    uint64_t initial_budget_bytes; /* pressure only: charge metadata now, bind just this prefix of mem_budget_bytes */
 } q4_slab_options;
 
 typedef struct {
@@ -56,9 +57,11 @@ typedef struct {
  * Bytes count lo and hi regions together. */
 typedef struct {
     size_t capacity_slots, active_slots, live_slots;
+    size_t min_pool_capacity, max_slot_bytes;
+    uint64_t active_low_bytes, active_high_bytes;
     uint64_t resizes, evicted_slots, relocated_slots, relocated_bytes;
     uint64_t reclaim_passes, reclaim_retries;
-    uint64_t reclaimed_bytes;   /* handed to MADV_FREE_REUSABLE and verified clean (cumulative) */
+    uint64_t reclaimed_bytes;   /* handed to MADV_FREE_REUSABLE and verified returned (cumulative) */
     uint64_t restored_bytes;    /* returned to service with MADV_FREE_REUSE (cumulative) */
     uint64_t pending_bytes;     /* shrunk away, not yet verified returned to the OS */
     uint64_t tail_dirty_bytes;  /* dirty bytes still in the unused tail at the last pass */
@@ -73,7 +76,7 @@ typedef struct {
     uint64_t bytes;       /* range handed to madvise by this pass */
     uint64_t dirty_bytes; /* dirty bytes left in that range afterwards */
     unsigned attempts;    /* passes since the last shrink, including this one */
-    bool verified;        /* dirty_bytes is within tolerance: the OS has the pages back */
+    bool verified;        /* dirty within tolerance or every page absent/marked reusable by the OS */
 } q4_slab_reclaim_report;
 
 /* Offsets are relative to q4_slab_buffer(), not the on-disk expert blob.

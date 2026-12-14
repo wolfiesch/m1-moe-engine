@@ -40,6 +40,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, readonly) uint32_t streamPrefillTapLimit;
 - (void)releaseTransientPrefillTaps;
 - (BOOL)getSplitDemandCountsHits:(uint64_t *_Nullable)hits fills:(uint64_t *_Nullable)fills;
+- (BOOL)append:(const uint32_t *)ids count:(uint32_t)count capturingPrefix:(uint32_t)length
+        greedy:(uint32_t *_Nullable)lastID error:(NSError **)error;
+- (BOOL)restoreSessionPrefix:(uint32_t)length error:(NSError **)error;
+- (void)discardSessionPrefix;
 @end
 
 @interface Q4Decoder (Q4DFlash2Target) <Q4DFlash2Target>
@@ -55,6 +59,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)proposeAnchor:(uint32_t)anchor count:(uint32_t)count tokens:(uint32_t *)tokens
                 error:(NSError *_Nullable *_Nullable)error;
 @optional
+@property(nonatomic, readonly) uint32_t ringCapacity;
+- (BOOL)saveSessionPrefix:(uint32_t)length error:(NSError *_Nullable *_Nullable)error;
+- (void)discardSessionPrefix;
+- (BOOL)rewindSessionPrefix:(uint32_t)length error:(NSError *_Nullable *_Nullable)error;
 /* Append the committed taps and propose in one drafter submission. Same contract as the two calls in order; the
  * runner uses it for the retained taps of the previous resolve when the draft implements it. */
 - (BOOL)appendContext:(const q4_dflash2_target_taps *)taps appended:(uint32_t *_Nullable)appended
@@ -100,8 +108,8 @@ typedef struct {
                 targetIdentity:(NSString *)targetIdentity draftIdentity:(NSString *)draftIdentity
                      draftName:(NSString *)draftName artifactSHA256:(NSString *)artifactSHA256 NS_DESIGNATED_INITIALIZER;
 
-/* Speculative generation. out holds options.max_new tokens (n_tokens valid). Resets target and draft, turns tap
- * capture on for the run and back off before returning. options.k = proposal ceiling, 1...7.
+/* Speculative generation. out holds options.max_new tokens (n_tokens valid). By default reset both models
+ * on every call. Tap capture is scoped to this call. options.k = proposal ceiling, 1...7.
  * Causal mode's target.advance is the same one-token append used by plain greedy. */
 - (BOOL)generate:(const uint32_t *)prompt count:(uint32_t)count options:(Q4SpecOptions)options
           output:(uint32_t *)out stats:(Q4DFlash2Stats *)stats error:(NSError *_Nullable *_Nullable)error;
@@ -112,6 +120,21 @@ typedef struct {
 @property(nonatomic, assign) uint32_t trellisPromptIndex;
 /* Use the draft's combined append+propose for round syncs (default YES). NO keeps the two separate calls. */
 @property(nonatomic) BOOL combinedRoundAppend;
+
+/* Opt-in, serialized single-conversation use. The runner must exclusively own both models.
+ * Prefer strict extensions of the full committed history. The last emitted token
+ * is pending and must be prefilled again.
+ * Changing capacity, cancelling or failing invalidates the history. Zero disables retention. */
+@property(nonatomic) uint32_t sessionCapacity;
+/* Optional absolute boundary inside the original prefill, e.g. the first user
+ * message. Budget for capture and for the replacement suffix. Zero disables
+ * checkpoints, preserving strict extensions. Only exact IDs authorize reuse. */
+@property(nonatomic) uint32_t sessionPrefixTokens;
+@property(nonatomic, readonly) uint32_t cachedPromptTokens;
+- (void)invalidateSession;
+/* Return NO to cancel. A NULL, zero-length call polls before a prefill chunk.
+ * The burst pointer is borrowed until return. Do not re-enter the runner. */
+@property(nonatomic, copy, nullable) BOOL (^tokenHandler)(const uint32_t *_Nullable tokens, uint32_t count);
 @end
 
 NS_ASSUME_NONNULL_END

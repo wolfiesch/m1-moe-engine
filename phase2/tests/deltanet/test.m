@@ -198,6 +198,38 @@ static void checkpoint_cases(Q4DeltaNet *layer, id<MTLCommandQueue> queue, const
         }
     }
 
+    // Session capture inside one ordinary append: the complete state after every keep of T=1..8 (once together with
+    // a prefix log), stored in the stateBytes layout at an offset, with the append's output and final state unchanged
+    // and nothing written outside the slot.
+    const NSUInteger capture_bytes = Offset + state_bytes + Guard;
+    id<MTLBuffer> captured = buffer(queue.device, capture_bytes);
+    uint8_t *cap = captured.contents;
+    for (unsigned tokens = 1; tokens <= Rows; ++tokens) {
+        for (unsigned keep = 1; keep <= tokens; ++keep) {
+            const BOOL logged = tokens == Rows && keep == 5;
+            memcpy(live.contents, initial.bytes, state_bytes);
+            memset(cap, 0xa7, capture_bytes);
+            memset(output.contents, 0x5c, output.length);
+            q4_deltanet_set_session_capture(captured, Offset, keep);
+            run_capture(layer, queue, w, input, 0, output, 0, live, scratch, tokens, logged ? arena : nil, logged ? Offset : 0);
+            q4_deltanet_set_session_capture(nil, 0, 0);
+            require(!memcmp(output.contents, expected_output.contents, tokens * row_bytes),
+                    "T=%u keep=%u session capture changed the forward output", tokens, keep);
+            require(!memcmp(live.contents, expected + (tokens - 1) * state_bytes, state_bytes),
+                    "T=%u keep=%u session capture changed the final state", tokens, keep);
+            require(!memcmp(cap + Offset, expected + (keep - 1) * state_bytes, state_bytes),
+                    "T=%u keep=%u captured state differs from the sequential prefix", tokens, keep);
+            for (NSUInteger i = 0; i < Offset; ++i) require(cap[i] == 0xa7, "T=%u keep=%u capture wrote before its offset", tokens, keep);
+            for (NSUInteger i = Offset + state_bytes; i < capture_bytes; ++i)
+                require(cap[i] == 0xa7, "T=%u keep=%u capture wrote past stateBytes", tokens, keep);
+        }
+    }
+    memcpy(live.contents, initial.bytes, state_bytes);
+    memset(cap, 0xa7, capture_bytes);
+    run(layer, queue, w, input, 0, output, 0, live, scratch, Rows);
+    for (NSUInteger i = 0; i < capture_bytes; ++i) require(cap[i] == 0xa7, "a disarmed session capture wrote its slot");
+    puts("DeltaNet session capture: T=1..8, every keep 1..T, captured and final states and outputs bitwise, guards intact");
+
     // Two ordered odd chunks in the *same* command buffer use disjoint
     // slices of the prefix-log arena while reusing live state and scratch.
     enum { First = 3 };
@@ -258,6 +290,17 @@ static void checkpoint_cases(Q4DeltaNet *layer, id<MTLCommandQueue> queue, const
             "encodeRestore accepted keep>=Rows");
     require(![layer encodeRestore:enc snapshot:restored snapshotOffset:4 prefixLog:arena prefixOffset:Offset state:restored keep:1],
             "encodeRestore accepted aliased snapshot==state with nonzero offset");
+    const struct { __unsafe_unretained id<MTLBuffer> buffer; NSUInteger offset; uint32_t keep; const char *what; } bad[] = {
+        {captured, Offset, 0, "keep=0"}, {captured, Offset, 3, "keep > tokens"}, {captured, Offset + 2, 1, "a misaligned offset"},
+        {captured, capture_bytes - state_bytes + 4, 1, "an undersized span"}, {live, 0, 1, "the live state"},
+        {scratch, 0, 1, "the workspace"}, {nil, Offset, 1, "an offset without a buffer"}, {nil, 0, 1, "a keep without a buffer"}};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        q4_deltanet_set_session_capture(bad[i].buffer, bad[i].offset, bad[i].keep);
+        const BOOL accepted = [layer encode:enc weights:w input:input inputOffset:0 output:output outputOffset:0
+                                      state:live workspace:scratch tokens:2];
+        q4_deltanet_set_session_capture(nil, 0, 0);
+        require(!accepted, "DeltaNet accepted a session capture with %s", bad[i].what);
+    }
     [enc endEncoding];
     puts("DeltaNet prefix-log replay: T=1..8, every nonfinal keep, outputs and complete states bitwise, guards intact");
 }
@@ -506,6 +549,118 @@ static void wide_cpu_z_cases(const wide_env *env) {
     }
 }
 
+/* Session capture inside a wide prefill tile, on the GPU and with the CPU z product: one 37-token tile (beyond two
+ * convolution blocks and four staged update blocks) after a 2-token tile, so the first keeps reach back into the
+ * convolution history. The reference interior states replay the reference tile's own convolved rows and gates one
+ * row at a time with encodeRestore, whose update arithmetic is that of the wide path, so every keep is compared bit
+ * for bit, along with the tile's unchanged output and final state. */
+static void wide_tile(const wide_env *env, Q4DenseAffine *dense, id<MTLBuffer> input, NSUInteger inputOffset,
+                      id<MTLBuffer> output, id<MTLBuffer> state, id<MTLBuffer> scratch, uint32_t tokens) {
+    id<MTLCommandBuffer> cb = new_command_buffer(env);
+    require([env->layer encodeWide:cb dense:dense weights:env->weights input:input inputOffset:inputOffset
+                            output:output outputOffset:0 state:state workspace:scratch tokens:tokens],
+            "could not encode a %u-token wide tile", tokens);
+    [cb commit];
+    require_completed(cb, "wide tile");
+}
+
+static void wide_capture_cases(const wide_env *env) {
+    enum { Warm = 2, Tokens = 37, Offset = 12, Guard = 16, Channels = 2 * 16 * 128 + 32 * 128, Heads = 32 };
+    Q4DeltaNet *layer = env->layer;
+    const NSUInteger stateBytes = layer.stateBytes, logRow = layer.prefixLogRowBytes;
+    const NSUInteger rowBytes = WideHidden * sizeof(float), captureBytes = Offset + stateBytes + Guard;
+    require(logRow == (2 * Channels + 2 * Heads) * sizeof(float), "unexpected prefix-log row layout");
+    id<MTLBuffer> all = buffer(env->device, (Warm + Tokens) * rowBytes), input = buffer(env->device, Tokens * rowBytes);
+    fill_input(all, (Warm + Tokens) * WideHidden);
+    memcpy(input.contents, (const char *)all.contents + Warm * rowBytes, Tokens * rowBytes);
+    Q4DenseAffine *dense = new_dense(env, NO);
+    id<MTLBuffer> scratch = buffer(env->device, [layer workspaceBytesForTokens:Tokens]);
+    id<MTLBuffer> state = buffer(env->device, stateBytes), output = buffer(env->device, Tokens * rowBytes);
+    id<MTLBuffer> refOut = buffer(env->device, Tokens * rowBytes), captured = buffer(env->device, captureBytes);
+    memset(state.contents, 0, stateBytes);
+    wide_tile(env, dense, all, 0, output, state, scratch, Warm);
+    NSData *initial = [NSData dataWithBytes:state.contents length:stateBytes];
+    wide_tile(env, dense, input, 0, refOut, state, scratch, Tokens);
+    NSData *final = [NSData dataWithBytes:state.contents length:stateBytes];
+
+    // The reference tile's logged inputs: raw QKV rows (stacked with the beta and alpha logits), then the internal
+    // convolved and gate scratch, which follow the public stages.
+    const q4_range qkv = [layer workspaceRangeForStage:Q4DeltaNetQKV tokens:Tokens];
+    const q4_range after = [layer workspaceRangeForStage:Q4DeltaNetAfterNorm tokens:Tokens];
+    const NSUInteger convolved = after.offset + after.bytes, gates = convolved + Tokens * Channels * sizeof(float);
+    require(gates + Tokens * 2 * Heads * sizeof(float) == [layer workspaceBytesForTokens:Tokens], "unexpected workspace layout");
+    id<MTLBuffer> log = buffer(env->device, Tokens * logRow);
+    for (size_t t = 0; t < Tokens; ++t) {
+        char *row = (char *)log.contents + t * logRow;
+        const char *base = scratch.contents;
+        memcpy(row, base + qkv.offset + t * (Channels + 2 * Heads) * sizeof(float), Channels * sizeof(float));
+        memcpy(row + Channels * sizeof(float), base + convolved + t * Channels * sizeof(float), Channels * sizeof(float));
+        memcpy(row + 2 * Channels * sizeof(float), base + gates + t * 2 * Heads * sizeof(float), 2 * Heads * sizeof(float));
+    }
+    NSMutableData *states = [NSMutableData dataWithLength:(Tokens + 1) * stateBytes];
+    uint8_t *expected = states.mutableBytes;
+    memcpy(expected, initial.bytes, stateBytes);
+    id<MTLBuffer> snapshot = buffer(env->device, stateBytes), next = buffer(env->device, stateBytes);
+    for (size_t t = 0; t < Tokens; ++t) {
+        memcpy(snapshot.contents, expected + t * stateBytes, stateBytes);
+        run_restore(layer, env->queue, snapshot, 0, log, t * logRow, next, 1);
+        memcpy(expected + (t + 1) * stateBytes, next.contents, stateBytes);
+    }
+    require(!memcmp(expected + Tokens * stateBytes, final.bytes, stateBytes), "row-by-row replay misses the wide final state");
+
+    uint8_t *cap = captured.contents;
+    for (uint32_t keep = 1; keep <= Tokens; ++keep) {
+        memcpy(state.contents, initial.bytes, stateBytes);
+        memset(cap, 0xa7, captureBytes);
+        q4_deltanet_set_session_capture(captured, Offset, keep);
+        wide_tile(env, dense, input, 0, output, state, scratch, Tokens);
+        q4_deltanet_set_session_capture(nil, 0, 0);
+        require(!memcmp(output.contents, refOut.contents, Tokens * rowBytes), "keep=%u: capture changed the wide output", keep);
+        require(!memcmp(state.contents, final.bytes, stateBytes), "keep=%u: capture changed the wide final state", keep);
+        require(!memcmp(cap + Offset, expected + keep * stateBytes, stateBytes), "keep=%u: wide captured state differs", keep);
+        for (NSUInteger i = 0; i < Offset; ++i) require(cap[i] == 0xa7, "keep=%u: wide capture wrote before its offset", keep);
+        for (NSUInteger i = Offset + stateBytes; i < captureBytes; ++i) require(cap[i] == 0xa7, "keep=%u: wide capture overran", keep);
+    }
+    puts("Wide session capture: 37-token tile, every keep 1..37, captured and final states and output bitwise");
+
+    const uint32_t tiles[] = {Tokens}, keeps[] = {1, 3, 16, 17, Tokens};
+    id<MTLBuffer> z = buffer(env->device, Tokens * WideZWidth * sizeof(float));
+    for (size_t k = 0; k < sizeof(keeps) / sizeof(keeps[0]); ++k) {
+        M1CpuAssist *assist = [[M1CpuAssist alloc] initWithDevice:env->device label:@"test-z-capture"];
+        require(assist != nil, "could not create the CPU helper");
+        Q4DenseAffine *cpuDense = new_dense(env, YES);
+        _Atomic uint64_t busyNs = 0;
+        wide_cpu_plan plan = {0};
+        memcpy(state.contents, initial.bytes, stateBytes);
+        memset(cap, 0xa7, captureBytes);
+        fill_unwritten(z);
+        dispatch_block_t watchdog = arm_watchdog("CPU-assisted capture");
+        wide_cpu_submit(env, assist, cpuDense, input, tiles, 1, z, &busyNs, &plan);
+        q4_deltanet_set_session_capture(captured, Offset, keeps[k]);
+        const BOOL ok = wide_cpu_tile(env, assist, cpuDense, &plan, input, tiles, 0, output, state, z, 0);
+        q4_deltanet_set_session_capture(nil, 0, 0);
+        require(ok, "could not encode the CPU-assisted tile with keep=%u", keeps[k]);
+        wide_cpu_wait(&plan, "CPU-assisted capture");
+        [assist drain];
+        disarm_watchdog(watchdog);
+        require(!memcmp(state.contents, final.bytes, stateBytes), "keep=%u: capture changed the CPU z final state", keeps[k]);
+        require(!memcmp(cap + Offset, expected + keeps[k] * stateBytes, stateBytes), "keep=%u: CPU z captured state differs", keeps[k]);
+        for (NSUInteger i = 0; i < Offset; ++i) require(cap[i] == 0xa7, "keep=%u: CPU z capture wrote before its offset", keeps[k]);
+        for (NSUInteger i = Offset + stateBytes; i < captureBytes; ++i) require(cap[i] == 0xa7, "keep=%u: CPU z capture overran", keeps[k]);
+    }
+    puts("CPU z session capture: keeps 1, 3, 16, 17, 37 bitwise");
+
+    id<MTLCommandBuffer> cb = new_command_buffer(env);
+    q4_deltanet_set_session_capture(captured, Offset, Tokens + 1);
+    const BOOL beyond = [layer encodeWide:cb dense:dense weights:env->weights input:input inputOffset:0 output:output
+                             outputOffset:0 state:state workspace:scratch tokens:Tokens];
+    q4_deltanet_set_session_capture(state, 0, 1);
+    const BOOL aliased = [layer encodeWide:cb dense:dense weights:env->weights input:input inputOffset:0 output:output
+                              outputOffset:0 state:state workspace:scratch tokens:Tokens];
+    q4_deltanet_set_session_capture(nil, 0, 0);
+    require(!beyond && !aliased, "encodeWide accepted a capture past the tile or onto its live state");
+}
+
 /* A prefill that fails while CPU jobs are outstanding must return its error without hanging: the error path drains
  * the helper and waits for the command buffers it committed. Three ways to be outstanding. Each case refuses a tile
  * of the layer (as a failed encode does) and then takes that path under a watchdog. */
@@ -710,6 +865,7 @@ int main(int argc, const char *argv[]) {
         wide_env wide = {device, queue, library, layer, &w};
         wide_cpu_z_cases(&wide);
         wide_cpu_failure_cases(&wide);
+        wide_capture_cases(&wide);
         fixture_close(oracle);
         puts("DeltaNet L00 checks passed");
     }

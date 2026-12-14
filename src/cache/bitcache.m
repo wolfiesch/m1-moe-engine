@@ -165,6 +165,16 @@ static void prefetch_high_layers(const q4_bitcache *cache) {
     }
 }
 
+/* The same proportional split at startup and on resize keeps both prefixes
+ * monotone, even when one pool reaches its expert or Metal limit first. */
+static size_t first_pool_slots(size_t total, size_t cap0, size_t cap1) {
+    const size_t cap = cap0 + cap1;
+    size_t n = (size_t)(((__uint128_t)total * cap0 + cap / 2) / cap);
+    if (!n) return 1;
+    if (n == total) return total - 1;
+    return n;
+}
+
 static int plan_two_pools(const q4_slab_options *o, uint64_t hi_stride, const uint64_t stride[BITCACHE_MAX_POOLS],
                           const uint32_t layers[BITCACHE_MAX_POOLS], const uint64_t limit[BITCACHE_MAX_POOLS],
                           q4_slab_options out_opt[BITCACHE_MAX_POOLS]) {
@@ -215,6 +225,23 @@ static int plan_two_pools(const q4_slab_options *o, uint64_t hi_stride, const ui
     out_opt[1].state_bytes = 0;
     out_opt[1].scratch_bytes = 0;
     out_opt[1].mem_budget_bytes = fixed + slots1 * per_slot[1];
+    if (o->initial_budget_bytes) {
+        /* Metadata covers both full capacities. Find the largest paired
+         * prefix whose actual (potentially unequal) strides fit at startup. */
+        const uint64_t overhead = reserved + fixed_both + (slots0 + slots1) * slot_meta;
+        const uint64_t pair0 = per_slot[0] - slot_meta, pair1 = per_slot[1] - slot_meta;
+        if (o->initial_budget_bytes < overhead + pair0 + pair1) return ENOSPC;
+        size_t lo = 2, hi = slots0 + slots1;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo + 1) / 2;
+            const size_t n = first_pool_slots(mid, slots0, slots1);
+            if (overhead + n * pair0 + (mid - n) * pair1 <= o->initial_budget_bytes) lo = mid;
+            else hi = mid - 1;
+        }
+        const size_t n = first_pool_slots(lo, slots0, slots1);
+        out_opt[0].initial_budget_bytes = out_opt[0].mem_budget_bytes - (slots0 - n) * pair0;
+        out_opt[1].initial_budget_bytes = out_opt[1].mem_budget_bytes - (slots1 - (lo - n)) * pair1;
+    }
     return 0;
 }
 
@@ -344,6 +371,15 @@ int q4_bitcache_open(const char *base_directory, const char *sidecar_directory, 
         cache->hi_layers[slot] = (__bridge_retained void *)hi;
     }
     uint64_t slot_limits[BITCACHE_MAX_POOLS] = {pool_present[0], pool_present[1]};
+    if (slab_options.initial_budget_bytes) {
+        if (!slab_options.pressure_adapt || slab_options.initial_budget_bytes > slab_options.mem_budget_bytes) {
+            err = EINVAL; goto fail;
+        }
+        for (unsigned p = 0; p < pool_count; ++p) {
+            const uint64_t limit = device.maxBufferLength / MAX(pool_stride[p], hi_stride);
+            if (slot_limits[p] > limit) slot_limits[p] = limit;
+        }
+    }
     if (options->no_app_lru) {
         for (unsigned p = 0; p < pool_count; ++p)
             if (slot_limits[p] > options->inflight_slots) slot_limits[p] = options->inflight_slots;
@@ -1106,6 +1142,34 @@ static int bitcache_quiesce(void *ctx) {
     return 0;
 }
 
+void q4_bitcache_cancel_growth(q4_bitcache *cache) {
+    for (unsigned p = 0; p < cache->pool_count; ++p) {
+        q4_slab *s = cache->slabs[p];
+        pthread_mutex_lock(&s->lock);
+        slab_cancel_growth_locked(s);
+        pthread_mutex_unlock(&s->lock);
+    }
+}
+
+int q4_bitcache_prepare_growth(q4_bitcache *cache, size_t target, bool wait) {
+    if (!cache || target < cache->pool_count || target > cache->sizes.low.slots) return EINVAL;
+    const size_t first = cache->pool_count == 1 ? target :
+        first_pool_slots(target, cache->slabs[0]->sizes.slots, cache->slabs[1]->sizes.slots);
+    int result = 0;
+    for (unsigned p = 0; p < cache->pool_count; ++p) {
+        q4_slab *s = cache->slabs[p];
+        pthread_mutex_lock(&s->lock);
+        int rc = slab_prepare_growth_locked(s, p ? target - first : first, wait);
+        pthread_mutex_unlock(&s->lock);
+        if (rc && rc != EINPROGRESS) {
+            q4_bitcache_cancel_growth(cache);
+            return rc;
+        }
+        if (rc) result = rc;
+    }
+    return result;
+}
+
 int q4_bitcache_resize(q4_bitcache *cache, size_t target_slots, q4_slab_resize_report *report) {
     if (!cache) return EINVAL;
     if (cache->pool_count == 1) {
@@ -1119,15 +1183,8 @@ int q4_bitcache_resize(q4_bitcache *cache, size_t target_slots, q4_slab_resize_r
     const size_t cap1 = cache->slabs[1]->sizes.slots;
     const size_t cap = cap0 + cap1;
     if (target_slots < 2 || target_slots > cap) return EINVAL;
-    size_t t0 = (size_t)(((__uint128_t)target_slots * cap0 + cap / 2) / cap);
-    if (t0 < 1) t0 = 1;
-    if (t0 > cap0) t0 = cap0;
-    size_t t1 = target_slots > t0 ? target_slots - t0 : 1;
-    if (t1 > cap1) {
-        t1 = cap1;
-        t0 = target_slots - t1;
-    }
-    if (t0 < 1 || t0 > cap0 || t1 < 1 || t1 > cap1) return EINVAL;
+    const size_t t0 = first_pool_slots(target_slots, cap0, cap1);
+    const size_t t1 = target_slots - t0;
 
     q4_slab_resize_report r0 = {0}, r1 = {0};
     pthread_mutex_lock(&cache->slabs[0]->lock);
@@ -1206,6 +1263,10 @@ void q4_bitcache_capacity_stats(q4_bitcache *cache, q4_slab_capacity_stats *out)
         pthread_mutex_unlock(&s->lock);
         out->capacity_slots += st.capacity_slots;
         out->active_slots += st.active_slots;
+        if (!p || st.min_pool_capacity < out->min_pool_capacity) out->min_pool_capacity = st.min_pool_capacity;
+        if (st.max_slot_bytes > out->max_slot_bytes) out->max_slot_bytes = st.max_slot_bytes;
+        out->active_low_bytes += st.active_low_bytes;
+        out->active_high_bytes += st.active_high_bytes;
         out->live_slots += st.live_slots;
         out->resizes += st.resizes;
         out->evicted_slots += st.evicted_slots;

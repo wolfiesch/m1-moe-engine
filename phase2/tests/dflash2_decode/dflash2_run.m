@@ -37,6 +37,7 @@
 #import "timing_receipt.h"
 #import "checkpoint_proof.h"
 #import "state_estimate.h"
+#import "../../../src/cache/pressure.h"
 
 static int die(NSString *m) { fprintf(stderr, "dflash2_run: %s\n", m.UTF8String); return 1; }
 static double now_s(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
@@ -126,6 +127,18 @@ static double max_directional_kl(const float *p, const float *q, size_t n) {
 }
 @end
 
+static BOOL growth_event(const char *text, q4_decoder_options *options) {
+    const size_t digits = strspn(text, "0123456789");
+    if (!digits || text[digits] != ':') return NO;
+    const char *slots = text + digits + 1;
+    if (!*slots || slots[strspn(slots, "0123456789")]) return NO;
+    const unsigned long tile = strtoul(text, NULL, 10), target = strtoul(slots, NULL, 10);
+    if (!tile || tile > UINT32_MAX || !target || target > UINT32_MAX) return NO;
+    options->growthTile = (uint32_t)tile;
+    options->growthSlots = (uint32_t)target;
+    return YES;
+}
+
 static BOOL parse_mib(const char *text, uint64_t *bytes) {
     uint64_t n = 0, limit = UINT64_MAX >> 20;
     if (!text[0]) return NO;
@@ -137,6 +150,14 @@ static BOOL parse_mib(const char *text, uint64_t *bytes) {
     }
     *bytes = n << 20;
     return YES;
+}
+
+static NSDictionary *automatic_budget(id<MTLDevice> device, uint64_t *budget) {
+    const uint64_t available = q4_available_memory_bytes();
+    const uint64_t limit = device.recommendedMaxWorkingSetSize;
+    *budget = q4_auto_budget_bytes(available, limit);
+    return @{@"available_bytes":@(available), @"metal_limit_bytes":@(limit),
+             @"headroom_bytes":@(available - *budget), @"budget_bytes":@(*budget)};
 }
 
 static id json_file(NSString *path, NSError **err) {
@@ -378,6 +399,10 @@ static NSDictionary *target_profile_dict(const q4_decoder_profile *p, const q4_d
              @"stream_phase1_gpu_ns":@(p->stream_phase1_gpu_ns), @"stream_phase1_host_ns":@(p->stream_phase1_host_ns),
              @"stream_route_host_ns":@(p->stream_route_host_ns), @"stream_batch_host_ns":@(p->stream_batch_host_ns),
              @"stream_phase3_gpu_ns":@(p->stream_phase3_gpu_ns),
+             @"stream_early_layers":@(p->stream_early_layers), @"stream_early_refused":@(p->stream_early_refused),
+             @"stream_early_reads":@(p->stream_early_reads),
+             @"stream_ahead_layers":@(p->stream_ahead_layers), @"stream_ahead_reads":@(p->stream_ahead_reads),
+             @"stream_join_ns":@(p->stream_join_ns),
              @"stream_cpu_z_busy_ns":@(p->stream_cpu_z_busy_ns), @"stream_cpu_z_layers":@(p->stream_cpu_z_layers),
              @"stream_cpu_shared_jobs":@(p->stream_cpu_shared_jobs), @"stream_cpu_shared_busy_ns":@(p->stream_cpu_shared_busy_ns),
              @"stream_cpu_shared_start_ns":@(p->stream_cpu_shared_start_ns),
@@ -568,7 +593,10 @@ static NSDictionary *arm_turn(NSString *mode, NSString *name, NSArray *ids, Q4Sp
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma | --target-trunk-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--profile-gpu-ranges | --profile-gpu-stages] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact|research DIR BUDGET_MIB STATE_MIB|auto] [--target-no-app-lru | --target-whole-expert-lru [--target-layer-lru] [--target-whole-prefetch off|lookahead|lookahead-remix [--target-whole-prefetch-depth 1..4] [--target-whole-prefetch-max-live N] [--target-whole-prefetch-bg-workers N] [--target-whole-prefetch-max-rows N] [--target-whole-prefetch-topk 1..8]]] [--target-allow-os-cache] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-gate-warm | --target-gate-warm-shape THREADS,ITERATIONS,DEPTH] [--target-gate-poll] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK] | --target-no-exact-event-cb] [--target-spec-indirect | --target-no-spec-indirect | --target-spec-indirect-chunk 1..40] [--target-commit-only-lo2] [--target-pressure-adapt [--target-pressure-warn-fraction F] [--target-pressure-floor-slots N] [--target-pressure-regrow-step F] [--target-pressure-regrow-interval S] [--target-pressure-script SEC:LEVEL,#TILE:LEVEL,..]] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
+    if (argc < 4)
+        fprintf(stderr, "Streaming options: [--target-stream-base] [--target-stream-window 2|3] [--target-selective-prefill] "
+                        "[--target-growth sync|background [--target-growth-event TILE:SLOTS]]\n");
+    if (argc < 4) return die(@"usage: dflash2_run PACK DFLASH2_DIR OUT.json [--prompts NAME,..|all] [--prompt-file FILE.json] [--k 1,2,..] [--max-new N] [--repeats R] [--eos config|ID,..] [--trace] [--target-dense [--target-dense-mma | --target-trunk-mma (approximate)]] [--target-batched-moe] [--target-deferred] [--target-b1-affine] [--target-b1-hc MASK_0_TO_7] [--prefix-commit] [--profile-target] [--profile-gpu-ranges | --profile-gpu-stages] [--final-tail-mma] [--draft-batch-head | --draft-scalar-head] [--draft-head-audit (needs the default FP32 MMA head)] [--draft-serial] [--draft-no-fused-gate] [--draft-no-fused-round] [--draft-packed DIR --draft-bits 4|8] [--target-split exact DIR auto auto | --target-split exact|research DIR BUDGET_MIB STATE_MIB|auto] [--target-no-app-lru | --target-whole-expert-lru [--target-layer-lru] [--target-whole-prefetch off|lookahead|lookahead-remix [--target-whole-prefetch-depth 1..4] [--target-whole-prefetch-max-live N] [--target-whole-prefetch-bg-workers N] [--target-whole-prefetch-max-rows N] [--target-whole-prefetch-topk 1..8]]] [--target-allow-os-cache] [--target-legacy-midpoint-gain] [--target-lo2-seed FILE] [--target-heavy-exact] [--target-gate-warm | --target-gate-warm-shape THREADS,ITERATIONS,DEPTH] [--target-gate-poll] [--target-exact-event-cb [--target-exact-event-width-mask DECIMAL_MASK] | --target-no-exact-event-cb] [--target-spec-indirect | --target-no-spec-indirect | --target-spec-indirect-chunk 1..40] [--target-commit-only-lo2] [--target-pressure-adapt [--target-pressure-warn-fraction F] [--target-pressure-floor-slots N] [--target-pressure-regrow-step F] [--target-pressure-regrow-interval S] [--target-pressure-script SEC:LEVEL,#TILE:LEVEL,..]] [--adaptive-k] [--cold-first-turn plain|spec | --arm plain|spec [--ordered-turns native-turns.json] [--checkpoint-proof NEW_DIR]]");
     NSString *pack = [NSString stringWithUTF8String:argv[1]], *dfDir = [NSString stringWithUTF8String:argv[2]], *outPath = [NSString stringWithUTF8String:argv[3]];
     NSString *promptsArg = @"all", *promptFile = nil, *kArg = @"1", *eosArg = nil; long maxNew = 32, repeats = 1; BOOL trace = NO;
     q4_decoder_options targetOptions = {0};
@@ -594,7 +622,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     /* Dense prefill GEMMs add ~530-640 MiB of peak prefill footprint (the 242 MiB GPU scratch is freed when
      * prefill finishes). Default ON only on >=16 GiB hosts when unbudgeted or split budget >= 8 GiB. */
     int densePrefillOpt = -1; /* -1 = auto, 0 = force off, 1 = force on */
-    BOOL autoStateReserve = NO;
+    BOOL autoStateReserve = NO, autoBudget = NO;
     BOOL kSet = NO;
     BOOL selfSpecFlag = NO;
     Q4SelfSpecPolicy selfSpecPolicy = Q4SelfSpecPolicyAuto;
@@ -611,14 +639,19 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--target-dense-mma") || !strcmp(a, "--target-trunk-mma")) targetOptions.denseMMA = YES;
         else if (!strcmp(a, "--target-batched-moe")) targetOptions.batchedMoE = YES;
         else if (!strcmp(a, "--target-split") && argc - i > 4) {
+            if (splitDir) return die(@"Specify --target-split only once");
             NSString *mode = @(argv[++i]); splitDir = @(argv[++i]);
             if ([mode isEqualToString:@"exact"]) targetOptions.expertMode = Q4DecoderExpertSplitExact;
             else if ([mode isEqualToString:@"research"]) targetOptions.expertMode = Q4DecoderExpertSplitResearchMidpoint;
             else return die(@"--target-split mode must be exact or research");
             expertMode = [@"split-" stringByAppendingString:mode];
             const char *budgetArg = argv[++i], *stateArg = argv[++i];
-            if (!splitDir.length || !parse_mib(budgetArg, &targetOptions.splitMemoryBudgetBytes))
-                return die(@"--target-split requires DIR and 0 <= STATE_MIB|auto < BUDGET_MIB");
+            autoBudget = !strcmp(budgetArg, "auto");
+            if (autoBudget && (targetOptions.expertMode != Q4DecoderExpertSplitExact || strcmp(stateArg, "auto")))
+                return die(@"Automatic expert sizing requires --target-split exact DIR auto auto");
+            if (!splitDir.length || (!autoBudget && (!parse_mib(budgetArg, &targetOptions.splitMemoryBudgetBytes) ||
+                                                      !targetOptions.splitMemoryBudgetBytes)))
+                return die(@"--target-split requires DIR and a positive MiB budget or auto auto");
             if (!strcmp(stateArg, "auto")) {
                 autoStateReserve = YES;
                 targetOptions.splitStateReserveBytes = 0;
@@ -633,6 +666,26 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         else if (!strcmp(a, "--target-force-exact-split")) targetOptions.forceExactSplit = YES;
         else if (!strcmp(a, "--no-target-stream-prefill")) targetOptions.noStreamPrefill = YES;
         else if (!strcmp(a, "--target-stream-prefill")) targetOptions.noStreamPrefill = NO;
+        else if (!strcmp(a, "--target-stream-base")) targetOptions.streamBase = YES;
+        else if (!strcmp(a, "--target-selective-prefill")) targetOptions.selectivePrefill = YES;
+        else if (!strcmp(a, "--target-growth")) {
+            if (!more || targetOptions.pressureGrow) return die(@"Specify --target-growth sync|background once");
+            const char *mode = argv[++i];
+            if (!strcmp(mode, "background")) targetOptions.backgroundGrowth = YES;
+            else if (strcmp(mode, "sync")) return die(@"--target-growth requires sync or background");
+            targetOptions.pressureGrow = YES;
+        }
+        else if (!strcmp(a, "--target-growth-event")) {
+            if (!more || targetOptions.growthTile || !growth_event(argv[++i], &targetOptions))
+                return die(@"--target-growth-event requires one positive TILE:SLOTS pair");
+        }
+        else if (!strcmp(a, "--target-stream-window")) {
+            if (!more || targetOptions.streamWindow) return die(@"--target-stream-window takes exactly one value, 2 or 3, and may be given once");
+            const char *v = argv[++i];
+            if (!strcmp(v, "2")) targetOptions.streamWindow = 2;
+            else if (!strcmp(v, "3")) targetOptions.streamWindow = 3;
+            else return die(@"--target-stream-window must be exactly 2 or 3");
+        }
         else if (!strcmp(a, "--target-dense-prefill")) densePrefillOpt = 1;
         else if (!strcmp(a, "--no-target-dense-prefill")) densePrefillOpt = 0;
         else if (!strcmp(a, "--target-tile-limit") && more) {
@@ -819,6 +872,14 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     if ((arm && (coldMode || trace || repeats != 1)) || (turnFile && !arm))
         return die(@"--arm uses one process, no warmup, no --trace or --cold-first-turn, and --repeats 1");
     if (explicitTileLimit) targetOptions.tileLimit = explicitTileLimit;
+    if (autoBudget) {
+        targetOptions.wholeExpertLRU = YES;
+        targetOptions.pressureAdapt = YES;
+    }
+    if (targetOptions.growthTile && (!targetOptions.pressureGrow || autoBudget))
+        return die(@"--target-growth-event requires --target-growth and an explicit startup budget");
+    if (targetOptions.pressureGrow && !targetOptions.pressureAdapt)
+        return die(@"--target-growth requires --target-pressure-adapt or auto auto");
     if (targetOptions.perLayerLRU && !targetOptions.wholeExpertLRU)
         return die(@"--target-layer-lru requires --target-whole-expert-lru");
     if (targetOptions.wholePrefetch && !targetOptions.wholeExpertLRU)
@@ -829,10 +890,16 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             return die(@"Choose one of --target-no-app-lru and --target-whole-expert-lru with --target-split exact, no seed or mmap");
         targetOptions.forceExactSplit = YES; /* No causal nominations or midpoint execution in demand-only controls. */
     }
+    if ((targetOptions.streamWindow || targetOptions.selectivePrefill) &&
+        (targetOptions.noStreamPrefill || targetOptions.expertMode != Q4DecoderExpertSplitExact ||
+         !targetOptions.wholeExpertLRU || expertTracePath))
+        return die(targetOptions.selectivePrefill ?
+            @"--target-selective-prefill requires exact whole-expert streaming prefill without --expert-trace" :
+            @"--target-stream-window requires exact whole-expert streaming prefill without --expert-trace");
     if (expertTracePath && (!arm || !targetOptions.wholeExpertLRU || !expertTracePath.length))
         return die(@"--expert-trace PATH requires --arm and --target-whole-expert-lru");
     if (pressureSub && !targetOptions.pressureAdapt) return die(@"--target-pressure-* options need --target-pressure-adapt");
-    if (targetOptions.pressureAdapt && !(targetOptions.wholeExpertLRU && arm))
+    if (targetOptions.pressureAdapt && !autoBudget && !(targetOptions.wholeExpertLRU && arm))
         return die(@"--target-pressure-adapt needs --target-whole-expert-lru and --arm");
     if (turnFile) {
         const BOOL allowedMode = (targetOptions.expertMode == Q4DecoderExpertResident ||
@@ -892,6 +959,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     const BOOL selfSpecMode = [arm isEqualToString:@"self-spec"] || [coldMode isEqualToString:@"self-spec"] || selfSpecFlag;
     if (selfSpecFlag && (arm || coldMode))
         return die(@"Use --arm self-spec or --cold-first-turn self-spec instead of combining --self-spec");
+    if (autoBudget && selfSpecMode)
+        return die(@"Self-speculation requires a fixed split budget for layer pinning");
     if (selfSpecSub && !selfSpecMode)
         return die(@"--self-spec-* options require --arm self-spec, --cold-first-turn self-spec, or --self-spec");
     if (selfSpecMode && (draftPacked || draftBatchHead || draftScalarHead || draftHeadAudit ||
@@ -946,6 +1015,17 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
      * and payload digest. Do not require or fault the 790 MB BF16 file for packed runs. */
     double t0;
 
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    NSDictionary *budgetInfo = nil;
+    if (autoBudget) {
+        budgetInfo = automatic_budget(device, &targetOptions.splitMemoryBudgetBytes);
+        if (!budgetInfo || !targetOptions.splitMemoryBudgetBytes)
+            return die(@"Cannot determine a usable automatic memory budget; specify BUDGET_MIB explicitly");
+        fprintf(stderr, "dflash2_run: automatic split budget %llu MiB from %llu MiB free + inactive, "
+                        "Metal working set limit %llu MiB\n", targetOptions.splitMemoryBudgetBytes >> 20,
+                [budgetInfo[@"available_bytes"] unsignedLongLongValue] >> 20,
+                [budgetInfo[@"metal_limit_bytes"] unsignedLongLongValue] >> 20);
+    }
     const BOOL hostDenseOK = NSProcessInfo.processInfo.physicalMemory >= 16ull << 30;
     const BOOL budgetDenseOK = !splitDir || targetOptions.splitMemoryBudgetBytes >= (8ull << 30);
     const BOOL densePrefill = densePrefillOpt >= 0 ? (densePrefillOpt != 0) : (hostDenseOK && budgetDenseOK);
@@ -961,21 +1041,27 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         const BOOL streamEligible = targetOptions.expertMode == Q4DecoderExpertSplitExact &&
                                     targetOptions.forceExactSplit && !targetOptions.noStreamPrefill && !expertTracePath;
         const BOOL runsUntapped = !loadDraft || !arm || [arm isEqualToString:@"plain"] || adaptivePlain;
+        /* A cold plain run can load the draft without ever verifying. The mixed
+         * harness also decodes eight warmup tokens even with --max-new 1. */
+        const BOOL canDecode = maxNew > 1 || (!arm && !coldMode);
+        const BOOL speculative = canDecode && (selfSpecNeedDraft ||
+            (loadDraft && ![coldMode isEqualToString:@"plain"]));
+        const BOOL rollback = state_needs_rollback(&targetOptions, speculative);
         state_model model;
         if (!state_model_from_config(cfg, &model)) return die(@"config.json text_config lacks a dimension the state estimate needs");
-        /* A prefill without tap capture streams chunks of up to 3,072 tokens; one with it (only the draft's runner turns
-         * capture on) streams 1,536 and keeps the taps. A run can hold both, one after the other: reserve the larger. */
+        /* A run can hold both plain and tapped chunks, one after the other: reserve the larger. */
         state_estimate estimate = {0};
         BOOL denseActive = NO;
         for (int tapped = 0; tapped < 2; ++tapped) {
             if (tapped ? !loadDraft : !runsUntapped) continue;
             const uint64_t streamM = (streamEligible && maxPrompt > targetOptions.tileLimit) ?
-                MIN(maxPrompt, tapped ? 1536ull : 3072ull) : 0;
+                MIN(maxPrompt, q4_stream_prefill_limit(tapped != 0, targetOptions.streamBase && densePrefill)) : 0;
             const BOOL dense = densePrefill && streamM >= 64;
             const state_estimate e = state_estimate_compute(model, (state_run){
                 .cap = cap, .maxPrompt = maxPrompt, .streamM = streamM, .dense = dense,
-                .tileLimit = targetOptions.tileLimit, .heavyExact = targetOptions.heavyExact, .taps = tapped != 0,
-                .cpuZ = q4_decoder_stream_cpu_z_enabled()});
+                .tileLimit = targetOptions.tileLimit, .rollback = rollback, .taps = tapped != 0,
+                .cpuZ = q4_decoder_stream_cpu_z_enabled(),
+                .cpuRouted = targetOptions.streamBase && q4_stream_cpu_routed(device, streamM, targetOptions.wholeExpertLRU)});
             if (e.totalBytes > estimate.totalBytes) { estimate = e; denseActive = dense; }
         }
         const uint64_t autoMiB = estimate.totalBytes >> 20;
@@ -1014,7 +1100,6 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         targetOptions.splitStateReserveBytes += bytes;
         draftReserve = bytes;
     }
-    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"decoder.metallib"]] error:&err];
     if (!lib) return die(err.localizedDescription ?: @"Metal unavailable");
     NSMutableArray *memory = [NSMutableArray arrayWithObject:mem(device, @"start")];
@@ -1140,13 +1225,18 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
                             @"per_layer_lru":@(targetOptions.perLayerLRU),
                             @"whole_prefetch_mode":(@[@"off",@"lookahead",@"lookahead-remix"])[MIN(targetOptions.wholePrefetch,2u)],
                             @"pressure_adapt":@(targetOptions.pressureAdapt),
+                            @"stream_base":@(targetOptions.streamBase),
+                            @"selective_prefill":@(targetOptions.selectivePrefill),
+                            @"growth":targetOptions.pressureGrow ? (targetOptions.backgroundGrowth ? @"background" : @"sync") : @"off",
+                            @"growth_tile":@(targetOptions.growthTile), @"growth_slots":@(targetOptions.growthSlots),
                             @"pressure_warn_fraction":@(targetOptions.pressureWarnFraction),
                             @"pressure_floor_slots":@(targetOptions.pressureFloorSlots),
                             @"pressure_regrow_step":@(targetOptions.pressureRegrowStep),
                             @"pressure_regrow_interval_s":@(targetOptions.pressureRegrowIntervalS),
                             @"pressure_script":targetOptions.pressureScript ? @(targetOptions.pressureScript) : (id)NSNull.null,
                             @"force_exact_split":@(targetOptions.forceExactSplit),
-                            @"stream_prefill":@(!targetOptions.noStreamPrefill), @"dense_prefill":@(densePrefill),
+                            @"stream_prefill":@(!targetOptions.noStreamPrefill), @"stream_window":@(targetOptions.streamWindow ?: 1u),
+                            @"dense_prefill":@(densePrefill),
                             @"auto_state_reserve":@(autoStateReserve), @"estimated_state_bytes":@(estimatedStateBytes),
                             @"estimated_state_terms":estimatedStateTerms,
                             @"budget_bytes":@(targetOptions.splitMemoryBudgetBytes), @"base_state_bytes":@(baseReserve),
@@ -1156,6 +1246,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         @"complete": @NO,
     } mutableCopy];
     NSMutableArray *runs = [NSMutableArray array], *warm = [NSMutableArray array];
+    if (budgetInfo) root[@"automatic_budget"] = budgetInfo;
     root[@"runs"] = runs; root[@"warmup"] = warm;
     if (selfSpecMode) root[@"self_spec_plan"] = self_spec_plan_dict(&selfSpecInitPlan, baseSelfSpecOpts.policy, selfSpecInitSlots);
     if (adaptiveK || targetOptions.commitOnlyLo2) {
@@ -1166,7 +1257,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
             @"commit_only_lo2":@(targetOptions.commitOnlyLo2),
             @"target_decode":runsSpec && !targetOptions.commitOnlyLo2 ? @"batched verify" : @"canonical B1 append"};
     }
-    if (arm || coldMode || targetOptions.lo2SeedFile || targetOptions.heavyExact) {
+    if (arm || coldMode || autoBudget || targetOptions.lo2SeedFile || targetOptions.heavyExact) {
         q4_decoder_seed_startup seed;
         const BOOL seeded = [dec getLo2SeedStartup:&seed];
         root[@"target_startup"] = @{@"low_slot_capacity":@(initialTargetMemory.split_low_slots),
@@ -1266,6 +1357,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         [memory addObject:mem(device, @"after cold first turn")];
         if (record) [runs addObject:record];
         else root[@"error"] = err.localizedDescription ?: @"cold first turn failed";
+        if (autoBudget) { [dec flushPressure]; root[@"pressure"] = [dec pressureReport]; }
         root[@"complete"] = @(record != nil);
         root[@"exit_code"] = @(record ? 0 : 1);
         if (!write_json(root,outPath)) return die(@"cannot write artifact");
@@ -1398,6 +1490,7 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         if (draftHeadAudit && df) root[@"draft_head_audit"] = [(Q4DFlash2HeadAudit *)df summary];
         write_json(root, outPath);
     }
+    if (autoBudget) { [dec flushPressure]; root[@"pressure"] = [dec pressureReport]; }
 
     /* per-k totals over every selected prompt (repeat 0 counters; wall = sum over prompts of the per-prompt median across repeats) */
     NSMutableDictionary *summary = [NSMutableDictionary dictionary];

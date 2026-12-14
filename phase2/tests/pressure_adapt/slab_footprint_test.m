@@ -80,6 +80,17 @@ int main(void) {
         const double full = fp_mib();
         printf("after reclaim: footprint %.0f MiB (expected ~%.0f)\n", full, base + (COUNT / 4) * (STRIDE + HI) / 1048576.0);
         assert(full < base + 0.5 * (full_mib - base)); /* the released three quarters really left phys_footprint */
+        /* A pressure reversal during preparation must release the wired
+         * tail without exposing it or dropping the surviving prefix. */
+        assert(!slab_prepare_growth_locked(s, COUNT, true));
+        assert(s->active_slots == COUNT / 4);
+        assert(fp_mib() > base + 0.9 * (full_mib - base));
+        slab_cancel_growth_locked(s);
+        while (slab_reclaim_due_ns_locked(s)) {
+            if (!slab_reclaim_locked(s, uptime_ns(), &rr)) usleep(5000);
+        }
+        assert(rr.verified && s->adapt.dropped_from == COUNT / 4);
+        assert(fp_mib() < base + 0.5 * (full_mib - base));
         assert(slab_resize_locked(s, COUNT, NULL, NULL, &r) == 0);
         memset(s->data + (size_t)(COUNT / 4) * STRIDE, 1, (size_t)(COUNT * 3 / 4) * STRIDE);
         memset(s->hi_data + (size_t)(COUNT / 4) * HI, 1, (size_t)(COUNT * 3 / 4) * HI);

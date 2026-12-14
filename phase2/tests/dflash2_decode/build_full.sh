@@ -1,22 +1,26 @@
 #!/bin/bash
 # Build the real DFlash2 + target speculative driver (needs the staged pack and DFlash2 weights to RUN, not to build).
-#   bash phase2/tests/dflash2_decode/build_full.sh NEW_OUTPUT_DIRECTORY [--packed-affine] [--timing] [--fixtures DIR]
+#   bash phase2/tests/dflash2_decode/build_full.sh NEW_OUTPUT_DIRECTORY [--packed-affine] [--timing] [--worker] [--fixtures DIR]
 # Use --packed-affine for both sides of a packed-vs-selected final-tail pair.
 # --timing adds the native ID-ready hooks to private build copies, not src/.
 # --fixtures supplies config.json and, when available, prompt_tokens.json and generation_config.json.
-usage() { printf 'usage: bash phase2/tests/dflash2_decode/build_full.sh NEW_OUTPUT_DIRECTORY [--packed-affine] [--timing] [--fixtures DIR]\n' >&2; exit 2; }
+# --worker builds tools/wolf/wolf_worker (with the chat codec and src/tok) instead of dflash2_run, beside the same
+#   decoder.metallib and config.json. It implies --packed-affine (the unified P1 kernels) and excludes --timing.
+usage() { printf 'usage: bash phase2/tests/dflash2_decode/build_full.sh NEW_OUTPUT_DIRECTORY [--packed-affine] [--timing] [--worker] [--fixtures DIR]\n' >&2; exit 2; }
 set -euo pipefail
 [[ $# -ge 1 && ! -e $1 ]] || usage
 requested_out=$1; shift
-packed=0; timing=0; fixtures=
+packed=0; timing=0; worker=0; fixtures=
 while (($#)); do
     case $1 in
         --packed-affine) packed=1; shift ;;
         --timing) timing=1; shift ;;
+        --worker) worker=1; packed=1; shift ;;
         --fixtures) [[ $# -ge 2 ]] || usage; fixtures=$(cd "$2" && pwd -P); shift 2 ;;
         *) usage ;;
     esac
 done
+((! (timing && worker))) || usage
 mkdir -p "$requested_out"; out=$(cd "$requested_out" && pwd -P)
 cd "$(dirname "$0")/../../.."
 repo=$(pwd -P)
@@ -56,5 +60,17 @@ for src in "${sources[@]}"; do
     xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE= -fobjc-arc -O2 -Wall -Wextra -Werror \
         -iquote "$repo/${src%/*}" -c "$input" -o "$obj"
 done
-xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -fobjc-arc -O2 -Wall -Wextra -Werror -framework Foundation -framework Metal -framework Accelerate -framework MetalPerformanceShaders -lz -lm \
-    "${objects[@]}" phase2/tests/dflash2_decode/dflash2_run.m "${driver_flags[@]}" -o "$out/dflash2_run"
+link_flags=(-framework Foundation -framework Metal -framework Accelerate -framework MetalPerformanceShaders -lz -lm)
+if ((worker)); then
+    for src in src/tok/{util,sha256,utf8,ucd,json,bpe,chat}.c; do
+        obj="$d/${src//\//_}.o"; objects+=("$obj")
+        xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -iquote "$repo/src/tok" -c "$src" -o "$obj"
+    done
+    xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -fobjc-arc -O2 -Wall -Wextra -Werror \
+        -iquote "$repo/src/tok" -iquote "$repo/tools/wolf" -c tools/wolf/chat_codec.m -o "$d/tools_wolf_chat_codec.m.o"
+    xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -fobjc-arc -O2 -Wall -Wextra -Werror "${link_flags[@]}" \
+        "${objects[@]}" "$d/tools_wolf_chat_codec.m.o" tools/wolf/wolf_worker.m -o "$out/wolf_worker"
+else
+    xcrun -sdk macosx clang -std=c11 -D_DARWIN_C_SOURCE -fobjc-arc -O2 -Wall -Wextra -Werror "${link_flags[@]}" \
+        "${objects[@]}" phase2/tests/dflash2_decode/dflash2_run.m "${driver_flags[@]}" -o "$out/dflash2_run"
+fi

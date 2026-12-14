@@ -42,6 +42,8 @@ static NSError *where(NSError *e, NSString *context) {
     BOOL _haveHeld;
     uint32_t _heldExpected;
     uint64_t _prevDemandHits, _prevDemandFills;
+    NSMutableData *_history;   /* target and draft have both consumed these IDs */
+    uint32_t _savedPrefix;    /* first rows of _history, never a separate copy of the IDs */
 }
 
 - (instancetype)initWithTarget:(id<Q4DFlash2Target>)target draft:(id<Q4DFlash2Draft>)draft
@@ -56,6 +58,37 @@ static NSError *where(NSError *e, NSString *context) {
     return self;
 }
 - (NSArray<NSDictionary *> *)roundTrace { return [_trace copy]; }
+
+- (void)discardPrefix {
+    if (!_savedPrefix) return;
+    [_target discardSessionPrefix];
+    if (_sessionCapacity > _draft.ringCapacity) [_draft discardSessionPrefix];
+    _savedPrefix = 0;
+}
+
+- (void)invalidateSession {
+    [self discardPrefix];
+    _history = nil;
+    _cachedPromptTokens = 0;
+}
+
+- (void)setSessionCapacity:(uint32_t)capacity {
+    if (capacity != _sessionCapacity) [self invalidateSession];
+    _sessionCapacity = capacity;
+}
+
+- (BOOL)deliver:(const uint32_t *)tokens count:(uint32_t)n error:(NSError **)error {
+    if (!_tokenHandler || _tokenHandler(tokens, n)) return YES;
+    return fail(error, @"Generation cancelled");
+}
+
+static int cb_emit(void *ctx, const int32_t *tokens, uint32_t count) {
+    Q4DFlash2Runner *runner = (__bridge Q4DFlash2Runner *)ctx;
+    NSError *err = nil;
+    if ([runner deliver:(const uint32_t *)tokens count:count error:&err]) return 0;
+    runner->_cbError = err;
+    return 1;
+}
 
 #pragma mark - committed taps -> drafter context
 
@@ -107,6 +140,13 @@ static NSError *where(NSError *e, NSString *context) {
     for (uint32_t i = 0; i < n; ++i) ids[i] = (uint32_t)inputs[i];
     NSError *err = nil;
     if (![self flushHeldTapsWithError:&err]) { _cbError = where(err, [NSString stringWithFormat:@"before target verify of %u rows", n]); return 1; }
+    /* A K=0 tail skips draft sync. Preserve the previous committed taps before
+     * the single-row verify overwrites them if another turn can follow. */
+    if (_sessionCapacity && _draft.contextLength != _committed &&
+        ![self ingestCommittedTaps:_committed stage:@"session tail" error:&err]) {
+        _cbError = err;
+        return 1;
+    }
     double t0 = now_s();
     BOOL ok = [_target verifyInputs:ids count:n argmax:rows error:&err];
     double elapsed = now_s() - t0;
@@ -298,6 +338,8 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
               output:(uint32_t *)out stats:(Q4DFlash2Stats *)stats error:(NSError **)error {
     if (!prompt || !count || !out || !stats || !o.max_new) return fail(error, @"Empty prompt, output or token budget");
     if (o.n_eos && !o.eos) return fail(error, @"Stop-token count without a stop set");
+    if (_sessionCapacity && ((uint64_t)count + o.max_new > _sessionCapacity || _sessionCapacity > INT32_MAX))
+        return fail(error, [NSString stringWithFormat:@"Prompt (%u) plus generation (%u) must fit session capacity (%u), at most INT32_MAX", count, o.max_new, _sessionCapacity]);
     if ((uint64_t)count + o.max_new > INT32_MAX) return fail(error, @"Sequence length outside int32");
     for (uint32_t i = 0; i < count; ++i) if (prompt[i] > INT32_MAX) return fail(error, @"Token id outside int32");
     for (uint32_t i = 0; i < o.n_eos; ++i) if (o.eos[i] < 0) return fail(error, @"Negative stop token");
@@ -307,8 +349,16 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
 
 - (BOOL)generate:(const uint32_t *)prompt count:(uint32_t)count options:(Q4SpecOptions)o
           output:(uint32_t *)out stats:(Q4DFlash2Stats *)stats error:(NSError **)error {
-    if (![self checkRequest:prompt count:count options:o output:out stats:stats error:error]) return NO;
+    if (![self checkRequest:prompt count:count options:o output:out stats:stats error:error]) {
+        [self invalidateSession];
+        return NO;
+    }
+    _cachedPromptTokens = 0;
     if (o.causalTarget && o.adaptiveK) {
+        if (_sessionCapacity || _tokenHandler) {
+            [self invalidateSession];
+            return fail(error, @"Causal adaptive plain decoding does not support sessions or streaming");
+        }
         /* A confirmed proposal still costs one canonical B1 append. There is
          * no target work to amortize, even at perfect acceptance. Use the
          * ordinary loop; do not enable taps, sync, or call the draft. */
@@ -331,7 +381,7 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     _trellisRound = 0; _trellisFP = NULL;
     if (_trellisDumpPath.length) {
         _trellisFP = fopen(_trellisDumpPath.UTF8String, "ab");
-        if (!_trellisFP) { _stats = NULL; return fail(error, [NSString stringWithFormat:@"cannot open trellis dump %@", _trellisDumpPath]); }
+        if (!_trellisFP) { _stats = NULL; [self invalidateSession]; return fail(error, [NSString stringWithFormat:@"cannot open trellis dump %@", _trellisDumpPath]); }
     }
     BOOL ok = [self runSpeculative:prompt count:count options:o output:out error:error];
     /* The capture is a per-run cost on the decoder (the plain baseline must not pay it); a failed run has already
@@ -341,6 +391,7 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     _captureOn = NO;
     if (_trellisFP) { fclose(_trellisFP); _trellisFP = NULL; }
     _stats = NULL; _prompt = _emitted = NULL;
+    if (!ok) [self invalidateSession];
     return ok;
 }
 
@@ -356,25 +407,72 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     NSError *err = nil;
 
     double t0 = now_s();
-    /* Reset first: it clears a verification a failed earlier run left pending, which the capture toggle refuses. */
-    if (![_target resetWithCapacity:capacity error:&err]) { if (error) *error = where(err, @"target reset"); return NO; }
+    const uint32_t prefix = _sessionCapacity && _sessionPrefixTokens < count ? _sessionPrefixTokens : 0;
+    if (_savedPrefix != prefix) [self discardPrefix];
+    const uint32_t prior = (uint32_t)(_history.length / sizeof *prompt);
+    if (prior && prior < count && _draft.contextLength == prior &&
+        !memcmp(_history.bytes, prompt, _history.length)) {
+        _cachedPromptTokens = prior;
+    } else if (_savedPrefix && _draft.contextLength == prior && !_draft.contextStart &&
+               !memcmp(_history.bytes, prompt, (size_t)prefix * sizeof *prompt)) {
+        if (![_target restoreSessionPrefix:prefix error:&err] ||
+            ![_draft rewindSessionPrefix:prefix error:&err]) {
+            if (error) *error = where(err, @"restore session prefix");
+            return NO;
+        }
+        _history.length = (size_t)prefix * sizeof *prompt;
+        _cachedPromptTokens = prefix;
+    } else {
+        [self invalidateSession];
+        if (![_target resetWithCapacity:_sessionCapacity ?: capacity error:&err]) { if (error) *error = where(err, @"target reset"); return NO; }
+    }
     if (![_target setDFlash2TapCaptureEnabled:YES error:&err]) { if (error) *error = where(err, @"tap capture on"); return NO; }
     _captureOn = YES;
     _haveHeld = NO;
     _fuseRound = _combinedRoundAppend && [_draft respondsToSelector:@selector(appendContext:appended:thenProposeAnchor:count:tokens:error:)];
-    if (![_draft resetWithError:&err]) { if (error) *error = where(err, @"drafter reset"); return NO; }
+    if (!_cachedPromptTokens && ![_draft resetWithError:&err]) { if (error) *error = where(err, @"drafter reset"); return NO; }
     uint32_t first = 0;
     uint32_t streamTile = 0;
     if ([_target respondsToSelector:@selector(streamPrefillTapLimit)]) streamTile = _target.streamPrefillTapLimit;
     const uint32_t tile = streamTile ? streamTile :
         (o.causalTarget ? _target.prefillTileLimit :
          MIN((uint32_t)Q4_SPEC_PREFILL_TILE, _target.prefillTileLimit));
-    for (uint32_t s = 0; s < count;) {
+    const BOOL save = prefix && !_cachedPromptTokens &&
+        [_target respondsToSelector:@selector(append:count:capturingPrefix:greedy:error:)] &&
+        [_target respondsToSelector:@selector(restoreSessionPrefix:error:)] &&
+        [_target respondsToSelector:@selector(discardSessionPrefix)] &&
+        [_draft respondsToSelector:@selector(rewindSessionPrefix:error:)] &&
+        [_draft respondsToSelector:@selector(ringCapacity)] &&
+        (_sessionCapacity <= _draft.ringCapacity ||
+         ([_draft respondsToSelector:@selector(saveSessionPrefix:error:)] &&
+          [_draft respondsToSelector:@selector(discardSessionPrefix)]));
+    for (uint32_t s = _cachedPromptTokens; s < count;) {
+        if (_tokenHandler && ![self deliver:NULL count:0 error:error]) return NO;
         const uint32_t n = MIN(tile, count - s); const BOOL last = s + n == count;
-        if (![_target append:prompt + s count:n logits:NULL greedy:last ? &first : NULL error:&err]) { if (error) *error = where(err, [NSString stringWithFormat:@"target prefill chunk at %u", s]); return NO; }
+        const BOOL capture = save && s < prefix && prefix <= s + n;
+        if (capture) _savedPrefix = prefix;  /* invalidate both halves on any failure */
+        const BOOL appended = capture
+            ? [_target append:prompt + s count:n capturingPrefix:prefix greedy:last ? &first : NULL error:&err]
+            : [_target append:prompt + s count:n logits:NULL greedy:last ? &first : NULL error:&err];
+        if (!appended) { if (error) *error = where(err, [NSString stringWithFormat:@"target prefill chunk at %u", s]); return NO; }
         stats->target_prefill_passes++;
-        /* An append exposes only its final internal tile and the next append replaces it: ingest every chunk. */
-        if (![self ingestCommittedTaps:s + n stage:[NSString stringWithFormat:@"prefill chunk at %u", s] error:&err]) { if (error) *error = err; return NO; }
+        /* Keep the original target tile: splitting it changes rounding and
+         * traverses the expert weights twice. Split only draft ingestion if
+         * the suffix would overwrite the prefix before we back it up. */
+        const BOOL backup = capture && _sessionCapacity > _draft.ringCapacity;
+        const BOOL wraps = backup && s + n > _draft.ringCapacity && prefix < s + n;
+        NSString *stage = [NSString stringWithFormat:@"prefill chunk at %u", s];
+        q4_dflash2_target_taps taps;
+        if (![self checkedTaps:s + n stage:stage out:&taps error:error]) return NO;
+        q4_dflash2_target_taps head = taps;
+        if (wraps) head.tokenCount = prefix - taps.firstToken;
+        if (![self appendTaps:&head expected:wraps ? prefix : s + n stage:stage error:error]) return NO;
+        if (backup && ![_draft saveSessionPrefix:prefix error:&err]) {
+            if (error) *error = where(err, @"save draft prefix");
+            return NO;
+        }
+        /* The draft skips rows it already consumed from these taps. */
+        if (wraps && ![self appendTaps:&taps expected:s + n stage:stage error:error]) return NO;
         if (streamTile && [_target respondsToSelector:@selector(releaseTransientPrefillTaps)])
             [_target releaseTransientPrefillTaps];
         s += n;
@@ -383,6 +481,7 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     stats->prefill_context_s = stats->context_s;
     stats->prefill_s = now_s() - t0;
     if ([_target respondsToSelector:@selector(markPrefillProfileEnd)]) [_target markPrefillProfileEnd];
+    if (_tokenHandler && ![self deliver:&first count:1 error:error]) return NO;
 
     int32_t *buf = malloc(((size_t)count + o.max_new) * 2 * sizeof *buf);
     if (!buf) return fail(error, @"Out of memory");
@@ -404,6 +503,7 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
             .k = o.k, .prompt = prompt32, .n_prompt = count, .first_token = (int32_t)first, .committed = count,
             .out = out32, .out_capacity = o.max_new,
             .advance_committed = o.causalTarget ? cb_advance : NULL, .observe_round = cb_observe,
+            .emit = _tokenHandler ? cb_emit : NULL,
             .adaptive_k = o.adaptiveK, .round_miss_ratio = o.adaptiveK ? cb_round_miss_ratio : NULL};
         t0 = now_s();
         status = sd_decode(&args, &res);
@@ -433,6 +533,16 @@ static int ops_resolve_target(void *ctx, uint32_t consumed, uint32_t keep) {
     if ([_target respondsToSelector:@selector(finishPendingWork:)] && ![_target finishPendingWork:&pending]) {
         if (error) *error = where(pending, @"target pending work");
         return NO;
+    }
+    if (_sessionCapacity) {
+        if (_committed != count + res.n_tokens - 1 || res.committed != _committed)
+            return fail(error, @"Session target and token ledger disagree");
+        if (_draft.contextLength != _committed &&
+            ![self ingestCommittedTaps:_committed stage:@"session commit" error:error]) return NO;
+        stats->context_length = _draft.contextLength;
+        if (!_history) _history = [NSMutableData dataWithCapacity:_committed * sizeof *prompt];
+        [_history appendBytes:prompt + _cachedPromptTokens length:(count - _cachedPromptTokens) * sizeof *prompt];
+        [_history appendBytes:out length:(res.n_tokens - 1) * sizeof *out];
     }
     return YES;
 }

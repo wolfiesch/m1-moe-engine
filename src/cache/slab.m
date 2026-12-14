@@ -785,6 +785,7 @@ q4_slab_sizes q4_slab_get_sizes(const q4_slab *s) { return s ? s->sizes : (q4_sl
 id<MTLBuffer> q4_slab_buffer(q4_slab *s) { return s ? (__bridge id<MTLBuffer>)s->buffer : nil; }
 
 static void dispose(q4_slab *s) {
+    slab_cancel_growth_locked(s); /* drain the blit before unmapping either anchor */
     if (s->buffer) CFRelease(s->buffer);  /* buffer deallocator owns the aligned allocation */
     if (s->hi_buffer) CFRelease(s->hi_buffer);
     if (s->ready_event) CFRelease(s->ready_event);
@@ -836,20 +837,22 @@ static int adapt_init(q4_slab *s, id<MTLDevice> device, size_t count, size_t str
     int err = adapt_region(device, count * stride, &a->lo_region, &a->lo_anchor);
     if (!err) err = adapt_region(device, count * hi_stride, &a->hi_region, &a->hi_anchor);
     if (err) return err;
-    id<MTLBuffer> lo = adapt_wrap(s, a->lo_region, count * stride);
-    id<MTLBuffer> hi = adapt_wrap(s, a->hi_region, count * hi_stride);
+    id<MTLBuffer> lo = adapt_wrap(s, a->lo_region, s->active_slots * stride);
+    id<MTLBuffer> hi = adapt_wrap(s, a->hi_region, s->active_slots * hi_stride);
     if (!lo || !hi) return ENOMEM;
     s->data = a->lo_region;
     s->hi_data = a->hi_region;
     s->buffer = (__bridge_retained void *)lo;
     s->hi_buffer = (__bridge_retained void *)hi;
-    a->dropped_from = a->madvised_from = count;
+    a->dropped_from = s->active_slots; /* The unused tail has never been wired or dirtied. */
+    a->madvised_from = count;
     a->enabled = true;
     return 0;
 }
 
-/* Dirty bytes in [base, base+bytes); an unanswerable query counts as all dirty. */
-static uint64_t dirty_bytes(const void *base, size_t bytes) {
+/* A page wired by Metal can still have DIRTY set after the kernel has
+ * explicitly marked it REUSABLE. Keep reporting the raw dirty byte count. */
+static uint64_t dirty_bytes(const void *base, size_t bytes, bool *all_reusable) {
     const size_t page = (size_t)getpagesize();
     int info[4096];
     uint64_t dirty = 0;
@@ -857,9 +860,14 @@ static uint64_t dirty_bytes(const void *base, size_t bytes) {
         size_t chunk = bytes - off < sizeof info / sizeof *info * page ? bytes - off : sizeof info / sizeof *info * page;
         mach_vm_size_t n = chunk / page;
         if (mach_vm_page_range_query(mach_task_self(), (mach_vm_address_t)((uintptr_t)base + off), chunk,
-                                     (mach_vm_address_t)(uintptr_t)info, &n))
+                                     (mach_vm_address_t)(uintptr_t)info, &n) || n != chunk / page) {
+            *all_reusable = false;
             return bytes;
-        for (mach_vm_size_t i = 0; i < n; ++i) if (info[i] & VM_PAGE_QUERY_PAGE_DIRTY) dirty += page;
+        }
+        for (mach_vm_size_t i = 0; i < n; ++i) {
+            if (info[i] & VM_PAGE_QUERY_PAGE_DIRTY) dirty += page;
+            if (info[i] && !(info[i] & VM_PAGE_QUERY_PAGE_REUSABLE)) *all_reusable = false;
+        }
         off += chunk;
     }
     return dirty;
@@ -878,6 +886,65 @@ static void relocate_slot(q4_slab *s, uint32_t src, uint32_t dst) {
     else s->q_head[moved.queue] = dst;
     if (moved.next != NONE) s->slots[moved.next].prev = dst;
     else s->q_tail[moved.queue] = dst;
+}
+
+static void restore_tail(q4_slab *s, size_t target) {
+    struct slab_adapt *a = &s->adapt;
+    const size_t first = a->madvised_from;
+    if (first < target) {
+        const size_t stride = s->sizes.slot_bytes, hi_stride = s->hi_stride;
+        madvise(a->lo_region + first * stride, (target - first) * stride, MADV_FREE_REUSE);
+        madvise(a->hi_region + first * hi_stride, (target - first) * hi_stride, MADV_FREE_REUSE);
+        a->stats.restored_bytes += (target - first) * (stride + hi_stride);
+        a->madvised_from = target;
+    }
+    if (a->dropped_from < target) a->dropped_from = target;
+}
+
+void slab_cancel_growth_locked(q4_slab *s) {
+    struct slab_adapt *a = &s->adapt;
+    if (!a->wire) return;
+    [(__bridge id<MTLCommandBuffer>)a->wire waitUntilCompleted];
+    CFRelease(a->wire);
+    CFRelease(a->next_lo);
+    CFRelease(a->next_hi);
+    a->wire = a->next_lo = a->next_hi = NULL;
+    /* Even a cancelled blit can have wired the whole new tail. */
+    a->attempts = 0;
+    a->next_attempt_ns = uptime_ns() + RECLAIM_SETTLE_NS;
+}
+
+int slab_prepare_growth_locked(q4_slab *s, size_t target, bool wait) {
+    struct slab_adapt *a = &s->adapt;
+    if (!a->enabled) return ENOTSUP;
+    if (target < s->active_slots || target > s->sizes.slots) return EINVAL;
+    if (target == s->active_slots) return 0; /* unchanged half of a mixed pool */
+    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)a->wire;
+    if (!cb) {
+        id<MTLBuffer> lo = adapt_wrap(s, a->lo_region, target * s->sizes.slot_bytes);
+        id<MTLBuffer> hi = adapt_wrap(s, a->hi_region, target * s->hi_stride);
+        id<MTLBuffer> sink = [lo.device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+        if (!lo || !hi || !sink) return ENOMEM;
+        cb = [[lo.device newCommandQueue] commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return ENOMEM;
+        /* First binding wires the entire prefix. Touch only unallocated tail
+         * words so CPU fills and GPU reads can continue on the old prefix. */
+        restore_tail(s, target);
+        [blit copyFromBuffer:lo sourceOffset:lo.length - 4 toBuffer:sink destinationOffset:0 size:4];
+        [blit copyFromBuffer:hi sourceOffset:hi.length - 4 toBuffer:sink destinationOffset:4 size:4];
+        [blit endEncoding];
+        a->next_lo = (__bridge_retained void *)lo;
+        a->next_hi = (__bridge_retained void *)hi;
+        a->wire = (__bridge_retained void *)cb;
+        [cb commit];
+    } else if (((__bridge id<MTLBuffer>)a->next_lo).length != target * s->sizes.slot_bytes) {
+        return EBUSY;
+    }
+    if (wait) [cb waitUntilCompleted];
+    const MTLCommandBufferStatus status = cb.status;
+    if (status == MTLCommandBufferStatusError) return EIO;
+    return status == MTLCommandBufferStatusCompleted ? 0 : EINPROGRESS;
 }
 
 int slab_resize_locked(q4_slab *s, size_t target, int (*quiesce)(void *), void *ctx,
@@ -906,8 +973,19 @@ int slab_resize_locked(q4_slab *s, size_t target, int (*quiesce)(void *), void *
             ++live;
         }
     }
-    id<MTLBuffer> lo = adapt_wrap(s, a->lo_region, target * stride);
-    id<MTLBuffer> hi = adapt_wrap(s, a->hi_region, target * hi_stride);
+    id<MTLBuffer> lo, hi;
+    if (a->wire && target > from) {
+        int rc = slab_prepare_growth_locked(s, target, true);
+        if (rc) return rc;
+        lo = (__bridge_transfer id<MTLBuffer>)a->next_lo;
+        hi = (__bridge_transfer id<MTLBuffer>)a->next_hi;
+        CFRelease(a->wire);
+        a->wire = a->next_lo = a->next_hi = NULL;
+    } else {
+        slab_cancel_growth_locked(s);
+        lo = adapt_wrap(s, a->lo_region, target * stride);
+        hi = adapt_wrap(s, a->hi_region, target * hi_stride);
+    }
     if (!lo || !hi) return ENOMEM;
     unsigned char *used = target < from ? calloc(from, 1) : NULL;
     if (target < from && !used) return ENOMEM;
@@ -947,14 +1025,7 @@ int slab_resize_locked(q4_slab *s, size_t target, int (*quiesce)(void *), void *
         free(used);
         relocate_ns = uptime_ns() - begin;
     } else {
-        if (a->madvised_from < target) { /* pages above may be marked reusable: take them back */
-            const size_t first = a->madvised_from > from ? a->madvised_from : from;
-            madvise(a->lo_region + first * stride, (target - first) * stride, MADV_FREE_REUSE);
-            madvise(a->hi_region + first * hi_stride, (target - first) * hi_stride, MADV_FREE_REUSE);
-            a->stats.restored_bytes += (target - first) * (stride + hi_stride);
-            a->madvised_from = target;
-        }
-        if (a->dropped_from < target) a->dropped_from = target;
+        restore_tail(s, target);
         for (size_t i = target; i-- > from;) {
             s->slots[i] = (struct slot){.link = s->free_slot};
             s->free_slot = (uint32_t)i;
@@ -981,7 +1052,7 @@ int slab_resize_locked(q4_slab *s, size_t target, int (*quiesce)(void *), void *
 
 uint64_t slab_reclaim_due_ns_locked(const q4_slab *s) {
     const struct slab_adapt *a = &s->adapt;
-    return a->enabled && a->dropped_from > s->active_slots && a->attempts < RECLAIM_MAX_PASSES
+    return a->enabled && !a->wire && a->dropped_from > s->active_slots && a->attempts < RECLAIM_MAX_PASSES
                ? a->next_attempt_ns : 0;
 }
 
@@ -992,11 +1063,13 @@ bool slab_reclaim_locked(q4_slab *s, uint64_t now_ns, q4_slab_reclaim_report *re
     const size_t first = s->active_slots, count = a->dropped_from - first;
     const size_t lo_bytes = count * s->sizes.slot_bytes, hi_bytes = count * s->hi_stride;
     unsigned char *lo = a->lo_region + first * s->sizes.slot_bytes, *hi = a->hi_region + first * s->hi_stride;
-    madvise(lo, lo_bytes, MADV_FREE_REUSABLE);
-    madvise(hi, hi_bytes, MADV_FREE_REUSABLE);
+    const int lo_rc = madvise(lo, lo_bytes, MADV_FREE_REUSABLE);
+    const int hi_rc = madvise(hi, hi_bytes, MADV_FREE_REUSABLE);
     if (first < a->madvised_from) a->madvised_from = first;
-    const uint64_t dirty = dirty_bytes(lo, lo_bytes) + dirty_bytes(hi, hi_bytes);
-    const bool verified = dirty <= (lo_bytes + hi_bytes) / RECLAIM_DIRTY_DIVISOR;
+    bool all_reusable = true;
+    uint64_t dirty = dirty_bytes(lo, lo_bytes, &all_reusable);
+    dirty += dirty_bytes(hi, hi_bytes, &all_reusable);
+    const bool verified = !lo_rc && !hi_rc && (all_reusable || dirty <= (lo_bytes + hi_bytes) / RECLAIM_DIRTY_DIVISOR);
     ++a->attempts;
     ++a->stats.reclaim_passes;
     if (a->attempts > 1) ++a->stats.reclaim_retries;
@@ -1018,6 +1091,10 @@ void slab_capacity_stats_locked(const q4_slab *s, q4_slab_capacity_stats *out) {
     *out = a->stats;
     out->capacity_slots = s->sizes.slots;
     out->active_slots = s->active_slots;
+    out->min_pool_capacity = s->sizes.slots;
+    out->max_slot_bytes = s->sizes.slot_bytes + s->hi_stride;
+    out->active_low_bytes = s->active_slots * s->sizes.slot_bytes;
+    out->active_high_bytes = s->active_slots * s->hi_stride;
     out->live_slots = s->q_count[SLAB_QUEUE_SMALL] + s->q_count[SLAB_QUEUE_MAIN];
     out->pending_bytes = a->enabled && a->dropped_from > s->active_slots
                              ? (a->dropped_from - s->active_slots) * (s->sizes.slot_bytes + s->hi_stride) : 0;
@@ -1138,19 +1215,27 @@ int slab_create(const packfmt *pack, id<MTLDevice> device, const q4_slab_options
                               hi_stride % page))
         return ENOTSUP;
 
+    const uint64_t metadata = plan.metadata_bytes - (plan.slots - count) * slab_slot_metadata(hi_stride != 0);
+    size_t active = count;
+    if (o->initial_budget_bytes) {
+        if (!o->pressure_adapt || o->initial_budget_bytes > o->mem_budget_bytes) return EINVAL;
+        const uint64_t overhead = plan.reserved_total + metadata;
+        if (o->initial_budget_bytes < overhead + stride + hi_stride) return ENOSPC;
+        const uint64_t initial = (o->initial_budget_bytes - overhead) / (stride + hi_stride);
+        if (initial < active) active = initial;
+    }
     q4_slab *s = calloc(1, sizeof *s);
     if (!s) return ENOMEM;
     s->pack = pack;
     s->hi_stride = hi_stride;
     s->no_app_lru = no_app_lru;
-    s->active_slots = count;
+    s->active_slots = active;
     atomic_init(&s->first_io_error, 0);
     s->sizes = (q4_slab_sizes){.slots = count, .slot_bytes = stride, .slab_bytes = count * stride,
                              .reserved_bytes = plan.reserved_total + count * hi_stride,
-                             .metadata_bytes = plan.metadata_bytes -
-                                               (plan.slots - count) * slab_slot_metadata(hi_stride != 0)};
+                             .metadata_bytes = metadata};
     s->q_head[0] = s->q_tail[0] = s->q_head[1] = s->q_tail[1] = NONE;
-    s->small_limit = small_limit_for(count);
+    s->small_limit = small_limit_for(active);
     for (unsigned lane = 0; lane < LANE_COUNT; ++lane) s->io_queue[lane] = (struct io_queue){NONE, NONE};
     s->buckets = 2 * (size_t)count;
     s->ghost_cap = (uint32_t)count;
@@ -1166,7 +1251,7 @@ int slab_create(const packfmt *pack, id<MTLDevice> device, const q4_slab_options
         s->hi_sources = malloc(count * sizeof *s->hi_sources);
         if (!s->hi_sources) { dispose(s); return ENOMEM; }
     }
-    for (uint32_t i = 0; i < count; ++i) s->slots[i].link = i + 1 == count ? NONE : i + 1;
+    for (uint32_t i = 0; i < active; ++i) s->slots[i].link = i + 1 == active ? NONE : i + 1;
     for (uint32_t i = 0; i < gpu_pins; ++i) s->gpu_pins[i].next = i + 1 == gpu_pins ? NONE : i + 1;
     memset(s->lookup, 0xff, s->buckets * sizeof *s->lookup);
     memset(s->ghost_lookup, 0xff, s->ghost_buckets * sizeof *s->ghost_lookup);

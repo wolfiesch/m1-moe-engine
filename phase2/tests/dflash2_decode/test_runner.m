@@ -13,6 +13,7 @@
  * the drafter context is the committed prefix at every propose. Nothing here measures a model.
  * Run: bash phase2/tests/dflash2_decode/build.sh NEW_DIR && NEW_DIR/test_runner */
 #import "../../../src/runtime/dflash2_decode.h"
+#import "state_estimate.h"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -69,6 +70,9 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
     id<MTLBuffer> _hid, _tap; uint32_t _cap, _cursor, _tile, _pendN, _pendIds[8]; uint64_t _h, _pendHash[8];
     Bank _comm, _tent;
     uint64_t _demandHits, _demandFills;
+    uint32_t _savedLength;
+    uint64_t _savedHash;
+    uint32_t _log[1024], _logN;   /* committed input tokens since the last reset (prefill + kept verify rows) */
 }
 @property int failVerifyAt, failResolveAt, failAppendAt;
 @property(nonatomic) uint32_t prefillTileLimit;
@@ -79,6 +83,9 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
 @property uint32_t verifyCalls, resolveCalls, replayCalls, appendCalls, toggleCalls, capturedTiles;
 @property BOOL reportSplitDemand;
 @property uint64_t demandHitsPerVerify, demandFillsPerVerify;
+@property uint32_t resetCalls, lastResetCapacity;
+@property uint64_t appendedTokens;   /* tokens accepted by append since creation (prefill work) */
+- (BOOL)committedMatches:(const uint32_t *)seq count:(uint32_t)n;
 @end
 @implementation FakeTarget
 - (instancetype)init {
@@ -89,7 +96,24 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
     _failVerifyAt = _failResolveAt = _failAppendAt = -1; return self;
 }
 - (void)poison { memset(_tap.contents, 0xFF, _tap.length); }   /* taps are borrowed until the next call */
-- (BOOL)resetWithCapacity:(uint32_t)c error:(NSError **)e { (void)e; [self poison]; _cap = c; _cursor = _tile = _pendN = 0; _h = H0; _comm.count = _tent.count = 0; return YES; }
+- (void)logCommitted:(const uint32_t *)ids count:(uint32_t)n {
+    for (uint32_t i = 0; i < n && _logN < 1024; ++i) _log[_logN++] = ids[i];
+}
+- (BOOL)committedMatches:(const uint32_t *)seq count:(uint32_t)n { return _logN == n && !memcmp(_log, seq, n * sizeof(uint32_t)); }
+- (BOOL)resetWithCapacity:(uint32_t)c error:(NSError **)e { (void)e; [self poison]; _cap = c; _cursor = _tile = _pendN = 0; _h = H0; _comm.count = _tent.count = 0; _logN = 0; _resetCalls++; _lastResetCapacity = c; return YES; }
+- (BOOL)append:(const uint32_t *)ids count:(uint32_t)n capturingPrefix:(uint32_t)length
+        greedy:(uint32_t *)g error:(NSError **)e {
+    if (length <= _cursor || length > _cursor + n || _pendN) { *e = err_of(@"bad capture cursor"); return NO; }
+    _savedLength = length; _savedHash = _h;
+    for (uint32_t i = 0; i < length - _cursor; ++i) _savedHash = mix(_savedHash, ids[i]);
+    return [self append:ids count:n logits:NULL greedy:g error:e];
+}
+- (BOOL)restoreSessionPrefix:(uint32_t)n error:(NSError **)e {
+    if (n != _savedLength || n > _cursor || _pendN) { *e = err_of(@"bad restore cursor"); return NO; }
+    _logN = _cursor = n; _h = _savedHash;
+    return YES;
+}
+- (void)discardSessionPrefix { _savedLength = 0; }
 - (BOOL)setDFlash2TapCaptureEnabled:(BOOL)enabled error:(NSError **)e {
     _toggleCalls++;
     if (_pendN) { if (e) *e = err_of(@"Cannot change DFlash2 tap capture during verification"); return NO; }
@@ -108,6 +132,7 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
         if (_captureEnabled) { _comm = b; _capturedTiles++; }
         _cursor += c; _tile = c; s += c;
     }
+    [self logCommitted:ids count:n]; _appendedTokens += n;
     if (g) *g = F(_h);
     return YES;
 }
@@ -131,6 +156,7 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
     _resolveCalls++; [self poison];
     if ((int)(_resolveCalls - 1) == _failResolveAt) { _cap = 0; _pendN = 0; if (e) *e = err_of(@"injected resolve failure"); return NO; }
     _pendN = 0;
+    [self logCommitted:_pendIds count:keep];
     _lastResolveReplayed = keep && keep<n;
     if (keep == n) {
         _h = _pendHash[n - 1];
@@ -175,18 +201,40 @@ typedef struct { uint32_t first, count; uint64_t hash[TILE]; } Bank;
 typedef enum { M_PERFECT, M_FLAKY, M_TAIL, M_NEVER, M_RECOVERING } Mode;
 @interface FakeDraft : NSObject <Q4DFlash2Draft> {
     uint64_t *_held; uint32_t _cap, _len, _start; BOOL _have, _broken; Mode _mode; Truth _truth;
+    NSData *_snapshot;
 }
 /* *At counts every call of that kind; silentAt returns success without storing the rows */
 @property int failAppendAt, failProposeAt, silentAppendAt;
 @property uint32_t appendCalls, rowAppends, rowsAdded, proposes, resets, fusedCalls;
 - (instancetype)initWithMode:(Mode)m truth:(Truth)t;
+- (void)setTruth:(Truth)t;   /* a session spans several prompts: the oracle chain is replaced between turns, held rows stay */
 @end
 @implementation FakeDraft
 - (instancetype)initWithMode:(Mode)m truth:(Truth)t { if (!(self = [super init])) return nil; _mode = m; _truth = t; _failAppendAt = _failProposeAt = _silentAppendAt = -1; return self; }
+- (void)setTruth:(Truth)t {
+    _truth = t;
+    if (_held && _cap < t.n + 16) { _held = realloc(_held, (t.n + 16) * sizeof *_held); memset(_held + _cap, 0, (t.n + 16 - _cap) * sizeof *_held); _cap = t.n + 16; }
+}
 - (void)dealloc { free(_held); }
 - (uint32_t)contextLength { return _len; }
 - (uint64_t)rowHash:(uint32_t)p { return p < _len ? _held[p] : 0; }
 - (uint32_t)contextStart { return _start; }
+- (uint32_t)ringCapacity { return 32; }
+- (BOOL)saveSessionPrefix:(uint32_t)n error:(NSError **)e {
+    if (!n || n > _len || (n < _len && _len > self.ringCapacity)) { *e = err_of(@"bad draft save"); return NO; }
+    _snapshot = [NSData dataWithBytes:_held length:n * sizeof *_held];
+    return YES;
+}
+- (void)discardSessionPrefix { _snapshot = nil; }
+- (BOOL)rewindSessionPrefix:(uint32_t)n error:(NSError **)e {
+    if (_broken || n > _len || _start) { *e = err_of(@"invalid draft rewind"); return NO; }
+    if (_len > self.ringCapacity) {
+        if (_snapshot.length != n * sizeof *_held) { *e = err_of(@"expired draft prefix"); return NO; }
+        memcpy(_held, _snapshot.bytes, _snapshot.length);
+    }
+    _len = n;
+    return YES;
+}
 - (BOOL)resetWithError:(NSError **)e { (void)e; free(_held); _cap = _truth.n + 16; _held = calloc(_cap, sizeof *_held); _len = _start = 0; _have = _broken = NO; _resets++; return YES; }
 - (BOOL)appendContext:(const q4_dflash2_target_taps *)t appended:(uint32_t *)appended error:(NSError **)e {
     if (appended) *appended = 0;
@@ -555,7 +603,460 @@ static void test_adaptive_split_demand(void) {
     free(truth.seq); free(truth.hash);
 }
 
+/* ---- session reuse and streaming ----
+ * Oracle: the host chain of the whole prompt (the fake target's state is the hash of every committed input, so a
+ * wrongly reused state changes the first greedy token). Full reuse excludes the pending last output.
+ * With a checkpoint, an edited suffix may instead reuse the exact saved prefix. */
+@interface BurstLog : NSObject
+@property(nonatomic) uint32_t tokenCalls, polls, maxBurst, cancelAtToken;
+@property(nonatomic) BOOL cancelOnPoll, badArgs, badFirst;
+@property(nonatomic, readonly) NSMutableData *ids;
+- (BOOL)tokens:(const uint32_t *)t count:(uint32_t)n;
+@end
+@implementation BurstLog
+- (instancetype)init { if ((self = [super init])) _ids = [NSMutableData data]; return self; }
+/* count 0 is a cancellation poll (pointer NULL); otherwise the first call carries exactly the first token */
+- (BOOL)tokens:(const uint32_t *)t count:(uint32_t)n {
+    if (!n) { _polls++; if (t) _badArgs = YES; return !_cancelOnPoll; }
+    if (!t) { _badArgs = YES; return YES; }
+    if (!_tokenCalls && n != 1) _badFirst = YES;
+    ++_tokenCalls; _maxBurst = MAX(_maxBurst, n); [_ids appendBytes:t length:n * sizeof *t];
+    return !(_cancelAtToken && _tokenCalls == _cancelAtToken);
+}
+@end
+
+/* eosIndex: -1 none, else the greedy token at that generated index is the stop token.
+ * expectCached: exact cachedPromptTokens (0 = cold reset), -1 only checks the cold/warm bookkeeping is self-consistent. */
+typedef struct { uint32_t k, max_new; int eosIndex, expectCached; } TurnSpec;
+typedef struct { BOOL ok; uint64_t n; uint32_t cached, verifyDelta; uint64_t appendDelta; } Turn;
+
+static void fill_prompt(uint32_t *p, uint32_t n, uint64_t seed) { for (uint32_t i = 0; i < n; ++i) p[i] = (uint32_t)(sm(seed * 1000 + i) % V); }
+/* prompt += generated ids + suffix fresh tokens; returns the new count */
+static uint32_t grow(uint32_t *p, uint32_t n, const uint32_t *gen, uint32_t genN, uint32_t suffix, uint64_t seed) {
+    if (genN) memcpy(p + n, gen, genN * sizeof *p);
+    n += genN;
+    for (uint32_t i = 0; i < suffix; ++i) p[n++] = (uint32_t)(sm(seed * 977 + i) % V);
+    return n;
+}
+static Q4DFlash2Runner *make_session(FakeTarget *t, FakeDraft *d, uint32_t capacity) {
+    Q4DFlash2Runner *r = make_runner(t, d); r.sessionCapacity = capacity; return r;
+}
+
+static Turn run_turn(Q4DFlash2Runner *r, FakeTarget *t, FakeDraft *d, const uint32_t *prompt, uint32_t count, TurnSpec s,
+                     BurstLog *log, uint32_t *out, const char *tag) {
+    Turn turn = {0};
+    if (!log) log = [BurstLog new];
+    const BOOL cancelled = log.cancelAtToken || log.cancelOnPoll;
+    Truth truth = make_truth(prompt, count, s.max_new + 16);
+    int32_t eos[1]; uint32_t nEos = 0;
+    if (s.eosIndex >= 0) { eos[0] = (int32_t)truth.seq[count + (uint32_t)s.eosIndex]; nEos = 1; }
+    uint32_t want[64]; uint64_t wantN; int wantStop;
+    expected_of(&truth, count, s.max_new, eos, nEos, want, &wantN, &wantStop);
+    [d setTruth:truth];
+    r.tokenHandler = ^BOOL(const uint32_t *toks, uint32_t n) { return [log tokens:toks count:n]; };
+    const uint32_t resets0 = t.resetCalls, verify0 = t.verifyCalls; const uint64_t app0 = t.appendedTokens;
+    Q4SpecOptions o = {.k = s.k, .max_new = s.max_new, .eos = nEos ? eos : NULL, .n_eos = nEos};
+    Q4DFlash2Stats st; memset(&st, 0, sizeof st); NSError *err = nil;
+    const BOOL ok = [r generate:prompt count:count options:o output:out stats:&st error:&err];
+    r.tokenHandler = nil;
+    turn.ok = ok; turn.n = st.n_tokens; turn.cached = r.cachedPromptTokens;
+    turn.verifyDelta = t.verifyCalls - verify0; turn.appendDelta = t.appendedTokens - app0;
+    const uint32_t resetDelta = t.resetCalls - resets0;
+    const size_t seen = log.ids.length / sizeof(uint32_t);
+    CHECK(!log.badArgs, "%s: handler got a NULL pointer with a count or a pointer with count 0", tag);
+    CHECK(!t.captureEnabled, "%s: tap capture left on", tag);
+    /* whatever the outcome, every token handed out is the greedy chain, in order */
+    CHECK(seen <= wantN && !memcmp(log.ids.bytes, want, seen * sizeof(uint32_t)), "%s: handler tokens are not a prefix of the greedy chain", tag);
+    if (cancelled || !ok) {
+        CHECK(cancelled ? !ok : ok, "%s: generate %s: %s", tag, cancelled ? "reported success after cancellation" : "failed", err.localizedDescription.UTF8String);
+        if (cancelled) CHECK(err.localizedDescription.length, "%s: cancellation carries no error", tag);
+        free(truth.seq); free(truth.hash); return turn;
+    }
+    CHECK(st.n_tokens == wantN && !memcmp(out, want, wantN * sizeof(uint32_t)) && st.stop == wantStop,
+          "%s: output/stop differ from the greedy chain (n %llu vs %llu, stop %d vs %d)", tag, st.n_tokens, wantN, st.stop, wantStop);
+    CHECK(!log.badFirst && seen == wantN && !memcmp(log.ids.bytes, out, wantN * sizeof(uint32_t)) && log.tokenCalls >= 1 && log.tokenCalls <= 1 + st.rounds,
+          "%s: handler bursts (%u calls, %zu tokens, first-call-bad %d) do not equal the %llu generated ids over %llu rounds", tag, log.tokenCalls, seen, log.badFirst, wantN, st.rounds);
+    /* the target holds exactly the committed inputs: prompt + generated except the final pending token */
+    CHECK([t committedMatches:truth.seq count:count + (uint32_t)wantN - 1], "%s: target committed inputs differ from prompt + output - pending", tag);
+    if (s.expectCached >= 0) CHECK(turn.cached == (uint32_t)s.expectCached, "%s: cachedPromptTokens %u, expected %d", tag, turn.cached, s.expectCached);
+    if (!turn.cached) CHECK(resetDelta == 1 && turn.appendDelta == count, "%s: cold start did %u resets and prefilled %llu of %u tokens", tag, resetDelta, turn.appendDelta, count);
+    else CHECK(turn.cached < count && resetDelta == 0 && turn.appendDelta == count - turn.cached,
+               "%s: warm start (cached %u of %u) did %u resets and prefilled %llu tokens", tag, turn.cached, count, resetDelta, turn.appendDelta);
+    CHECK(d.contextLength >= count && d.contextLength + 1 <= count + st.n_tokens, "%s: drafter context length %u outside [%u, %llu]", tag, d.contextLength, count, count + st.n_tokens - 1);
+    BOOL rows = YES;
+    for (uint32_t p = d.contextStart; p < d.contextLength; ++p) rows &= [d rowHash:p] == truth.hash[p];
+    CHECK(rows, "%s: drafter context rows differ from the committed sequence", tag);
+    free(truth.seq); free(truth.hash);
+    return turn;
+}
+
+/* generate without an oracle expectation (refusals and injected faults); the chain is only for the drafter */
+static BOOL raw_generate(Q4DFlash2Runner *r, FakeDraft *d, const uint32_t *prompt, uint32_t count, uint32_t k, uint32_t max_new, NSError **err) {
+    Truth truth = make_truth(prompt, count, max_new + 16); [d setTruth:truth];
+    uint32_t scratch[64]; Q4SpecOptions o = {.k = k, .max_new = max_new}; Q4DFlash2Stats st;
+    const BOOL ok = [r generate:prompt count:count options:o output:scratch stats:&st error:err];
+    [d setTruth:(Truth){0}]; free(truth.seq); free(truth.hash);
+    return ok;
+}
+
+static void test_session_checkpoint(void) {
+    uint32_t prompt[256], out[64];
+    fill_prompt(prompt, 49, 312);
+    FakeTarget *t = [FakeTarget new]; t.prefillTileLimit = 7;
+    FakeDraft *d = new_draft(M_FLAKY, (Truth){0});
+    Q4DFlash2Runner *r = make_session(t, d, 256);
+    r.sessionPrefixTokens = 23;  /* crosses a tile and ends inside the next */
+    BurstLog *seed = [BurstLog new];
+    run_turn(r, t, d, prompt, 49, (TurnSpec){4, 9, -1, 0}, seed, out, "seed shared prefix");
+    CHECK(seed.polls == 7, "checkpoint changed the prefill tiling: %u chunks", seed.polls);
+    uint32_t count = grow(prompt, 49, out, 9, 3, 101);
+    run_turn(r, t, d, prompt, count, (TurnSpec){4, 6, -1, 57}, nil, out, "prefer full extension");
+    ++prompt[23];
+    run_turn(r, t, d, prompt, 39, (TurnSpec){4, 6, -1, 23}, nil, out, "branch after prefix");
+    count = grow(prompt, 39, out, 6, 2, 102);
+    run_turn(r, t, d, prompt, count, (TurnSpec){4, 3, -1, 44}, nil, out, "extend new branch");
+    ++prompt[23];
+    run_turn(r, t, d, prompt, 24, (TurnSpec){4, 1, -1, 23}, nil, out, "rewind to single input");
+    ++prompt[22];
+    run_turn(r, t, d, prompt, 39, (TurnSpec){4, 4, -1, 0}, nil, out, "edited system");
+    BurstLog *cancel = [BurstLog new]; cancel.cancelAtToken = 1;
+    run_turn(r, t, d, prompt, 35, (TurnSpec){4, 4, -1, 23}, cancel, out, "cancel restored branch");
+    run_turn(r, t, d, prompt, 35, (TurnSpec){4, 4, -1, 0}, nil, out, "discard cancelled checkpoint");
+    run_turn(r, t, d, prompt, 23, (TurnSpec){4, 4, -1, 0}, nil, out, "no suffix to prefill");
+    r.sessionPrefixTokens = 15;
+    run_turn(r, t, d, prompt, 30, (TurnSpec){4, 2, -1, 0}, nil, out, "new checkpoint boundary");
+    r.sessionPrefixTokens = 0;
+    run_turn(r, t, d, prompt, 28, (TurnSpec){4, 2, -1, 0}, nil, out, "disable checkpoint");
+
+    /* The draft ring wraps inside the second tile. Saving the draft must
+     * not split the target append or lose any of the suffix's taps. */
+    [r invalidateSession];
+    t.prefillTileLimit = 32;
+    r.sessionPrefixTokens = 39;
+    BurstLog *wrapped = [BurstLog new];
+    run_turn(r, t, d, prompt, 49, (TurnSpec){4, 9, -1, 0}, wrapped, out, "capture after draft wrap");
+    CHECK(wrapped.polls == 2, "split target at wrapped draft boundary");
+    ++prompt[39];
+    run_turn(r, t, d, prompt, 45, (TurnSpec){4, 9, -1, 39}, nil, out, "restore after draft wrap");
+}
+
+/* previous prompt + generated ids + suffix, with and without a suffix, over three turns, against a fresh runner */
+static void test_session_multiturn(void) {
+    static const Mode modes[] = {M_PERFECT, M_FLAKY, M_TAIL, M_NEVER};
+    static const uint32_t ks[] = {1, 3, 7}, suffixes[] = {0, 1, 5, 33}, newTokens[3] = {9, 12, 7};
+    int run = 0;
+    for (size_t mi = 0; mi < sizeof modes / sizeof *modes; ++mi)
+        for (size_t ki = 0; ki < sizeof ks / sizeof *ks; ++ki)
+            for (size_t si = 0; si < sizeof suffixes / sizeof *suffixes; ++si, ++run) {
+                uint32_t prompt[256], out[3][64], freshOut[64], count = 37; fill_prompt(prompt, count, 41);
+                FakeTarget *t = [FakeTarget new]; t.prefillTileLimit = run % 2 ? TILE : 8;
+                FakeDraft *d = new_draft(modes[mi], (Truth){0});
+                Q4DFlash2Runner *r = make_session(t, d, 256);
+                uint32_t expectCached = 0;
+                for (int turn = 0; turn < 3; ++turn) {
+                    char tag[128]; snprintf(tag, sizeof tag, "multiturn mode=%s k=%u suffix=%u turn=%d", mode_name(modes[mi]), ks[ki], suffixes[si], turn);
+                    const TurnSpec spec = {.k = ks[ki], .max_new = newTokens[turn], .eosIndex = -1, .expectCached = (int)expectCached};
+                    const Turn tr = run_turn(r, t, d, prompt, count, spec, nil, out[turn], tag);
+                    if (!tr.ok) break;
+                    if (turn) {   /* the same prompt on a never-used runner */
+                        FakeTarget *ft = [FakeTarget new]; ft.prefillTileLimit = t.prefillTileLimit;
+                        FakeDraft *fd = new_draft(modes[mi], (Truth){0});
+                        Q4DFlash2Runner *fr = make_runner(ft, fd);
+                        const TurnSpec fresh = {.k = ks[ki], .max_new = newTokens[turn], .eosIndex = -1, .expectCached = 0};
+                        const Turn f = run_turn(fr, ft, fd, prompt, count, fresh, nil, freshOut, tag);
+                        CHECK(f.ok && f.n == tr.n && !memcmp(freshOut, out[turn], tr.n * sizeof(uint32_t)), "%s: reused output differs from a fresh run", tag);
+                        CHECK(tr.appendDelta + expectCached == count && f.appendDelta == count, "%s: reuse prefilled %llu, fresh %llu of %u", tag, tr.appendDelta, f.appendDelta, count);
+                    }
+                    expectCached = count + (uint32_t)tr.n - 1;
+                    count = grow(prompt, count, out[turn], (uint32_t)tr.n, suffixes[si], 100 + (uint64_t)turn);
+                }
+            }
+}
+
+/* A reusable state is the previous committed inputs; any earlier divergence, a shorter prompt, or an unrelated prompt is cold */
+typedef struct { int kind; uint32_t arg; } Variant;   /* 0: flip token arg, 1: truncate to arg tokens, 2: unrelated prompt */
+static void test_session_prefix_mismatch(void) {
+    enum { C1 = 37, N1 = 9, COMMITTED = C1 + N1 - 1 };
+    static const Variant vs[] = {
+        {0, 0}, {0, 1}, {0, 18}, {0, C1 - 1}, {0, C1}, {0, COMMITTED - 1},   /* inside the committed history: cold */
+        {0, COMMITTED},       /* the pending token was never fed: a different one still reuses everything committed */
+        {0, COMMITTED + 1},   /* first suffix token */
+        {1, COMMITTED + 1},   /* previous prompt + output, nothing else: the pending token is the lone suffix */
+        {1, COMMITTED},       /* equals the committed state: nothing left to prefill, so not a strict extension */
+        {1, COMMITTED - 1}, {1, C1}, {1, 1},   /* shorter than the committed state */
+        {2, 0},
+    };
+    static const Mode modes[] = {M_PERFECT, M_FLAKY};
+    static const uint32_t ks[] = {3, 7};
+    for (size_t mi = 0; mi < 2; ++mi)
+        for (size_t ki = 0; ki < 2; ++ki)
+            for (size_t vi = 0; vi < sizeof vs / sizeof *vs; ++vi) {
+                const Variant v = vs[vi];
+                char tag[128]; snprintf(tag, sizeof tag, "mismatch mode=%s k=%u kind=%d arg=%u", mode_name(modes[mi]), ks[ki], v.kind, v.arg);
+                uint32_t p1[128], p2[128], out1[64], out2[64], out3[64];
+                FakeTarget *t = [FakeTarget new]; t.prefillTileLimit = 8;
+                FakeDraft *d = new_draft(modes[mi], (Truth){0});
+                Q4DFlash2Runner *r = make_session(t, d, 256);
+                fill_prompt(p1, C1, 44);
+                const Turn t1 = run_turn(r, t, d, p1, C1, (TurnSpec){ks[ki], N1, -1, 0}, nil, out1, tag);
+                if (!t1.ok) continue;
+                CHECK(t1.n == N1, "%s: turn 1 produced %llu tokens", tag, t1.n);
+                memcpy(p2, p1, C1 * sizeof *p1); memcpy(p2 + C1, out1, N1 * sizeof *out1);
+                uint32_t c2 = C1 + N1; int expect = 0;
+                if (v.kind == 0) {
+                    c2 = grow(p2, c2, NULL, 0, 4, 91);
+                    p2[v.arg] = (p2[v.arg] + 1) % V;
+                    expect = v.arg >= COMMITTED ? COMMITTED : 0;
+                } else if (v.kind == 1) {
+                    c2 = v.arg; expect = v.arg > COMMITTED ? COMMITTED : 0;
+                } else { c2 = 60; fill_prompt(p2, c2, 55); }
+                const Turn t2 = run_turn(r, t, d, p2, c2, (TurnSpec){ks[ki], 8, -1, expect}, nil, out2, tag);
+                if (!t2.ok) continue;
+                /* the cold reset re-seeds the session: the next extension is warm again */
+                const uint32_t committed2 = c2 + (uint32_t)t2.n - 1;
+                c2 = grow(p2, c2, out2, (uint32_t)t2.n, 2, 93);
+                run_turn(r, t, d, p2, c2, (TurnSpec){ks[ki], 6, -1, (int)committed2}, nil, out3, tag);
+            }
+}
+
+/* EOS ends a turn with the stop token pending: reuse still covers exactly prompt + output - stop token */
+static void test_session_eos(void) {
+    static const Mode modes[] = {M_PERFECT, M_FLAKY, M_NEVER};
+    static const uint32_t ks[] = {1, 4, 7};
+    static const int eosIdx[] = {0, 1, 3, 7};
+    for (size_t mi = 0; mi < 3; ++mi)
+        for (size_t ki = 0; ki < 3; ++ki)
+            for (size_t ei = 0; ei < 4; ++ei) {
+                char tag[128]; snprintf(tag, sizeof tag, "eos mode=%s k=%u eosIndex=%d", mode_name(modes[mi]), ks[ki], eosIdx[ei]);
+                uint32_t prompt[160], out1[64], out2[64], out3[64], count = 29; fill_prompt(prompt, count, 71 + (uint64_t)ei);
+                FakeTarget *t = [FakeTarget new]; t.prefillTileLimit = ei % 2 ? 8 : TILE;
+                FakeDraft *d = new_draft(modes[mi], (Truth){0});
+                Q4DFlash2Runner *r = make_session(t, d, 256);
+                const Turn t1 = run_turn(r, t, d, prompt, count, (TurnSpec){ks[ki], 9, eosIdx[ei], 0}, nil, out1, tag);
+                if (!t1.ok) continue;
+                int expect = (int)(count + t1.n - 1);
+                count = grow(prompt, count, out1, (uint32_t)t1.n, 3, 72);   /* EOS stays in the history */
+                const Turn t2 = run_turn(r, t, d, prompt, count, (TurnSpec){ks[ki], 10, 2, expect}, nil, out2, tag);
+                if (!t2.ok) continue;
+                expect = (int)(count + t2.n - 1);
+                count = grow(prompt, count, out2, (uint32_t)t2.n, 0, 73);
+                run_turn(r, t, d, prompt, count, (TurnSpec){ks[ki], 6, -1, expect}, nil, out3, tag);
+            }
+}
+
+/* max_new=1: the lone token is pending, so only the prompt is committed */
+static void test_session_max_new_one(void) {
+    static const Mode modes[] = {M_PERFECT, M_NEVER, M_FLAKY};
+    static const uint32_t ks[] = {1, 4}, suffixes[] = {0, 2}, newTokens[6] = {1, 1, 1, 9, 1, 1};
+    for (size_t mi = 0; mi < 3; ++mi)
+        for (size_t ki = 0; ki < 2; ++ki)
+            for (size_t si = 0; si < 2; ++si) {
+                uint32_t prompt[200], out[64], count = 31; fill_prompt(prompt, count, 61);
+                FakeTarget *t = [FakeTarget new]; t.prefillTileLimit = 8;
+                FakeDraft *d = new_draft(modes[mi], (Truth){0});
+                Q4DFlash2Runner *r = make_session(t, d, 256);
+                int expect = 0;
+                for (int turn = 0; turn < 6; ++turn) {
+                    char tag[128]; snprintf(tag, sizeof tag, "max_new=1 mode=%s k=%u suffix=%u turn=%d", mode_name(modes[mi]), ks[ki], suffixes[si], turn);
+                    const Turn tr = run_turn(r, t, d, prompt, count, (TurnSpec){ks[ki], newTokens[turn], -1, expect}, nil, out, tag);
+                    if (!tr.ok) break;
+                    CHECK(tr.n == newTokens[turn], "%s: produced %llu tokens", tag, tr.n);
+                    if (newTokens[turn] == 1) CHECK(!tr.verifyDelta, "%s: a one-token turn ran %u verify passes", tag, tr.verifyDelta);
+                    expect = (int)(count + tr.n - 1);
+                    count = grow(prompt, count, out, (uint32_t)tr.n, suffixes[si], 62 + (uint64_t)turn);
+                }
+            }
+}
+
+/* tokenHandler bursts concatenate to the generated ids: cold, warm, EOS, tiny and long turns */
+static void test_burst_handler(void) {
+    static const Mode modes[] = {M_PERFECT, M_FLAKY, M_TAIL, M_NEVER};
+    static const uint32_t ks[] = {1, 2, 4, 7}, news[] = {1, 2, 3, 9, 40}, caps[] = {0, 256};
+    static const int eosIdx[] = {-1, 0, 2};
+    int run = 0;
+    for (size_t mi = 0; mi < 4; ++mi)
+        for (size_t ki = 0; ki < 4; ++ki)
+            for (size_t ni = 0; ni < 5; ++ni)
+                for (size_t ei = 0; ei < 3; ++ei)
+                    for (size_t ci = 0; ci < 2; ++ci, ++run) {
+                        char tag[128]; snprintf(tag, sizeof tag, "bursts mode=%s k=%u max_new=%u eosIndex=%d cap=%u", mode_name(modes[mi]), ks[ki], news[ni], eosIdx[ei], caps[ci]);
+                        uint32_t prompt[160], out[64], out2[64], count = 41; fill_prompt(prompt, count, 81 + (uint64_t)run % 5);
+                        FakeTarget *t = [FakeTarget new]; t.prefillTileLimit = run % 2 ? TILE : 8;
+                        FakeDraft *d = new_draft(modes[mi], (Truth){0});
+                        Q4DFlash2Runner *r = make_session(t, d, caps[ci]);
+                        BurstLog *log = [BurstLog new];
+                        const Turn t1 = run_turn(r, t, d, prompt, count, (TurnSpec){ks[ki], news[ni], eosIdx[ei], 0}, log, out, tag);
+                        if (!t1.ok) continue;
+                        if (news[ni] == 1) CHECK(log.tokenCalls == 1 && t1.n == 1, "%s: one token took %u handler calls", tag, log.tokenCalls);
+                        if (modes[mi] == M_PERFECT && ks[ki] >= 3 && news[ni] >= 9 && eosIdx[ei] < 0)
+                            CHECK(log.maxBurst > 1, "%s: a perfect draft still streamed single tokens", tag);
+                        const int expect = caps[ci] ? (int)(count + t1.n - 1) : 0;
+                        count = grow(prompt, count, out, (uint32_t)t1.n, 3, 82);
+                        run_turn(r, t, d, prompt, count, (TurnSpec){ks[ki], news[ni], -1, expect}, nil, out2, tag);
+                    }
+}
+
+/* A NO from the handler stops the turn; the retry must not trust whatever the cancelled turn left behind */
+static void test_session_cancellation(void) {
+    enum { N = 70 };
+    static const Mode modes[] = {M_PERFECT, M_FLAKY};
+    static const uint32_t ks[] = {1, 4};
+    for (size_t mi = 0; mi < 2; ++mi)
+        for (size_t ki = 0; ki < 2; ++ki)
+            for (int scen = 0; scen < 3; ++scen)       /* cancel after the first token, after the second handler call, during prefill */
+                for (int retry = 0; retry < 2; ++retry) {   /* the same prompt again, an extension by what the handler saw */
+                    char tag[128]; snprintf(tag, sizeof tag, "cancel mode=%s k=%u scenario=%d retry=%d", mode_name(modes[mi]), ks[ki], scen, retry);
+                    uint32_t prompt[160], out[64], out2[64]; fill_prompt(prompt, N, 91 + (uint64_t)scen);
+                    FakeTarget *t = [FakeTarget new]; t.prefillTileLimit = 8;
+                    FakeDraft *d = new_draft(modes[mi], (Truth){0});
+                    Q4DFlash2Runner *r = make_session(t, d, 256);
+                    BurstLog *log = [BurstLog new];
+                    if (scen == 0) log.cancelAtToken = 1; else if (scen == 1) log.cancelAtToken = 2; else log.cancelOnPoll = YES;
+                    const Turn c = run_turn(r, t, d, prompt, N, (TurnSpec){ks[ki], 20, -1, -1}, log, out, tag);
+                    CHECK(log.tokenCalls == (scen == 0 ? 1u : scen == 1 ? 2u : 0u), "%s: handler got %u token calls after saying NO", tag, log.tokenCalls);
+                    if (scen == 0) CHECK(!c.verifyDelta && log.ids.length == sizeof(uint32_t), "%s: ran %u verify passes after the first token was refused", tag, c.verifyDelta);
+                    if (scen == 2) CHECK(log.polls >= 1 && c.appendDelta < N && !log.ids.length, "%s: prefill cancel polled %u times, prefilled %llu of %u", tag, log.polls, c.appendDelta, N);
+                    uint32_t count = N; int expect = 0;
+                    if (retry) {
+                        const uint32_t seen = (uint32_t)(log.ids.length / sizeof(uint32_t));
+                        memcpy(out2, log.ids.bytes, seen * sizeof(uint32_t));
+                        count = grow(prompt, N, out2, seen, 3, 94);   /* cancelling invalidates: even an extension is cold */
+                    }
+                    const Turn again = run_turn(r, t, d, prompt, count, (TurnSpec){ks[ki], 12, -1, expect}, nil, out2, tag);
+                    CHECK(again.ok, "%s: retry after cancellation failed", tag);
+                }
+}
+
+/* invalidateSession forces the next turn cold, repeatedly and when there is nothing to drop */
+static void test_session_invalidate(void) {
+    static const Mode modes[] = {M_PERFECT, M_FLAKY};
+    for (size_t mi = 0; mi < 2; ++mi) {
+        char tag[96]; snprintf(tag, sizeof tag, "invalidate mode=%s", mode_name(modes[mi]));
+        uint32_t prompt[200], out[64], count = 35; fill_prompt(prompt, count, 21);
+        FakeTarget *t = [FakeTarget new]; t.prefillTileLimit = 8;
+        FakeDraft *d = new_draft(modes[mi], (Truth){0});
+        Q4DFlash2Runner *r = make_session(t, d, 256);
+        [r invalidateSession];   /* nothing to drop yet */
+        static const int invalidateBefore[] = {0, 0, 1, 0, 2, 0};   /* number of invalidateSession calls before each turn */
+        int expect = 0; BOOL warmSeen = NO;
+        for (size_t turn = 0; turn < sizeof invalidateBefore / sizeof *invalidateBefore; ++turn) {
+            for (int i = 0; i < invalidateBefore[turn]; ++i) [r invalidateSession];
+            if (invalidateBefore[turn]) expect = 0;
+            const Turn tr = run_turn(r, t, d, prompt, count, (TurnSpec){3, 8, -1, expect}, nil, out, tag);
+            if (!tr.ok) break;
+            warmSeen |= tr.cached > 0;
+            expect = (int)(count + tr.n - 1);
+            count = grow(prompt, count, out, (uint32_t)tr.n, 2, 22 + turn);
+        }
+        CHECK(warmSeen, "%s: no turn ever reused the session", tag);
+    }
+}
+
+/* count + max_new beyond sessionCapacity is refused; the reservation is the capacity itself */
+static void test_session_capacity(void) {
+    enum { CAP = 64 };
+    static const Mode modes[] = {M_PERFECT, M_FLAKY};
+    for (size_t mi = 0; mi < 2; ++mi) {
+        char tag[96]; snprintf(tag, sizeof tag, "capacity mode=%s", mode_name(modes[mi]));
+        uint32_t prompt[160], out[64], count = 40; fill_prompt(prompt, count, 31);
+        NSError *err = nil;
+        FakeTarget *t = [FakeTarget new]; t.prefillTileLimit = 8;
+        FakeDraft *d = new_draft(modes[mi], (Truth){0});
+        Q4DFlash2Runner *r = make_session(t, d, CAP);
+        /* exactly count + max_new == capacity fits, and reset reserved the whole capacity */
+        const Turn exact = run_turn(r, t, d, prompt, count, (TurnSpec){3, CAP - 40, -1, 0}, nil, out, tag);
+        CHECK(exact.ok && t.lastResetCapacity == CAP, "%s: reset reserved %u positions instead of %u", tag, t.lastResetCapacity, (unsigned)CAP);
+        CHECK(!raw_generate(r, d, prompt, count, 3, CAP - 40 + 1, &err) && err.localizedDescription.length, "%s: prompt 40 + 25 new beyond capacity accepted", tag);
+        const Turn after = run_turn(r, t, d, prompt, count, (TurnSpec){3, CAP - 40, -1, -1}, nil, out, tag);
+        CHECK(after.ok, "%s: a fitting request after a refusal failed", tag);
+        /* growing history: the bound applies to the whole prompt, not to the suffix */
+        count = 30; fill_prompt(prompt, count, 32);
+        const Turn a = run_turn(r, t, d, prompt, count, (TurnSpec){3, 10, -1, -1}, nil, out, tag);
+        if (!a.ok) continue;
+        int expect = (int)(count + a.n - 1);
+        count = grow(prompt, count, out, (uint32_t)a.n, 10, 33);   /* 50 */
+        const Turn b = run_turn(r, t, d, prompt, count, (TurnSpec){3, CAP - count, -1, expect}, nil, out, tag);
+        CHECK(b.ok && b.cached == (uint32_t)expect, "%s: second turn of the session reused %u, expected %d", tag, b.cached, expect);
+        if (!b.ok) continue;
+        err = nil;
+        CHECK(!raw_generate(r, d, prompt, count, 3, CAP - count + 1, &err) && err.localizedDescription.length, "%s: warm turn exceeding capacity by one accepted", tag);
+        const uint32_t c3 = grow(prompt, count, out, (uint32_t)b.n, 1, 34);
+        err = nil;
+        CHECK(!raw_generate(r, d, prompt, c3, 3, 1, &err) && err.localizedDescription.length, "%s: a prompt of %u + 1 new accepted under capacity %u", tag, c3, (unsigned)CAP);
+        const Turn retry = run_turn(r, t, d, prompt, count, (TurnSpec){3, CAP - count, -1, 0}, nil, out, tag);   /* a refusal invalidates the session */
+        CHECK(retry.ok, "%s: fitting retry after capacity refusals failed", tag);
+    }
+}
+
+/* default sessionCapacity 0 never persists, and switching it never revives a non-persistent state */
+static void test_session_defaults(void) {
+    FakeTarget *t = [FakeTarget new]; t.prefillTileLimit = 8;
+    FakeDraft *d = new_draft(M_FLAKY, (Truth){0});
+    Q4DFlash2Runner *r = make_runner(t, d);
+    CHECK(r.sessionCapacity == 0 && r.cachedPromptTokens == 0 && r.tokenHandler == nil, "fresh runner: capacity %u cached %u", r.sessionCapacity, r.cachedPromptTokens);
+    uint32_t prompt[200], out[64], count = 33; fill_prompt(prompt, count, 11);
+    static const uint32_t caps[] = {0, 0, 0, 128, 128, 0, 0};
+    static const BOOL warm[] = {NO, NO, NO, NO, YES, NO, NO};   /* only the second turn under a nonzero capacity may reuse */
+    uint32_t committed = 0;
+    for (size_t turn = 0; turn < sizeof caps / sizeof *caps; ++turn) {
+        char tag[96]; snprintf(tag, sizeof tag, "defaults turn=%zu cap=%u", turn, caps[turn]);
+        r.sessionCapacity = caps[turn];
+        const uint32_t resets0 = d.resets;
+        const Turn tr = run_turn(r, t, d, prompt, count, (TurnSpec){3, 7, -1, warm[turn] ? (int)committed : 0}, nil, out, tag);
+        if (!tr.ok) break;
+        if (!warm[turn]) CHECK(d.resets == resets0 + 1, "%s: cold turn reset the drafter %u times", tag, d.resets - resets0);
+        committed = count + (uint32_t)tr.n - 1;
+        count = grow(prompt, count, out, (uint32_t)tr.n, 2, 12 + turn);
+    }
+}
+
+/* a turn that failed inside the target or drafter leaves no reusable session */
+static void test_session_after_fault(void) {
+    static const struct { const char *name; int fv, fr, fa; } cases[] = {{"verify#0", 0, -1, -1}, {"resolve#0", -1, 0, -1}, {"prefill append#1", -1, -1, 1}};
+    for (size_t ci = 0; ci < sizeof cases / sizeof *cases; ++ci) {
+        char tag[96]; snprintf(tag, sizeof tag, "fault %s", cases[ci].name);
+        uint32_t prompt[96], out[64], count = 40; fill_prompt(prompt, count, 51);
+        FakeTarget *t = [FakeTarget new]; t.prefillTileLimit = 8;
+        FakeDraft *d = new_draft(M_FLAKY, (Truth){0});
+        Q4DFlash2Runner *r = make_session(t, d, 256);
+        t.failVerifyAt = cases[ci].fv; t.failResolveAt = cases[ci].fr; t.failAppendAt = cases[ci].fa;
+        NSError *err = nil;
+        CHECK(!raw_generate(r, d, prompt, count, 3, 12, &err) && err.localizedDescription.length, "%s: fault not surfaced", tag);
+        t.failVerifyAt = t.failResolveAt = t.failAppendAt = -1; t.verifyCalls = t.resolveCalls = t.appendCalls = 0; d.appendCalls = d.proposes = 0;
+        count = grow(prompt, count, NULL, 0, 6, 52);   /* extends the failed turn's prompt: still must not be reused */
+        const Turn tr = run_turn(r, t, d, prompt, count, (TurnSpec){3, 10, -1, 0}, nil, out, tag);
+        CHECK(tr.ok, "%s: clean turn after the fault failed", tag);
+        if (!tr.ok) continue;
+        const int expect = (int)(count + tr.n - 1);
+        count = grow(prompt, count, out, (uint32_t)tr.n, 2, 53);
+        run_turn(r, t, d, prompt, count, (TurnSpec){3, 8, -1, expect}, nil, out, tag);
+    }
+}
+
+static void test_rollback_reserve(void) {
+    const state_model model = {.layers=40, .fullAttentionLayers=10, .linearKeyHeads=16,
+        .linearValueHeads=32, .linearKeyDim=128, .linearValueDim=128, .convKernel=4};
+    const uint64_t arena = 65863680; /* 30 FP32 recurrent matrices and convolution windows */
+    q4_decoder_options options = {.expertMode=Q4DecoderExpertSplitExact, .forceExactSplit=YES};
+    for (int heavy = 0; heavy <= 1; ++heavy) {
+        options.heavyExact = heavy;
+        for (int spec = 0; spec <= 1; ++spec) {
+            state_estimate e = {0};
+            state_add_deltanet(&e, model, state_needs_rollback(&options, spec));
+            CHECK(e.bufferBytes == arena * (heavy || spec ? 2 : 1),
+                  "incorrect DeltaNet reserve for heavy=%d spec=%d", heavy, spec);
+        }
+    }
+    options.heavyExact = NO;
+    options.commitOnlyLo2 = YES;
+    CHECK(!state_needs_rollback(&options, YES), "causal append charged verification state");
+    options.commitOnlyLo2 = NO;
+    options.forceExactSplit = NO;
+    CHECK(state_needs_rollback(&options, NO), "guarded append omitted recovery state");
+}
+
 int main(void) { @autoreleasepool {
+    test_rollback_reserve();
     static const uint32_t counts[] = {1, 2, 31, 32, 33, 35, 46, 64, 70}, news[] = {1, 2, 3, 9, 40};
     int cases = 0;
     for (int pass = 0; pass < 2; ++pass) {
@@ -572,6 +1073,20 @@ int main(void) { @autoreleasepool {
     test_fusion_switch();
     test_adaptive_fusion_equivalence();
     test_adaptive_split_demand();
+    for (int pass = 0; pass < 2; ++pass) {
+        gFused = pass;
+        test_session_multiturn();
+        test_session_checkpoint();
+        test_session_prefix_mismatch();
+        test_session_eos();
+        test_session_max_new_one();
+        test_burst_handler();
+        test_session_cancellation();
+        test_session_invalidate();
+        test_session_capacity();
+        test_session_defaults();
+        test_session_after_fault();
+    }
     printf("dflash2_decode runner: %d cases, %d checks, %d failures\n", cases, g_checks, g_fail);
     return g_fail ? 1 : 0;
 } }

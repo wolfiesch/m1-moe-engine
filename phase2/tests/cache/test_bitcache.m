@@ -3,6 +3,7 @@
 #endif
 
 #import "../../../src/cache/bitcache.h"
+#import "../../../src/cache/pressure.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -262,10 +263,11 @@ static void failure_test(const char *base_dir, const char *split_dir, id<MTLDevi
 
 static const q4_bitcache_key e = {0, 48}, f = {1, 48};
 
-/* Whole-expert cache of exactly `slots` paired slots. */
-static q4_bitcache *make_whole(const char *base, const char *split, id<MTLDevice> dev, unsigned slots,
-                               bool per_layer, bool adapt) {
+/* Whole-expert cache of exactly `slots` paired slots and `records` command records. */
+static q4_bitcache *make_whole_records(const char *base, const char *split, id<MTLDevice> dev, unsigned slots,
+                                       unsigned records, bool per_layer, bool adapt) {
     q4_bitcache_options o = options(0);
+    o.commands = records;
     o.slab.mem_budget_bytes = slots * (low_stride + high_stride) + 512 * 1024;
     o.slab.pressure_adapt = adapt;
     o.whole_expert_lru = true;
@@ -274,6 +276,12 @@ static q4_bitcache *make_whole(const char *base, const char *split, id<MTLDevice
     assert(!q4_bitcache_open(base, split, dev, &o, &cache));
     assert(q4_bitcache_get_sizes(cache).low.slots == slots);
     return cache;
+}
+
+/* Whole-expert cache of exactly `slots` paired slots. */
+static q4_bitcache *make_whole(const char *base, const char *split, id<MTLDevice> dev, unsigned slots,
+                               bool per_layer, bool adapt) {
+    return make_whole_records(base, split, dev, slots, options(0).commands, per_layer, adapt);
 }
 
 /* One exact request; returns the reads it queued. */
@@ -397,6 +405,50 @@ static q4_bitcache_command *ahead_reserving(q4_bitcache *cache, const q4_bitcach
 
 static q4_bitcache_command *ahead(q4_bitcache *cache, const q4_bitcache_key *keys, size_t count, uint64_t queued) {
     return ahead_reserving(cache, keys, count, queued, 0);
+}
+
+/* Exercise the same capacity boundary in both modes, including a warning
+ * between approval and publication. Never force growth past the OS guard. */
+static void growth_test(const char *base, const char *split, id<MTLDevice> dev) {
+    const q4_bitcache_key keys[] = {a, b, c, d, {0, 48}, {1, 48}};
+    for (unsigned bg = 0; bg < 2; ++bg) {
+        for (unsigned cancel = 0; cancel < 2; ++cancel) @autoreleasepool {
+            q4_bitcache *cache = make_whole(base, split, dev, 6, false, true);
+            q4_slab_resize_report rep;
+            assert(!q4_bitcache_resize(cache, 4, &rep));
+            const q4_pressure_config cfg = {.capacity_slots = 6, .startup_slots = 4, .floor_slots = 2,
+                .growth_tile = 1, .growth_slots = 6, .background_growth = bg,
+                .warn_fraction = 0.25, .regrow_step = 0.5, .regrow_interval_s = 60};
+            Q4PressureController *ctl = [[Q4PressureController alloc] initWithCache:cache config:cfg
+                script:cancel ? "#2:warn" : "#2:normal" error:NULL];
+            assert(ctl && ![ctl poll] && ctl.activeSlots == 4);
+            assert(demand(cache, keys, 4, NULL) == 4);
+            const BOOL refused = [[ctl report][@"totals"][@"resizes_refused"] boolValue];
+            if (cancel) assert(![ctl allowsReadAhead]);
+            const BOOL changed = [ctl poll];
+            NSArray *events = [ctl report][@"events"];
+            if (refused) {
+                assert([events[0][@"kind"] isEqual:@"growth_refused"]);
+                fprintf(stderr, "growth fixture: host reserve refused, background=%u cancel=%u\n", bg, cancel);
+            } else if (cancel) {
+                assert([events[0][@"kind"] isEqual:@"growth_cancelled"]);
+            } else {
+                assert(changed && ctl.activeSlots == 6);
+                assert([events[0][@"approval_tile"] unsignedIntValue] == 1 && [events[0][@"tile"] unsignedIntValue] == 2);
+                assert([events[0][@"background"] boolValue] == bg);
+                uint64_t hits;
+                assert(demand(cache, keys, 6, &hits) == 2 && hits == 4);
+            }
+            if (cancel) assert(changed && ctl.activeSlots == 3);
+            q4_slab_capacity_stats st;
+            q4_bitcache_capacity_stats(cache, &st);
+            assert(st.active_slots == ctl.activeSlots);
+            assert(!q4_bitcache_resize(cache, 2, &rep));
+            demand(cache, keys, 2, NULL);
+            assert(demand(cache, keys, 2, NULL) == 0);
+            assert(!q4_bitcache_destroy(cache));
+        }
+    }
 }
 
 static void read_ahead_test(const char *base, const char *split, id<MTLDevice> dev) {
@@ -524,6 +576,82 @@ static void ahead_capacity_test(const char *base, const char *split, id<MTLDevic
     assert(!q4_bitcache_begin(cache, &cmd));
     assert(q4_bitcache_enqueue_ahead(cmd, &b, 1, 0) == EAGAIN);     /* a and d are not cold */
     q4_bitcache_release(cmd);
+    assert(!q4_bitcache_destroy(cache));
+}
+
+static void assert_ahead_filled(q4_bitcache_command *cmd, uint64_t reads) {
+    const q4_bitcache_stats st = q4_bitcache_get_stats(cmd);
+    assert(st.queued == reads && st.reads_completed == reads && !st.read_failures && !st.reads_pending);
+}
+
+/* A read-ahead that is refused starts nothing; `backpressure` is the refusals this command has counted so far. */
+static void assert_ahead_refused(q4_bitcache_command *cmd, const q4_bitcache_key *keys, size_t count, size_t reserve,
+                                 uint64_t backpressure) {
+    assert(q4_bitcache_enqueue_ahead(cmd, keys, count, reserve) == EAGAIN);
+    const q4_bitcache_stats st = q4_bitcache_get_stats(cmd);
+    assert(!st.queued && !st.reads_pending && st.backpressure == backpressure);
+}
+
+/* Streaming prefill with a window of three layers: two read-aheads overlap, the nearer one is consumed and
+ * released, and a further read-ahead is refused or admitted against whatever is still pinned. Four slots (quota
+ * two per layer) and four command records, so a refusal is always about slots and never about records. */
+static void ahead_window_test(const char *base, const char *split, id<MTLDevice> dev) {
+    uint64_t hits;
+    q4_bitcache_command *cmd;
+    const q4_bitcache_key ac[] = {a, c}, bd[] = {b, d}, df[] = {d, f}, ae[] = {a, e};
+    q4_bitcache *cache = make_whole_records(base, split, dev, 4, 4, true, false);
+
+    /* Two overlapping read-aheads fill every slot, each exactly as read. */
+    q4_bitcache_command *nearer = ahead(cache, ac, 2, 2), *farther = ahead(cache, bd, 2, 2);
+    assert_ahead_filled(nearer, 2);
+    assert_ahead_filled(farther, 2);
+
+    /* Nothing is free, cold or idle: a third read-ahead is refused and takes no slot from either window. */
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert_ahead_refused(cmd, &e, 1, 0, 1);
+    q4_bitcache_release(cmd);
+
+    /* The nearer window is consumed by exact demand, which finds both fills without a read. Both read-aheads
+     * stay pinned across it. a is kept; c, whose only remaining pin is the read-ahead's, goes cold. */
+    assert(demand(cache, ac, 2, &hits) == 0 && hits == 2);
+    q4_bitcache_release_ahead(nearer, ac, (const bool[]){true, false}, 2);
+
+    /* Two idle slots (a hot, c cold) are not enough for one new read plus a reserve of two, and a refusal is
+     * all or nothing: the pin it took on resident a is given back, so the admitted retries below still count a
+     * as evictable. */
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert_ahead_refused(cmd, &e, 1, 2, 1);
+    assert_ahead_refused(cmd, ae, 2, 1, 2);
+    q4_bitcache_release(cmd);
+
+    /* With a reserve of one the same read-ahead fits, and takes the retired cold slot of c, not hot a. */
+    q4_bitcache_command *third = ahead_reserving(cache, &e, 1, 1, 1);
+    assert_ahead_filled(third, 1);
+
+    /* Hot a is now the only idle slot and no slot is cold, so another read-ahead is refused; a survives it. */
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert_ahead_refused(cmd, &c, 1, 0, 1);
+    q4_bitcache_release(cmd);
+    assert(demand(cache, &a, 1, &hits) == 0 && hits == 1);
+
+    /* An urgent demand batch takes a, the only slot not pinned. The read-aheads' earlier pins survive it, and
+     * their fills are served without reads. */
+    assert(demand(cache, &f, 1, NULL) == 1);
+    assert(demand(cache, bd, 2, &hits) == 0 && hits == 2);
+    assert(demand(cache, &e, 1, &hits) == 0 && hits == 1);
+
+    /* f is hot, so queueing after the urgent batch is still refused. Releasing the farther window with b not
+     * promoted retires b's slot: the same read-ahead is then admitted into it, and hot d and f stay. */
+    assert(!q4_bitcache_begin(cache, &cmd));
+    assert_ahead_refused(cmd, &c, 1, 0, 1);
+    q4_bitcache_release(cmd);
+    q4_bitcache_release_ahead(farther, bd, (const bool[]){false, true}, 2);
+    q4_bitcache_command *fourth = ahead(cache, &c, 1, 1);
+    assert_ahead_filled(fourth, 1);
+    assert(demand(cache, df, 2, &hits) == 0 && hits == 2);
+
+    q4_bitcache_release_ahead(third, &e, (const bool[]){true}, 1);
+    q4_bitcache_release_ahead(fourth, &c, (const bool[]){true}, 1);
     assert(!q4_bitcache_destroy(cache));
 }
 
@@ -681,8 +809,42 @@ static void v4_hybrid_test(const char *base_dir, const char *v4_dir, packfmt *ba
         assert(q4_bitcache_prefetch_whole(cache, &oob, 1, &oob, 1) == ENOENT);
 
         (void)q4_bitcache_reclaim(cache, false, NULL);
+        int preparing = q4_bitcache_prepare_growth(cache, s.low.slots, false);
+        assert(!preparing || preparing == EINPROGRESS);
+        q4_bitcache_cancel_growth(cache);
+        assert(q4_bitcache_active_slots_for_layer(cache, 0) == 1);
+        assert(q4_bitcache_active_slots_for_layer(cache, 1) == 1);
         assert(!q4_bitcache_resize(cache, s.low.slots, &rep));
         assert(rep.to_slots == s.low.slots);
+        assert(!q4_bitcache_destroy(cache));
+
+        /* Initially bind one slot per pool. Growing into the untouched tail
+         * must expose the second slot without changing the first one's key. */
+        o.slab.initial_budget_bytes = v3_lo + v1_lo + 2 * high_stride + 1024 * 1024;
+        assert(!q4_bitcache_open(base_dir, v4_dir, dev, &o, &cache));
+        q4_bitcache_capacity_stats(cache, &cs);
+        assert(cs.active_slots == 2 && cs.capacity_slots >= 4 && cs.pending_bytes == 0);
+        assert(cs.active_low_bytes == v3_lo + v1_lo && cs.active_high_bytes == 2 * high_stride);
+        assert(q4_bitcache_lo_buffer_for_layer(cache, 0).length == v3_lo);
+        assert(q4_bitcache_lo_buffer_for_layer(cache, 1).length == v1_lo);
+        assert(!q4_bitcache_begin(cache, &cmd));
+        assert(q4_bitcache_freeze_exact(cmd, two_head, 2) == E2BIG);
+        assert(!q4_bitcache_freeze_exact(cmd, one_each, 2));
+        q4_bitcache_release(cmd);
+        preparing = q4_bitcache_prepare_growth(cache, 4, false);
+        assert(!preparing || preparing == EINPROGRESS);
+        assert(!q4_bitcache_prepare_growth(cache, 4, true));
+        assert(!q4_bitcache_begin(cache, &cmd));
+        assert(q4_bitcache_freeze_exact(cmd, two_head, 2) == E2BIG);
+        assert(!q4_bitcache_freeze_exact(cmd, one_each, 2));
+        assert(!q4_bitcache_get_stats(cmd).pread_bytes);
+        assert(q4_bitcache_resize(cache, 4, &rep) == EBUSY);
+        q4_bitcache_release(cmd);
+        assert(!q4_bitcache_resize(cache, 4, &rep) && rep.from_slots == 2 && !rep.evicted);
+        assert(!q4_bitcache_begin(cache, &cmd));
+        assert(!q4_bitcache_freeze_exact(cmd, four, 4));
+        assert(q4_bitcache_get_stats(cmd).pread_bytes == v3_lo + v1_lo + 2 * high_stride);
+        q4_bitcache_release(cmd);
         assert(!q4_bitcache_destroy(cache));
     }
 }
@@ -699,6 +861,8 @@ int main(int argc, char **argv) {
         layer_lru_test(argv[1], argv[2], dev);   /* before the tests that damage the staged planes */
         read_ahead_test(argv[1], argv[2], dev);
         ahead_capacity_test(argv[1], argv[2], dev);
+        ahead_window_test(argv[1], argv[2], dev);
+        growth_test(argv[1], argv[2], dev);
         ahead_failure_test(argv[1], argv[2], dev);
         deferred_high_crc_test(argv[1], argv[2], dev);
         failure_test(argv[1], argv[2], dev);

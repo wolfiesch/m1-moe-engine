@@ -8,6 +8,29 @@ enum { Convolved = Q4DeltaNetAfterNorm + 1, Gates, ScratchCount };
 enum { ConvKernel, GateKernel, QKKernel, UpdateKernel, NormKernel, CaptureLogKernel, ReplayHistoryKernel, ReplayStateKernel,
        ConvWideKernel, UpdateStagedKernel, KernelCount };
 
+static NSString *const kernel_names[KernelCount] = {@"deltanet_conv", @"deltanet_gates", @"deltanet_qk_l2",
+    @"deltanet_update", @"deltanet_norm", @"deltanet_capture_prefix_log", @"deltanet_replay_history",
+    @"deltanet_replay_state", @"deltanet_conv_wide", @"deltanet_update_staged"};
+// The kernels that have a session-capture variant (function constant deltanet_capture = true).
+static const unsigned capture_kernels[] = {ConvKernel, ConvWideKernel, UpdateKernel, UpdateStagedKernel};
+
+// Every kernel is specialized on deltanet_capture; kernels that do not use it ignore the value.
+static id<MTLFunction> kernel_function(id<MTLLibrary> library, unsigned kernel, bool capture) {
+    MTLFunctionConstantValues *constants = [MTLFunctionConstantValues new];
+    [constants setConstantValue:&capture type:MTLDataTypeBool withName:@"deltanet_capture"];
+    return [library newFunctionWithName:kernel_names[kernel] constantValues:constants error:NULL];
+}
+
+static _Thread_local __unsafe_unretained id<MTLBuffer> capture_buffer;
+static _Thread_local NSUInteger capture_offset;
+static _Thread_local uint32_t capture_keep;
+
+void q4_deltanet_set_session_capture(id<MTLBuffer> buffer, NSUInteger offset, uint32_t keep) {
+    capture_buffer = buffer;
+    capture_offset = offset;
+    capture_keep = keep;
+}
+
 static void bad_shape(NSError **error) {
     if (error) *error = [NSError errorWithDomain:@"m1moe.deltanet" code:1
                                         userInfo:@{NSLocalizedDescriptionKey: @"Invalid DeltaNet dimensions for this Metal device"}];
@@ -60,10 +83,20 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
                                     Q4_DTYPE_F32, Q4_DTYPE_F32);
 }
 
+static BOOL weight_buffer(const q4_deltanet_weights *w, id<MTLBuffer> b) {
+    return b == w->qkv.buffer || b == w->z.buffer || b == w->beta.buffer || b == w->alpha.buffer || b == w->out.buffer ||
+           b == w->conv.buffer || b == w->a_log.buffer || b == w->dt_bias.buffer || b == w->norm.buffer;
+}
+
 @implementation Q4DeltaNet {
     id<MTLDevice> _device;
+    id<MTLLibrary> _library;
     id<MTLComputePipelineState> _projector, _batchProjector, _kernels[KernelCount];
     id<MTLComputePipelineState> _denseProjectors[2];
+    // Session-capture variants of capture_kernels, specialized on the first capturing encode; _captureLoaded is 1
+    // once they are ready and -1 if they cannot match the dispatch geometry of the ordinary kernels.
+    id<MTLComputePipelineState> _captureKernels[KernelCount];
+    int _captureLoaded;
     q4_deltanet_shape _shape;
     uint32_t _channels, _valueWidth;
     NSUInteger _recurrentBytes;
@@ -95,26 +128,44 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     _stateBytes = (r + h) * sizeof(float);
     _prefixLogRowBytes = (NSUInteger)(logElems * sizeof(float));
     _device = device;
+    _library = library;
     _projector = q4_affine_pipeline(device, library, error);
     if (!_projector) return nil;
     _batchProjector = q4_affine_batch_pipeline(device, library, error);
     if (!_batchProjector) return nil;
     _denseProjectors[0] = q4_affine_dense_mma_pipeline(device, library, 4);
     _denseProjectors[1] = q4_affine_dense_mma_pipeline(device, library, 8);
-    NSString *names[KernelCount] = {@"deltanet_conv", @"deltanet_gates", @"deltanet_qk_l2", @"deltanet_update",
-        @"deltanet_norm", @"deltanet_capture_prefix_log", @"deltanet_replay_history", @"deltanet_replay_state",
-        @"deltanet_conv_wide", @"deltanet_update_staged"};
     for (unsigned i = 0; i < KernelCount; ++i) {
-        id<MTLFunction> f = [library newFunctionWithName:names[i]];
+        id<MTLFunction> f = kernel_function(library, i, false);
         if (!f) {
             if (error) *error = [NSError errorWithDomain:@"m1moe.deltanet" code:2
-                                                userInfo:@{NSLocalizedDescriptionKey: [@"Missing Metal function " stringByAppendingString:names[i]]}];
+                                                userInfo:@{NSLocalizedDescriptionKey: [@"Missing Metal function " stringByAppendingString:kernel_names[i]]}];
             return nil;
         }
         _kernels[i] = [device newComputePipelineStateWithFunction:f error:error];
         if (!_kernels[i]) return nil;
     }
     return self;
+}
+
+/* A capturing encode binds the capture variant in place of each ordinary kernel and keeps the ordinary grid and
+ * threadgroup sizes, so each variant must have the same SIMD width and fit the ordinary threadgroups (at most 128
+ * threads: the wide convolution and the staged update; the others use one SIMD group). */
+- (BOOL)loadCaptureKernels {
+    @synchronized (self) {
+        if (_captureLoaded) return _captureLoaded > 0;
+        _captureLoaded = -1;
+        for (size_t n = 0; n < sizeof(capture_kernels) / sizeof(capture_kernels[0]); ++n) {
+            const unsigned i = capture_kernels[n];
+            id<MTLFunction> f = kernel_function(_library, i, true);
+            id<MTLComputePipelineState> p = f ? [_device newComputePipelineStateWithFunction:f error:NULL] : nil;
+            if (!p || p.threadExecutionWidth != _kernels[i].threadExecutionWidth ||
+                p.maxTotalThreadsPerThreadgroup < MIN(_kernels[i].maxTotalThreadsPerThreadgroup, (NSUInteger)128)) return NO;
+            _captureKernels[i] = p;
+        }
+        _captureLoaded = 1;
+        return YES;
+    }
 }
 
 - (NSUInteger)layoutForTokens:(q4_u32)tokens ranges:(q4_range *)ranges {
@@ -248,6 +299,19 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
             (tokens > 1 && tokens - 1 > (prefixLog.length - prefixOffset) / _prefixLogRowBytes)) return NO;
     } else if (prefixOffset) return NO;
     const BOOL capture = prefixLog && tokens > 1;
+    // Session capture armed on this thread: the state after the first `keep` tokens of this call, stored by the
+    // capture variants of the convolution and update kernels in the same dispatches.
+    id<MTLBuffer> checkpoint = capture_buffer;
+    const NSUInteger checkpointOffset = capture_offset;
+    const uint32_t checkpointKeep = capture_keep;
+    if (checkpoint) {
+        if (checkpoint.device != _device || !checkpointKeep || checkpointKeep > tokens || (checkpointOffset & 3) ||
+            !span(checkpoint, checkpointOffset, _stateBytes) || checkpoint == state || checkpoint == scratch ||
+            checkpoint == input || checkpoint == output || checkpoint == prefixLog || checkpoint == externalZ ||
+            weight_buffer(w, checkpoint) || ![self loadCaptureKernels]) return NO;
+    } else if (checkpointOffset || checkpointKeep) return NO;
+    // Width 1 has no history; the capture kernels won't dereference the history binding.
+    const NSUInteger checkpointHistory = checkpointOffset + (s.conv_width > 1 ? _recurrentBytes : 0);
 
     id<MTLComputePipelineState> const __strong *dense =
         tokens >= 4 && tokens <= 8 && q4_affine_dense_mma_enabled() ? _denseProjectors : NULL;
@@ -289,7 +353,7 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     }
 
     if (fused) {
-        id<MTLComputePipelineState> conv = _kernels[ConvWideKernel];
+        id<MTLComputePipelineState> conv = (checkpoint ? _captureKernels : _kernels)[ConvWideKernel];
         [e setComputePipelineState:conv];
         [e setBuffer:scratch offset:r[Q4DeltaNetQKV].offset atIndex:0];
         [e setBuffer:w->conv.buffer offset:w->conv.view.range.offset atIndex:1];
@@ -301,11 +365,15 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
         [e setBuffer:scratch offset:r[Gates].offset atIndex:6];
         [e setBytes:&s length:sizeof(s) atIndex:7];
         [e setBytes:&tokens length:sizeof(tokens) atIndex:8];
+        if (checkpoint) {
+            [e setBuffer:checkpoint offset:checkpointHistory atIndex:9];
+            [e setBytes:&checkpointKeep length:sizeof(checkpointKeep) atIndex:10];
+        }
         [e dispatchThreadgroups:MTLSizeMake(_channels / 128, (tokens + Q4_DELTANET_CONV_TOKENS - 1) / Q4_DELTANET_CONV_TOKENS, 1)
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         barrier(e);
     } else {
-        id<MTLComputePipelineState> conv = _kernels[ConvKernel];
+        id<MTLComputePipelineState> conv = (checkpoint ? _captureKernels : _kernels)[ConvKernel];
         [e setComputePipelineState:conv];
         [e setBuffer:scratch offset:r[Q4DeltaNetQKV].offset atIndex:0];
         [e setBuffer:w->conv.buffer offset:w->conv.view.range.offset atIndex:1];
@@ -314,6 +382,10 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
         [e setBuffer:scratch offset:r[Convolved].offset atIndex:3];
         [e setBytes:&s length:sizeof(s) atIndex:4];
         [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
+        if (checkpoint) {
+            [e setBuffer:checkpoint offset:checkpointHistory atIndex:6];
+            [e setBytes:&checkpointKeep length:sizeof(checkpointKeep) atIndex:7];
+        }
         grid(e, conv, _channels, 1);
 
         [e setComputePipelineState:_kernels[GateKernel]];
@@ -333,8 +405,13 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
         barrier(e);
     }
 
-    // The fused path also stages the shared q and k rows of the update in threadgroup memory (one threadgroup per head).
-    id<MTLComputePipelineState> update = _kernels[fused ? UpdateStagedKernel : UpdateKernel];
+    // The fused path also stages the shared q and k rows of the update in threadgroup memory (one threadgroup per head)
+    // and carries two columns per thread, so its grid is half as wide as the column count of the per-column kernels.
+    id<MTLComputePipelineState> staged = _kernels[UpdateStagedKernel];
+    const BOOL sharded = s.key_dim == 128 && s.value_dim % 4 == 0 && _kernels[UpdateKernel].threadExecutionWidth == 32;
+    const BOOL useStaged = fused && sharded && s.value_dim == 128 && staged.threadExecutionWidth == 32 &&
+                           staged.maxTotalThreadsPerThreadgroup >= Q4_DELTANET_UPDATE_THREADS;
+    id<MTLComputePipelineState> update = (checkpoint ? _captureKernels : _kernels)[useStaged ? UpdateStagedKernel : UpdateKernel];
     [e setComputePipelineState:update];
     [e setBuffer:scratch offset:r[Convolved].offset atIndex:0];
     [e setBuffer:scratch offset:r[Gates].offset atIndex:1];
@@ -342,9 +419,13 @@ static BOOL project(id<MTLComputeCommandEncoder> encoder, id<MTLComputePipelineS
     [e setBuffer:scratch offset:r[Q4DeltaNetBeforeNorm].offset atIndex:3];
     [e setBytes:&s length:sizeof(s) atIndex:4];
     [e setBytes:&tokens length:sizeof(tokens) atIndex:5];
-    const BOOL sharded = s.key_dim == 128 && s.value_dim % 4 == 0 && update.threadExecutionWidth == 32;
-    if (fused && sharded && update.maxTotalThreadsPerThreadgroup >= 256) {
-        [e dispatchThreads:MTLSizeMake((NSUInteger)s.value_dim * 8, s.value_heads, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    if (checkpoint) {
+        [e setBuffer:checkpoint offset:checkpointOffset atIndex:6];
+        [e setBytes:&checkpointKeep length:sizeof(checkpointKeep) atIndex:7];
+    }
+    if (useStaged) {
+        [e dispatchThreads:MTLSizeMake((NSUInteger)s.value_dim * 4, s.value_heads, 1)
+            threadsPerThreadgroup:MTLSizeMake(Q4_DELTANET_UPDATE_THREADS, 1, 1)];
     } else {
         grid(e, update, (NSUInteger)s.value_dim * (sharded ? 8 : 1), s.value_heads);
     }

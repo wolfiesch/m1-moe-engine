@@ -86,6 +86,25 @@ typedef NS_OPTIONS(uint32_t, Q4EdgeTailDispatches) {
 - (BOOL)beginDraftSpeculationOnCommand:(id<MTLCommandBuffer>)cb error:(NSError **)error;
 - (BOOL)rollbackDraftSpeculationOnCommand:(id<MTLCommandBuffer>)cb error:(NSError **)error;
 - (BOOL)resetSequence;
+/* Session prefix checkpoint of the committed Engram state: the token tail (host) and each PLE
+ * convolution history (sessionCheckpointBytes of device storage at the caller's buffer offset),
+ * captured inside a normal streaming tile. Restore requires no active tile or draft speculation and
+ * encodes blits on an unenqueued command (none when no history is live); the caller orders and
+ * completes it. Restore keeps the checkpoint and drops staged tiles; without PLE layers it always
+ * succeeds (the state is empty). A sequence reset discards it. */
+- (NSUInteger)sessionCheckpointBytes;
+- (BOOL)restoreSessionCheckpointOnCommand:(id<MTLCommandBuffer>)cb buffer:(id<MTLBuffer>)buffer
+                                   offset:(NSUInteger)offset error:(NSError **)error;
+- (void)discardSessionCheckpoint;
+/* Captures the checkpoint after the first `keep` tokens (1..tokenCount) of the active tile, inside it and
+ * with no prior setup. Call for EVERY configured PLE layer, right after its encodePLE on the same open
+ * encoder (it reads that layer's workspace before anything reuses it), all at one keep; `buffer`/`offset`
+ * are the base of the whole checkpoint region, as for restore. The first call discards any previous
+ * checkpoint; the new one is published only when this tile commits (finishChunk success, or keepingPrefix
+ * at least `keep`) with every layer captured since its latest encode. Not during draft speculation. */
+- (BOOL)captureSessionCheckpointForChunk:(Q4EdgeChunk *)chunk layer:(uint32_t)layer keep:(uint32_t)keep
+                                 encoder:(id<MTLComputeCommandEncoder>)encoder buffer:(id<MTLBuffer>)buffer
+                                  offset:(NSUInteger)offset error:(NSError **)error;
 /* The native token-embedding / LM-head matrices this object bound and validated at init
  * (group-64 Q4/Q8 [vocab,hidden], planes inside `buffer`). Read-only borrow of the resident
  * buffer, so a consumer shares the target's verified pack instead of reopening one. NO when an

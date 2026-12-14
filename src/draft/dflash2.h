@@ -154,6 +154,23 @@ NS_ASSUME_NONNULL_BEGIN
 /* Forget all context (new sequence). Clears a failed state. */
 - (BOOL)resetWithError:(NSError *_Nullable *_Nullable)error;
 
+/* Session prefix checkpoint for reusing a shared committed prefix after the target restores its own.
+ * sessionPrefixBytes: storage of one saved copy of both K/V rings (5 x 2 x 2048 x 256 FP32, 20 MiB),
+ * allocated by the first save and released by discard or reset; not counted in metalAllocatedBytes.
+ * saveSessionPrefix: copy the rings at contextLength or an interior boundary before wrap.
+ * Rewind to exactly that length survives ring wrap. Only needed when the session can append
+ * more than ringCapacity positions past the prefix. A new save replaces the old one.
+ * rewindSessionPrefix: contextStart <= length <= contextLength. The rings are reused in place when no
+ * slot a propose at `length` reads ([max(contextStart, length - 2047), length)) was overwritten;
+ * otherwise only length == the saved length succeeds, by copying the saved rings back. Rewinding below
+ * a saved length drops the save; length == contextStart empties the context as a reset does. Rejected
+ * (nothing changes) after a failure, without context, outside the range, or when the prefix was
+ * overwritten and not saved. */
+@property(nonatomic, readonly) NSUInteger sessionPrefixBytes;
+- (BOOL)saveSessionPrefix:(uint32_t)length error:(NSError *_Nullable *_Nullable)error;
+- (BOOL)rewindSessionPrefix:(uint32_t)length error:(NSError *_Nullable *_Nullable)error;
+- (void)discardSessionPrefix;
+
 /* Append committed target taps. Rejected (nothing changes) when: taps NULL, feature !=
  * Q4_DFLASH2_FEATURE_HC_MIXED_ATTN_READ, committed == NO, hiddenSize != 2048, layers[] !=
  * {20,24,28,32,36}, any read buffer missing/too small, tokenCount == 0, or, once a context

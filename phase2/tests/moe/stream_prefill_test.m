@@ -1239,8 +1239,61 @@ static void test_cpu_shared_numerics(synth_model_t *m, Q4P1Gemm *gemm, M1CpuAssi
     check(cMax / refMax < 5e-5, "cpu shared expert within 5e-5 of fp64");
 }
 
+#if defined(__aarch64__)
+/* Only the first gate/up pair and the last down row are nonzero. Exercise every
+ * nibble position, a partial second CPU block, and non-contiguous token IDs. */
+static void test_routed_cpu(void) {
+    enum { H = 64, N = 257, Plane = H * H / 4, Meta = H * sizeof(__fp16) };
+    const q4bp_geometry geom = {
+        .hidden = H, .inter = H, .group = 64, .lo_bits = 2,
+        .gate_up = {.rows = 2 * H, .cols = H, .scale.offset = 3 * Plane, .bias.offset = 3 * Plane + 2 * Meta},
+        .down = {.rows = H, .cols = H, .hi.offset = 2 * Plane, .lo.offset = 2 * Plane,
+                 .scale.offset = 3 * Plane + 4 * Meta, .bias.offset = 3 * Plane + 5 * Meta},
+    };
+    uint8_t hi[3 * Plane + 6 * Meta] = {0}, lo[3 * Plane] = {0};
+    for (unsigned i = 0; i < H; ++i) {
+        const unsigned code = i % 16;
+        hi[i / 4] |= (code >> 2) << (2 * (i % 4));
+        lo[i / 4] |= (code & 3) << (2 * (i % 4));
+    }
+    ((__fp16 *)(hi + geom.gate_up.scale.offset))[0] = 0.25f;
+    ((__fp16 *)(hi + geom.gate_up.bias.offset))[1] = 2;
+    hi[2 * Plane + (H - 1) * H / 4] = 1;
+    lo[2 * Plane + (H - 1) * H / 4] = 1;
+    ((__fp16 *)(hi + geom.down.scale.offset))[H - 1] = 0.5f;
+    uint32_t tokens[N];
+    float weights[N], x[(N + 1) * H] = {0}, out[(N + 1) * H] = {0};
+    for (unsigned i = 0; i < N; ++i) {
+        tokens[i] = N - i;
+        weights[i] = i % 2 ? -0.25f : 0.5f;
+        x[tokens[i] * H + i % H] = 1;
+        out[tokens[i] * H + H - 1] = 3;
+    }
+    float *work = malloc(moe_cpu_routed_floats(N, H, H) * sizeof(float));
+    float *scratch = malloc(moe_cpu_shared_scratch_floats(H) * sizeof(float));
+    check(work && scratch, "CPU routed scratch");
+    check(moe_cpu_routed_add(&geom, hi, lo, x, out, tokens, weights, N, work, scratch), "CPU routed gather");
+    for (unsigned i = 0; i < N; ++i) {
+        const float g = (i % 16) * 0.25f;
+        const float expected = 3 + weights[i] * 5 * g / (1 + expf(-g));
+        check(fabsf(out[tokens[i] * H + H - 1] - expected) < 1e-5f, "CPU expert weighted scatter");
+    }
+    check(out[H - 1] == 0, "CPU expert wrote an unrouted token");
+    const float bad[] = {65505, -65505, INFINITY, NAN};
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        x[tokens[N - 1] * H] = bad[i];
+        check(!moe_cpu_routed_add(&geom, hi, lo, x, out, tokens, weights, N, work, scratch), "CPU expert FP16 guard");
+    }
+    free(work);
+    free(scratch);
+}
+#endif
+
 int main(int argc, const char *argv[]) { @autoreleasepool {
     if (argc != 5) die("usage: stream_prefill_test METALLIB CONFIG.json PACK_DIR SPLIT_DIR");
+#if defined(__aarch64__)
+    test_routed_cpu();
+#endif
     NSString *metallibPath = @(argv[1]), *cfgPath = @(argv[2]), *packPath = @(argv[3]), *splitPath = @(argv[4]);
     NSError *err = nil;
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();

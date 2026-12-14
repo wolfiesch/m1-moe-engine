@@ -163,6 +163,10 @@ int sd_decode(const sd_decode_args *a, sd_decode_result *res) {
         res->stats.rounds++;
         res->stats.drafted += v.drafted;
         res->stats.matched += v.matched;
+        if (a->emit && a->emit(a->target->ctx, a->out + prog.generated - v.emitted, v.emitted)) {
+            status = SD_ERR_CALLBACK;
+            break;
+        }
         if (a->adaptive_k) {
             const double miss = a->round_miss_ratio ? a->round_miss_ratio(a->target->ctx) : -1.0;
             const int have_miss = miss >= 0.0 && miss <= 1.0;

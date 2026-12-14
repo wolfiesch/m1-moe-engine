@@ -126,6 +126,22 @@ kernel void qsa_save_tail(device const float *raw [[buffer(0)]],
     tail[size_t(t - block_start) * c.index_dim + j] = raw[size_t(t - b.first) * c.index_dim + j];
 }
 
+// The rolling tail of position first + keep inside this append: rows of its partial block from before the append come
+// from the old tail (read before qsa_save_tail overwrites it), the rest from this append's raw index keys.
+kernel void qsa_capture_tail(device const float *raw [[buffer(0)]],
+                             device const float *tail [[buffer(1)]],
+                             device float *saved [[buffer(2)]],
+                             constant q4_sparse_attn_config &c [[buffer(3)]],
+                             constant qsa_batch &b [[buffer(4)]],
+                             constant uint &position [[buffer(5)]],
+                             uint2 cell [[thread_position_in_grid]]) {
+    const uint j = cell.x, m = cell.y;
+    if (j >= c.index_dim) return;
+    const uint t = position - position % c.compress_ratio + m;
+    saved[size_t(m) * c.index_dim + j] =
+        t < b.first ? tail[size_t(m) * c.index_dim + j] : raw[size_t(t - b.first) * c.index_dim + j];
+}
+
 // Rectify each head's dot product before summing, with a single shared index K.
 kernel void qsa_score(device const float *q [[buffer(0)]],
                       device const float *pooled [[buffer(1)]],

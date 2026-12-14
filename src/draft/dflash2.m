@@ -253,6 +253,9 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
 
     uint32_t _vocab, _length, _start;
     BOOL _haveContext, _broken, _fault;
+    /* session prefix: one saved copy of both rings (K then V) and the context they held */
+    id<MTLBuffer> _sessionRings;
+    uint32_t _sessionLength, _sessionStart;
     double _appendSeconds, _proposeSeconds;
     uint32_t _encodedPackedProjections, _encodedBatchedPackedProjections, _encodedFused;
 }
@@ -548,11 +551,68 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
 }
 
 - (BOOL)resetWithError:(NSError **)error {
+    [self discardSessionPrefix];
+    [self clearContext];
+    _broken = NO;
+    return YES;
+}
+
+- (void)clearContext {
     _length = _start = 0;
     _haveContext = NO;
-    _broken = NO;
     memset(_ringK.contents, 0, _ringK.length);
     memset(_ringV.contents, 0, _ringV.length);
+}
+
+- (NSUInteger)sessionPrefixBytes { return 2 * (NSUInteger)kLayers * kRing * kKV * sizeof(float); }
+
+- (void)discardSessionPrefix {
+    _sessionRings = nil;
+    _sessionLength = _sessionStart = 0;
+}
+
+/* Every pass waits for its command buffer, so no GPU work touches the shared rings between calls. */
+- (BOOL)saveSessionPrefix:(uint32_t)length error:(NSError **)error {
+    if (![self usable:error]) return NO;
+    if (!_haveContext || length <= _start || length > _length ||
+        (length < _length && _length - _start > kRing))
+        return df2_fail(error, @"DFlash2: session prefix must still be present in the context ring");
+    const NSUInteger ring = _ringK.length;
+    if (_ringV.length != ring || 2 * ring != self.sessionPrefixBytes)
+        return df2_fail(error, @"DFlash2: unexpected ring geometry for a session prefix");
+    if (!_sessionRings) {
+        _sessionRings = df2_buffer(_device, 2 * ring, @"dflash2.session_rings", error);
+        if (!_sessionRings) return NO;
+    }
+    memcpy(_sessionRings.contents, _ringK.contents, ring);
+    memcpy((uint8_t *)_sessionRings.contents + ring, _ringV.contents, ring);
+    _sessionLength = length;
+    _sessionStart = _start;
+    return YES;
+}
+
+- (BOOL)rewindSessionPrefix:(uint32_t)length error:(NSError **)error {
+    if (![self usable:error]) return NO;
+    if (!_haveContext || length < _start || length > _length)
+        return df2_fail(error, [NSString stringWithFormat:@"DFlash2: rewind to %u outside the context [%u, %u]",
+                                                          length, _start, _length]);
+    /* A propose at `length` reads [max(start, length - window + 1), length); a slot survives until position + ring. */
+    const uint32_t needed = MAX(_start, length >= DFLASH2_WINDOW - 1 ? length - (DFLASH2_WINDOW - 1) : 0);
+    const BOOL intact = (uint64_t)needed + kRing >= _length;
+    const BOOL saved = _sessionRings && length == _sessionLength && _start == _sessionStart;
+    if (!intact && !saved)
+        return df2_fail(error, [NSString stringWithFormat:@"DFlash2: context below %u was overwritten in the ring", length]);
+    if (_sessionRings && length < _sessionLength) [self discardSessionPrefix];
+    if (length == _start) {
+        [self clearContext];
+        return YES;
+    }
+    if (!intact) {
+        const NSUInteger ring = _ringK.length;
+        memcpy(_ringK.contents, _sessionRings.contents, ring);
+        memcpy(_ringV.contents, (const uint8_t *)_sessionRings.contents + ring, ring);
+    }
+    _length = length;
     return YES;
 }
 
@@ -1056,13 +1116,22 @@ static uint32_t df2_ring_span(df2_access *out, id<MTLBuffer> b, NSUInteger base,
 
     id<MTLBuffer> table = nil;
     if (rows) {
+        /* Only the last ringful survives until the next attention read. Skip whole
+         * blocks so the final projection has the same shape and rounding. Keep
+         * first/rows above for the logical context, including the skipped prefix. */
+        if (rows > kRing) {
+            const uint32_t discard = (rows - kRing) / kBlock * kBlock;
+            plan.first += discard;
+            plan.skip += discard;
+            plan.rows -= discard;
+        }
         /* Every pass waits for its command buffer, so the GPU never reads _tabAppend while the CPU refills it. */
         table = _tabAppend;
-        if (rows > kTabAppendRows) {
-            table = df2_buffer(_device, (NSUInteger)rows * 64 * 2 * sizeof(float), @"dflash2.rope_append", error);
+        if (plan.rows > kTabAppendRows) {
+            table = df2_buffer(_device, (NSUInteger)plan.rows * 64 * 2 * sizeof(float), @"dflash2.rope_append", error);
             if (!table) return NO;
         }
-        df2_rope_table(table.contents, first, rows);
+        df2_rope_table(table.contents, plan.first, plan.rows);
     }
     if (propose) {
         uint32_t *ids = _ids.contents;

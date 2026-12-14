@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include "../../include/q4_contract.h"
+#include "../../include/q4_bitplanes.h"
 
 /* The shared expert of a prefill chunk on the CPU, for the dense form that moe_encode_shared_decode prepares:
  *   proj = input * gate_up^T                      (FP32 GEMM, [tokens, 2 * shared])
@@ -26,5 +27,19 @@ typedef struct {
 
 size_t moe_cpu_shared_scratch_floats(q4_u32 shared);
 void moe_cpu_shared_expert(const moe_cpu_shared_job *job);
+
+/* One exact split expert at a time: decoded weights, gathered rows (overwritten by
+ * the down product) and unit gates. Reuse the shared expert's per-thread scratch. */
+static inline size_t moe_cpu_routed_floats(size_t rows, size_t hidden, size_t inter) {
+    return 3 * hidden * inter + rows * (hidden + 1);
+}
+
+#if defined(__aarch64__)
+/* Returns false if a gathered input would overflow FP16. The caller holds the
+ * exact high/low slot until the weighted output has been added to shared_out. */
+bool moe_cpu_routed_add(const q4bp_geometry *geometry, const uint8_t *hi, const uint8_t *lo,
+                        const float *input, float *shared_out, const uint32_t *tokens, const float *weights,
+                        uint32_t count, float *work, float *scratch);
+#endif
 
 #endif
