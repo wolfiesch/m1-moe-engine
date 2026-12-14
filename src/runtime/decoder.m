@@ -2222,7 +2222,7 @@ static void cpu_z_check(id<MTLDevice> device, id<MTLCommandQueue> queue, Q4Dense
     return ok;
 }
 - (BOOL)tile:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits greedy:(uint32_t *)greedy
-    verifying:(uint32_t *)targets forceExact:(BOOL)forceExact error:(NSError **)error {
+    verifying:(uint32_t *)targets replay:(BOOL)replay forceExact:(BOOL)forceExact error:(NSError **)error {
     if (![self drainPendingRestore:error]) return NO;
     _trace.verdicts = NULL; _trace.committed = NO;
     if (![self cacheHealthy:error]) return NO;
@@ -2237,13 +2237,18 @@ static void cpu_z_check(id<MTLDevice> device, id<MTLCommandQueue> queue, Q4Dense
     /* Only the resident target owns this opt-in approximation. MTP and split
      * recovery use the same layer encoders but retain their existing projections. */
     const BOOL previousDense = q4_affine_set_dense_mma_enabled(_options.denseMMA && n >= 4 && n <= 8);
+    // A verified row can become recurrent state even after a partial accept.
+    // Use the same reduction order as the one-token target on both commit
+    // paths. Ordinary prompt tiles still use the fast prefill kernels.
+    const BOOL ordered = (targets || replay) && _options.expertMode == Q4DecoderExpertSplitExact &&
+                         _options.batchedAffine && _b1Affine;
     const q4_affine_b1_scope b1 = {_b1Affine, _profileEnabled ? &_profile.b1_affine_dispatches : NULL};
-    const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope(n == 1 && _b1Affine ? &b1 : NULL);
+    const q4_affine_b1_scope *previousB1 = q4_affine_set_b1_scope((n == 1 || ordered) && _b1Affine ? &b1 : NULL);
     const hc_b1_fusion_scope fusion = {
         .pipeline={_b1HC[HC_B1_DOWN_INJECT_RANK],_b1HC[HC_B1_UP_MIX],_b1HC[HC_B1_COMBINE_NORM]},
         .dispatches=_profileEnabled ? _profile.b1_hc_fusion_dispatches : NULL};
     const hc_b1_fusion_scope *previousHC = hc_set_b1_fusion_scope(
-        n == 1 && _options.b1HCFusions ? &fusion : NULL);
+        (n == 1 && _options.b1HCFusions) || ordered ? &fusion : NULL);
     @try {
         const BOOL recoveringMode = _options.expertMode == Q4DecoderExpertSplitExact || _options.heavyExact;
         const BOOL transaction = targets || (recoveringMode && !forceExact && _cursor);
@@ -3714,7 +3719,7 @@ static void stream_selective_drop(void *ctx, q4_bitcache_command *cmd) {
 }
 
 - (BOOL)appendTiles:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits greedy:(uint32_t *)greedy
-          forceExact:(BOOL)forceExact error:(NSError **)error {
+              replay:(BOOL)replay forceExact:(BOOL)forceExact error:(NSError **)error {
     if (![self drainPendingRestore:error]) return NO;
     if (_pending || !ids || !n || !_capacity || n > _capacity-_cursor) return reject(error,@"Invalid append, pending verification or insufficient sequence capacity");
     if ([self streamPrefillEligible] && !_inSelfSpecDraft && n > _tileLimit) {
@@ -3726,7 +3731,7 @@ static void stream_selective_drop(void *ctx, q4_bitcache_command *cmd) {
         @autoreleasepool {
             uint32_t count = MIN(_tileLimit,n-start); BOOL last = count==n-start;
             if (![self tile:ids+start count:count logits:last ? logits : NULL greedy:last ? greedy : NULL
-                   verifying:NULL forceExact:forceExact error:&tileError]) {
+                   verifying:NULL replay:replay forceExact:forceExact error:&tileError]) {
                 tileOK = NO;
             } else {
                 _cursor += count; start += count;
@@ -3743,7 +3748,7 @@ static void stream_selective_drop(void *ctx, q4_bitcache_command *cmd) {
 }
 - (BOOL)append:(const uint32_t *)ids count:(uint32_t)n logits:(float *)logits greedy:(uint32_t *)greedy error:(NSError **)error {
     const uint64_t begin = [self profileClock];
-    @try { return [self appendTiles:ids count:n logits:logits greedy:greedy forceExact:NO error:error]; }
+    @try { return [self appendTiles:ids count:n logits:logits greedy:greedy replay:NO forceExact:NO error:error]; }
     @finally { if (begin) _profile.host_wall_ns += [self profileClock]-begin; }
 }
 - (BOOL)verifyInputs:(const uint32_t *)ids count:(uint32_t)n argmax:(uint32_t *)rows error:(NSError **)error {
@@ -3758,7 +3763,7 @@ static void stream_selective_drop(void *ctx, q4_bitcache_command *cmd) {
     if (!_cursor || !_capacity || _pending || !rows || !ids || !n || n > Q4_SPARSE_ATTN_SPECULATION_MAX ||
         n > _tileLimit || n > _capacity-_cursor) return reject(error,@"Verify requires a committed prefix and room for 1–8 inputs");
     const uint64_t begin = [self profileClock];
-    const BOOL ok = [self tile:ids count:n logits:logits greedy:NULL verifying:rows forceExact:NO error:error];
+    const BOOL ok = [self tile:ids count:n logits:logits greedy:NULL verifying:rows replay:NO forceExact:NO error:error];
     if (!ok) { [_txn invalidate]; _capacity = 0; }
     if (begin) _profile.host_wall_ns += [self profileClock]-begin;
     return ok;
@@ -3817,7 +3822,7 @@ static void stream_selective_drop(void *ctx, q4_bitcache_command *cmd) {
     if (!keep) return YES;
     /* The exact verify already drained all pending low IO. Do not prefetch
      * another approximate snapshot or replace the accepted exact prefix. */
-    if (![self appendTiles:_ids count:keep logits:NULL greedy:NULL forceExact:replayExactPrefix error:error]) return NO;
+    if (![self appendTiles:_ids count:keep logits:NULL greedy:NULL replay:YES forceExact:replayExactPrefix error:error]) return NO;
     _lastResolveReplayed = YES;
     if (_profileEnabled && replayExactPrefix) ++_profile.exact_prefix_replay_tiles;
     if (_profileEnabled) ++_profile.prefix_replay_tiles; /* keep < verified width <= physical tile limit */

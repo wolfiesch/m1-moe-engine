@@ -95,8 +95,8 @@ BOOL q4_affine_encode_gate_up_silu_f32(id<MTLComputeCommandEncoder> enc, id<MTLC
                                        id<MTLBuffer> input, NSUInteger inputOffset,
                                        id<MTLBuffer> output, NSUInteger outputOffset, uint32_t tokens);
 
-/* Borrowed on the calling thread until restored. This only selects B1 for
- * q4_affine_encode_batched calls with exactly one FP32 input/output row.
+/* Borrowed on the calling thread until restored. In q4_affine_encode_batched
+ * use B1 for one FP32 row and its reduction order for batched FP32 rows.
  * The owner keeps the pipeline and optional dispatch counter alive. NULL
  * disables the scope; the previous scope is returned for nested use. */
 typedef struct {
